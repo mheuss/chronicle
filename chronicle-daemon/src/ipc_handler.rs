@@ -1165,6 +1165,7 @@ mod tests {
             frames_dropped: Arc::new(AtomicU64::new(3)),
             state: Arc::new(AtomicU8::new(state as u8)),
             active_displays: Arc::new(AtomicUsize::new(2)),
+            display_buffers: Arc::from(Vec::<chronicle_capture::DisplayBuffers>::new()),
         }
     }
 

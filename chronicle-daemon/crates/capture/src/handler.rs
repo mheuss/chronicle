@@ -7,7 +7,7 @@
 //! thread.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
@@ -28,6 +28,9 @@ pub(crate) struct CaptureOutputHandlerIvars {
     scale_factor: f64,
     frames_captured: Arc<AtomicU64>,
     frames_dropped: Arc<AtomicU64>,
+    /// Every screen buffer for this display, imageless ones included. The
+    /// daemon's stall check reads it through the engine probe (CHR-192).
+    buffers: Arc<AtomicU64>,
     /// Process-lifetime drop counters, shared across every engine the daemon
     /// builds. Distinct from `frames_dropped`, which stays per-engine because
     /// `CaptureStats` reports it over IPC.
@@ -59,6 +62,7 @@ define_class!(
             }
 
             let ivars = self.ivars();
+            ivars.buffers.fetch_add(1, Ordering::Relaxed);
 
             // SCK sends one buffer per frame interval. Imageless buffers are
             // steady state, and almost all have status Idle: the screen didn't
@@ -119,6 +123,8 @@ impl CaptureOutputHandler {
     /// * `frames_dropped`  -- shared counter incremented when the channel is full
     /// * `drop_counters`   -- process-lifetime counters read by the daemon's
     ///   drop reporter, which does all the logging for these drops
+    /// * `buffers`         -- per-display count of every screen buffer, read by
+    ///   the stall check
     pub(crate) fn new(
         sender: mpsc::Sender<CapturedFrame>,
         display_id: u32,
@@ -126,6 +132,7 @@ impl CaptureOutputHandler {
         frames_captured: Arc<AtomicU64>,
         frames_dropped: Arc<AtomicU64>,
         drop_counters: Arc<crate::CaptureDropCounters>,
+        buffers: Arc<AtomicU64>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(CaptureOutputHandlerIvars {
             sender,
@@ -133,6 +140,7 @@ impl CaptureOutputHandler {
             scale_factor,
             frames_captured,
             frames_dropped,
+            buffers,
             drop_counters,
         });
         unsafe { objc2::msg_send![super(this), init] }
@@ -153,6 +161,7 @@ impl CaptureOutputHandler {
         scale_factor: f64,
         frames_captured: Arc<AtomicU64>,
         frames_dropped: Arc<AtomicU64>,
+        buffers: Arc<AtomicU64>,
     ) -> Retained<Self> {
         Self::new(
             sender,
@@ -161,6 +170,7 @@ impl CaptureOutputHandler {
             frames_captured,
             frames_dropped,
             Arc::clone(&config.drop_counters),
+            buffers,
         )
     }
 
@@ -189,6 +199,7 @@ mod tests {
             frames_captured,
             frames_dropped,
             Arc::new(crate::CaptureDropCounters::default()),
+            Arc::new(AtomicU64::new(0)),
         );
 
         // The handler should be usable as an SCStreamOutput protocol object.
@@ -208,6 +219,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&drops),
+            Arc::new(AtomicU64::new(0)),
         );
 
         assert!(Arc::ptr_eq(&drops, &handler.ivars().drop_counters));
@@ -226,12 +238,31 @@ mod tests {
             1.0,
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
         );
 
         assert!(
             Arc::ptr_eq(&config.drop_counters, &handler.ivars().drop_counters),
             "handler must share the config's counters, not a fresh set"
         );
+    }
+
+    #[test]
+    fn for_display_counts_into_the_engine_counter() {
+        // The mutation this pins: `Arc::new` for the engine's counter. The
+        // handler would then count where the stall check never looks.
+        let (tx, _rx) = mpsc::channel(4);
+        let buffers = Arc::new(AtomicU64::new(0));
+        let handler = CaptureOutputHandler::for_display(
+            &crate::CaptureConfig::default(),
+            tx,
+            7,
+            1.0,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&buffers),
+        );
+        assert!(Arc::ptr_eq(&buffers, &handler.ivars().buffers));
     }
 
     #[test]
@@ -247,6 +278,7 @@ mod tests {
             Arc::clone(&frames_captured),
             Arc::clone(&frames_dropped),
             Arc::new(crate::CaptureDropCounters::default()),
+            Arc::new(AtomicU64::new(0)),
         );
 
         let ivars = handler.ivars();
