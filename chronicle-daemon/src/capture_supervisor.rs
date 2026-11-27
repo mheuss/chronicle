@@ -251,6 +251,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         base_dir: PathBuf,
         capture_drops: Arc<chronicle_capture::CaptureDropCounters>,
     ) -> Self {
+        let frame_interval_secs = chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS;
         Self {
             user_paused,
             system_asleep: false,
@@ -278,10 +279,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             failed: false,
             failed_mirror: Arc::new(AtomicBool::new(false)),
             hold: false,
-            frame_interval_secs: chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS,
-            stall: StallWatch::new(
-                stall_watch::stall_timing(chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS).0,
-            ),
+            frame_interval_secs,
+            stall: StallWatch::new(stall_watch::stall_timing(frame_interval_secs).0),
         }
     }
 
@@ -1543,8 +1542,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn repeated_starts_that_never_deliver_reach_the_hold() {
         // Measuring each run to the tick that last saw progress, not to the
-        // report, is what makes this hold. Measured to the report, a 60 s interval's 300 s
-        // threshold would restore the budget before every stall.
+        // report, is what makes this hold. Measured to the report, a 60 s
+        // interval's 300 s threshold would restore the budget before every
+        // stall.
         for interval in [chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS, 60.0] {
             let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
                 supervisor_fixtures().await;

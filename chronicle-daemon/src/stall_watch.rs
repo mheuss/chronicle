@@ -42,8 +42,9 @@ pub enum StallCheck {
     /// A display stalled, but the engine had already left Running.
     Lost(Stall),
     /// `ended_at` is the tick that last saw the display make progress, up to
-    /// one heartbeat after its last buffer. The death budget measures the run
-    /// up to it, so the stall's quiet time doesn't count as healthy.
+    /// one heartbeat after its last buffer, or the run's start if it never
+    /// did. The death budget measures the run up to it, so the stall's quiet
+    /// time doesn't count as healthy.
     Stalled {
         run: u64,
         stall: Stall,
@@ -96,7 +97,8 @@ impl StallWatch {
         counts: impl Iterator<Item = (u32, u64)>,
     ) -> Option<Stall> {
         let mut stall = None;
-        for (seen, (_, count)) in self.seen.iter_mut().zip(counts) {
+        for (seen, (display_id, count)) in self.seen.iter_mut().zip(counts) {
+            debug_assert_eq!(seen.display_id, display_id, "counts out of start order");
             if count != seen.count {
                 seen.count = count;
                 seen.moved_at = now;
