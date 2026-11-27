@@ -29,7 +29,7 @@ pub(crate) struct CaptureOutputHandlerIvars {
     frames_captured: Arc<AtomicU64>,
     frames_dropped: Arc<AtomicU64>,
     /// Every screen buffer for this display, imageless ones included. The
-    /// daemon's stall check reads it through the engine probe (CHR-192).
+    /// engine hands it out on its probe's `display_buffers`.
     buffers: Arc<AtomicU64>,
     /// Process-lifetime drop counters, shared across every engine the daemon
     /// builds. Distinct from `frames_dropped`, which stays per-engine because
@@ -123,8 +123,7 @@ impl CaptureOutputHandler {
     /// * `frames_dropped`  -- shared counter incremented when the channel is full
     /// * `drop_counters`   -- process-lifetime counters read by the daemon's
     ///   drop reporter, which does all the logging for these drops
-    /// * `buffers`         -- per-display count of every screen buffer, read by
-    ///   the stall check
+    /// * `buffers`         -- per-display count of every screen buffer
     pub(crate) fn new(
         sender: mpsc::Sender<CapturedFrame>,
         display_id: u32,
@@ -250,7 +249,7 @@ mod tests {
     #[test]
     fn for_display_counts_into_the_engine_counter() {
         // The mutation this pins: `Arc::new` for the engine's counter. The
-        // handler would then count where the stall check never looks.
+        // handler would then count where the engine probe never looks.
         let (tx, _rx) = mpsc::channel(4);
         let buffers = Arc::new(AtomicU64::new(0));
         let handler = CaptureOutputHandler::for_display(
