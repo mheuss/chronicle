@@ -76,7 +76,8 @@ pub struct CaptureEngine<'a> {
     /// delegate, so the engine does.
     delegates: Vec<Retained<StreamDelegate>>,
     display_ids: Vec<u32>,
-    /// One counter per started display, in start order.
+    /// One counter per display this engine started, in start order. `stop()`
+    /// leaves it in place, so a reader checks the engine state first.
     display_buffers: Arc<[DisplayBuffers]>,
     _sender: mpsc::Sender<CapturedFrame>,
     frames_captured: Arc<AtomicU64>,
@@ -432,7 +433,8 @@ pub struct DisplayBuffers {
     pub count: Arc<AtomicU64>,
 }
 
-/// Lightweight read-only view of the capture engine's live health state.
+/// View of the capture engine's live health state. It can also make the one
+/// Running→Failed transition, through `fail_if_running`.
 ///
 /// Lets another task observe capture health without borrowing `CaptureEngine`
 /// itself (which lives on the main task and isn't `Send` across that boundary).
@@ -455,6 +457,12 @@ pub struct EngineStatusSnapshot {
 }
 
 impl EngineStatusProbe {
+    /// Move the engine from Running to Failed. True only for the call that
+    /// made the move.
+    pub fn fail_if_running(&self) -> bool {
+        crate::delegate::cas_running_to_failed(&self.state)
+    }
+
     /// Load all four values. `Relaxed` for counters (monotonically
     /// increasing), `Acquire` for state/active_displays (they change in
     /// lockstep with engine transitions and readers want to see a coherent
@@ -963,6 +971,24 @@ mod tests {
             ids, engine.display_ids,
             "one counter per display, in display order"
         );
+    }
+
+    #[test]
+    fn only_a_running_engine_fails_on_fail_if_running() {
+        for start in [
+            EngineState::Running,
+            EngineState::Stopping,
+            EngineState::Idle,
+            EngineState::Poisoned,
+            EngineState::Failed,
+        ] {
+            let probe = test_engine_with_state(start).status_probe();
+            let won = probe.fail_if_running();
+            assert_eq!(won, start == EngineState::Running, "{start:?}");
+            let after = EngineState::from_u8(probe.state.load(Ordering::Acquire));
+            let expected = if won { EngineState::Failed } else { start };
+            assert_eq!(after, expected, "{start:?}");
+        }
     }
 
     #[test]
