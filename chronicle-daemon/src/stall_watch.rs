@@ -41,8 +41,9 @@ pub enum StallCheck {
     Quiet,
     /// A display stalled, but the engine had already left Running.
     Lost(Stall),
-    /// `ended_at` is when the display last made progress. The death budget
-    /// measures the run up to it, so quiet time never counts as healthy.
+    /// `ended_at` is the tick that last saw the display make progress, up to
+    /// one heartbeat after its last buffer. The death budget measures the run
+    /// up to it, so the stall's quiet time doesn't count as healthy.
     Stalled {
         run: u64,
         stall: Stall,

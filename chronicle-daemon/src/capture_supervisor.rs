@@ -1542,8 +1542,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn repeated_starts_that_never_deliver_reach_the_hold() {
-        // Measuring each run to its last progress, not to the report, is what
-        // makes this hold. Measured to the report, a 60 s interval's 300 s
+        // Measuring each run to the tick that last saw progress, not to the
+        // report, is what makes this hold. Measured to the report, a 60 s interval's 300 s
         // threshold would restore the budget before every stall.
         for interval in [chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS, 60.0] {
             let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
