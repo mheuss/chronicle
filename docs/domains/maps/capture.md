@@ -39,6 +39,7 @@
 - chronicle-daemon/src/mic_gate.rs
 - chronicle-daemon/src/permission_gate.rs
 - chronicle-daemon/src/permission_monitor.rs
+- chronicle-daemon/src/stall_watch.rs
 
 ## Depends On
 

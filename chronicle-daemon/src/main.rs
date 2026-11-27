@@ -14,6 +14,7 @@ mod power;
 mod provisioning;
 mod retention_task;
 mod settings;
+mod stall_watch;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,7 @@ use chronicle_storage::{APP_GROUP_ID, Storage, StorageConfig};
 use objc2_foundation::{NSFileManager, NSString};
 
 use crate::capture_supervisor::{CaptureSupervisor, ReconcileOutcome, StartRetry};
+use crate::stall_watch::StallCheck;
 
 /// Read the configured retention for the status snapshot.
 ///
@@ -974,6 +976,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // then shuts down in full and exits with this code.
     let mut loop_exit: Option<u8> = None;
     let mut provision_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut stall_tick = stall_watch::stall_heartbeat(supervisor.stall_heartbeat_period());
     loop {
         tokio::select! {
             biased;
@@ -1252,6 +1255,49 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     log::error!("capture engine poisoned; shutting down for a fresh process");
                     loop_poisoned = true;
                     break;
+                }
+            }
+            _ = stall_tick.tick() => {
+                let now = Instant::now();
+                match supervisor.check_stall(now) {
+                    StallCheck::Quiet => {}
+                    StallCheck::Lost(stall) => {
+                        log::debug!(
+                            "capture stream stall dropped, engine not running: \
+                             display_id={} quiet_for_ms={}",
+                            stall.display_id,
+                            stall.quiet_for.as_millis(),
+                        );
+                    }
+                    StallCheck::Stalled { run, stall, ended_at } => {
+                        log::warn!(
+                            "capture stream stalled: display_id={} run={run} quiet_for_ms={}",
+                            stall.display_id,
+                            stall.quiet_for.as_millis(),
+                        );
+                        let outcome = supervisor
+                            .on_stream_failed(
+                                run,
+                                chronicle_capture::StopCause::Stalled,
+                                ended_at,
+                                &audio_pipeline,
+                            )
+                            .await;
+                        let disposition = finish_stream_failure(
+                            &outcome,
+                            supervisor.gates(),
+                            &mode_tx,
+                            mic_generation,
+                            &mut boot_incident,
+                            &mut start_retry,
+                            &retry_tx,
+                        );
+                        if disposition == BootDisposition::Exit {
+                            log::error!("capture engine poisoned; shutting down for a fresh process");
+                            loop_poisoned = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
