@@ -498,19 +498,20 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     }
 
     /// Book a stream stop, then stop the runtime. Booking first persists a
-    /// user pause, or sets the failed mirror for any other stop, and measures
-    /// the run's length before teardown starts. A notice that doesn't act
-    /// changes nothing.
+    /// user pause, or sets the failed mirror for any other stop. The run's
+    /// length is measured up to `ended_at`, so the caller decides when the
+    /// run stopped being healthy. A notice that doesn't act changes nothing.
     pub async fn on_stream_failed(
         &mut self,
         run: u64,
         cause: StopCause,
+        ended_at: Instant,
         audio: &'a AudioPipeline,
     ) -> ReconcileOutcome {
         if !self.notice_acts(run, cause) {
             return ReconcileOutcome::NoChange;
         }
-        self.record_failure(cause, Instant::now());
+        self.record_failure(cause, ended_at);
         if self.runtime.is_none() {
             return ReconcileOutcome::NoChange;
         }
@@ -1400,7 +1401,7 @@ mod tests {
         for run in [0, 1] {
             assert_eq!(
                 supervisor
-                    .on_stream_failed(run, StopCause::Other, &audio)
+                    .on_stream_failed(run, StopCause::Other, Instant::now(), &audio)
                     .await,
                 ReconcileOutcome::NoChange
             );
@@ -1426,7 +1427,7 @@ mod tests {
 
         assert_eq!(
             supervisor
-                .on_stream_failed(1, StopCause::UserStopped, &audio)
+                .on_stream_failed(1, StopCause::UserStopped, Instant::now(), &audio)
                 .await,
             ReconcileOutcome::NoChange,
             "a user stop from another run is dropped"
@@ -1435,7 +1436,7 @@ mod tests {
 
         assert_eq!(
             supervisor
-                .on_stream_failed(0, StopCause::UserStopped, &audio)
+                .on_stream_failed(0, StopCause::UserStopped, Instant::now(), &audio)
                 .await,
             ReconcileOutcome::NoChange
         );
@@ -1666,7 +1667,7 @@ mod tests {
         let run = supervisor.run;
         assert_eq!(
             supervisor
-                .on_stream_failed(run, StopCause::Other, &audio)
+                .on_stream_failed(run, StopCause::Other, Instant::now(), &audio)
                 .await,
             ReconcileOutcome::Stopped
         );
@@ -1684,7 +1685,7 @@ mod tests {
 
         assert_eq!(
             supervisor
-                .on_stream_failed(run + 1, StopCause::UserStopped, &audio)
+                .on_stream_failed(run + 1, StopCause::UserStopped, Instant::now(), &audio)
                 .await,
             ReconcileOutcome::Stopped
         );

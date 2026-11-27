@@ -17,7 +17,7 @@ mod settings;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
@@ -327,6 +327,21 @@ fn route_reconcile_outcome(
     }
     note_reconcile_outcome(outcome, start_retry, retry_tx);
     BootDisposition::Continue
+}
+
+/// What a stream-failure arm does after `on_stream_failed`: publish the new
+/// gates, then route the outcome.
+fn finish_stream_failure(
+    outcome: &ReconcileOutcome,
+    gates: crate::capture_supervisor::Gates,
+    mode_tx: &tokio::sync::watch::Sender<permission_gate::MonitorState>,
+    mic_generation: u64,
+    boot_incident: &mut bool,
+    start_retry: &mut StartRetry,
+    retry_tx: &tokio::sync::mpsc::Sender<()>,
+) -> BootDisposition {
+    permission_gate::publish_state(mode_tx, gates, mic_generation);
+    route_reconcile_outcome(outcome, boot_incident, start_retry, retry_tx)
 }
 
 /// What the stop arm does with one stream stop notice.
@@ -1010,11 +1025,13 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     n.description(),
                 );
                 let outcome = supervisor
-                    .on_stream_failed(n.run, cause, &audio_pipeline)
+                    .on_stream_failed(n.run, cause, Instant::now(), &audio_pipeline)
                     .await;
-                permission_gate::publish_state(&mode_tx, supervisor.gates(), mic_generation);
-                let disposition = route_reconcile_outcome(
+                let disposition = finish_stream_failure(
                     &outcome,
+                    supervisor.gates(),
+                    &mode_tx,
+                    mic_generation,
                     &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
@@ -1544,6 +1561,45 @@ mod tests {
         let base = std::path::PathBuf::from(format!("/{}", "a".repeat(total - 1 - name_len)));
         assert_eq!(base.join(SOCKET_NAME).as_os_str().len(), total);
         base
+    }
+
+    #[test]
+    fn a_stream_failure_tail_publishes_then_routes() {
+        let gates = crate::capture_supervisor::Gates {
+            failed: true,
+            sr_stale: true,
+            idle_epoch: 1,
+            ..Default::default()
+        };
+        let (mode_tx, mode_rx) =
+            tokio::sync::watch::channel(crate::permission_gate::state_for(Default::default(), 0));
+        let (retry_tx, _retry_rx) = tokio::sync::mpsc::channel(4);
+        let mut boot_incident = false;
+        let mut start_retry = StartRetry::new();
+        let disposition = finish_stream_failure(
+            &ReconcileOutcome::StopPoisoned,
+            gates,
+            &mode_tx,
+            3,
+            &mut boot_incident,
+            &mut start_retry,
+            &retry_tx,
+        );
+        assert_eq!(disposition, BootDisposition::Exit);
+        assert_eq!(
+            *mode_rx.borrow(),
+            crate::permission_gate::state_for(gates, 3)
+        );
+        let disposition = finish_stream_failure(
+            &ReconcileOutcome::Stopped,
+            gates,
+            &mode_tx,
+            3,
+            &mut boot_incident,
+            &mut start_retry,
+            &retry_tx,
+        );
+        assert_eq!(disposition, BootDisposition::Continue);
     }
 
     #[test]
