@@ -7,7 +7,7 @@
 //! thread.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
@@ -21,14 +21,6 @@ use crate::drops::send_frame;
 use crate::pixel_buffer;
 use crate::{CapturedFrame, SendableSampleBuffer};
 
-/// Warn on the first null-image-buffer frame per display, then every Nth, so a
-/// genuinely stuck display keeps surfacing without spamming the log at boot.
-const NULL_BUFFER_WARN_EVERY: u64 = 150; // ~5 min/display at ~0.5 fps
-
-fn should_warn(null_frame_count: u64) -> bool {
-    null_frame_count == 1 || null_frame_count.is_multiple_of(NULL_BUFFER_WARN_EVERY)
-}
-
 /// Ivars for the `CaptureOutputHandler` ObjC class.
 pub(crate) struct CaptureOutputHandlerIvars {
     sender: mpsc::Sender<CapturedFrame>,
@@ -36,8 +28,6 @@ pub(crate) struct CaptureOutputHandlerIvars {
     scale_factor: f64,
     frames_captured: Arc<AtomicU64>,
     frames_dropped: Arc<AtomicU64>,
-    /// Per-display count of frames skipped for having no image buffer (CHR-60).
-    null_buffer_frames: AtomicU64,
     /// Process-lifetime drop counters, shared across every engine the daemon
     /// builds. Distinct from `frames_dropped`, which stays per-engine because
     /// `CaptureStats` reports it over IPC.
@@ -70,20 +60,12 @@ define_class!(
 
             let ivars = self.ivars();
 
-            // ScreenCaptureKit delivers frames with no image buffer during cold
-            // display init (boot/wake) — there are no pixels to encode. Skip them
-            // here so they never reach the pipeline, which would otherwise log an
-            // error and bump frames_failed (CHR-60).
+            // SCK sends one buffer per frame interval. Imageless buffers are
+            // steady state, and almost all have status Idle: the screen didn't
+            // change. One with status Stopped was seen just before a -3815.
+            // Skip them so the pipeline doesn't log an encode error and bump
+            // frames_failed (CHR-60).
             let Some(px_buf) = pixel_buffer::get_image_buffer(sample_buffer) else {
-                let n = ivars.null_buffer_frames.fetch_add(1, Ordering::Relaxed) + 1;
-                if should_warn(n) {
-                    log::warn!(
-                        "display {}: SCK frame had no image buffer (count={n}); \
-                         skipping. Expected briefly at boot/wake; a persistent \
-                         count means the display isn't producing frames.",
-                        ivars.display_id
-                    );
-                }
                 return;
             };
             let width = pixel_buffer::width(px_buf) as u32;
@@ -151,7 +133,6 @@ impl CaptureOutputHandler {
             scale_factor,
             frames_captured,
             frames_dropped,
-            null_buffer_frames: AtomicU64::new(0),
             drop_counters,
         });
         unsafe { objc2::msg_send![super(this), init] }
@@ -251,16 +232,6 @@ mod tests {
             Arc::ptr_eq(&config.drop_counters, &handler.ivars().drop_counters),
             "handler must share the config's counters, not a fresh set"
         );
-    }
-
-    #[test]
-    fn should_warn_fires_first_then_every_nth() {
-        assert!(should_warn(1));
-        assert!(!should_warn(2));
-        assert!(!should_warn(149));
-        assert!(should_warn(150));
-        assert!(!should_warn(151));
-        assert!(should_warn(300));
     }
 
     #[test]

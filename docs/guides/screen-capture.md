@@ -91,8 +91,7 @@ The frame channel is bounded. The default buffer size is 32 frames (set in
    process-lifetime when the caller supplies them — `CaptureConfig::default()`
    allocates a fresh set per config, so the daemon owns one set and passes it
    into every `CaptureConfig` it builds, which is what survives an engine
-   rebuild. (The callback does still carry one throttled warning, for frames
-   SCK delivers with no image buffer — a different condition.)
+   rebuild.
 
 You can check drop rates at any time with `engine.status()`, which returns a
 `CaptureStatus` snapshot containing `total_frames_captured` and
