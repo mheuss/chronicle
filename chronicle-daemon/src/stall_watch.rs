@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_late_observing_tick_costs_one_more_heartbeat() {
-        // The design's example: the last buffer at 0.1 s, ticks slightly late.
+        // The last buffer lands at 0.1 s and the ticks run slightly late.
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut watch = StallWatch::new(T);

@@ -530,7 +530,6 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self.stop_capture(audio).await
     }
 
-    /// The stall check's heartbeat period.
     pub fn stall_heartbeat_period(&self) -> Duration {
         stall_watch::stall_timing(self.frame_interval_secs).1
     }
