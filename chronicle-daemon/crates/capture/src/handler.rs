@@ -248,8 +248,9 @@ mod tests {
 
     #[test]
     fn for_display_counts_into_the_engine_counter() {
-        // The mutation this pins: `Arc::new` for the engine's counter. The
-        // handler would then count where the engine probe never looks.
+        // The mutation this pins: `new` storing a fresh counter instead of
+        // the one passed in. The handler would then count where the engine
+        // probe never looks.
         let (tx, _rx) = mpsc::channel(4);
         let buffers = Arc::new(AtomicU64::new(0));
         let handler = CaptureOutputHandler::for_display(
