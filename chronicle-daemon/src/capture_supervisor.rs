@@ -23,6 +23,7 @@ use crate::permissions;
 use crate::pipeline::counters::PipelineCounters;
 use crate::pipeline::sinks::AppMetadataProvider;
 use crate::settings;
+use crate::stall_watch::{self, StallCheck, StallWatch};
 
 /// What `reconcile()` decided to do, given the flags and current run state.
 #[derive(Debug, PartialEq, Eq)]
@@ -226,6 +227,11 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// Set when the death budget is spent. Only a pause, a sleep or a Screen
     /// Recording denial clears it.
     hold: bool,
+    /// The engine's frame interval. Both the capture config and the stall
+    /// timing read it.
+    frame_interval_secs: f64,
+    /// Reset on every successful start and cleared when the runtime stops.
+    stall: StallWatch,
 }
 
 impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
@@ -245,6 +251,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         base_dir: PathBuf,
         capture_drops: Arc<chronicle_capture::CaptureDropCounters>,
     ) -> Self {
+        let frame_interval_secs = chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS;
         Self {
             user_paused,
             system_asleep: false,
@@ -272,6 +279,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             failed: false,
             failed_mirror: Arc::new(AtomicBool::new(false)),
             hold: false,
+            frame_interval_secs,
+            stall: StallWatch::new(stall_watch::stall_timing(frame_interval_secs).0),
         }
     }
 
@@ -318,7 +327,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         // `CaptureConfig::default()`, which would allocate a counter set solely
         // to throw it away on every engine start.
         CaptureConfig {
-            frame_interval_secs: chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS,
+            frame_interval_secs: self.frame_interval_secs,
             channel_buffer_size: chronicle_capture::DEFAULT_CHANNEL_BUFFER_SIZE,
             audio,
             drop_counters: Arc::clone(&self.capture_drops),
@@ -405,9 +414,12 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             self.ocr_channel_capacity,
         ) {
             Ok(rt) => {
-                *self.probe_holder.lock().unwrap() = Some(rt.status_probe());
+                let probe = rt.status_probe();
+                let now = Instant::now();
+                self.stall.reset(now, stall_watch::buffer_counts(&probe));
+                *self.probe_holder.lock().unwrap() = Some(probe);
                 self.runtime = Some(rt);
-                self.note_started(Instant::now());
+                self.note_started(now);
                 log::info!("capture runtime started (audio on primary display)");
 
                 // Apply the gate to the persisted preference. The pause
@@ -498,28 +510,42 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     }
 
     /// Book a stream stop, then stop the runtime. Booking first persists a
-    /// user pause, or sets the failed mirror for any other stop, and measures
-    /// the run's length before teardown starts. A notice that doesn't act
-    /// changes nothing.
+    /// user pause, or sets the failed mirror for any other stop. The run's
+    /// length is measured up to `ended_at`, so the caller decides when the
+    /// run stopped being healthy. A notice that doesn't act changes nothing.
     pub async fn on_stream_failed(
         &mut self,
         run: u64,
         cause: StopCause,
+        ended_at: Instant,
         audio: &'a AudioPipeline,
     ) -> ReconcileOutcome {
         if !self.notice_acts(run, cause) {
             return ReconcileOutcome::NoChange;
         }
-        self.record_failure(cause, Instant::now());
+        self.record_failure(cause, ended_at);
         if self.runtime.is_none() {
             return ReconcileOutcome::NoChange;
         }
         self.stop_capture(audio).await
     }
 
+    pub fn stall_heartbeat_period(&self) -> Duration {
+        stall_watch::stall_timing(self.frame_interval_secs).1
+    }
+
+    /// One heartbeat. With no runtime there is nothing to stall.
+    pub fn check_stall(&mut self, now: Instant) -> StallCheck {
+        let Some(rt) = self.runtime.as_ref() else {
+            return StallCheck::Quiet;
+        };
+        let probe = rt.status_probe();
+        stall_watch::decide_stall(&probe, &mut self.stall, self.run, now)
+    }
+
     /// Book one stream failure. A user stop is a pause. Any other stop
     /// restarts after a fresh read, or holds once the budget is spent.
-    fn record_failure(&mut self, cause: StopCause, now: Instant) {
+    fn record_failure(&mut self, cause: StopCause, ended_at: Instant) {
         if cause == StopCause::UserStopped {
             self.mark_user_paused(true);
             return;
@@ -528,7 +554,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self.failed_mirror.store(true, Ordering::Release);
         let ran_for = self
             .started_at
-            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+            .map_or(Duration::ZERO, |t| ended_at.saturating_duration_since(t));
         match self.deaths.record(ran_for) {
             DeathVerdict::Restart => {
                 self.sr_stale = true;
@@ -607,6 +633,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// Persisted `capture_paused` is NOT written here. `mark_user_paused`
     /// writes it, for the IPC pause path and a -3817 user stop.
     async fn stop_capture(&mut self, audio: &'a AudioPipeline) -> ReconcileOutcome {
+        self.stall.clear();
         let mut poisoned = false;
         if let Some(rt) = self.runtime.take()
             && let Err(e) = rt.stop(self.on_stop_poisoned).await
@@ -1400,7 +1427,7 @@ mod tests {
         for run in [0, 1] {
             assert_eq!(
                 supervisor
-                    .on_stream_failed(run, StopCause::Other, &audio)
+                    .on_stream_failed(run, StopCause::Other, Instant::now(), &audio)
                     .await,
                 ReconcileOutcome::NoChange
             );
@@ -1426,7 +1453,7 @@ mod tests {
 
         assert_eq!(
             supervisor
-                .on_stream_failed(1, StopCause::UserStopped, &audio)
+                .on_stream_failed(1, StopCause::UserStopped, Instant::now(), &audio)
                 .await,
             ReconcileOutcome::NoChange,
             "a user stop from another run is dropped"
@@ -1435,7 +1462,7 @@ mod tests {
 
         assert_eq!(
             supervisor
-                .on_stream_failed(0, StopCause::UserStopped, &audio)
+                .on_stream_failed(0, StopCause::UserStopped, Instant::now(), &audio)
                 .await,
             ReconcileOutcome::NoChange
         );
@@ -1482,6 +1509,106 @@ mod tests {
             supervisor.should_run(),
             "the next reconcile would start capture"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stall_waits_for_a_fresh_read() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        supervisor.record_failure(StopCause::Stalled, Instant::now());
+        assert_eq!(
+            supervisor.gates(),
+            Gates {
+                sr_stale: true,
+                failed: true,
+                idle_epoch: 1,
+                ..Gates::default()
+            }
+        );
+        assert!(supervisor.failed_mirror.load(Ordering::Acquire));
+        assert!(!supervisor.should_run());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repeated_starts_that_never_deliver_reach_the_hold() {
+        // Measuring each run to the tick that last saw progress, not to the
+        // report, is what makes this hold. Measured to the report, a 60 s
+        // interval's 300 s threshold would restore the budget before every
+        // stall.
+        for interval in [chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS, 60.0] {
+            let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+                supervisor_fixtures().await;
+            let mut supervisor = clear_supervisor(
+                &dir,
+                capture_paused,
+                storage,
+                metadata,
+                counters,
+                probe_holder,
+                mic_atom,
+            );
+            let (threshold, _) = crate::stall_watch::stall_timing(interval);
+            let mut watch = StallWatch::new(threshold);
+            let mut t = Instant::now();
+            for death in 1..=DeathBudget::MAX_DEATHS {
+                // A fresh engine per run, with one display that never delivers.
+                let probe = EngineStatusProbe {
+                    frames_captured: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    frames_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    state: Arc::new(AtomicU8::new(chronicle_capture::EngineState::Running as u8)),
+                    active_displays: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                    display_buffers: Arc::from(vec![chronicle_capture::DisplayBuffers {
+                        display_id: 1,
+                        count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    }]),
+                };
+                supervisor.note_started(t);
+                watch.reset(t, stall_watch::buffer_counts(&probe));
+                let now = t + threshold;
+                let StallCheck::Stalled { ended_at, .. } =
+                    stall_watch::decide_stall(&probe, &mut watch, death.into(), now)
+                else {
+                    panic!("interval {interval}: a frozen display stalls at the threshold");
+                };
+                supervisor.record_failure(StopCause::Stalled, ended_at);
+                assert_eq!(
+                    supervisor.gates().hold,
+                    death == DeathBudget::MAX_DEATHS,
+                    "interval {interval}: death {death}"
+                );
+                supervisor.apply_sr_read(false);
+                t = now + Duration::from_secs(1);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_runtime_means_no_stall() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        assert_eq!(
+            supervisor.check_stall(Instant::now() + Duration::from_secs(3600)),
+            crate::stall_watch::StallCheck::Quiet
+        );
+        assert_eq!(supervisor.stall_heartbeat_period(), Duration::from_secs(5));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1666,7 +1793,7 @@ mod tests {
         let run = supervisor.run;
         assert_eq!(
             supervisor
-                .on_stream_failed(run, StopCause::Other, &audio)
+                .on_stream_failed(run, StopCause::Other, Instant::now(), &audio)
                 .await,
             ReconcileOutcome::Stopped
         );
@@ -1684,7 +1811,7 @@ mod tests {
 
         assert_eq!(
             supervisor
-                .on_stream_failed(run + 1, StopCause::UserStopped, &audio)
+                .on_stream_failed(run + 1, StopCause::UserStopped, Instant::now(), &audio)
                 .await,
             ReconcileOutcome::Stopped
         );

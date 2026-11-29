@@ -21,14 +21,6 @@ use crate::drops::send_frame;
 use crate::pixel_buffer;
 use crate::{CapturedFrame, SendableSampleBuffer};
 
-/// Warn on the first null-image-buffer frame per display, then every Nth, so a
-/// genuinely stuck display keeps surfacing without spamming the log at boot.
-const NULL_BUFFER_WARN_EVERY: u64 = 150; // ~5 min/display at ~0.5 fps
-
-fn should_warn(null_frame_count: u64) -> bool {
-    null_frame_count == 1 || null_frame_count.is_multiple_of(NULL_BUFFER_WARN_EVERY)
-}
-
 /// Ivars for the `CaptureOutputHandler` ObjC class.
 pub(crate) struct CaptureOutputHandlerIvars {
     sender: mpsc::Sender<CapturedFrame>,
@@ -36,8 +28,9 @@ pub(crate) struct CaptureOutputHandlerIvars {
     scale_factor: f64,
     frames_captured: Arc<AtomicU64>,
     frames_dropped: Arc<AtomicU64>,
-    /// Per-display count of frames skipped for having no image buffer (CHR-60).
-    null_buffer_frames: AtomicU64,
+    /// Every screen buffer for this display, imageless ones included. The
+    /// engine hands it out on its probe's `display_buffers`.
+    buffers: Arc<AtomicU64>,
     /// Process-lifetime drop counters, shared across every engine the daemon
     /// builds. Distinct from `frames_dropped`, which stays per-engine because
     /// `CaptureStats` reports it over IPC.
@@ -69,21 +62,14 @@ define_class!(
             }
 
             let ivars = self.ivars();
+            ivars.buffers.fetch_add(1, Ordering::Relaxed);
 
-            // ScreenCaptureKit delivers frames with no image buffer during cold
-            // display init (boot/wake) — there are no pixels to encode. Skip them
-            // here so they never reach the pipeline, which would otherwise log an
-            // error and bump frames_failed (CHR-60).
+            // SCK sends one buffer per frame interval. Imageless buffers are
+            // steady state, and almost all have status Idle: the screen didn't
+            // change. One with status Stopped was seen just before a -3815.
+            // Skip them so the pipeline doesn't log an encode error and bump
+            // frames_failed (CHR-60).
             let Some(px_buf) = pixel_buffer::get_image_buffer(sample_buffer) else {
-                let n = ivars.null_buffer_frames.fetch_add(1, Ordering::Relaxed) + 1;
-                if should_warn(n) {
-                    log::warn!(
-                        "display {}: SCK frame had no image buffer (count={n}); \
-                         skipping. Expected briefly at boot/wake; a persistent \
-                         count means the display isn't producing frames.",
-                        ivars.display_id
-                    );
-                }
                 return;
             };
             let width = pixel_buffer::width(px_buf) as u32;
@@ -137,6 +123,7 @@ impl CaptureOutputHandler {
     /// * `frames_dropped`  -- shared counter incremented when the channel is full
     /// * `drop_counters`   -- process-lifetime counters read by the daemon's
     ///   drop reporter, which does all the logging for these drops
+    /// * `buffers`         -- per-display count of every screen buffer
     pub(crate) fn new(
         sender: mpsc::Sender<CapturedFrame>,
         display_id: u32,
@@ -144,6 +131,7 @@ impl CaptureOutputHandler {
         frames_captured: Arc<AtomicU64>,
         frames_dropped: Arc<AtomicU64>,
         drop_counters: Arc<crate::CaptureDropCounters>,
+        buffers: Arc<AtomicU64>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(CaptureOutputHandlerIvars {
             sender,
@@ -151,7 +139,7 @@ impl CaptureOutputHandler {
             scale_factor,
             frames_captured,
             frames_dropped,
-            null_buffer_frames: AtomicU64::new(0),
+            buffers,
             drop_counters,
         });
         unsafe { objc2::msg_send![super(this), init] }
@@ -172,6 +160,7 @@ impl CaptureOutputHandler {
         scale_factor: f64,
         frames_captured: Arc<AtomicU64>,
         frames_dropped: Arc<AtomicU64>,
+        buffers: Arc<AtomicU64>,
     ) -> Retained<Self> {
         Self::new(
             sender,
@@ -180,6 +169,7 @@ impl CaptureOutputHandler {
             frames_captured,
             frames_dropped,
             Arc::clone(&config.drop_counters),
+            buffers,
         )
     }
 
@@ -208,6 +198,7 @@ mod tests {
             frames_captured,
             frames_dropped,
             Arc::new(crate::CaptureDropCounters::default()),
+            Arc::new(AtomicU64::new(0)),
         );
 
         // The handler should be usable as an SCStreamOutput protocol object.
@@ -227,6 +218,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&drops),
+            Arc::new(AtomicU64::new(0)),
         );
 
         assert!(Arc::ptr_eq(&drops, &handler.ivars().drop_counters));
@@ -245,6 +237,7 @@ mod tests {
             1.0,
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
         );
 
         assert!(
@@ -254,13 +247,22 @@ mod tests {
     }
 
     #[test]
-    fn should_warn_fires_first_then_every_nth() {
-        assert!(should_warn(1));
-        assert!(!should_warn(2));
-        assert!(!should_warn(149));
-        assert!(should_warn(150));
-        assert!(!should_warn(151));
-        assert!(should_warn(300));
+    fn for_display_counts_into_the_engine_counter() {
+        // The mutation this pins: `new` storing a fresh counter instead of
+        // the one passed in. The handler would then count where the engine
+        // probe never looks.
+        let (tx, _rx) = mpsc::channel(4);
+        let buffers = Arc::new(AtomicU64::new(0));
+        let handler = CaptureOutputHandler::for_display(
+            &crate::CaptureConfig::default(),
+            tx,
+            7,
+            1.0,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&buffers),
+        );
+        assert!(Arc::ptr_eq(&buffers, &handler.ivars().buffers));
     }
 
     #[test]
@@ -276,6 +278,7 @@ mod tests {
             Arc::clone(&frames_captured),
             Arc::clone(&frames_dropped),
             Arc::new(crate::CaptureDropCounters::default()),
+            Arc::new(AtomicU64::new(0)),
         );
 
         let ivars = handler.ivars();

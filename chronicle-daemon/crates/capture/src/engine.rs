@@ -76,6 +76,9 @@ pub struct CaptureEngine<'a> {
     /// delegate, so the engine does.
     delegates: Vec<Retained<StreamDelegate>>,
     display_ids: Vec<u32>,
+    /// One counter per display this engine started, in start order. `stop()`
+    /// leaves it in place, so a reader checks the engine state first.
+    display_buffers: Arc<[DisplayBuffers]>,
     _sender: mpsc::Sender<CapturedFrame>,
     frames_captured: Arc<AtomicU64>,
     frames_dropped: Arc<AtomicU64>,
@@ -163,6 +166,7 @@ impl<'a> CaptureEngine<'a> {
         let mut streams: Vec<Retained<SCStream>> = Vec::with_capacity(displays.len());
         let mut handlers: Vec<Retained<CaptureOutputHandler>> = Vec::with_capacity(displays.len());
         let mut started_display_ids: Vec<u32> = Vec::with_capacity(displays.len());
+        let mut display_buffers: Vec<DisplayBuffers> = Vec::with_capacity(displays.len());
 
         for display in &displays {
             let display_id = unsafe { display.displayID() };
@@ -213,6 +217,7 @@ impl<'a> CaptureEngine<'a> {
             });
 
             // Create the handler wired to our frame channel.
+            let buffers = Arc::new(AtomicU64::new(0));
             let handler = CaptureOutputHandler::for_display(
                 &config,
                 sender.clone(),
@@ -220,6 +225,7 @@ impl<'a> CaptureEngine<'a> {
                 scale_factor,
                 Arc::clone(&frames_captured),
                 Arc::clone(&frames_dropped),
+                Arc::clone(&buffers),
             );
             let delegate = StreamDelegate::for_config(&config, display_id, &state_atom);
 
@@ -318,6 +324,10 @@ impl<'a> CaptureEngine<'a> {
             streams.push(stream);
             started_display_ids.push(display_id);
             handlers.push(handler);
+            display_buffers.push(DisplayBuffers {
+                display_id,
+                count: buffers,
+            });
             if let Some(delegate) = delegate {
                 delegates.push(delegate);
             }
@@ -329,6 +339,7 @@ impl<'a> CaptureEngine<'a> {
             handlers,
             delegates,
             display_ids: started_display_ids,
+            display_buffers: Arc::from(display_buffers),
             _sender: sender,
             frames_captured,
             frames_dropped,
@@ -410,11 +421,20 @@ impl<'a> CaptureEngine<'a> {
             frames_dropped: Arc::clone(&self.frames_dropped),
             state: Arc::clone(&self.state_atom),
             active_displays: Arc::clone(&self.active_displays_atom),
+            display_buffers: Arc::clone(&self.display_buffers),
         }
     }
 }
 
-/// Lightweight read-only view of the capture engine's live health state.
+/// One display's buffer counter, as the engine hands it out on its probe.
+#[derive(Debug, Clone)]
+pub struct DisplayBuffers {
+    pub display_id: u32,
+    pub count: Arc<AtomicU64>,
+}
+
+/// View of the capture engine's live health state. It can also make the one
+/// Running→Failed transition, through `fail_if_running`.
 ///
 /// Lets another task observe capture health without borrowing `CaptureEngine`
 /// itself (which lives on the main task and isn't `Send` across that boundary).
@@ -424,6 +444,7 @@ pub struct EngineStatusProbe {
     pub frames_dropped: Arc<AtomicU64>,
     pub state: Arc<AtomicU8>,
     pub active_displays: Arc<AtomicUsize>,
+    pub display_buffers: Arc<[DisplayBuffers]>,
 }
 
 /// One point-in-time read of engine status.
@@ -436,6 +457,12 @@ pub struct EngineStatusSnapshot {
 }
 
 impl EngineStatusProbe {
+    /// Move the engine from Running to Failed. True only for the call that
+    /// made the move.
+    pub fn fail_if_running(&self) -> bool {
+        crate::delegate::cas_running_to_failed(&self.state)
+    }
+
     /// Load all four values. `Relaxed` for counters (monotonically
     /// increasing), `Acquire` for state/active_displays (they change in
     /// lockstep with engine transitions and readers want to see a coherent
@@ -882,13 +909,48 @@ mod tests {
         assert!(engine.delegates.is_empty());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore] // Requires real SCDisplay enumeration, which needs Screen Recording TCC.
+    fn every_display_counts_its_buffers() {
+        let (mut engine, _rx) = CaptureEngine::start(CaptureConfig::default())
+            .expect("engine must start on macOS with TCC granted");
+        let ids: Vec<u32> = engine
+            .display_buffers
+            .iter()
+            .map(|d| d.display_id)
+            .collect();
+        assert_eq!(ids, engine.display_ids);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while engine
+            .display_buffers
+            .iter()
+            .any(|d| d.count.load(Ordering::Relaxed) == 0)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "every display must deliver a buffer within 5 s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        engine.stop().expect("stop must succeed");
+    }
+
     fn test_engine_with_state(state: EngineState) -> CaptureEngine<'static> {
         let (sender, _rx) = mpsc::channel(1);
         CaptureEngine {
             streams: Vec::new(),
             handlers: Vec::new(),
             delegates: Vec::new(),
-            display_ids: Vec::new(),
+            display_ids: vec![4, 9],
+            display_buffers: Arc::from(
+                [4u32, 9]
+                    .map(|display_id| DisplayBuffers {
+                        display_id,
+                        count: Arc::new(AtomicU64::new(0)),
+                    })
+                    .to_vec(),
+            ),
             _sender: sender,
             frames_captured: Arc::new(AtomicU64::new(0)),
             frames_dropped: Arc::new(AtomicU64::new(0)),
@@ -896,6 +958,36 @@ mod tests {
             active_displays_atom: Arc::new(AtomicUsize::new(0)),
             deps: EngineDeps::default(),
             _audio_token: None,
+        }
+    }
+
+    #[test]
+    fn status_probe_hands_out_the_engine_display_buffers() {
+        let engine = test_engine_with_state(EngineState::Running);
+        let probe = engine.status_probe();
+        assert!(Arc::ptr_eq(&engine.display_buffers, &probe.display_buffers));
+        let ids: Vec<u32> = probe.display_buffers.iter().map(|d| d.display_id).collect();
+        assert_eq!(
+            ids, engine.display_ids,
+            "one counter per display, in display order"
+        );
+    }
+
+    #[test]
+    fn only_a_running_engine_fails_on_fail_if_running() {
+        for start in [
+            EngineState::Running,
+            EngineState::Stopping,
+            EngineState::Idle,
+            EngineState::Poisoned,
+            EngineState::Failed,
+        ] {
+            let probe = test_engine_with_state(start).status_probe();
+            let won = probe.fail_if_running();
+            assert_eq!(won, start == EngineState::Running, "{start:?}");
+            let after = EngineState::from_u8(probe.state.load(Ordering::Acquire));
+            let expected = if won { EngineState::Failed } else { start };
+            assert_eq!(after, expected, "{start:?}");
         }
     }
 
@@ -999,6 +1091,7 @@ mod tests {
             frames_dropped: Arc::clone(&dropped),
             state: Arc::clone(&state),
             active_displays: Arc::clone(&active),
+            display_buffers: Arc::from(Vec::<crate::DisplayBuffers>::new()),
         };
         let snap = probe.snapshot();
         assert_eq!(snap.frames_captured, 42);

@@ -38,7 +38,9 @@ pub(crate) mod pixel_buffer;
 pub use delegate::{StopCause, StreamStopped, stop_cause};
 pub use drops::{CaptureDropCounters, CaptureDropSnapshot};
 pub use encoder::encode_heif;
-pub use engine::{CaptureEngine, EngineState, EngineStatusProbe, EngineStatusSnapshot};
+pub use engine::{
+    CaptureEngine, DisplayBuffers, EngineState, EngineStatusProbe, EngineStatusSnapshot,
+};
 pub use error::{CaptureError, Result};
 pub use metadata::{AppMetadata, get_frontmost_app};
 

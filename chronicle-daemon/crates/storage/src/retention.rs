@@ -494,7 +494,7 @@ mod tests {
             shots > 0 && audio_files > 0,
             "fixture must be non-empty in both media dirs, got {shots} and {audio_files}"
         );
-        let conn = setup_db();
+        let mut conn = setup_db();
         let dir = tempfile::tempdir().unwrap();
 
         let screenshots_dir = dir.path().join("screenshots");
@@ -511,9 +511,14 @@ mod tests {
         let media_mgr = crate::media::MediaManager::new(dir.path().to_path_buf()).unwrap();
 
         SWEEP_QUERY_COUNT.store(0, AtomicOrdering::Relaxed);
-        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_stmt));
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_stmt))
+            .unwrap();
         let swept = sweep_orphans(&conn, &media_mgr);
-        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, None);
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            None::<fn(TraceEvent<'_>)>,
+        )
+        .unwrap();
         swept.unwrap();
 
         SWEEP_QUERY_COUNT.load(AtomicOrdering::Relaxed)
@@ -918,7 +923,7 @@ mod tests {
     /// exists to prevent.
     #[test]
     fn sweep_walks_before_reading_tracked_set() {
-        let conn = setup_db();
+        let mut conn = setup_db();
         let dir = tempfile::tempdir().unwrap();
         let screenshots_dir = dir.path().join("screenshots");
         std::fs::create_dir_all(&screenshots_dir).unwrap();
@@ -937,9 +942,14 @@ mod tests {
         conn.trace_v2(
             TraceEventCodes::SQLITE_TRACE_STMT,
             Some(create_file_on_stmt),
-        );
+        )
+        .unwrap();
         let swept = sweep_orphans(&conn, &media_mgr);
-        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, None);
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            None::<fn(TraceEvent<'_>)>,
+        )
+        .unwrap();
         *LATE_WRITE_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
         swept.unwrap();
 
@@ -1230,14 +1240,19 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
 
-        let conn = setup_db();
+        let mut conn = setup_db();
         let media_mgr = dummy_media_mgr();
         insert_aged_shot(&conn, 100);
         insert_aged_audio(&conn, 100);
 
-        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(capture_stmt));
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(capture_stmt))
+            .unwrap();
         let cleaned = run_cleanup(&conn, &media_mgr, 30);
-        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, None);
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            None::<fn(TraceEvent<'_>)>,
+        )
+        .unwrap();
         // Unwrap after deregistering, as the other hook tests here do — a panic
         // inside the hook window leaves the hook installed on a live handle.
         cleaned.unwrap();

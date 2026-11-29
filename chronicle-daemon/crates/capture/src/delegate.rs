@@ -54,6 +54,9 @@ pub enum StopCause {
     /// SCStreamErrorUserStopped (-3817).
     UserStopped,
     Other,
+    /// The stream stopped delivering buffers with no SCK callback (CHR-192).
+    /// `stop_cause` never returns it.
+    Stalled,
 }
 
 pub fn stop_cause(is_stream_domain: bool, code: NSInteger) -> StopCause {
@@ -62,6 +65,19 @@ pub fn stop_cause(is_stream_domain: bool, code: NSInteger) -> StopCause {
     } else {
         StopCause::Other
     }
+}
+
+/// The engine's one Running→Failed transition. The stream delegate and
+/// `EngineStatusProbe::fail_if_running` both call it, so exactly one wins.
+pub(crate) fn cas_running_to_failed(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            EngineState::Running as u8,
+            EngineState::Failed as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
 }
 
 /// The whole callback body, as a plain fn so tests reach it without SCK.
@@ -73,14 +89,7 @@ pub(crate) fn on_stop(
     display_id: u32,
     error: Retained<NSError>,
 ) -> bool {
-    let won_cas = state
-        .compare_exchange(
-            EngineState::Running as u8,
-            EngineState::Failed as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_ok();
+    let won_cas = cas_running_to_failed(state);
     let _ = notices.try_send(StreamStopped {
         run,
         display_id,
