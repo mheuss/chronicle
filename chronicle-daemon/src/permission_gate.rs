@@ -29,7 +29,7 @@ impl MonitorMode {
 }
 
 pub(crate) fn mode_for(g: Gates) -> MonitorMode {
-    if g.user_paused || g.system_asleep {
+    if g.user_paused || g.system_asleep || g.screen_locked {
         MonitorMode::Idle
     } else if g.sr_denied || g.sr_stale {
         MonitorMode::Gated
@@ -70,9 +70,9 @@ pub(crate) fn publish_state(tx: &watch::Sender<MonitorState>, gates: Gates, mic_
 }
 
 /// The screen arm acts on a read only if it was taken in the current idle epoch.
-/// Capture must also be neither paused nor asleep. See design §3 Step 1 and AD14.
+/// Capture must also be neither paused, asleep nor locked. See design §3 Step 1 and AD14.
 pub(crate) fn accept_screen_read(read_epoch: u64, g: Gates) -> bool {
-    read_epoch == g.idle_epoch && !g.user_paused && !g.system_asleep
+    read_epoch == g.idle_epoch && !g.user_paused && !g.system_asleep && !g.screen_locked
 }
 
 /// The mic arm acts on a read only if no mic command has succeeded, and no
@@ -302,6 +302,31 @@ mod tests {
         // picked it up after the pause arm ran.
         assert!(!accept_screen_read(0, gates(true, false, false, true)));
         assert!(!accept_screen_read(0, gates(false, true, false, true)));
+    }
+
+    #[test]
+    fn a_locked_screen_idles_the_monitor() {
+        let locked = Gates {
+            screen_locked: true,
+            ..gates(false, false, false, false)
+        };
+        assert_eq!(mode_for(locked), MonitorMode::Idle);
+        let locked_and_denied = Gates {
+            screen_locked: true,
+            ..gates(false, false, true, true)
+        };
+        assert_eq!(mode_for(locked_and_denied), MonitorMode::Idle);
+    }
+
+    #[test]
+    fn a_read_arriving_while_locked_is_dropped() {
+        assert!(!accept_screen_read(
+            0,
+            Gates {
+                screen_locked: true,
+                ..gates(false, false, false, false)
+            }
+        ));
     }
 
     #[test]

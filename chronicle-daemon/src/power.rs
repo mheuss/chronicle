@@ -9,8 +9,8 @@
 //! 2026-05-26 for the full investigation.
 //!
 //! **System sleep only.** `IORegisterForSystemPower` does not fire on display
-//! sleep, and `IODisplayWrangler` is absent on Apple Silicon — display-sleep
-//! awareness is filed as CHR-57.
+//! sleep, and `IODisplayWrangler` is absent on Apple Silicon. Screen lock is
+//! `session_lock.rs`; display sleep without a lock is StartRetry's fallback (CHR-57).
 
 #![allow(non_upper_case_globals, non_camel_case_types)]
 

@@ -1174,3 +1174,13 @@ what was true during the walk, not of the tree today.
   permissions and IPC were checked by hand against the `use` lines of every file this branch
   added or changed. That also found IPC's new `PermissionRead` import in
   `ipc_handler.rs` for `wire_permission`.
+
+- **[2026-11-30] `session_lock.rs` placed in power, and `SEAM-lock-post`
+  added.** CHR-57 reads the screen lock state loginwindow publishes through
+  notify(3). It turns the lock and unlock posts into an event-loop arm. Both
+  listen to the operating system for a transition. That is power's placement
+  test. What a lock means for recording stays with capture's
+  `refresh_lock`. The seam has the shape of `SEAM-power-event`: power says
+  that something changed, and pipeline decides what to do. Its contract term
+  differs. A post carries no state, so the supervisor reads the state itself.
+  A 60 s re-read while locked covers a missed unlock post.

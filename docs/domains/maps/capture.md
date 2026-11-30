@@ -56,6 +56,7 @@
 - IPC — `chronicle-daemon/src/mic_gate.rs` — `map_outcome`
 - IPC — `chronicle-daemon/src/permission_gate.rs` — `MicState`
 - IPC — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:424`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`
+- power — `chronicle-daemon/src/capture_supervisor.rs` — `LockReading`
 
 ## Depended On By
 

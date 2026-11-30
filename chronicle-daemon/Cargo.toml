@@ -28,7 +28,7 @@ chronicle-audio = { path = "crates/audio" }
 chronicle-storage = { path = "crates/storage" }
 chronicle-ipc = { path = "crates/ipc" }
 chronicle-transcription = { path = "crates/transcription", default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
 env_logger = "0.11"
 log = "0.4"
 # Unified-logging backend, used when CHRONICLE_LOG_BACKEND=oslog.

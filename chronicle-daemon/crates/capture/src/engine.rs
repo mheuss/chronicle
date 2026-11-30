@@ -92,6 +92,58 @@ pub struct CaptureEngine<'a> {
     _audio_token: Option<chronicle_audio::AudioHandlerToken<'a>>,
 }
 
+/// A start's progress lines. A loud start logs each line at once. A quiet start
+/// holds them until it ends, then logs them at their own level if it started and
+/// at debug if it failed (design §3.4). Poison lines don't go through it.
+struct StartLog {
+    quiet: bool,
+    held: Vec<(log::Level, String)>,
+}
+
+impl StartLog {
+    fn new(quiet: bool) -> Self {
+        Self {
+            quiet,
+            held: Vec::new(),
+        }
+    }
+
+    fn for_config(config: &CaptureConfig<'_>) -> Self {
+        Self::new(config.quiet)
+    }
+
+    fn line(&mut self, level: log::Level, message: String) {
+        if self.quiet {
+            self.held.push((level, message));
+        } else {
+            log::log!(level, "{message}");
+        }
+    }
+
+    fn release(&mut self, started: bool) -> Vec<(log::Level, String)> {
+        std::mem::take(&mut self.held)
+            .into_iter()
+            .map(|(level, message)| (if started { level } else { log::Level::Debug }, message))
+            .collect()
+    }
+
+    fn emit(&mut self, started: bool) {
+        for (level, message) in self.release(started) {
+            log::log!(level, "{message}");
+        }
+    }
+
+    fn started(mut self) {
+        self.emit(true);
+    }
+}
+
+impl Drop for StartLog {
+    fn drop(&mut self) {
+        self.emit(false);
+    }
+}
+
 impl<'a> CaptureEngine<'a> {
     /// Enumerate displays and start one capture stream per display.
     ///
@@ -127,6 +179,7 @@ impl<'a> CaptureEngine<'a> {
                 "channel_buffer_size must be at least 1".into(),
             ));
         }
+        let mut start_log = StartLog::for_config(&config);
 
         let (sender, receiver) = mpsc::channel(config.channel_buffer_size);
 
@@ -155,9 +208,12 @@ impl<'a> CaptureEngine<'a> {
         let primary_display_id = if primary_has_match {
             cg_primary
         } else {
-            log::warn!(
-                "Primary display {cg_primary} not found in enumerated displays, \
-                 using first display {first_display_id} for audio"
+            start_log.line(
+                log::Level::Warn,
+                format!(
+                    "Primary display {cg_primary} not found in enumerated displays, \
+                     using first display {first_display_id} for audio"
+                ),
             );
             first_display_id
         };
@@ -291,7 +347,10 @@ impl<'a> CaptureEngine<'a> {
                     ));
                 }
 
-                log::info!("Registered audio handler on primary display {display_id}");
+                start_log.line(
+                    log::Level::Info,
+                    format!("Registered audio handler on primary display {display_id}"),
+                );
             }
 
             // Start capture.
@@ -317,9 +376,12 @@ impl<'a> CaptureEngine<'a> {
                 });
             }
 
-            log::info!(
-                "Started capture on display {display_id} ({width}x{height}, scale {scale_factor}{})",
-                if is_primary { ", primary" } else { "" }
+            start_log.line(
+                log::Level::Info,
+                format!(
+                    "Started capture on display {display_id} ({width}x{height}, scale {scale_factor}{})",
+                    if is_primary { ", primary" } else { "" }
+                ),
             );
             streams.push(stream);
             started_display_ids.push(display_id);
@@ -349,6 +411,7 @@ impl<'a> CaptureEngine<'a> {
             _audio_token: config.audio,
         };
 
+        start_log.started();
         Ok((engine, receiver))
     }
 
@@ -613,7 +676,7 @@ pub(crate) fn stop_stream(stream: &SCStream) -> std::result::Result<(), String> 
         let (is_stream_domain, code) =
             unsafe { (&*(*error).domain() == SCStreamErrorDomain, (*error).code()) };
         if is_benign_stop_error(is_stream_domain, code) {
-            log::info!("stop_stream: stream already stopped; treating as stopped");
+            log::debug!("stop_stream: stream already stopped; treating as stopped");
             let _ = tx.send(None);
         } else {
             let desc = unsafe { (*error).localizedDescription() };
@@ -702,6 +765,49 @@ fn seconds_to_cmtime(secs: f64) -> CMTime {
 mod tests {
     use super::*;
     use crate::deps::EngineDeps;
+
+    #[test]
+    fn a_start_log_takes_quiet_from_its_config() {
+        let quiet = CaptureConfig {
+            quiet: true,
+            ..CaptureConfig::default()
+        };
+        assert!(StartLog::for_config(&quiet).quiet);
+        assert!(!StartLog::for_config(&CaptureConfig::default()).quiet);
+    }
+
+    #[test]
+    fn a_quiet_start_logs_its_progress_at_debug_only_when_it_fails() {
+        let mut started = StartLog::new(true);
+        started.line(log::Level::Warn, "w".into());
+        started.line(log::Level::Info, "i".into());
+        assert_eq!(
+            started.release(true),
+            vec![
+                (log::Level::Warn, "w".into()),
+                (log::Level::Info, "i".into())
+            ],
+            "a quiet start that succeeds keeps each line's level"
+        );
+
+        let mut failed = StartLog::new(true);
+        failed.line(log::Level::Warn, "w".into());
+        failed.line(log::Level::Info, "i".into());
+        assert_eq!(
+            failed.release(false),
+            vec![
+                (log::Level::Debug, "w".into()),
+                (log::Level::Debug, "i".into())
+            ]
+        );
+
+        let mut loud = StartLog::new(false);
+        loud.line(log::Level::Info, "i".into());
+        assert!(
+            loud.release(false).is_empty(),
+            "a loud start logs each line at once"
+        );
+    }
 
     #[test]
     fn seconds_to_cmtime_converts_correctly() {

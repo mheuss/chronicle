@@ -91,6 +91,10 @@ pub struct CaptureConfig<'a> {
     /// Where each stream delegate sends its stop notice. `None` registers no
     /// delegate. Default: `None`
     pub stop_notices: Option<tokio::sync::mpsc::Sender<StreamStopped>>,
+    /// Hold the start's progress lines until the start ends, and log them at
+    /// debug if it fails. The daemon sets it for the retries StartRetry makes
+    /// after its backoff. Default: false
+    pub quiet: bool,
 }
 
 /// Seconds between captured frames. Named so a caller that wants only the
@@ -111,6 +115,7 @@ impl<'a> Default for CaptureConfig<'a> {
             drop_counters: Arc::new(CaptureDropCounters::default()),
             run: 0,
             stop_notices: None,
+            quiet: false,
         }
     }
 }

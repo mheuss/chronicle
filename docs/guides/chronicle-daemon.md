@@ -82,17 +82,20 @@ flowchart TD
    zero counters until a refresh succeeds. It also walks the media directory. A
    task refreshes the snapshot every 30 seconds after that.
 10. `IpcServer::start()` — starts the Unix-socket status server. The sleep and
-   wake observer is spawned earlier in `run()`, before it.
+   wake observer and the screen lock watcher start earlier in `run()`, before
+   it.
 11. `AudioPipeline::create()` — prepares the audio handler, dispatch queue, and
    encoding thread used by ScreenCaptureKit audio callbacks. The microphone tap
    is built later, when the mic is first turned on.
 12. `CaptureSupervisor::reconcile()` — starts the capture runtime, unless
-   capture is paused in settings. The runtime is `CaptureEngine` plus
+   capture is paused in settings or the screen is locked. A locked boot waits
+   for the unlock. The runtime is `CaptureEngine` plus
    `capture_store_loop` (Task A) and `ocr_loop` (Task B), started and stopped
-   as one unit. A failed start is retried up to five times
-   (`StartRetry::MAX_ATTEMPTS`), on a 5 to 30 second schedule. Before the
-   first successful start, a failed start that may have left streams running
-   exits the daemon with status 3.
+   as one unit. A failed start is retried five times
+   (`StartRetry::MAX_ATTEMPTS`) on a 5 to 30 second schedule. After that it is
+   retried every 30 seconds until a start succeeds or a stop reason holds.
+   Before the first successful start, a failed start that may have left
+   streams running exits the daemon with status 3.
 13. Starts the audio bridge thread and spawns the drop reporter.
 14. `provisioning::boot()` — loads the configured whisper model. This step is
     awaited, so a slow model load delays everything after it, including
@@ -101,7 +104,9 @@ flowchart TD
     transcription backfill, `audio_store_loop` (Task C), the storage status
     refresher, and the retention cleanup loop.
 16. Runs the event loop until the shutdown signal (`SIGINT` from Ctrl-C or
-    `SIGTERM`). It serves mic toggles, pause and resume, and sleep and wake.
+    `SIGTERM`). It serves mic toggles, pause and resume, sleep and wake, and
+    screen lock and unlock. While the screen is locked, it re-reads the lock
+    state every 60 seconds to catch a missed unlock.
     It also stops when the first capture start after a Screen Recording grant
     fails. The daemon then runs the full teardown and exits with status 4.
     Under launchd, a fresh process starts and reads the grant at boot
@@ -185,8 +190,9 @@ capture off. The permission monitor (`permission_monitor.rs`) re-reads both
 permissions through the `--permission-status` helper (ADR-022). It reads
 every 2 s while Screen Recording is missing or unconfirmed. It reads every
 5 s once Screen Recording is granted.
-It does not read while the Mac is asleep or capture is paused. Microphone is
-optional. Mic capture is off by default and is toggled from the UI.
+It does not read while the Mac is asleep, the screen is locked, or capture is
+paused. Microphone is optional. Mic capture is off by default and is toggled
+from the UI.
 
 ## Diagnosing a Microphone
 
