@@ -1177,10 +1177,10 @@ what was true during the walk, not of the tree today.
 
 - **[2026-11-30] `session_lock.rs` placed in power, and `SEAM-lock-post`
   added.** CHR-57 reads the screen lock state loginwindow publishes through
-  notify(3), and turns its lock and unlock posts into an event-loop arm. Both
-  listen to the operating system for a transition, which is power's placement
+  notify(3). It turns the lock and unlock posts into an event-loop arm. Both
+  listen to the operating system for a transition. That is power's placement
   test. What a lock means for recording stays with capture's
   `refresh_lock`. The seam has the shape of `SEAM-power-event`: power says
   that something changed, and pipeline decides what to do. Its contract term
-  differs. A post carries no state, so the supervisor reads the state itself,
-  and a 60 s re-read while locked covers a missed unlock post.
+  differs. A post carries no state, so the supervisor reads the state itself.
+  A 60 s re-read while locked covers a missed unlock post.

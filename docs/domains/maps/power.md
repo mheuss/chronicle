@@ -1,7 +1,7 @@
 # Domain: power
 
 **Status:** Decided 2026-09-16, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21, revised 2026-11-29
-**Owns:** Hearing the operating system say the machine is going to sleep or has woken, or that the screen locked or unlocked, and saying so in one word.
+**Owns:** Hearing the operating system report sleep, wake, a screen lock or an unlock, and saying so in one word.
 **Code:** `chronicle-daemon/src/power.rs`, `chronicle-daemon/src/session_lock.rs`
 
 ## Boundary
@@ -36,7 +36,7 @@
 ## Seams
 
 - SEAM-power-event — pipeline — power names the transition and pipeline decides what it means. A two-variant `PowerEvent` is delivered fire-and-forget. `try_send` at `power.rs:141` logs at warn and discards its error. So an event is dropped, not queued, when the bounded `power_tx` channel in `main.rs` is full — owner: power — `chronicle-daemon/src/power.rs` — `PowerEvent`
-- SEAM-lock-post — pipeline — a post only says the lock changed. `SessionLockWatcher::changed` drains every queued post, and the event loop's lock arm then reconciles. The supervisor reads the state itself. A missed post can't start capture while locked. The 60 s re-read catches a missed unlock — owner: power — `chronicle-daemon/src/session_lock.rs` — `SessionLockWatcher`
+- SEAM-lock-post — pipeline — a post only says the lock changed. `SessionLockWatcher::changed` drains every queued post. The event loop's lock arm then reconciles. The supervisor reads the state itself. A missed post can't start capture while locked. The 60 s re-read catches a missed unlock — owner: power — `chronicle-daemon/src/session_lock.rs` — `SessionLockWatcher`
 
 ## How The Existing Documents Saw This
 

@@ -91,10 +91,10 @@ flowchart TD
    for the unlock. The runtime is `CaptureEngine` plus
    `capture_store_loop` (Task A) and `ocr_loop` (Task B), started and stopped
    as one unit. A failed start is retried five times
-   (`StartRetry::MAX_ATTEMPTS`) on a 5 to 30 second schedule, then every 30
-   seconds until a start succeeds or a stop reason holds. Before the first
-   successful start, a failed start that may have left streams running
-   exits the daemon with status 3.
+   (`StartRetry::MAX_ATTEMPTS`) on a 5 to 30 second schedule. After that it is
+   retried every 30 seconds until a start succeeds or a stop reason holds.
+   Before the first successful start, a failed start that may have left
+   streams running exits the daemon with status 3.
 13. Starts the audio bridge thread and spawns the drop reporter.
 14. `provisioning::boot()` — loads the configured whisper model. This step is
     awaited, so a slow model load delays everything after it, including
