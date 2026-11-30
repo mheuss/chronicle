@@ -1816,7 +1816,8 @@ mod tests {
         .with_lock_reader(reader);
         supervisor.mark_system_asleep(true);
 
-        // The unlock post is missed. The wake's `reconcile_after_gate_change` calls `refresh_lock` first.
+        // The unlock post is missed. The wake's `reconcile_after_gate_change`
+        // calls `refresh_lock` first.
         *lock.lock().unwrap() = LockReading::Unlocked;
         supervisor.mark_system_awake();
         assert!(supervisor.refresh_lock());

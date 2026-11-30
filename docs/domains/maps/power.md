@@ -36,7 +36,7 @@
 ## Seams
 
 - SEAM-power-event — pipeline — power names the transition and pipeline decides what it means. A two-variant `PowerEvent` is delivered fire-and-forget. `try_send` at `power.rs:141` logs at warn and discards its error. So an event is dropped, not queued, when the bounded `power_tx` channel in `main.rs` is full — owner: power — `chronicle-daemon/src/power.rs` — `PowerEvent`
-- SEAM-lock-post — pipeline — a post only says the lock changed. The event loop's lock arm drains every queued post, then reconciles. The supervisor reads the state itself. A missed post can't start capture while locked. The 60 s re-read catches a missed unlock — owner: power — `chronicle-daemon/src/session_lock.rs` — `SessionLockWatcher`
+- SEAM-lock-post — pipeline — a post only says the lock changed. `SessionLockWatcher::changed` drains every queued post, and the event loop's lock arm then reconciles. The supervisor reads the state itself. A missed post can't start capture while locked. The 60 s re-read catches a missed unlock — owner: power — `chronicle-daemon/src/session_lock.rs` — `SessionLockWatcher`
 
 ## How The Existing Documents Saw This
 

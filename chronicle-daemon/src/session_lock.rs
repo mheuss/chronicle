@@ -107,6 +107,12 @@ impl SessionLockWatcher {
         {
             return Err(io::Error::last_os_error());
         }
+        // The permission helper is spawned every few seconds and must not
+        // inherit the descriptor.
+        // SAFETY: as above.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
         watcher.fd = Some(AsyncFd::new(fd)?);
         Ok(watcher)
     }
@@ -127,11 +133,14 @@ impl SessionLockWatcher {
                     0 => return Err(io::Error::other("notify descriptor closed")),
                     n if n < 0 => {
                         let e = io::Error::last_os_error();
-                        if e.kind() != io::ErrorKind::WouldBlock {
-                            return Err(e);
+                        match e.kind() {
+                            io::ErrorKind::Interrupted => continue,
+                            io::ErrorKind::WouldBlock => {
+                                guard.clear_ready();
+                                break;
+                            }
+                            _ => return Err(e),
                         }
-                        guard.clear_ready();
-                        break;
                     }
                     _ => return Err(io::Error::other("short read from the notify descriptor")),
                 }
@@ -188,6 +197,18 @@ mod tests {
                 .expect("a post wakes the watcher")
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_spawned_child_does_not_inherit_the_descriptor() {
+        let watcher =
+            SessionLockWatcher::for_names(&test_name("exec-locked"), &test_name("exec-unlocked"))
+                .unwrap();
+        let fd = *watcher.fd.as_ref().unwrap().get_ref();
+        // SAFETY: `fd` is open for the watcher's lifetime.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_ne!(flags, -1);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
     }
 
     #[tokio::test]

@@ -695,7 +695,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         }
         Err(e) => {
             log::error!(
-                "screen lock watcher failed to start: {e}; a lock is seen only at the next reconcile"
+                "screen lock watcher failed to start: {e}; \
+                 a lock is seen only at the next reconcile"
             );
             None
         }
@@ -1318,7 +1319,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
             res = next_lock_post(lock_watcher.as_ref()) => {
                 if let Err(e) = res {
                     log::error!(
-                        "screen lock watcher stopped: {e}; a lock is seen only at the next reconcile"
+                        "screen lock watcher stopped: {e}; \
+                         a lock is seen only at the next reconcile"
                     );
                     lock_watcher = None;
                     continue;
