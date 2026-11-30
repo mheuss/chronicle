@@ -91,8 +91,9 @@ pub struct CaptureConfig<'a> {
     /// Where each stream delegate sends its stop notice. `None` registers no
     /// delegate. Default: `None`
     pub stop_notices: Option<tokio::sync::mpsc::Sender<StreamStopped>>,
-    /// Log the start's progress lines at debug. The daemon sets it for the
-    /// retries StartRetry makes after its backoff. Default: false
+    /// Hold the start's progress lines until the start ends, and log them at
+    /// debug if it fails. The daemon sets it for the retries StartRetry makes
+    /// after its backoff. Default: false
     pub quiet: bool,
 }
 

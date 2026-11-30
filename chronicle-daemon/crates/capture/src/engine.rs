@@ -92,9 +92,52 @@ pub struct CaptureEngine<'a> {
     _audio_token: Option<chronicle_audio::AudioHandlerToken<'a>>,
 }
 
-/// The level for a start progress line. Poison lines don't use it.
-fn start_level(quiet: bool, level: log::Level) -> log::Level {
-    if quiet { log::Level::Debug } else { level }
+/// A start's progress lines. A loud start logs each line at once. A quiet start
+/// holds them until it ends, then logs them at their own level if it started and
+/// at debug if it failed (design §3.4). Poison lines don't go through it.
+struct StartLog {
+    quiet: bool,
+    held: Vec<(log::Level, String)>,
+}
+
+impl StartLog {
+    fn new(quiet: bool) -> Self {
+        Self {
+            quiet,
+            held: Vec::new(),
+        }
+    }
+
+    fn line(&mut self, level: log::Level, message: String) {
+        if self.quiet {
+            self.held.push((level, message));
+        } else {
+            log::log!(level, "{message}");
+        }
+    }
+
+    fn release(&mut self, started: bool) -> Vec<(log::Level, String)> {
+        std::mem::take(&mut self.held)
+            .into_iter()
+            .map(|(level, message)| (if started { level } else { log::Level::Debug }, message))
+            .collect()
+    }
+
+    fn emit(&mut self, started: bool) {
+        for (level, message) in self.release(started) {
+            log::log!(level, "{message}");
+        }
+    }
+
+    fn started(mut self) {
+        self.emit(true);
+    }
+}
+
+impl Drop for StartLog {
+    fn drop(&mut self) {
+        self.emit(false);
+    }
 }
 
 impl<'a> CaptureEngine<'a> {
@@ -132,7 +175,7 @@ impl<'a> CaptureEngine<'a> {
                 "channel_buffer_size must be at least 1".into(),
             ));
         }
-        let quiet = config.quiet;
+        let mut start_log = StartLog::new(config.quiet);
 
         let (sender, receiver) = mpsc::channel(config.channel_buffer_size);
 
@@ -161,10 +204,12 @@ impl<'a> CaptureEngine<'a> {
         let primary_display_id = if primary_has_match {
             cg_primary
         } else {
-            log::log!(
-                start_level(quiet, log::Level::Warn),
-                "Primary display {cg_primary} not found in enumerated displays, \
-                 using first display {first_display_id} for audio"
+            start_log.line(
+                log::Level::Warn,
+                format!(
+                    "Primary display {cg_primary} not found in enumerated displays, \
+                     using first display {first_display_id} for audio"
+                ),
             );
             first_display_id
         };
@@ -298,9 +343,9 @@ impl<'a> CaptureEngine<'a> {
                     ));
                 }
 
-                log::log!(
-                    start_level(quiet, log::Level::Info),
-                    "Registered audio handler on primary display {display_id}"
+                start_log.line(
+                    log::Level::Info,
+                    format!("Registered audio handler on primary display {display_id}"),
                 );
             }
 
@@ -327,10 +372,12 @@ impl<'a> CaptureEngine<'a> {
                 });
             }
 
-            log::log!(
-                start_level(quiet, log::Level::Info),
-                "Started capture on display {display_id} ({width}x{height}, scale {scale_factor}{})",
-                if is_primary { ", primary" } else { "" }
+            start_log.line(
+                log::Level::Info,
+                format!(
+                    "Started capture on display {display_id} ({width}x{height}, scale {scale_factor}{})",
+                    if is_primary { ", primary" } else { "" }
+                ),
             );
             streams.push(stream);
             started_display_ids.push(display_id);
@@ -360,6 +407,7 @@ impl<'a> CaptureEngine<'a> {
             _audio_token: config.audio,
         };
 
+        start_log.started();
         Ok((engine, receiver))
     }
 
@@ -715,11 +763,36 @@ mod tests {
     use crate::deps::EngineDeps;
 
     #[test]
-    fn a_quiet_start_logs_its_progress_at_debug() {
-        assert_eq!(start_level(true, log::Level::Info), log::Level::Debug);
-        assert_eq!(start_level(true, log::Level::Warn), log::Level::Debug);
-        assert_eq!(start_level(false, log::Level::Info), log::Level::Info);
-        assert_eq!(start_level(false, log::Level::Warn), log::Level::Warn);
+    fn a_quiet_start_logs_its_progress_at_debug_only_when_it_fails() {
+        let mut started = StartLog::new(true);
+        started.line(log::Level::Warn, "w".into());
+        started.line(log::Level::Info, "i".into());
+        assert_eq!(
+            started.release(true),
+            vec![
+                (log::Level::Warn, "w".into()),
+                (log::Level::Info, "i".into())
+            ],
+            "a quiet start that succeeds keeps each line's level"
+        );
+
+        let mut failed = StartLog::new(true);
+        failed.line(log::Level::Warn, "w".into());
+        failed.line(log::Level::Info, "i".into());
+        assert_eq!(
+            failed.release(false),
+            vec![
+                (log::Level::Debug, "w".into()),
+                (log::Level::Debug, "i".into())
+            ]
+        );
+
+        let mut loud = StartLog::new(false);
+        loud.line(log::Level::Info, "i".into());
+        assert!(
+            loud.release(false).is_empty(),
+            "a loud start logs each line at once"
+        );
     }
 
     #[test]
