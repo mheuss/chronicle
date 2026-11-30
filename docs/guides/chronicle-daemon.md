@@ -186,8 +186,8 @@ capture off. The permission monitor (`permission_monitor.rs`) re-reads both
 permissions through the `--permission-status` helper (ADR-022). It reads
 every 2 s while Screen Recording is missing or unconfirmed. It reads every
 5 s once Screen Recording is granted.
-It does not read while the Mac is asleep or capture is paused. Microphone is
-optional. Mic capture is off by default and is toggled from the UI.
+It does not read while the Mac is asleep, the screen is locked, or capture is
+paused. Microphone is optional. Mic capture is off by default and is toggled from the UI.
 
 ## Diagnosing a Microphone
 
