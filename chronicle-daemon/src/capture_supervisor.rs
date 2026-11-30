@@ -87,7 +87,7 @@ pub struct Gates {
     pub idle_epoch: u64,
 }
 
-/// Retry schedule for failed capture starts at boot, wake or resume.
+/// Retry schedule for failed capture starts at boot, wake, unlock or resume.
 ///
 /// A start that fails at wake+~2 s usually races display re-registration —
 /// SCK enumerates a transient, non-startable display (Task 20 runs 1–2 saw
@@ -1761,6 +1761,153 @@ mod tests {
         assert_eq!(locked.gates().failed, asleep.gates().failed);
         assert!(!locked.gates().failed);
         assert_eq!(locked.is_running(), asleep.is_running());
+    }
+
+    #[tokio::test]
+    async fn a_missed_unlock_is_handled_within_60s() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let (lock, reader) = lock_cell(LockReading::Locked);
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_lock_reader(reader);
+        tokio::time::pause();
+        let mut tick = crate::lock_recheck_interval();
+        let start = tokio::time::Instant::now();
+
+        // The unlock post never arrives.
+        *lock.lock().unwrap() = LockReading::Unlocked;
+        crate::lock_recheck_due(supervisor.gates().screen_locked, &mut tick).await;
+        assert!(crate::recheck_finds_unlock(&mut supervisor));
+
+        // The clock was paused mid-millisecond, and tokio rounds timers up to
+        // the next one.
+        let resolution = Duration::from_millis(1);
+        assert!(
+            start.elapsed() <= crate::LOCK_RECHECK_PERIOD + resolution,
+            "elapsed={:?}",
+            start.elapsed()
+        );
+        assert!(!supervisor.gates().screen_locked);
+        assert!(supervisor.should_run());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missed_unlock_found_at_wake_gates_the_monitor() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let (lock, reader) = lock_cell(LockReading::Locked);
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_lock_reader(reader);
+        supervisor.mark_system_asleep(true);
+
+        // The unlock post is missed. The wake's `reconcile_after_gate_change` calls `refresh_lock` first.
+        *lock.lock().unwrap() = LockReading::Unlocked;
+        supervisor.mark_system_awake();
+        assert!(supervisor.refresh_lock());
+
+        assert_eq!(
+            crate::permission_gate::mode_for(supervisor.gates()),
+            crate::permission_gate::MonitorMode::Gated,
+            "the stale Screen Recording read from the sleep must reach the monitor as Gated"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_death_then_a_lock_starts_again_on_a_missed_unlock() {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let (lock, reader) = lock_cell(LockReading::Unlocked);
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_lock_reader(reader);
+
+        // Display sleep under a lock ends the stream with -3815 before the
+        // daemon has seen the lock.
+        supervisor.record_failure(StopCause::Other, Instant::now());
+        *lock.lock().unwrap() = LockReading::Locked;
+        // The next Authorized read clears sr_stale. Its reconcile sees the lock.
+        assert_eq!(
+            supervisor.set_sr_denied(false, &audio).await,
+            ReconcileOutcome::NoChange
+        );
+        assert!(supervisor.gates().screen_locked);
+
+        // No power event and no unlock post. The 60 s re-read finds the unlock.
+        *lock.lock().unwrap() = LockReading::Unlocked;
+        assert!(crate::recheck_finds_unlock(&mut supervisor));
+        assert_eq!(
+            decide(supervisor.should_run(), false),
+            ReconcileAction::Start
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlock_seen_inside_the_wake_reconcile_reaches_the_monitor() {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let (lock, reader) = lock_cell(LockReading::Locked);
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_lock_reader(reader);
+        supervisor.mark_system_asleep(true);
+        let (mode_tx, mode_rx) =
+            tokio::sync::watch::channel(crate::permission_gate::state_for(supervisor.gates(), 0));
+        let (retry_tx, _retry_rx) = mpsc::channel::<u64>(4);
+        let mut start_retry = StartRetry::new();
+        let mut boot_incident = false;
+        let mut mic_generation = 0;
+
+        // The unlock lands before the daemon handles SystemWake, and its post is lost.
+        *lock.lock().unwrap() = LockReading::Unlocked;
+        supervisor.mark_system_awake();
+        let _ = crate::reconcile_after_gate_change(
+            &mut supervisor,
+            &audio,
+            &mode_tx,
+            &mut mic_generation,
+            &mut boot_incident,
+            &mut start_retry,
+            &retry_tx,
+        )
+        .await;
+
+        let state = *mode_rx.borrow();
+        assert_eq!(
+            state.mode,
+            crate::permission_gate::MonitorMode::Gated,
+            "the monitor must read again so the stale read from the sleep can clear"
+        );
+        assert_eq!(state.epoch, supervisor.gates().idle_epoch);
     }
 
     #[tokio::test(flavor = "multi_thread")]

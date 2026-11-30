@@ -9,6 +9,7 @@
 - inside: registering with IOKit and holding the kernel port that acks a sleep message — `chronicle-daemon/src/power.rs` — `spawn_power_observer`
 - inside: the two-word vocabulary the rest of the daemon reacts to — `chronicle-daemon/src/power.rs` — `PowerEvent`
 - inside: reading the screen lock state loginwindow publishes through notify(3) — `chronicle-daemon/src/session_lock.rs` — `read`
+- inside: turning loginwindow's lock and unlock posts into a readable descriptor — `chronicle-daemon/src/session_lock.rs` — `SessionLockWatcher`
 - outside: deciding what a sleep event means for recording — `chronicle-daemon/src/capture_supervisor.rs` — `mark_system_asleep`
 - outside: deciding what a lock means for recording — `chronicle-daemon/src/capture_supervisor.rs` — `refresh_lock`
 - outside: routing an event to whoever acts on it — `chronicle-daemon/src/main.rs` — `power_rx`
@@ -30,11 +31,12 @@
 
 - pipeline — `chronicle-daemon/src/main.rs` — `spawn_power_observer`
 - capture — `chronicle-daemon/src/capture_supervisor.rs` — `LockReading`
-- pipeline — `chronicle-daemon/src/main.rs` — `session_lock`
+- pipeline — `chronicle-daemon/src/main.rs` — `SessionLockWatcher`
 
 ## Seams
 
 - SEAM-power-event — pipeline — power names the transition and pipeline decides what it means. A two-variant `PowerEvent` is delivered fire-and-forget. `try_send` at `power.rs:141` logs at warn and discards its error. So an event is dropped, not queued, when the bounded `power_tx` channel in `main.rs` is full — owner: power — `chronicle-daemon/src/power.rs` — `PowerEvent`
+- SEAM-lock-post — pipeline — a post only says the lock changed. The event loop's lock arm drains every queued post, then reconciles. The supervisor reads the state itself. A missed post can't start capture while locked. The 60 s re-read catches a missed unlock — owner: power — `chronicle-daemon/src/session_lock.rs` — `SessionLockWatcher`
 
 ## How The Existing Documents Saw This
 

@@ -355,6 +355,80 @@ fn finish_stream_failure(
     route_reconcile_outcome(outcome, boot_incident, start_retry, retry_tx)
 }
 
+/// How often a locked screen's state is re-read, to catch a missed unlock post.
+const LOCK_RECHECK_PERIOD: Duration = Duration::from_secs(60);
+
+fn lock_recheck_interval() -> tokio::time::Interval {
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + LOCK_RECHECK_PERIOD,
+        LOCK_RECHECK_PERIOD,
+    );
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick
+}
+
+/// The next recheck tick while the screen is locked. Never resolves while unlocked.
+async fn lock_recheck_due(locked: bool, tick: &mut tokio::time::Interval) {
+    if locked {
+        tick.tick().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The recheck arm's test. A screen recorded as locked that now reads
+/// unlocked means the unlock post was missed.
+fn recheck_finds_unlock<M>(supervisor: &mut CaptureSupervisor<'_, M>) -> bool
+where
+    M: crate::pipeline::sinks::AppMetadataProvider + 'static + ?Sized,
+{
+    if !(supervisor.refresh_lock() && !supervisor.gates().screen_locked) {
+        return false;
+    }
+    log::warn!("screen unlock found by the 60 s re-read; the unlock post was missed");
+    true
+}
+
+/// The next lock or unlock post. Never resolves without a watcher.
+async fn next_lock_post(watcher: Option<&session_lock::SessionLockWatcher>) -> std::io::Result<()> {
+    match watcher {
+        Some(w) => w.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The tail the power, capture-command, lock and lock-recheck arms share.
+/// The lock is read before the first publish, so the monitor sees a lock
+/// change this reconcile acts on.
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_after_gate_change<'a, M>(
+    supervisor: &mut CaptureSupervisor<'a, M>,
+    audio: &'a AudioPipeline,
+    mode_tx: &tokio::sync::watch::Sender<permission_gate::MonitorState>,
+    mic_generation: &mut u64,
+    boot_incident: &mut bool,
+    start_retry: &mut StartRetry,
+    retry_tx: &tokio::sync::mpsc::Sender<u64>,
+) -> BootDisposition
+where
+    M: crate::pipeline::sinks::AppMetadataProvider + 'static + ?Sized,
+{
+    supervisor.refresh_lock();
+    let gates = supervisor.gates();
+    let outcome = permission_gate::publish_then_reconcile(
+        mode_tx,
+        gates,
+        *mic_generation,
+        supervisor.reconcile(audio),
+    )
+    .await;
+    if permission_gate::start_decides_mic(&outcome) {
+        *mic_generation += 1;
+    }
+    permission_gate::publish_state(mode_tx, supervisor.gates(), *mic_generation);
+    route_reconcile_outcome(&outcome, boot_incident, start_retry, retry_tx)
+}
+
 /// What the stop arm does with one stream stop notice.
 #[derive(Debug, PartialEq, Eq)]
 enum StopTriage {
@@ -614,7 +688,19 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
              capture continues normally"
         ),
     }
-    // Start-retry channel (CHR-136, CHR-134). When a boot, wake, or resume
+    let mut lock_watcher = match session_lock::SessionLockWatcher::new() {
+        Ok(w) => {
+            log::info!("screen lock watcher started");
+            Some(w)
+        }
+        Err(e) => {
+            log::error!(
+                "screen lock watcher failed to start: {e}; a lock is seen only at the next reconcile"
+            );
+            None
+        }
+    };
+    // Start-retry channel (CHR-136, CHR-134). When a boot, wake, unlock or resume
     // reconcile fails to start capture — typically racing display
     // re-registration — a detached sleeper sends its retry generation here to
     // re-run reconcile. A reset bumps the generation, so the retry arm drops
@@ -987,6 +1073,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let mut loop_exit: Option<u8> = None;
     let mut provision_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut stall_tick = stall_watch::stall_heartbeat(supervisor.stall_heartbeat_period());
+    let mut lock_recheck = lock_recheck_interval();
     loop {
         tokio::select! {
             biased;
@@ -1154,23 +1241,16 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
             Some(cmd) = capture_rx.recv() => {
                 let paused = matches!(cmd.action, ipc_handler::CaptureAction::Pause);
                 supervisor.mark_user_paused(paused);
-                let outcome = permission_gate::publish_then_reconcile(
+                let disposition = reconcile_after_gate_change(
+                    &mut supervisor,
+                    &audio_pipeline,
                     &mode_tx,
-                    supervisor.gates(),
-                    mic_generation,
-                    supervisor.reconcile(&audio_pipeline),
-                )
-                .await;
-                if permission_gate::start_decides_mic(&outcome) {
-                    mic_generation += 1;
-                    permission_gate::publish_state(&mode_tx, supervisor.gates(), mic_generation);
-                }
-                let disposition = route_reconcile_outcome(
-                    &outcome,
+                    &mut mic_generation,
                     &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
-                );
+                )
+                .await;
                 let _ = cmd.reply.send(paused);
                 if disposition == BootDisposition::Exit {
                     log::error!("capture engine poisoned; shutting down for a fresh process");
@@ -1218,24 +1298,46 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     power::PowerEvent::SystemSleep => supervisor.mark_system_asleep(true),
                     power::PowerEvent::SystemWake => supervisor.mark_system_awake(),
                 }
-                let outcome = permission_gate::publish_then_reconcile(
+                if reconcile_after_gate_change(
+                    &mut supervisor,
+                    &audio_pipeline,
                     &mode_tx,
-                    supervisor.gates(),
-                    mic_generation,
-                    supervisor.reconcile(&audio_pipeline),
-                )
-                .await;
-                if permission_gate::start_decides_mic(&outcome) {
-                    mic_generation += 1;
-                    permission_gate::publish_state(&mode_tx, supervisor.gates(), mic_generation);
-                }
-                let disposition = route_reconcile_outcome(
-                    &outcome,
+                    &mut mic_generation,
                     &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
-                );
-                if disposition == BootDisposition::Exit {
+                )
+                .await
+                    == BootDisposition::Exit
+                {
+                    log::error!("capture engine poisoned; shutting down for a fresh process");
+                    loop_poisoned = true;
+                    break;
+                }
+            }
+            res = next_lock_post(lock_watcher.as_ref()) => {
+                if let Err(e) = res {
+                    log::error!(
+                        "screen lock watcher stopped: {e}; a lock is seen only at the next reconcile"
+                    );
+                    lock_watcher = None;
+                    continue;
+                }
+                if supervisor.refresh_lock() && supervisor.gates().screen_locked {
+                    lock_recheck.reset();
+                }
+                if reconcile_after_gate_change(
+                    &mut supervisor,
+                    &audio_pipeline,
+                    &mode_tx,
+                    &mut mic_generation,
+                    &mut boot_incident,
+                    &mut start_retry,
+                    &retry_tx,
+                )
+                .await
+                    == BootDisposition::Exit
+                {
                     log::error!("capture engine poisoned; shutting down for a fresh process");
                     loop_poisoned = true;
                     break;
@@ -1315,6 +1417,27 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                             break;
                         }
                     }
+                }
+            }
+            _ = lock_recheck_due(supervisor.gates().screen_locked, &mut lock_recheck) => {
+                if !recheck_finds_unlock(&mut supervisor) {
+                    continue;
+                }
+                if reconcile_after_gate_change(
+                    &mut supervisor,
+                    &audio_pipeline,
+                    &mode_tx,
+                    &mut mic_generation,
+                    &mut boot_incident,
+                    &mut start_retry,
+                    &retry_tx,
+                )
+                .await
+                    == BootDisposition::Exit
+                {
+                    log::error!("capture engine poisoned; shutting down for a fresh process");
+                    loop_poisoned = true;
+                    break;
                 }
             }
         }
@@ -2100,6 +2223,26 @@ mod tests {
             "only the latest retry acts"
         );
         assert!(retry_is_current(got[1], &retry));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_locked_screen_rechecks_every_60s() {
+        let mut tick = lock_recheck_interval();
+        let start = tokio::time::Instant::now();
+        lock_recheck_due(true, &mut tick).await;
+        assert_eq!(start.elapsed(), LOCK_RECHECK_PERIOD);
+        lock_recheck_due(true, &mut tick).await;
+        assert_eq!(start.elapsed(), 2 * LOCK_RECHECK_PERIOD);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unlocked_screen_never_rechecks() {
+        let mut tick = lock_recheck_interval();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(120), lock_recheck_due(false, &mut tick))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(start_paused = true)]
