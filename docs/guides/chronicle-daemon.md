@@ -87,7 +87,8 @@ flowchart TD
    encoding thread used by ScreenCaptureKit audio callbacks. The microphone tap
    is built later, when the mic is first turned on.
 12. `CaptureSupervisor::reconcile()` — starts the capture runtime, unless
-   capture is paused in settings. The runtime is `CaptureEngine` plus
+   capture is paused in settings or the screen is locked. A locked boot waits
+   for the unlock. The runtime is `CaptureEngine` plus
    `capture_store_loop` (Task A) and `ocr_loop` (Task B), started and stopped
    as one unit. A failed start is retried five times
    (`StartRetry::MAX_ATTEMPTS`) on a 5 to 30 second schedule, then every 30
@@ -187,7 +188,8 @@ permissions through the `--permission-status` helper (ADR-022). It reads
 every 2 s while Screen Recording is missing or unconfirmed. It reads every
 5 s once Screen Recording is granted.
 It does not read while the Mac is asleep, the screen is locked, or capture is
-paused. Microphone is optional. Mic capture is off by default and is toggled from the UI.
+paused. Microphone is optional. Mic capture is off by default and is toggled
+from the UI.
 
 ## Diagnosing a Microphone
 
