@@ -291,7 +291,7 @@ fn note_reconcile_outcome(
                     StartRetry::MAX_ATTEMPTS,
                 ),
                 RetryStep::Fallback { entered: true } => log::info!(
-                    "capture start retries exhausted; retrying every {} s",
+                    "capture start retries exhausted; retrying every {}s",
                     StartRetry::FALLBACK_DELAY.as_secs(),
                 ),
                 RetryStep::Fallback { entered: false } => {
@@ -1244,12 +1244,14 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     log::debug!("stale start retry dropped");
                     continue;
                 }
-                log::info!(
+                let quiet = start_retry.in_fallback();
+                log::log!(
+                    capture_supervisor::attempt_level(quiet, log::Level::Info),
                     "start retry firing (attempt {}/{})",
                     start_retry.attempt(),
                     StartRetry::MAX_ATTEMPTS,
                 );
-                let outcome = supervisor.reconcile(&audio_pipeline).await;
+                let outcome = supervisor.reconcile_with(&audio_pipeline, quiet).await;
                 if outcome == ReconcileOutcome::Started {
                     log::info!("capture recovered on retry");
                 }

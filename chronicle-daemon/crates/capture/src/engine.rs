@@ -92,6 +92,11 @@ pub struct CaptureEngine<'a> {
     _audio_token: Option<chronicle_audio::AudioHandlerToken<'a>>,
 }
 
+/// The level for a start progress line. Poison lines don't use it.
+fn start_level(quiet: bool, level: log::Level) -> log::Level {
+    if quiet { log::Level::Debug } else { level }
+}
+
 impl<'a> CaptureEngine<'a> {
     /// Enumerate displays and start one capture stream per display.
     ///
@@ -127,6 +132,7 @@ impl<'a> CaptureEngine<'a> {
                 "channel_buffer_size must be at least 1".into(),
             ));
         }
+        let quiet = config.quiet;
 
         let (sender, receiver) = mpsc::channel(config.channel_buffer_size);
 
@@ -155,7 +161,8 @@ impl<'a> CaptureEngine<'a> {
         let primary_display_id = if primary_has_match {
             cg_primary
         } else {
-            log::warn!(
+            log::log!(
+                start_level(quiet, log::Level::Warn),
                 "Primary display {cg_primary} not found in enumerated displays, \
                  using first display {first_display_id} for audio"
             );
@@ -291,7 +298,10 @@ impl<'a> CaptureEngine<'a> {
                     ));
                 }
 
-                log::info!("Registered audio handler on primary display {display_id}");
+                log::log!(
+                    start_level(quiet, log::Level::Info),
+                    "Registered audio handler on primary display {display_id}"
+                );
             }
 
             // Start capture.
@@ -317,7 +327,8 @@ impl<'a> CaptureEngine<'a> {
                 });
             }
 
-            log::info!(
+            log::log!(
+                start_level(quiet, log::Level::Info),
                 "Started capture on display {display_id} ({width}x{height}, scale {scale_factor}{})",
                 if is_primary { ", primary" } else { "" }
             );
@@ -613,7 +624,7 @@ pub(crate) fn stop_stream(stream: &SCStream) -> std::result::Result<(), String> 
         let (is_stream_domain, code) =
             unsafe { (&*(*error).domain() == SCStreamErrorDomain, (*error).code()) };
         if is_benign_stop_error(is_stream_domain, code) {
-            log::info!("stop_stream: stream already stopped; treating as stopped");
+            log::debug!("stop_stream: stream already stopped; treating as stopped");
             let _ = tx.send(None);
         } else {
             let desc = unsafe { (*error).localizedDescription() };
@@ -702,6 +713,14 @@ fn seconds_to_cmtime(secs: f64) -> CMTime {
 mod tests {
     use super::*;
     use crate::deps::EngineDeps;
+
+    #[test]
+    fn a_quiet_start_logs_its_progress_at_debug() {
+        assert_eq!(start_level(true, log::Level::Info), log::Level::Debug);
+        assert_eq!(start_level(true, log::Level::Warn), log::Level::Debug);
+        assert_eq!(start_level(false, log::Level::Info), log::Level::Info);
+        assert_eq!(start_level(false, log::Level::Warn), log::Level::Warn);
+    }
 
     #[test]
     fn seconds_to_cmtime_converts_correctly() {

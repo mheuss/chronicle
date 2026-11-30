@@ -144,6 +144,11 @@ impl StartRetry {
         self.attempts
     }
 
+    /// True once the backoff has run out in this incident.
+    pub fn in_fallback(&self) -> bool {
+        self.in_fallback
+    }
+
     /// The generation of the latest arm or reset. A retry carries the one it was armed in.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -197,6 +202,18 @@ impl DeathBudget {
 /// still acts, so a pause that lost the race to a sleep teardown is kept.
 fn notice_acts(notice_run: u64, current_run: u64, running: bool, cause: StopCause) -> bool {
     notice_run == current_run && (running || cause == StopCause::UserStopped)
+}
+
+/// The level for a line on the start-attempt path. A quiet attempt logs at
+/// debug, so the fallback's retries don't persist under oslog (ADR-020).
+pub(crate) fn attempt_level(quiet: bool, level: log::Level) -> log::Level {
+    if quiet { log::Level::Debug } else { level }
+}
+
+/// The level for the start-failure line. A partial teardown keeps error
+/// level, quiet or not (design §3.4).
+fn start_failure_level(quiet: bool, partial_teardown: bool) -> log::Level {
+    attempt_level(quiet && !partial_teardown, log::Level::Error)
 }
 
 /// Drives the capture runtime against five stop reasons: user pause, system
@@ -364,6 +381,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             drop_counters: Arc::clone(&self.capture_drops),
             run: self.run,
             stop_notices: Some(self.stop_notices.clone()),
+            quiet: false,
         }
     }
 
@@ -398,14 +416,24 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self.runtime.is_some()
     }
 
+    /// `reconcile_with` with `quiet` off.
+    pub async fn reconcile(&mut self, audio: &'a AudioPipeline) -> ReconcileOutcome {
+        self.reconcile_with(audio, false).await
+    }
+
     /// Compare the flags against the current run state and Start, Stop, or
-    /// do nothing accordingly.
+    /// do nothing accordingly. `quiet` drops this attempt's lines to debug.
     ///
     /// Log lines carry only state booleans and the action name — never PII
     /// or captured content.
-    pub async fn reconcile(&mut self, audio: &'a AudioPipeline) -> ReconcileOutcome {
+    pub async fn reconcile_with(
+        &mut self,
+        audio: &'a AudioPipeline,
+        quiet: bool,
+    ) -> ReconcileOutcome {
         let action = decide(self.should_run(), self.runtime.is_some());
-        log::info!(
+        log::log!(
+            attempt_level(quiet, log::Level::Info),
             "reconcile: user_paused={} system_asleep={} sr_denied={} sr_stale={} hold={} -> {:?}",
             self.user_paused,
             self.system_asleep,
@@ -415,7 +443,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             action,
         );
         match action {
-            ReconcileAction::Start => self.start(audio),
+            ReconcileAction::Start => self.start(audio, quiet),
             ReconcileAction::Stop => self.stop_capture(audio).await,
             ReconcileAction::None => ReconcileOutcome::NoChange,
         }
@@ -435,8 +463,9 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// Failures log and return `StartFailed`; this method never exits the
     /// process. `route_reconcile_outcome` decides whether to escalate
     /// `partial_teardown`.
-    fn start(&mut self, audio: &'a AudioPipeline) -> ReconcileOutcome {
-        let capture_config = self.next_capture_config(audio.token(SAMPLE_RATE, CHANNEL_COUNT));
+    fn start(&mut self, audio: &'a AudioPipeline, quiet: bool) -> ReconcileOutcome {
+        let mut capture_config = self.next_capture_config(audio.token(SAMPLE_RATE, CHANNEL_COUNT));
+        capture_config.quiet = quiet;
         match CaptureRuntime::start(
             capture_config,
             Arc::clone(&self.storage),
@@ -470,9 +499,12 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
                 ReconcileOutcome::Started
             }
             Err(e) => {
-                log::error!("capture startup failed: {e}");
                 let CaptureRuntimeError::Engine(engine_err) = &e;
                 let partial_teardown = engine_poisoned(engine_err);
+                log::log!(
+                    start_failure_level(quiet, partial_teardown),
+                    "capture startup failed: {e}"
+                );
                 ReconcileOutcome::StartFailed { partial_teardown }
             }
         }
@@ -771,6 +803,21 @@ mod tests {
             r.generation(),
             before + 2 + u64::from(StartRetry::MAX_ATTEMPTS)
         );
+    }
+
+    #[test]
+    fn quiet_attempts_log_at_debug() {
+        assert_eq!(attempt_level(true, log::Level::Error), log::Level::Debug);
+        assert_eq!(attempt_level(true, log::Level::Info), log::Level::Debug);
+        assert_eq!(attempt_level(false, log::Level::Error), log::Level::Error);
+        assert_eq!(attempt_level(false, log::Level::Info), log::Level::Info);
+        assert_eq!(start_failure_level(true, false), log::Level::Debug);
+        assert_eq!(
+            start_failure_level(true, true),
+            log::Level::Error,
+            "a start that may have left streams running keeps its level"
+        );
+        assert_eq!(start_failure_level(false, false), log::Level::Error);
     }
 
     #[test]
