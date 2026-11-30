@@ -89,9 +89,10 @@ flowchart TD
 12. `CaptureSupervisor::reconcile()` — starts the capture runtime, unless
    capture is paused in settings. The runtime is `CaptureEngine` plus
    `capture_store_loop` (Task A) and `ocr_loop` (Task B), started and stopped
-   as one unit. A failed start is retried up to five times
-   (`StartRetry::MAX_ATTEMPTS`), on a 5 to 30 second schedule. Before the
-   first successful start, a failed start that may have left streams running
+   as one unit. A failed start is retried five times
+   (`StartRetry::MAX_ATTEMPTS`) on a 5 to 30 second schedule, then every 30
+   seconds until a start succeeds or a stop reason holds. Before the first
+   successful start, a failed start that may have left streams running
    exits the daemon with status 3.
 13. Starts the audio bridge thread and spawns the drop reporter.
 14. `provisioning::boot()` — loads the configured whisper model. This step is

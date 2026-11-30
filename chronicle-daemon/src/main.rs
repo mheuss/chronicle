@@ -27,7 +27,7 @@ use chronicle_ipc::{CancellationToken, IpcServer};
 use chronicle_storage::{APP_GROUP_ID, Storage, StorageConfig};
 use objc2_foundation::{NSFileManager, NSString};
 
-use crate::capture_supervisor::{CaptureSupervisor, ReconcileOutcome, StartRetry};
+use crate::capture_supervisor::{CaptureSupervisor, ReconcileOutcome, RetryStep, StartRetry};
 use crate::stall_watch::StallCheck;
 
 /// Read the configured retention for the status snapshot.
@@ -71,13 +71,18 @@ async fn retention_for_snapshot(
 }
 
 /// Detached one-shot: after `delay`, nudge the event loop to re-run
-/// reconcile. Not cancelled on recovery — a stale nudge hits an idempotent
-/// reconcile and is discarded.
-fn spawn_start_retry(tx: tokio::sync::mpsc::Sender<()>, delay: std::time::Duration) {
+/// reconcile. Not cancelled on recovery. The nudge carries the generation it
+/// was armed in, and the retry arm drops a stale one.
+fn spawn_start_retry(tx: tokio::sync::mpsc::Sender<u64>, delay: Duration, generation: u64) {
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
-        let _ = tx.send(()).await;
+        let _ = tx.send(generation).await;
     });
+}
+
+/// A nudge acts only for the incident it was armed in.
+fn retry_is_current(generation: u64, start_retry: &StartRetry) -> bool {
+    generation == start_retry.generation()
 }
 
 const POISON_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
@@ -267,30 +272,33 @@ fn begin_model_switch(
     )
 }
 
-/// Arm or clear the start-retry budget from a reconcile outcome (CHR-136):
-/// `StartFailed` arms the next backoff step (or reports an exhausted
-/// budget); every other outcome ends the incident and restores the budget.
+/// Arm or clear the start-retry schedule from a reconcile outcome (CHR-136):
+/// `StartFailed` arms the next backoff or fallback step; every other outcome
+/// ends the incident and restores the schedule.
 fn note_reconcile_outcome(
     outcome: &ReconcileOutcome,
     start_retry: &mut StartRetry,
-    retry_tx: &tokio::sync::mpsc::Sender<()>,
+    retry_tx: &tokio::sync::mpsc::Sender<u64>,
 ) {
     match outcome {
         ReconcileOutcome::StartFailed { .. } => {
-            if let Some(delay) = start_retry.arm() {
-                log::warn!(
+            let step = start_retry.arm();
+            match step {
+                RetryStep::Backoff(delay) => log::warn!(
                     "capture start failed; retrying in {}s (attempt {}/{})",
                     delay.as_secs(),
                     start_retry.attempt(),
                     StartRetry::MAX_ATTEMPTS,
-                );
-                spawn_start_retry(retry_tx.clone(), delay);
-            } else {
-                log::error!(
-                    "capture start failed; retry budget exhausted — capture stays \
-                     down until the next power or IPC event"
-                );
+                ),
+                RetryStep::Fallback { entered: true } => log::info!(
+                    "capture start retries exhausted; retrying every {} s",
+                    StartRetry::FALLBACK_DELAY.as_secs(),
+                ),
+                RetryStep::Fallback { entered: false } => {
+                    log::debug!("capture start failed; fallback retry scheduled")
+                }
             }
+            spawn_start_retry(retry_tx.clone(), step.delay(), start_retry.generation());
         }
         _ => start_retry.reset(),
     }
@@ -309,7 +317,7 @@ fn route_reconcile_outcome(
     outcome: &ReconcileOutcome,
     boot_incident: &mut bool,
     start_retry: &mut StartRetry,
-    retry_tx: &tokio::sync::mpsc::Sender<()>,
+    retry_tx: &tokio::sync::mpsc::Sender<u64>,
 ) -> BootDisposition {
     if *outcome == ReconcileOutcome::StopPoisoned {
         return BootDisposition::Exit;
@@ -340,7 +348,7 @@ fn finish_stream_failure(
     mic_generation: u64,
     boot_incident: &mut bool,
     start_retry: &mut StartRetry,
-    retry_tx: &tokio::sync::mpsc::Sender<()>,
+    retry_tx: &tokio::sync::mpsc::Sender<u64>,
 ) -> BootDisposition {
     permission_gate::publish_state(mode_tx, gates, mic_generation);
     route_reconcile_outcome(outcome, boot_incident, start_retry, retry_tx)
@@ -607,10 +615,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     }
     // Start-retry channel (CHR-136, CHR-134). When a boot, wake, or resume
     // reconcile fails to start capture — typically racing display
-    // re-registration — a detached sleeper sends one unit event here to re-run
-    // reconcile. Stale nudges after recovery are harmless: reconcile is
-    // idempotent.
-    let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<()>(4);
+    // re-registration — a detached sleeper sends its retry generation here to
+    // re-run reconcile. A reset bumps the generation, so the retry arm drops
+    // a nudge from an incident that already ended.
+    let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<u64>(4);
     let mut start_retry = StartRetry::new();
     // Stream stop notices from the capture engine's delegates (CHR-188).
     // Each notice carries its engine's run, so one channel serves every run.
@@ -1231,7 +1239,11 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     break;
                 }
             }
-            Some(()) = retry_rx.recv() => {
+            Some(generation) = retry_rx.recv() => {
+                if !retry_is_current(generation, &start_retry) {
+                    log::debug!("stale start retry dropped");
+                    continue;
+                }
                 log::info!(
                     "start retry firing (attempt {}/{})",
                     start_retry.attempt(),
@@ -1952,7 +1964,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn start_failed_arms_a_retry_nudge() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(4);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
 
         note_reconcile_outcome(&failed(), &mut retry, &tx);
@@ -1967,40 +1979,127 @@ mod tests {
             "nudge must not fire before the 5s backoff"
         );
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(
-            rx.try_recv().is_ok(),
-            "nudge must fire once the backoff elapses"
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(retry.generation()),
+            "nudge must fire once the backoff elapses, carrying its generation"
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn exhausted_budget_arms_nothing() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(4);
+    async fn exhausted_budget_enters_the_fallback() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
-        while retry.arm().is_some() {}
-        assert_eq!(retry.attempt(), StartRetry::MAX_ATTEMPTS);
+        for _ in 0..StartRetry::MAX_ATTEMPTS {
+            let _ = retry.arm();
+        }
 
         note_reconcile_outcome(&failed(), &mut retry, &tx);
 
         assert_eq!(
             retry.attempt(),
             StartRetry::MAX_ATTEMPTS,
-            "an exhausted budget must not grow"
+            "the fallback doesn't count attempts"
         );
-        // sleep(), not advance(): going idle auto-advances to the EARLIEST
-        // deadline first, so a wrongly-spawned 5 s sleeper delivers its nudge
-        // before this 120 s sleep completes and try_recv catches it. advance()
-        // would bump the clock before the sleeper is first polled, hiding it.
-        tokio::time::sleep(Duration::from_secs(120)).await;
+        // sleep(), not advance(): going idle auto-advances to the earliest
+        // deadline, so a sleeper armed too early fires inside this sleep.
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert!(rx.try_recv().is_err(), "the fallback waits 30 s");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(rx.try_recv().ok(), Some(retry.generation()));
+
+        note_reconcile_outcome(&failed(), &mut retry, &tx);
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert!(rx.try_recv().is_err(), "each fallback tick is 30 s apart");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reset_makes_pending_retries_stale() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
+        let mut retry = StartRetry::new();
+        for _ in 0..StartRetry::MAX_ATTEMPTS {
+            let _ = retry.arm();
+        }
+        note_reconcile_outcome(&failed(), &mut retry, &tx);
+        let stale = retry.generation();
+
+        // A lock reconciles to NoChange, then the unlock's start fails.
+        note_reconcile_outcome(&ReconcileOutcome::NoChange, &mut retry, &tx);
+        note_reconcile_outcome(&failed(), &mut retry, &tx);
+
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        let mut got = Vec::new();
+        while let Ok(g) = rx.try_recv() {
+            got.push(g);
+        }
+        assert_eq!(got, vec![retry.generation(), stale]);
+        assert!(retry_is_current(got[0], &retry));
         assert!(
-            rx.try_recv().is_err(),
-            "no sleeper may be spawned once the budget is exhausted"
+            !retry_is_current(got[1], &retry),
+            "the fallback tick from before the lock is stale"
         );
     }
 
     #[tokio::test(start_paused = true)]
+    async fn any_other_outcome_ends_the_fallback() {
+        // A start that succeeds reconciles to Started. A pause, a sleep or a
+        // lock stops a runtime (Stopped) or finds none to stop (NoChange).
+        for outcome in [
+            ReconcileOutcome::Started,
+            ReconcileOutcome::Stopped,
+            ReconcileOutcome::NoChange,
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
+            let mut retry = StartRetry::new();
+            for _ in 0..StartRetry::MAX_ATTEMPTS {
+                let _ = retry.arm();
+            }
+            note_reconcile_outcome(&failed(), &mut retry, &tx);
+
+            note_reconcile_outcome(&outcome, &mut retry, &tx);
+
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            let tick = rx.try_recv().expect("the armed tick still fires");
+            assert!(
+                !retry_is_current(tick, &retry),
+                "{outcome:?} must make the pending fallback tick stale"
+            );
+            assert_eq!(
+                retry.arm(),
+                RetryStep::Backoff(Duration::from_secs(5)),
+                "{outcome:?} must end the fallback"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_failure_supersedes_the_pending_retry() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
+        let mut retry = StartRetry::new();
+
+        // A retry is pending when an IPC resume fails again.
+        note_reconcile_outcome(&failed(), &mut retry, &tx);
+        let first = retry.generation();
+        note_reconcile_outcome(&failed(), &mut retry, &tx);
+
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let mut got = Vec::new();
+        while let Ok(g) = rx.try_recv() {
+            got.push(g);
+        }
+        assert_eq!(got, vec![first, retry.generation()]);
+        assert!(
+            !retry_is_current(first, &retry),
+            "only the latest retry acts"
+        );
+        assert!(retry_is_current(got[1], &retry));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn non_failure_outcomes_reset_the_budget() {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<()>(4);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
 
         for outcome in [
             ReconcileOutcome::Started,
@@ -2030,7 +2129,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn boot_recoverable_failure_continues_and_arms_a_retry() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(4);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
         let mut boot_incident = true;
 
@@ -2056,7 +2155,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn boot_poisoned_failure_exits_without_arming() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(4);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
         let mut boot_incident = true;
 
@@ -2070,7 +2169,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn boot_non_failure_outcomes_continue_without_arming() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(4);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         for outcome in [
             ReconcileOutcome::Started,
             ReconcileOutcome::Stopped,
@@ -2095,7 +2194,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn boot_incident_survives_a_pause_before_any_start() {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<()>(4);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
         let mut boot_incident = true;
 
@@ -2115,7 +2214,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn boot_incident_poison_exits_after_the_budget_runs_out() {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<()>(8);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(8);
         let mut retry = StartRetry::new();
         let mut boot_incident = true;
 
@@ -2135,7 +2234,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn boot_incident_poisoned_retry_exits() {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<()>(4);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
         let mut boot_incident = true;
 
@@ -2149,7 +2248,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wake_incident_poisoned_outcome_still_retries() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(4);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
         let mut boot_incident = false;
 
@@ -2166,7 +2265,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stop_poisoned_exits_at_any_time() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(4);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         for in_boot_incident in [true, false] {
             let mut retry = StartRetry::new();
             let mut boot_incident = in_boot_incident;
@@ -2190,7 +2289,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn boot_incident_clears_on_recovery() {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<()>(4);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
         let mut boot_incident = true;
 

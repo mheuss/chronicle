@@ -83,46 +83,77 @@ pub struct Gates {
     pub idle_epoch: u64,
 }
 
-/// Retry budget for failed capture starts at boot, wake, or resume.
+/// Retry schedule for failed capture starts at boot, wake, unlock or resume.
 ///
 /// A start that fails at wake+~2 s usually races display re-registration —
 /// SCK enumerates a transient, non-startable display (Task 20 runs 1–2 saw
 /// transient IDs 146–151 and 4/4 wake-start failures at realistic cadence).
 /// A login launch can land in the same window, so boot retries too.
-/// Schedule: 5, 10, 20, 30, 30 s — at most `MAX_ATTEMPTS` armed retries per
-/// incident. Any non-StartFailed reconcile outcome ends the incident; the
-/// caller resets the budget.
+/// Schedule: 5, 10, 20, 30, 30 s, then every 30 s until the incident ends.
+/// Any non-StartFailed reconcile outcome ends the incident; the caller resets
+/// the schedule. Every arm and every reset bumps the generation, so only the
+/// most recently scheduled retry acts.
 #[derive(Default)]
 pub struct StartRetry {
     attempts: u32,
+    in_fallback: bool,
+    generation: u64,
+}
+
+/// What one failed start schedules next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryStep {
+    /// One of the first `MAX_ATTEMPTS` retries.
+    Backoff(Duration),
+    /// A retry after the backoff ran out. `entered` is true only on the first.
+    Fallback { entered: bool },
+}
+
+impl RetryStep {
+    pub fn delay(self) -> Duration {
+        match self {
+            Self::Backoff(delay) => delay,
+            Self::Fallback { .. } => StartRetry::FALLBACK_DELAY,
+        }
+    }
 }
 
 impl StartRetry {
     pub const MAX_ATTEMPTS: u32 = 5;
+    pub const FALLBACK_DELAY: Duration = Duration::from_secs(30);
 
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Consume one attempt and return the delay before the next retry, or
-    /// `None` when the budget is exhausted.
-    pub fn arm(&mut self) -> Option<Duration> {
-        if self.attempts >= Self::MAX_ATTEMPTS {
-            return None;
+    /// Consume one step and return what to schedule.
+    pub fn arm(&mut self) -> RetryStep {
+        self.generation += 1;
+        if self.attempts < Self::MAX_ATTEMPTS {
+            self.attempts += 1;
+            let secs = (5u64 << (self.attempts - 1)).min(30);
+            return RetryStep::Backoff(Duration::from_secs(secs));
         }
-        self.attempts += 1;
-        let secs = (5u64 << (self.attempts - 1)).min(30);
-        Some(Duration::from_secs(secs))
+        let entered = !self.in_fallback;
+        self.in_fallback = true;
+        RetryStep::Fallback { entered }
     }
 
-    /// Attempts armed so far in this incident (for log lines).
+    /// Backoff attempts armed so far in this incident (for log lines).
     pub fn attempt(&self) -> u32 {
         self.attempts
     }
 
-    /// End the incident: restore the full budget.
+    /// The generation of the latest arm or reset. A retry carries the one it was armed in.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// End the incident: restore the schedule and make scheduled retries stale.
     pub fn reset(&mut self) {
         self.attempts = 0;
+        self.in_fallback = false;
+        self.generation += 1;
     }
 }
 
@@ -680,24 +711,65 @@ mod tests {
     use crate::pipeline::metadata::CachingAppMetadataProvider;
 
     #[test]
-    fn start_retry_backoff_schedule_caps_at_five() {
+    fn start_retry_backs_off_then_falls_back() {
         let mut r = StartRetry::new();
-        let delays: Vec<u64> = std::iter::from_fn(|| r.arm().map(|d| d.as_secs())).collect();
-        assert_eq!(delays, vec![5, 10, 20, 30, 30]);
-        assert_eq!(r.arm(), None, "budget exhausted after MAX_ATTEMPTS");
+        let steps: Vec<RetryStep> = (0..7).map(|_| r.arm()).collect();
+        assert_eq!(
+            steps,
+            vec![
+                RetryStep::Backoff(Duration::from_secs(5)),
+                RetryStep::Backoff(Duration::from_secs(10)),
+                RetryStep::Backoff(Duration::from_secs(20)),
+                RetryStep::Backoff(Duration::from_secs(30)),
+                RetryStep::Backoff(Duration::from_secs(30)),
+                RetryStep::Fallback { entered: true },
+                RetryStep::Fallback { entered: false },
+            ]
+        );
+        assert_eq!(steps[5].delay(), StartRetry::FALLBACK_DELAY);
+        assert_eq!(r.attempt(), StartRetry::MAX_ATTEMPTS);
+        assert!(r.in_fallback);
     }
 
     #[test]
-    fn start_retry_reset_restores_budget() {
+    fn start_retry_reset_restores_the_schedule() {
         let mut r = StartRetry::new();
-        assert_eq!(r.arm().unwrap().as_secs(), 5);
-        assert_eq!(r.arm().unwrap().as_secs(), 10);
+        assert_eq!(r.arm().delay().as_secs(), 5);
+        assert_eq!(r.arm().delay().as_secs(), 10);
         r.reset();
         assert_eq!(r.attempt(), 0);
         assert_eq!(
-            r.arm().unwrap().as_secs(),
+            r.arm().delay().as_secs(),
             5,
             "reset must restore the schedule"
+        );
+    }
+
+    #[test]
+    fn start_retry_reset_leaves_the_fallback_and_bumps_the_generation() {
+        let mut r = StartRetry::new();
+        for _ in 0..=StartRetry::MAX_ATTEMPTS {
+            let _ = r.arm();
+        }
+        assert!(r.in_fallback);
+        let before = r.generation();
+        r.reset();
+        assert!(!r.in_fallback);
+        assert_eq!(r.generation(), before + 1);
+    }
+
+    #[test]
+    fn start_retry_each_arm_bumps_the_generation() {
+        let mut r = StartRetry::new();
+        let before = r.generation();
+        let _ = r.arm();
+        assert_eq!(r.generation(), before + 1);
+        for _ in 0..=StartRetry::MAX_ATTEMPTS {
+            let _ = r.arm();
+        }
+        assert_eq!(
+            r.generation(),
+            before + 2 + u64::from(StartRetry::MAX_ATTEMPTS)
         );
     }
 
