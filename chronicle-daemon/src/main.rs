@@ -80,7 +80,7 @@ fn spawn_start_retry(tx: tokio::sync::mpsc::Sender<u64>, delay: Duration, genera
     });
 }
 
-/// A nudge acts only for the incident it was armed in.
+/// A nudge acts only if it is the most recently scheduled one.
 fn retry_is_current(generation: u64, start_retry: &StartRetry) -> bool {
     generation == start_retry.generation()
 }
@@ -2025,7 +2025,7 @@ mod tests {
         note_reconcile_outcome(&failed(), &mut retry, &tx);
         let stale = retry.generation();
 
-        // A lock reconciles to NoChange, then the unlock's start fails.
+        // A NoChange outcome ends the fallback, then a later start fails.
         note_reconcile_outcome(&ReconcileOutcome::NoChange, &mut retry, &tx);
         note_reconcile_outcome(&failed(), &mut retry, &tx);
 
@@ -2038,14 +2038,14 @@ mod tests {
         assert!(retry_is_current(got[0], &retry));
         assert!(
             !retry_is_current(got[1], &retry),
-            "the fallback tick from before the lock is stale"
+            "the fallback tick from before the NoChange is stale"
         );
     }
 
     #[tokio::test(start_paused = true)]
     async fn any_other_outcome_ends_the_fallback() {
-        // A start that succeeds reconciles to Started. A pause, a sleep or a
-        // lock stops a runtime (Stopped) or finds none to stop (NoChange).
+        // A start that succeeds reconciles to Started. A pause or a sleep
+        // stops a runtime (Stopped) or finds none to stop (NoChange).
         for outcome in [
             ReconcileOutcome::Started,
             ReconcileOutcome::Stopped,

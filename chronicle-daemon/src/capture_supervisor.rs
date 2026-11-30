@@ -83,7 +83,7 @@ pub struct Gates {
     pub idle_epoch: u64,
 }
 
-/// Retry schedule for failed capture starts at boot, wake, unlock or resume.
+/// Retry schedule for failed capture starts at boot, wake or resume.
 ///
 /// A start that fails at wake+~2 s usually races display re-registration —
 /// SCK enumerates a transient, non-startable display (Task 20 runs 1–2 saw
