@@ -13,6 +13,7 @@ mod pipeline;
 mod power;
 mod provisioning;
 mod retention_task;
+mod session_lock;
 mod settings;
 mod stall_watch;
 
@@ -721,7 +722,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::clone(&sr_denied_mirror),
     )
     .with_stop_notices(stop_tx)
-    .with_failed_mirror(Arc::clone(&capture_failed_mirror));
+    .with_failed_mirror(Arc::clone(&capture_failed_mirror))
+    .with_lock_reader(Box::new(session_lock::read));
 
     if initial_capture_paused {
         log::info!("Capture is paused (persisted setting); skipping runtime start");
@@ -1259,6 +1261,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     mic_generation += 1;
                     permission_gate::publish_state(&mode_tx, supervisor.gates(), mic_generation);
                 }
+                permission_gate::publish_state(&mode_tx, supervisor.gates(), mic_generation);
                 let disposition = route_reconcile_outcome(
                     &outcome,
                     &mut boot_incident,
@@ -2046,8 +2049,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn any_other_outcome_ends_the_fallback() {
-        // A start that succeeds reconciles to Started. A pause or a sleep
-        // stops a runtime (Stopped) or finds none to stop (NoChange).
+        // A start that succeeds reconciles to Started. A pause, a sleep or a
+        // lock stops a runtime (Stopped) or finds none to stop (NoChange).
         for outcome in [
             ReconcileOutcome::Started,
             ReconcileOutcome::Stopped,

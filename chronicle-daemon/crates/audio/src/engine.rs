@@ -261,7 +261,7 @@ impl AudioPipeline {
     }
 
     /// Finalize the system accumulator's partial segment now. Sent when capture
-    /// stops (system sleep or IPC pause; display sleep is CHR-57) so a
+    /// stops (system sleep, a screen lock, an IPC pause or a stream stop) so a
     /// later restart does not
     /// produce one segment spanning the off-period. Symmetric with the `FlushMic`
     /// send inside `set_microphone_enabled`.

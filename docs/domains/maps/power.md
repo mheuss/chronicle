@@ -1,23 +1,26 @@
 # Domain: power
 
-**Status:** Decided 2026-09-16, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21
-**Owns:** Hearing the operating system say the machine is going to sleep or has woken, and saying so in one word.
-**Code:** `chronicle-daemon/src/power.rs`
+**Status:** Decided 2026-09-16, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21, revised 2026-11-29
+**Owns:** Hearing the operating system say the machine is going to sleep or has woken, or that the screen locked or unlocked, and saying so in one word.
+**Code:** `chronicle-daemon/src/power.rs`, `chronicle-daemon/src/session_lock.rs`
 
 ## Boundary
 
 - inside: registering with IOKit and holding the kernel port that acks a sleep message — `chronicle-daemon/src/power.rs` — `spawn_power_observer`
 - inside: the two-word vocabulary the rest of the daemon reacts to — `chronicle-daemon/src/power.rs` — `PowerEvent`
+- inside: reading the screen lock state loginwindow publishes through notify(3) — `chronicle-daemon/src/session_lock.rs` — `read`
 - outside: deciding what a sleep event means for recording — `chronicle-daemon/src/capture_supervisor.rs` — `mark_system_asleep`
+- outside: deciding what a lock means for recording — `chronicle-daemon/src/capture_supervisor.rs` — `refresh_lock`
 - outside: routing an event to whoever acts on it — `chronicle-daemon/src/main.rs` — `power_rx`
 - outside: keeping the timeline correct across a gap the event describes — `chronicle-daemon/crates/audio/src/accumulator.rs` — `SegmentAccumulator`
 
-**Placement test:** Does the file listen to the operating system for a power transition? Deciding what to do about one belongs to whoever is running at the time.
+**Placement test:** Does the file listen to the operating system for a power or screen-lock transition? Deciding what to do about one belongs to whoever is running at the time.
 **Document comparison:** differs — no document describes this module. `docs/use-cases/pipeline.md` treats system sleep as an input to its reconcile pattern. That is the reaction rather than the observation. No guide or ADR mentions sleep or wake at all.
 
 ## Owned Files
 
 - chronicle-daemon/src/power.rs
+- chronicle-daemon/src/session_lock.rs
 
 ## Depends On
 
@@ -26,6 +29,8 @@
 ## Depended On By
 
 - pipeline — `chronicle-daemon/src/main.rs` — `spawn_power_observer`
+- capture — `chronicle-daemon/src/capture_supervisor.rs` — `LockReading`
+- pipeline — `chronicle-daemon/src/main.rs` — `session_lock`
 
 ## Seams
 
