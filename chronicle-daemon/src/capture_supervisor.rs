@@ -234,6 +234,8 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// The screen is locked, per the last reading that wasn't Unavailable.
     screen_locked: bool,
     lock_reader: LockReader,
+    /// The last lock reading was Unavailable. Logged on change only.
+    lock_unavailable: bool,
     /// Screen Recording is not authorized, per the last helper read (design §1.2).
     sr_denied: bool,
     /// Set on a paused boot and on every pause, sleep and failure that
@@ -312,6 +314,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             system_asleep: false,
             screen_locked: false,
             lock_reader: Box::new(|| LockReading::Unlocked),
+            lock_unavailable: false,
             sr_denied: false,
             // A boot with capture paused starts stale.
             sr_stale: user_paused,
@@ -370,19 +373,40 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// Set the lock reader and take the boot lock state from it. Unavailable
     /// reads as unlocked (design §2.1).
     pub fn with_lock_reader(mut self, reader: LockReader) -> Self {
-        self.screen_locked = reader() == LockReading::Locked;
+        let reading = reader();
+        self.screen_locked = reading == LockReading::Locked;
         if self.screen_locked {
             log::info!("screen is locked at startup; capture waits for unlock");
         }
+        self.note_lock_availability(reading);
         self.lock_reader = reader;
         self
+    }
+
+    /// Log once when lock readings become unavailable and once when they recover.
+    fn note_lock_availability(&mut self, reading: LockReading) {
+        let unavailable = reading == LockReading::Unavailable;
+        if unavailable == self.lock_unavailable {
+            return;
+        }
+        self.lock_unavailable = unavailable;
+        if unavailable {
+            log::warn!(
+                "screen lock state unavailable; keeping locked={}",
+                self.screen_locked
+            );
+        } else {
+            log::info!("screen lock state readable again");
+        }
     }
 
     /// Read the lock state and apply a change. A lock clears the failure and
     /// bumps the idle epoch, as a sleep does, but leaves the Screen Recording
     /// read fresh (design AD4). Returns true on a transition.
     pub fn refresh_lock(&mut self) -> bool {
-        let locked = match (self.lock_reader)() {
+        let reading = (self.lock_reader)();
+        self.note_lock_availability(reading);
+        let locked = match reading {
             LockReading::Locked => true,
             LockReading::Unlocked => false,
             LockReading::Unavailable => return false,
@@ -428,12 +452,16 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
 
     /// Start a new run and build its config, so the engine's delegates carry
     /// the new run.
-    fn next_capture_config<'t>(
+    fn start_config<'t>(
         &mut self,
         audio: Option<chronicle_audio::AudioHandlerToken<'t>>,
+        quiet: bool,
     ) -> CaptureConfig<'t> {
         self.run += 1;
-        self.capture_config(audio)
+        CaptureConfig {
+            quiet,
+            ..self.capture_config(audio)
+        }
     }
 
     pub fn should_run(&self) -> bool {
@@ -469,8 +497,9 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     }
 
     /// Compare the flags against the current run state and Start, Stop, or
-    /// do nothing accordingly. `quiet` drops the supervisor's lines for this
-    /// attempt to debug, and has the engine hold its start lines.
+    /// do nothing accordingly. `quiet` drops the reconcile line and a start
+    /// failure without a partial teardown to debug, and has the engine hold its
+    /// start lines until the start ends.
     ///
     /// Log lines carry only state booleans and the action name — never PII
     /// or captured content.
@@ -514,8 +543,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// process. `route_reconcile_outcome` decides whether to escalate
     /// `partial_teardown`.
     fn start(&mut self, audio: &'a AudioPipeline, quiet: bool) -> ReconcileOutcome {
-        let mut capture_config = self.next_capture_config(audio.token(SAMPLE_RATE, CHANNEL_COUNT));
-        capture_config.quiet = quiet;
+        let capture_config = self.start_config(audio.token(SAMPLE_RATE, CHANNEL_COUNT), quiet);
         match CaptureRuntime::start(
             capture_config,
             Arc::clone(&self.storage),
@@ -943,8 +971,12 @@ mod tests {
         )
         .with_stop_notices(tx.clone());
 
-        let first = supervisor.next_capture_config(None);
-        let second = supervisor.next_capture_config(None);
+        let first = supervisor.start_config(None, false);
+        let second = supervisor.start_config(None, true);
+        assert!(
+            !first.quiet && second.quiet,
+            "a start's config carries its quiet flag"
+        );
 
         // The mutation this pins: `stop_notices: None` in capture_config
         // registers no delegate, and no stream death is ever seen.
@@ -1909,6 +1941,102 @@ mod tests {
             "the monitor must read again so the stale read from the sleep can clear"
         );
         assert_eq!(state.epoch, supervisor.gates().idle_epoch);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_lock_post_runs_no_reconcile() {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let (lock, reader) = lock_cell(LockReading::Locked);
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_lock_reader(reader);
+        // Sleep keeps the reconcile after the unlock from reaching ScreenCaptureKit.
+        supervisor.mark_system_asleep(true);
+        let (mode_tx, _mode_rx) =
+            tokio::sync::watch::channel(crate::permission_gate::state_for(supervisor.gates(), 0));
+        let (retry_tx, _retry_rx) = mpsc::channel::<u64>(4);
+        let mut start_retry = StartRetry::new();
+        let mut boot_incident = false;
+        let mut mic_generation = 0;
+        let mut lock_recheck = crate::lock_recheck_interval();
+
+        // A reconcile ends in NoChange here, which resets the retry schedule
+        // and bumps its generation. An unchanged generation means no reconcile.
+        let before = start_retry.generation();
+        let _ = crate::handle_lock_post(
+            &mut supervisor,
+            &audio,
+            &mode_tx,
+            &mut mic_generation,
+            &mut boot_incident,
+            &mut start_retry,
+            &retry_tx,
+            &mut lock_recheck,
+        )
+        .await;
+        assert_eq!(
+            start_retry.generation(),
+            before,
+            "a repeat post reconciles nothing"
+        );
+
+        // The unlock post: the state changed, so the shared tail runs.
+        *lock.lock().unwrap() = LockReading::Unlocked;
+        let _ = crate::handle_lock_post(
+            &mut supervisor,
+            &audio,
+            &mode_tx,
+            &mut mic_generation,
+            &mut boot_incident,
+            &mut start_retry,
+            &retry_tx,
+            &mut lock_recheck,
+        )
+        .await;
+        assert_eq!(
+            start_retry.generation(),
+            before + 1,
+            "the reconcile's NoChange reset the schedule"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unavailable_read_is_reported_once() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let (lock, reader) = lock_cell(LockReading::Unlocked);
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_lock_reader(reader);
+        assert!(!supervisor.lock_unavailable);
+
+        *lock.lock().unwrap() = LockReading::Unavailable;
+        supervisor.refresh_lock();
+        assert!(supervisor.lock_unavailable);
+        supervisor.refresh_lock();
+        assert!(
+            supervisor.lock_unavailable,
+            "still unavailable, no new report"
+        );
+
+        *lock.lock().unwrap() = LockReading::Unlocked;
+        supervisor.refresh_lock();
+        assert!(!supervisor.lock_unavailable);
     }
 
     #[tokio::test(flavor = "multi_thread")]

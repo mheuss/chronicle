@@ -82,7 +82,8 @@ flowchart TD
    zero counters until a refresh succeeds. It also walks the media directory. A
    task refreshes the snapshot every 30 seconds after that.
 10. `IpcServer::start()` — starts the Unix-socket status server. The sleep and
-   wake observer is spawned earlier in `run()`, before it.
+   wake observer and the screen lock watcher start earlier in `run()`, before
+   it.
 11. `AudioPipeline::create()` — prepares the audio handler, dispatch queue, and
    encoding thread used by ScreenCaptureKit audio callbacks. The microphone tap
    is built later, when the mic is first turned on.
@@ -103,7 +104,9 @@ flowchart TD
     transcription backfill, `audio_store_loop` (Task C), the storage status
     refresher, and the retention cleanup loop.
 16. Runs the event loop until the shutdown signal (`SIGINT` from Ctrl-C or
-    `SIGTERM`). It serves mic toggles, pause and resume, and sleep and wake.
+    `SIGTERM`). It serves mic toggles, pause and resume, sleep and wake, and
+    screen lock and unlock. While the screen is locked, it re-reads the lock
+    state every 60 seconds to catch a missed unlock.
     It also stops when the first capture start after a Screen Recording grant
     fails. The daemon then runs the full teardown and exits with status 4.
     Under launchd, a fresh process starts and reads the grant at boot

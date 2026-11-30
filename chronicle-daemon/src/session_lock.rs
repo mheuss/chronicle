@@ -200,7 +200,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_spawned_child_does_not_inherit_the_descriptor() {
+    async fn the_descriptor_is_close_on_exec() {
         let watcher =
             SessionLockWatcher::for_names(&test_name("exec-locked"), &test_name("exec-unlocked"))
                 .unwrap();

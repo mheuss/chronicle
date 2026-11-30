@@ -108,6 +108,10 @@ impl StartLog {
         }
     }
 
+    fn for_config(config: &CaptureConfig<'_>) -> Self {
+        Self::new(config.quiet)
+    }
+
     fn line(&mut self, level: log::Level, message: String) {
         if self.quiet {
             self.held.push((level, message));
@@ -175,7 +179,7 @@ impl<'a> CaptureEngine<'a> {
                 "channel_buffer_size must be at least 1".into(),
             ));
         }
-        let mut start_log = StartLog::new(config.quiet);
+        let mut start_log = StartLog::for_config(&config);
 
         let (sender, receiver) = mpsc::channel(config.channel_buffer_size);
 
@@ -760,6 +764,16 @@ fn seconds_to_cmtime(secs: f64) -> CMTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_log_takes_quiet_from_its_config() {
+        let quiet = CaptureConfig {
+            quiet: true,
+            ..CaptureConfig::default()
+        };
+        assert!(StartLog::for_config(&quiet).quiet);
+        assert!(!StartLog::for_config(&CaptureConfig::default()).quiet);
+    }
     use crate::deps::EngineDeps;
 
     #[test]

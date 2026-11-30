@@ -313,7 +313,7 @@ enum BootDisposition {
 
 /// A poisoned stop always exits, and a poisoned start exits until the first
 /// start succeeds: either may leave streams alive, so only a fresh process is
-/// safe. `boot_incident` outlives a retry-budget reset; only `Started` clears it.
+/// safe. `boot_incident` outlives a retry-schedule reset; only `Started` clears it.
 fn route_reconcile_outcome(
     outcome: &ReconcileOutcome,
     boot_incident: &mut bool,
@@ -377,7 +377,7 @@ async fn lock_recheck_due(locked: bool, tick: &mut tokio::time::Interval) {
 }
 
 /// The recheck arm's test. A screen recorded as locked that now reads
-/// unlocked means the unlock post was missed.
+/// unlocked is an unlock nothing has acted on yet.
 fn recheck_finds_unlock<M>(supervisor: &mut CaptureSupervisor<'_, M>) -> bool
 where
     M: crate::pipeline::sinks::AppMetadataProvider + 'static + ?Sized,
@@ -385,7 +385,7 @@ where
     if !(supervisor.refresh_lock() && !supervisor.gates().screen_locked) {
         return false;
     }
-    log::warn!("screen unlock found by the 60 s re-read; the unlock post was missed");
+    log::warn!("screen unlock found by the 60 s re-read");
     true
 }
 
@@ -427,6 +427,41 @@ where
     }
     permission_gate::publish_state(mode_tx, supervisor.gates(), *mic_generation);
     route_reconcile_outcome(&outcome, boot_incident, start_retry, retry_tx)
+}
+
+/// The lock arm's work for one drained wake. A post that leaves the lock
+/// state unchanged runs no reconcile, so a repeated post logs nothing at info.
+/// Any reconcile that already saw the change published it afterwards.
+#[allow(clippy::too_many_arguments)]
+async fn handle_lock_post<'a, M>(
+    supervisor: &mut CaptureSupervisor<'a, M>,
+    audio: &'a AudioPipeline,
+    mode_tx: &tokio::sync::watch::Sender<permission_gate::MonitorState>,
+    mic_generation: &mut u64,
+    boot_incident: &mut bool,
+    start_retry: &mut StartRetry,
+    retry_tx: &tokio::sync::mpsc::Sender<u64>,
+    lock_recheck: &mut tokio::time::Interval,
+) -> BootDisposition
+where
+    M: crate::pipeline::sinks::AppMetadataProvider + 'static + ?Sized,
+{
+    if !supervisor.refresh_lock() {
+        return BootDisposition::Continue;
+    }
+    if supervisor.gates().screen_locked {
+        lock_recheck.reset();
+    }
+    reconcile_after_gate_change(
+        supervisor,
+        audio,
+        mode_tx,
+        mic_generation,
+        boot_incident,
+        start_retry,
+        retry_tx,
+    )
+    .await
 }
 
 /// What the stop arm does with one stream stop notice.
@@ -1325,10 +1360,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     lock_watcher = None;
                     continue;
                 }
-                if supervisor.refresh_lock() && supervisor.gates().screen_locked {
-                    lock_recheck.reset();
-                }
-                if reconcile_after_gate_change(
+                if handle_lock_post(
                     &mut supervisor,
                     &audio_pipeline,
                     &mode_tx,
@@ -1336,6 +1368,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
+                    &mut lock_recheck,
                 )
                 .await
                     == BootDisposition::Exit
@@ -1363,7 +1396,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 }
                 if permission_gate::start_decides_mic(&outcome) {
                     mic_generation += 1;
-                    permission_gate::publish_state(&mode_tx, supervisor.gates(), mic_generation);
                 }
                 permission_gate::publish_state(&mode_tx, supervisor.gates(), mic_generation);
                 let disposition = route_reconcile_outcome(
