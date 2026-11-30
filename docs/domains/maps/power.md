@@ -16,7 +16,7 @@
 - outside: keeping the timeline correct across a gap the event describes — `chronicle-daemon/crates/audio/src/accumulator.rs` — `SegmentAccumulator`
 
 **Placement test:** Does the file listen to the operating system for a power or screen-lock transition? Deciding what to do about one belongs to whoever is running at the time.
-**Document comparison:** differs — no document describes this module. `docs/use-cases/pipeline.md` treats system sleep as an input to its reconcile pattern. That is the reaction rather than the observation. No ADR mentions sleep or wake. `docs/guides/chronicle-daemon.md` mentions both only as event-loop inputs.
+**Document comparison:** differs — no document describes this module. `docs/use-cases/pipeline.md` treats system sleep as an input to its reconcile pattern. That is the reaction rather than the observation. No ADR mentions sleep or wake. `docs/guides/chronicle-daemon.md` mentions both as event-loop inputs, and sleep as a time the permission monitor idles.
 
 ## Owned Files
 
