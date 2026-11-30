@@ -430,7 +430,7 @@ where
 }
 
 /// The lock arm's work for one drained wake. A post that leaves the lock
-/// state unchanged runs no reconcile, so a repeated post logs nothing at info.
+/// state unchanged runs no reconcile, so a repeated post logs no reconcile line.
 /// Any reconcile that already saw the change published it afterwards.
 #[allow(clippy::too_many_arguments)]
 async fn handle_lock_post<'a, M>(

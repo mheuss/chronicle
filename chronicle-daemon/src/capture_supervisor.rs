@@ -384,10 +384,11 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     }
 
     /// Log once when lock readings become unavailable and once when they recover.
-    fn note_lock_availability(&mut self, reading: LockReading) {
+    /// Returns true when it logged.
+    fn note_lock_availability(&mut self, reading: LockReading) -> bool {
         let unavailable = reading == LockReading::Unavailable;
         if unavailable == self.lock_unavailable {
-            return;
+            return false;
         }
         self.lock_unavailable = unavailable;
         if unavailable {
@@ -398,6 +399,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         } else {
             log::info!("screen lock state readable again");
         }
+        true
     }
 
     /// Read the lock state and apply a change. A lock clears the failure and
@@ -2024,19 +2026,20 @@ mod tests {
         )
         .with_lock_reader(reader);
         assert!(!supervisor.lock_unavailable);
+        assert!(!supervisor.note_lock_availability(LockReading::Unlocked));
 
+        assert!(supervisor.note_lock_availability(LockReading::Unavailable));
+        assert!(
+            !supervisor.note_lock_availability(LockReading::Unavailable),
+            "still unavailable, no new report"
+        );
+        assert!(supervisor.note_lock_availability(LockReading::Locked));
+        assert!(!supervisor.note_lock_availability(LockReading::Unlocked));
+
+        // refresh_lock feeds every reading through the same check.
         *lock.lock().unwrap() = LockReading::Unavailable;
         supervisor.refresh_lock();
         assert!(supervisor.lock_unavailable);
-        supervisor.refresh_lock();
-        assert!(
-            supervisor.lock_unavailable,
-            "still unavailable, no new report"
-        );
-
-        *lock.lock().unwrap() = LockReading::Unlocked;
-        supervisor.refresh_lock();
-        assert!(!supervisor.lock_unavailable);
     }
 
     #[tokio::test(flavor = "multi_thread")]

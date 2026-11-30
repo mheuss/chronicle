@@ -764,6 +764,7 @@ fn seconds_to_cmtime(secs: f64) -> CMTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deps::EngineDeps;
 
     #[test]
     fn a_start_log_takes_quiet_from_its_config() {
@@ -774,7 +775,6 @@ mod tests {
         assert!(StartLog::for_config(&quiet).quiet);
         assert!(!StartLog::for_config(&CaptureConfig::default()).quiet);
     }
-    use crate::deps::EngineDeps;
 
     #[test]
     fn a_quiet_start_logs_its_progress_at_debug_only_when_it_fails() {
