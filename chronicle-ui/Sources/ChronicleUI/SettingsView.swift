@@ -64,6 +64,12 @@ struct SettingsView: View {
     }
 
     private var generalTab: some View {
+        ScrollView(.vertical) {
+            generalRows
+        }
+    }
+
+    private var generalRows: some View {
         VStack(alignment: .leading, spacing: 16) {
             row("Status") { statusBadge }
             row("Transcription") { transcriptionBadge }
@@ -159,6 +165,7 @@ struct SettingsView: View {
     private var statusBadge: some View {
         HStack(spacing: 6) {
             Image(systemName: availability.badgeSymbol).foregroundStyle(availability.tint.color)
+                .accessibilityHidden(true)
             Text(CaptureAvailabilityCopy.settingsText(availability))
             if availability == .needsScreenRecording {
                 Button(CaptureAvailabilityCopy.fixButton) { onboarding.show(.screenRecording) }
@@ -197,7 +204,7 @@ struct SettingsView: View {
     private func transcriptionBadgeBody(_ transcription: TranscriptionStats) -> some View {
         switch transcription.state {
         case .ready:
-            Image(systemName: "waveform").foregroundStyle(.green)
+            Image(systemName: "waveform").foregroundStyle(.green).accessibilityHidden(true)
             Text(transcription.loadedVariant.map { "Active (\($0))" } ?? "Active")
         case .unknown:
             // A state this UI can't classify, i.e. a daemon NEWER than the UI.
@@ -212,7 +219,7 @@ struct SettingsView: View {
             // this one a daemon too new to be understood — so they read alike.
             Text(TranscriptionRowFallback.requiresDaemonUpdate).foregroundStyle(.secondary)
         case .missing:
-            Image(systemName: "waveform.slash").foregroundStyle(.secondary)
+            Image(systemName: "waveform.slash").foregroundStyle(.secondary).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 6) {
                 Text("Off — model not downloaded")
                 // Settings needs its own way to start the first download. The
@@ -225,6 +232,7 @@ struct SettingsView: View {
             }
         case .error:
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                .accessibilityHidden(true)
             errorBody(transcription)
         case .downloading, .verifying, .loading:
             ProgressView().controlSize(.small)
