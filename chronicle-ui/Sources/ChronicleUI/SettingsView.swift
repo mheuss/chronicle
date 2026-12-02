@@ -114,7 +114,6 @@ struct SettingsView: View {
                     togglePause()
                 }
                 .controlSize(.large)
-                .keyboardShortcut(.defaultAction)
                 .disabled(Self.pauseButtonDisabled(
                     inFlight: isPauseInFlight,
                     connected: connection.state == .connected,
@@ -261,19 +260,14 @@ struct SettingsView: View {
                 // (Stated as the property, not as a list of the others — an
                 // enumeration here goes stale the moment a row is added.)
                 //
-                // The Settings scene sizes to content ideal width, so
-                // uncapped, this row's ideal width just tracks the error
-                // length with no ceiling — measured 579pt at 70
-                // characters, 1439pt at 210. Those are row widths; the window
-                // adds scene padding and tab chrome on top, so it opens far
-                // past the `minWidth: 480` the Settings scene is given in
-                // `ChronicleApp.swift`. The 300pt cap pins the row at 458pt
-                // flat no matter how long the error is, which puts the window
-                // at ~500pt — essentially on its floor. The fixedSize then
-                // keeps the wrapped lines from being compressed away if this
-                // row ever lands in a height-constrained container. Text
-                // already wraps by default — neither modifier is undoing a
-                // truncation, so don't "restore" a lineLimit here.
+                // Uncapped, this row's ideal width tracks the error's length
+                // with no ceiling: measured 579pt at 70 characters and 1439pt
+                // at 210. The 300pt cap pins the row at 458pt however long the
+                // error is. The fixedSize keeps the wrapped lines from being
+                // compressed away if this row ever lands in a
+                // height-constrained container. Text already wraps by default,
+                // so neither modifier undoes a truncation. Don't "restore" a
+                // lineLimit here.
                 Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
