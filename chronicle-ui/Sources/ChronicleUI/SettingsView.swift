@@ -64,6 +64,12 @@ struct SettingsView: View {
     }
 
     private var generalTab: some View {
+        ScrollView(.vertical) {
+            generalRows
+        }
+    }
+
+    private var generalRows: some View {
         VStack(alignment: .leading, spacing: 16) {
             row("Status") { statusBadge }
             row("Transcription") { transcriptionBadge }
@@ -108,7 +114,6 @@ struct SettingsView: View {
                     togglePause()
                 }
                 .controlSize(.large)
-                .keyboardShortcut(.defaultAction)
                 .disabled(Self.pauseButtonDisabled(
                     inFlight: isPauseInFlight,
                     connected: connection.state == .connected,
@@ -159,6 +164,7 @@ struct SettingsView: View {
     private var statusBadge: some View {
         HStack(spacing: 6) {
             Image(systemName: availability.badgeSymbol).foregroundStyle(availability.tint.color)
+                .accessibilityHidden(true)
             Text(CaptureAvailabilityCopy.settingsText(availability))
             if availability == .needsScreenRecording {
                 Button(CaptureAvailabilityCopy.fixButton) { onboarding.show(.screenRecording) }
@@ -197,7 +203,7 @@ struct SettingsView: View {
     private func transcriptionBadgeBody(_ transcription: TranscriptionStats) -> some View {
         switch transcription.state {
         case .ready:
-            Image(systemName: "waveform").foregroundStyle(.green)
+            Image(systemName: "waveform").foregroundStyle(.green).accessibilityHidden(true)
             Text(transcription.loadedVariant.map { "Active (\($0))" } ?? "Active")
         case .unknown:
             // A state this UI can't classify, i.e. a daemon NEWER than the UI.
@@ -212,7 +218,7 @@ struct SettingsView: View {
             // this one a daemon too new to be understood — so they read alike.
             Text(TranscriptionRowFallback.requiresDaemonUpdate).foregroundStyle(.secondary)
         case .missing:
-            Image(systemName: "waveform.slash").foregroundStyle(.secondary)
+            Image(systemName: "waveform.slash").foregroundStyle(.secondary).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 6) {
                 Text("Off — model not downloaded")
                 // Settings needs its own way to start the first download. The
@@ -225,6 +231,7 @@ struct SettingsView: View {
             }
         case .error:
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                .accessibilityHidden(true)
             errorBody(transcription)
         case .downloading, .verifying, .loading:
             ProgressView().controlSize(.small)
@@ -253,19 +260,14 @@ struct SettingsView: View {
                 // (Stated as the property, not as a list of the others — an
                 // enumeration here goes stale the moment a row is added.)
                 //
-                // The Settings scene sizes to content ideal width, so
-                // uncapped, this row's ideal width just tracks the error
-                // length with no ceiling — measured 579pt at 70
-                // characters, 1439pt at 210. Those are row widths; the window
-                // adds scene padding and tab chrome on top, so it opens far
-                // past the `minWidth: 480` the Settings scene is given in
-                // `ChronicleApp.swift`. The 300pt cap pins the row at 458pt
-                // flat no matter how long the error is, which puts the window
-                // at ~500pt — essentially on its floor. The fixedSize then
-                // keeps the wrapped lines from being compressed away if this
-                // row ever lands in a height-constrained container. Text
-                // already wraps by default — neither modifier is undoing a
-                // truncation, so don't "restore" a lineLimit here.
+                // Uncapped, this row's ideal width tracks the error's length
+                // with no ceiling: measured 579pt at 70 characters and 1439pt
+                // at 210. The 300pt cap pins the row at 458pt however long the
+                // error is. The fixedSize keeps the wrapped lines from being
+                // compressed away if this row ever lands in a
+                // height-constrained container. Text already wraps by default,
+                // so neither modifier undoes a truncation. Don't "restore" a
+                // lineLimit here.
                 Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
