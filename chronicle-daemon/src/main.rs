@@ -1178,6 +1178,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     loop_poisoned = true;
                     break;
                 }
+                held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             Some(t) = screen_rx.recv() => {
                 let g = supervisor.gates();
@@ -1353,6 +1354,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     loop_poisoned = true;
                     break;
                 }
+                held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             res = next_lock_post(lock_watcher.as_ref()) => {
                 if let Err(e) = res {
@@ -1380,6 +1382,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     loop_poisoned = true;
                     break;
                 }
+                held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             Some(generation) = retry_rx.recv() => {
                 if !retry_is_current(generation, &start_retry) {
@@ -1412,6 +1415,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     loop_poisoned = true;
                     break;
                 }
+                held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             _ = stall_tick.tick() => {
                 let now = Instant::now();
@@ -1453,6 +1457,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                             loop_poisoned = true;
                             break;
                         }
+                        held.after_reconcile(supervisor.gates(), supervisor.is_running());
                     }
                 }
             }
@@ -1476,6 +1481,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     loop_poisoned = true;
                     break;
                 }
+                held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             _ = permission_gate::held_resume_due(held.due()) => held.on_deadline(),
         }

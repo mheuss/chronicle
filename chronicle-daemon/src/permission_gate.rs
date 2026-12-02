@@ -191,12 +191,29 @@ pub(crate) fn resume_waits_for_read(g: Gates, running: bool) -> bool {
         && !g.hold
 }
 
+/// Why a held reply must be answered after a reconcile, or `None` to keep it.
+pub(crate) fn held_answer_after_gate_change(g: Gates, running: bool) -> Option<AnswerReason> {
+    if resume_waits_for_read(g, running) {
+        None
+    } else if g.screen_locked {
+        Some(AnswerReason::Lock)
+    } else if g.system_asleep {
+        Some(AnswerReason::Sleep)
+    } else {
+        Some(AnswerReason::GateChanged)
+    }
+}
+
 /// Why a held Resume reply was answered. Logged, never sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AnswerReason {
     Read,
     Deadline,
     Command,
+    Lock,
+    Sleep,
+    /// Capture started, or another stop gate turned on.
+    GateChanged,
 }
 
 pub(crate) struct HeldResume {
@@ -280,6 +297,15 @@ impl HeldSlot {
 
     pub(crate) fn on_deadline(&mut self) {
         self.answer(AnswerReason::Deadline);
+    }
+
+    /// Answers when the reconcile started capture or turned on a stop gate.
+    pub(crate) fn after_reconcile(&mut self, g: Gates, running: bool) {
+        if self.0.is_some()
+            && let Some(why) = held_answer_after_gate_change(g, running)
+        {
+            self.answer(why);
+        }
     }
 
     /// Drops the sender without sending, so the handler sees `Disconnected`.
@@ -925,5 +951,82 @@ mod tests {
         let mut slot = HeldSlot::default();
         slot.hold(first_tx, tokio::time::Instant::now());
         slot.hold(second_tx, tokio::time::Instant::now());
+    }
+
+    #[test]
+    fn held_answer_after_gate_change_reasons() {
+        assert_eq!(held_answer_after_gate_change(held_gates(), false), None);
+        assert_eq!(
+            held_answer_after_gate_change(
+                Gates {
+                    screen_locked: true,
+                    ..held_gates()
+                },
+                false
+            ),
+            Some(AnswerReason::Lock)
+        );
+        assert_eq!(
+            held_answer_after_gate_change(
+                Gates {
+                    system_asleep: true,
+                    ..held_gates()
+                },
+                false
+            ),
+            Some(AnswerReason::Sleep)
+        );
+        assert_eq!(
+            held_answer_after_gate_change(
+                Gates {
+                    screen_locked: true,
+                    system_asleep: true,
+                    ..held_gates()
+                },
+                false
+            ),
+            Some(AnswerReason::Lock),
+            "lock is checked first"
+        );
+        assert_eq!(
+            held_answer_after_gate_change(held_gates(), true),
+            Some(AnswerReason::GateChanged)
+        );
+        assert_eq!(
+            held_answer_after_gate_change(
+                Gates {
+                    user_paused: true,
+                    ..held_gates()
+                },
+                false
+            ),
+            Some(AnswerReason::GateChanged)
+        );
+    }
+
+    #[test]
+    fn held_slot_after_reconcile_keeps_while_waiting() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let mut slot = HeldSlot::default();
+        slot.hold(tx, tokio::time::Instant::now());
+        slot.after_reconcile(held_gates(), false);
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        assert!(slot.due().is_some());
+    }
+
+    #[test]
+    fn held_slot_after_reconcile_answers_a_lock() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let mut slot = HeldSlot::default();
+        slot.hold(tx, tokio::time::Instant::now());
+        slot.after_reconcile(
+            Gates {
+                screen_locked: true,
+                ..held_gates()
+            },
+            false,
+        );
+        assert_eq!(rx.try_recv(), Ok(false));
+        assert_eq!(slot.due(), None);
     }
 }

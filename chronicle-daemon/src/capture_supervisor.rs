@@ -2229,6 +2229,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn held_answer_after_user_stop_notice() {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        supervisor.mark_user_paused(true);
+        assert_eq!(
+            supervisor.reconcile(&audio).await,
+            ReconcileOutcome::NoChange
+        );
+        supervisor.mark_user_paused(false);
+        assert_eq!(
+            supervisor.reconcile(&audio).await,
+            ReconcileOutcome::NoChange
+        );
+        assert!(crate::permission_gate::resume_waits_for_read(
+            supervisor.gates(),
+            supervisor.is_running()
+        ));
+
+        // A late user stop from the run the pause tore down (design §2, stop_rx row).
+        let _ = supervisor
+            .on_stream_failed(0, StopCause::UserStopped, Instant::now(), &audio)
+            .await;
+        assert!(supervisor.gates().user_paused);
+        assert_eq!(
+            crate::permission_gate::held_answer_after_gate_change(
+                supervisor.gates(),
+                supervisor.is_running()
+            ),
+            Some(crate::permission_gate::AnswerReason::GateChanged)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_failure_waits_for_a_fresh_read() {
         let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;
