@@ -1110,6 +1110,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let mut provision_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut stall_tick = stall_watch::stall_heartbeat(supervisor.stall_heartbeat_period());
     let mut lock_recheck = lock_recheck_interval();
+    let mut held = permission_gate::HeldSlot::default();
     loop {
         tokio::select! {
             biased;
@@ -1212,6 +1213,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     }
                 }
                 permission_gate::publish_state(&mode_tx, supervisor.gates(), mic_generation);
+                held.on_accepted_read();
             }
             Some(t) = mic_rx_perm.recv() => {
                 if !permission_gate::accept_mic_read(t.mic_generation, mic_generation) {
@@ -1275,6 +1277,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let _ = cmd.reply.send(outcome.reply);
             }
             Some(cmd) = capture_rx.recv() => {
+                held.on_command();
                 let paused = matches!(cmd.action, ipc_handler::CaptureAction::Pause);
                 supervisor.mark_user_paused(paused);
                 let disposition = reconcile_after_gate_change(
@@ -1287,7 +1290,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     &retry_tx,
                 )
                 .await;
-                let _ = cmd.reply.send(paused);
+                let gates = supervisor.gates();
+                if permission_gate::resume_waits_for_read(gates, supervisor.is_running()) {
+                    held.hold(cmd.reply, tokio::time::Instant::now());
+                } else {
+                    let _ = cmd.reply.send(paused);
+                }
                 if disposition == BootDisposition::Exit {
                     log::error!("capture engine poisoned; shutting down for a fresh process");
                     loop_poisoned = true;
@@ -1474,6 +1482,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     break;
                 }
             }
+            _ = permission_gate::held_resume_due(held.due()) => held.on_deadline(),
         }
     }
     monitor_handle.abort();
@@ -1502,6 +1511,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     while let Ok(cmd) = capture_rx.try_recv() {
         drop(cmd.reply);
     }
+    held.drain();
     // Explicit `false` rather than a dropped sender: a model switch that
     // raced shutdown was genuinely not accepted, and saying so immediately
     // beats making the UI wait out the 20s timeout.

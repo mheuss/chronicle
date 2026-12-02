@@ -1,4 +1,5 @@
-//! Pure decisions for the permission monitor's reads (design §3, §4).
+//! Pure decisions for the permission monitor's reads (design §3, §4),
+//! and for the held Resume reply (CHR-187).
 //! Nothing here touches the supervisor, the audio pipeline or the settings file.
 
 use std::future::Future;
@@ -173,6 +174,102 @@ pub(crate) const EXIT_RESTART_FOR_PERMISSIONS: u8 = 4;
 /// is not a grant (design §4, R1).
 pub(crate) fn grant_cleared(denied_now: bool, new_denied: bool) -> bool {
     denied_now && !new_denied
+}
+
+/// How long a held Resume reply waits for the resume's first Screen Recording read (CHR-187).
+pub(crate) const RESUME_READ_WAIT: Duration = Duration::from_secs(2);
+
+/// True when only the stale Screen Recording read keeps capture down.
+/// The monitor is then Gated, so a fresh read is on its way.
+pub(crate) fn resume_waits_for_read(g: Gates, running: bool) -> bool {
+    !running
+        && g.sr_stale
+        && !g.user_paused
+        && !g.system_asleep
+        && !g.screen_locked
+        && !g.sr_denied
+        && !g.hold
+}
+
+/// Why a held Resume reply was answered. Logged, never sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnswerReason {
+    Read,
+    Deadline,
+    Command,
+}
+
+pub(crate) struct HeldResume {
+    reply: std::sync::mpsc::SyncSender<bool>,
+    due: tokio::time::Instant,
+}
+
+impl HeldResume {
+    pub(crate) fn new(reply: std::sync::mpsc::SyncSender<bool>, now: tokio::time::Instant) -> Self {
+        Self {
+            reply,
+            due: now + RESUME_READ_WAIT,
+        }
+    }
+
+    pub(crate) fn due(&self) -> tokio::time::Instant {
+        self.due
+    }
+
+    /// Replies "not paused": the resume was applied.
+    pub(crate) fn answer(self, why: AnswerReason) {
+        log::info!("held resume answered: {why:?}");
+        let _ = self.reply.send(false);
+    }
+}
+
+/// Pending while nothing is held, so the select arm never fires empty.
+pub(crate) async fn held_resume_due(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The event loop's one held Resume reply.
+#[derive(Default)]
+pub(crate) struct HeldSlot(Option<HeldResume>);
+
+impl HeldSlot {
+    pub(crate) fn hold(
+        &mut self,
+        reply: std::sync::mpsc::SyncSender<bool>,
+        now: tokio::time::Instant,
+    ) {
+        self.0 = Some(HeldResume::new(reply, now));
+    }
+
+    pub(crate) fn due(&self) -> Option<tokio::time::Instant> {
+        self.0.as_ref().map(HeldResume::due)
+    }
+
+    pub(crate) fn on_command(&mut self) {
+        self.answer(AnswerReason::Command);
+    }
+
+    pub(crate) fn on_accepted_read(&mut self) {
+        self.answer(AnswerReason::Read);
+    }
+
+    pub(crate) fn on_deadline(&mut self) {
+        self.answer(AnswerReason::Deadline);
+    }
+
+    /// Drops the sender without sending, so the handler sees `Disconnected`.
+    pub(crate) fn drain(&mut self) {
+        self.0 = None;
+    }
+
+    fn answer(&mut self, why: AnswerReason) {
+        if let Some(h) = self.0.take() {
+            h.answer(why);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -526,5 +623,189 @@ mod tests {
         assert_eq!(exit_after_grant(true, &ReconcileOutcome::Started), None);
         assert_eq!(exit_after_grant(true, &ReconcileOutcome::NoChange), None);
         assert_eq!(exit_after_grant(true, &failed), Some(4));
+    }
+
+    fn held_gates() -> Gates {
+        Gates {
+            sr_stale: true,
+            idle_epoch: 1,
+            ..Gates::default()
+        }
+    }
+
+    #[test]
+    fn resume_waits_for_read_truth_table() {
+        assert!(
+            resume_waits_for_read(held_gates(), false),
+            "only the stale read holds"
+        );
+        assert!(!resume_waits_for_read(held_gates(), true), "running");
+        let cases: [(&str, Gates); 6] = [
+            (
+                "paused",
+                Gates {
+                    user_paused: true,
+                    ..held_gates()
+                },
+            ),
+            (
+                "asleep",
+                Gates {
+                    system_asleep: true,
+                    ..held_gates()
+                },
+            ),
+            (
+                "locked",
+                Gates {
+                    screen_locked: true,
+                    ..held_gates()
+                },
+            ),
+            (
+                "denied",
+                Gates {
+                    sr_denied: true,
+                    ..held_gates()
+                },
+            ),
+            (
+                "hold",
+                Gates {
+                    hold: true,
+                    ..held_gates()
+                },
+            ),
+            (
+                "fresh read",
+                Gates {
+                    sr_stale: false,
+                    ..held_gates()
+                },
+            ),
+        ];
+        for (name, g) in cases {
+            assert!(!resume_waits_for_read(g, false), "{name}");
+        }
+        assert!(
+            resume_waits_for_read(
+                Gates {
+                    failed: true,
+                    ..held_gates()
+                },
+                false
+            ),
+            "a failed run waiting on a fresh read still waits"
+        );
+    }
+
+    #[test]
+    fn resume_read_wait_is_two_seconds() {
+        assert_eq!(RESUME_READ_WAIT, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn held_resume_due_is_resume_read_wait() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let now = tokio::time::Instant::now();
+        assert_eq!(HeldResume::new(tx, now).due(), now + RESUME_READ_WAIT);
+    }
+
+    #[test]
+    fn held_resume_answer_sends_not_paused() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        HeldResume::new(tx, tokio::time::Instant::now()).answer(AnswerReason::Read);
+        assert_eq!(rx.try_recv(), Ok(false));
+        assert_eq!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "sent once"
+        );
+    }
+
+    #[test]
+    fn dropped_held_resume_disconnects() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        drop(HeldResume::new(tx, tokio::time::Instant::now()));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn held_slot_exits_empty_the_slot() {
+        type Exit = fn(&mut HeldSlot);
+        let exits: [(&str, Exit); 3] = [
+            ("command", HeldSlot::on_command),
+            ("read", HeldSlot::on_accepted_read),
+            ("deadline", HeldSlot::on_deadline),
+        ];
+        for (name, exit) in exits {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+            let mut slot = HeldSlot::default();
+            slot.hold(tx, tokio::time::Instant::now());
+            exit(&mut slot);
+            assert_eq!(rx.try_recv(), Ok(false), "{name}");
+            assert_eq!(slot.due(), None, "{name} empties the slot");
+        }
+    }
+
+    #[test]
+    fn held_slot_drain_disconnects() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let mut slot = HeldSlot::default();
+        slot.hold(tx, tokio::time::Instant::now());
+        slot.drain();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(slot.due(), None);
+    }
+
+    #[test]
+    fn held_slot_second_command_answers_first() {
+        let (first_tx, first_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let (second_tx, second_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let mut slot = HeldSlot::default();
+        slot.hold(first_tx, tokio::time::Instant::now());
+        slot.on_command();
+        slot.hold(second_tx, tokio::time::Instant::now());
+        assert_eq!(
+            first_rx.try_recv(),
+            Ok(false),
+            "the first reply is answered"
+        );
+        assert_eq!(
+            second_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
+            "the second reply is held"
+        );
+        assert!(slot.due().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_resume_due_pending_without_slot() {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3600), held_resume_due(None))
+                .await
+                .is_err(),
+            "nothing held never fires"
+        );
+        let due = tokio::time::Instant::now() + RESUME_READ_WAIT;
+        let mut fut = std::pin::pin!(held_resume_due(Some(due)));
+        assert!(
+            tokio::time::timeout(RESUME_READ_WAIT - Duration::from_millis(1), &mut fut)
+                .await
+                .is_err(),
+            "not before due"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(2), &mut fut)
+                .await
+                .is_ok(),
+            "fires at due"
+        );
     }
 }

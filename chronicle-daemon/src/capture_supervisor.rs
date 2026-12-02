@@ -1227,6 +1227,40 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn read_from_before_pause_is_dropped() {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        let before_pause = supervisor.gates().idle_epoch;
+        supervisor.mark_user_paused(true);
+        let _ = supervisor.reconcile(&audio).await;
+        supervisor.mark_user_paused(false);
+        let _ = supervisor.reconcile(&audio).await;
+
+        let g = supervisor.gates();
+        assert!(
+            !crate::permission_gate::accept_screen_read(before_pause, g),
+            "a read stamped before the pause is dropped"
+        );
+        assert!(
+            crate::permission_gate::accept_screen_read(g.idle_epoch, g),
+            "a read stamped after the resume is accepted"
+        );
+        assert!(
+            crate::permission_gate::resume_waits_for_read(g, supervisor.is_running()),
+            "the resume holds its reply"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn mark_changes_the_gates_without_reconciling() {
         let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;
