@@ -1227,6 +1227,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn read_from_before_pause_is_dropped() {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        let before_pause = supervisor.gates().idle_epoch;
+        supervisor.mark_user_paused(true);
+        assert_eq!(
+            supervisor.reconcile(&audio).await,
+            ReconcileOutcome::NoChange
+        );
+        supervisor.mark_user_paused(false);
+        assert_eq!(
+            supervisor.reconcile(&audio).await,
+            ReconcileOutcome::NoChange,
+            "no start before a fresh read"
+        );
+
+        let g = supervisor.gates();
+        assert!(
+            !crate::permission_gate::accept_screen_read(before_pause, g),
+            "a read stamped before the pause is dropped"
+        );
+        assert!(
+            crate::permission_gate::accept_screen_read(g.idle_epoch, g),
+            "a read stamped after the resume is accepted"
+        );
+        assert!(
+            crate::permission_gate::resume_waits_for_read(g, supervisor.is_running()),
+            "the resume holds its reply"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn mark_changes_the_gates_without_reconciling() {
         let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;
@@ -2185,6 +2226,51 @@ mod tests {
         );
         assert!(supervisor.gates().user_paused);
         assert!(settings::read_capture_paused(dir.path()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_answer_after_user_stop_notice() {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        supervisor.mark_user_paused(true);
+        assert_eq!(
+            supervisor.reconcile(&audio).await,
+            ReconcileOutcome::NoChange
+        );
+        supervisor.mark_user_paused(false);
+        assert_eq!(
+            supervisor.reconcile(&audio).await,
+            ReconcileOutcome::NoChange
+        );
+        assert!(crate::permission_gate::resume_waits_for_read(
+            supervisor.gates(),
+            supervisor.is_running()
+        ));
+
+        // A late user stop for the current run, with no runtime (design §2, stop_rx row).
+        assert_eq!(
+            supervisor
+                .on_stream_failed(0, StopCause::UserStopped, Instant::now(), &audio)
+                .await,
+            ReconcileOutcome::NoChange
+        );
+        assert!(supervisor.gates().user_paused);
+        assert_eq!(
+            crate::permission_gate::held_answer_after_gate_change(
+                supervisor.gates(),
+                supervisor.is_running()
+            ),
+            Some(crate::permission_gate::AnswerReason::GateChanged)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

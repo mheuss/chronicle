@@ -194,6 +194,14 @@ It does not read while the Mac is asleep, the screen is locked, or capture is
 paused. Microphone is optional. Mic capture is off by default and is toggled
 from the UI.
 
+**Held Resume reply:** A Resume after a pause can't start capture until the
+permission monitor's next Screen Recording read. The event loop holds the
+Resume reply in a `HeldSlot` until it has handled that read. `HeldSlot` lives
+in `permission_gate.rs`. Any arm that sets a capture stop gate must answer a
+held Resume reply. A newer capture command answers the old held reply first.
+An arm that ends the loop leaves the reply to `HeldSlot::drain`. Drain drops
+it. If the read never comes, the `RESUME_READ_WAIT` deadline answers it.
+
 ## Diagnosing a Microphone
 
 Start here when a microphone records silence, near-silence, or empty
