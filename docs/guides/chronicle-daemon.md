@@ -198,8 +198,9 @@ from the UI.
 permission monitor's next Screen Recording read. The event loop holds the
 Resume reply in a `HeldSlot` (`permission_gate.rs`) until it has handled that
 read. Any arm that sets a capture stop gate must answer a held Resume reply.
-An arm that ends the loop leaves it to the drain, which drops it. The
-`RESUME_READ_WAIT` deadline caps a miss.
+A newer capture command answers the old held reply first. An arm that ends
+the loop leaves it to `HeldSlot::drain`, which drops it. If the read never
+comes, the `RESUME_READ_WAIT` deadline answers it.
 
 ## Diagnosing a Microphone
 
