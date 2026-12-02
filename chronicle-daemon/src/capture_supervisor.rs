@@ -2256,10 +2256,13 @@ mod tests {
             supervisor.is_running()
         ));
 
-        // A late user stop from the run the pause tore down (design §2, stop_rx row).
-        let _ = supervisor
-            .on_stream_failed(0, StopCause::UserStopped, Instant::now(), &audio)
-            .await;
+        // A late user stop for the current run, with no runtime (design §2, stop_rx row).
+        assert_eq!(
+            supervisor
+                .on_stream_failed(0, StopCause::UserStopped, Instant::now(), &audio)
+                .await,
+            ReconcileOutcome::NoChange
+        );
         assert!(supervisor.gates().user_paused);
         assert_eq!(
             crate::permission_gate::held_answer_after_gate_change(

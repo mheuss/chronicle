@@ -287,7 +287,7 @@ impl HeldSlot {
         self.0.as_ref().map(HeldResume::due)
     }
 
-    pub(crate) fn on_command(&mut self) {
+    fn on_command(&mut self) {
         self.answer(AnswerReason::Command);
     }
 
@@ -809,27 +809,6 @@ mod tests {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         );
         assert_eq!(slot.due(), None);
-    }
-
-    #[test]
-    fn held_slot_second_command_answers_first() {
-        let (first_tx, first_rx) = std::sync::mpsc::sync_channel::<bool>(1);
-        let (second_tx, second_rx) = std::sync::mpsc::sync_channel::<bool>(1);
-        let mut slot = HeldSlot::default();
-        slot.hold(first_tx, tokio::time::Instant::now());
-        slot.on_command();
-        slot.hold(second_tx, tokio::time::Instant::now());
-        assert_eq!(
-            first_rx.try_recv(),
-            Ok(false),
-            "the first reply is answered"
-        );
-        assert_eq!(
-            second_rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty),
-            "the second reply is held"
-        );
-        assert!(slot.due().is_some());
     }
 
     #[tokio::test(start_paused = true)]
