@@ -216,25 +216,25 @@ pub(crate) enum AnswerReason {
     GateChanged,
 }
 
-pub(crate) struct HeldResume {
+struct HeldResume {
     reply: std::sync::mpsc::SyncSender<bool>,
     due: tokio::time::Instant,
 }
 
 impl HeldResume {
-    pub(crate) fn new(reply: std::sync::mpsc::SyncSender<bool>, now: tokio::time::Instant) -> Self {
+    fn new(reply: std::sync::mpsc::SyncSender<bool>, now: tokio::time::Instant) -> Self {
         Self {
             reply,
             due: now + RESUME_READ_WAIT,
         }
     }
 
-    pub(crate) fn due(&self) -> tokio::time::Instant {
+    fn due(&self) -> tokio::time::Instant {
         self.due
     }
 
     /// Replies "not paused": the resume was applied.
-    pub(crate) fn answer(self, why: AnswerReason) {
+    fn answer(self, why: AnswerReason) {
         log::info!("held resume answered: {why:?}");
         let _ = self.reply.send(false);
     }
@@ -253,11 +253,7 @@ pub(crate) async fn held_resume_due(due: Option<tokio::time::Instant>) {
 pub(crate) struct HeldSlot(Option<HeldResume>);
 
 impl HeldSlot {
-    pub(crate) fn hold(
-        &mut self,
-        reply: std::sync::mpsc::SyncSender<bool>,
-        now: tokio::time::Instant,
-    ) {
+    fn hold(&mut self, reply: std::sync::mpsc::SyncSender<bool>, now: tokio::time::Instant) {
         debug_assert!(
             self.0.is_none(),
             "answer the held reply before holding another"
