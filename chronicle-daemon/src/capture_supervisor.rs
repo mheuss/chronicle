@@ -1241,9 +1241,16 @@ mod tests {
         );
         let before_pause = supervisor.gates().idle_epoch;
         supervisor.mark_user_paused(true);
-        let _ = supervisor.reconcile(&audio).await;
+        assert_eq!(
+            supervisor.reconcile(&audio).await,
+            ReconcileOutcome::NoChange
+        );
         supervisor.mark_user_paused(false);
-        let _ = supervisor.reconcile(&audio).await;
+        assert_eq!(
+            supervisor.reconcile(&audio).await,
+            ReconcileOutcome::NoChange,
+            "no start before a fresh read"
+        );
 
         let g = supervisor.gates();
         assert!(

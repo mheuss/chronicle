@@ -1277,7 +1277,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let _ = cmd.reply.send(outcome.reply);
             }
             Some(cmd) = capture_rx.recv() => {
-                held.on_command();
                 let paused = matches!(cmd.action, ipc_handler::CaptureAction::Pause);
                 supervisor.mark_user_paused(paused);
                 let disposition = reconcile_after_gate_change(
@@ -1290,12 +1289,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     &retry_tx,
                 )
                 .await;
-                let gates = supervisor.gates();
-                if permission_gate::resume_waits_for_read(gates, supervisor.is_running()) {
-                    held.hold(cmd.reply, tokio::time::Instant::now());
-                } else {
-                    let _ = cmd.reply.send(paused);
-                }
+                let (gates, running) = (supervisor.gates(), supervisor.is_running());
+                held.reply_or_hold(gates, running, cmd.reply, paused, tokio::time::Instant::now());
                 if disposition == BootDisposition::Exit {
                     log::error!("capture engine poisoned; shutting down for a fresh process");
                     loop_poisoned = true;

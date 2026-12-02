@@ -241,7 +241,29 @@ impl HeldSlot {
         reply: std::sync::mpsc::SyncSender<bool>,
         now: tokio::time::Instant,
     ) {
+        debug_assert!(
+            self.0.is_none(),
+            "answer the held reply before holding another"
+        );
         self.0 = Some(HeldResume::new(reply, now));
+    }
+
+    /// The capture arm's reply: answers any held reply, then holds this one
+    /// if only the stale read keeps capture down, else replies `paused`.
+    pub(crate) fn reply_or_hold(
+        &mut self,
+        g: Gates,
+        running: bool,
+        reply: std::sync::mpsc::SyncSender<bool>,
+        paused: bool,
+        now: tokio::time::Instant,
+    ) {
+        self.on_command();
+        if resume_waits_for_read(g, running) {
+            self.hold(reply, now);
+        } else {
+            let _ = reply.send(paused);
+        }
     }
 
     pub(crate) fn due(&self) -> Option<tokio::time::Instant> {
@@ -628,7 +650,6 @@ mod tests {
     fn held_gates() -> Gates {
         Gates {
             sr_stale: true,
-            idle_epoch: 1,
             ..Gates::default()
         }
     }
@@ -807,5 +828,102 @@ mod tests {
                 .is_ok(),
             "fires at due"
         );
+    }
+
+    #[test]
+    fn reply_or_hold_holds_a_stale_only_resume() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let mut slot = HeldSlot::default();
+        slot.reply_or_hold(held_gates(), false, tx, false, tokio::time::Instant::now());
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        assert!(slot.due().is_some());
+    }
+
+    #[test]
+    fn reply_or_hold_replies_at_once_otherwise() {
+        let cases: [(&str, Gates, bool, bool); 3] = [
+            ("running", held_gates(), true, false),
+            (
+                "pause",
+                Gates {
+                    user_paused: true,
+                    ..held_gates()
+                },
+                false,
+                true,
+            ),
+            (
+                "locked",
+                Gates {
+                    screen_locked: true,
+                    ..held_gates()
+                },
+                false,
+                false,
+            ),
+        ];
+        for (name, g, running, paused) in cases {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+            let mut slot = HeldSlot::default();
+            slot.reply_or_hold(g, running, tx, paused, tokio::time::Instant::now());
+            assert_eq!(rx.try_recv(), Ok(paused), "{name}");
+            assert_eq!(slot.due(), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn reply_or_hold_answers_the_held_reply_first() {
+        let (first_tx, first_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let (second_tx, second_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let mut slot = HeldSlot::default();
+        slot.hold(first_tx, tokio::time::Instant::now());
+        slot.reply_or_hold(
+            held_gates(),
+            false,
+            second_tx,
+            false,
+            tokio::time::Instant::now(),
+        );
+        assert_eq!(
+            first_rx.try_recv(),
+            Ok(false),
+            "the first reply is answered"
+        );
+        assert_eq!(
+            second_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
+            "the second reply is held"
+        );
+    }
+
+    #[test]
+    fn reply_or_hold_pause_answers_then_replies_paused() {
+        let (first_tx, first_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let (second_tx, second_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let mut slot = HeldSlot::default();
+        slot.hold(first_tx, tokio::time::Instant::now());
+        let paused = Gates {
+            user_paused: true,
+            ..held_gates()
+        };
+        slot.reply_or_hold(paused, false, second_tx, true, tokio::time::Instant::now());
+        assert_eq!(
+            first_rx.try_recv(),
+            Ok(false),
+            "the held resume is answered"
+        );
+        assert_eq!(second_rx.try_recv(), Ok(true), "the pause replies paused");
+        assert_eq!(slot.due(), None);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "answer the held reply before holding another")]
+    fn hold_over_a_held_reply_panics_in_debug() {
+        let (first_tx, _first_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let (second_tx, _second_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let mut slot = HeldSlot::default();
+        slot.hold(first_tx, tokio::time::Instant::now());
+        slot.hold(second_tx, tokio::time::Instant::now());
     }
 }
