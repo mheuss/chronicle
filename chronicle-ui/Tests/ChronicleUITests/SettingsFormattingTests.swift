@@ -219,31 +219,31 @@ struct StatusTranscriptionSpliceTests {
     }
 }
 
-/// The bottom fade on the General tab shows only while rows sit below the
+/// The General tab's More button shows only while rows sit below the
 /// visible edge.
 @Suite("Settings scroll cue", .watchdog)
 struct SettingsScrollCueTests {
-    @Test("content that fits shows no fade")
+    @Test("content that fits hides the More button")
     func fits() {
         #expect(!SettingsView.hasMoreBelow(contentHeight: 300, visibleBottom: 400))
     }
 
-    @Test("content past the bottom edge shows the fade")
+    @Test("content past the bottom edge shows the More button")
     func overflows() {
         #expect(SettingsView.hasMoreBelow(contentHeight: 440, visibleBottom: 400))
     }
 
-    @Test("scrolled to the end shows no fade")
+    @Test("scrolled to the end hides the More button")
     func scrolledToEnd() {
         #expect(!SettingsView.hasMoreBelow(contentHeight: 440, visibleBottom: 440))
     }
 
-    @Test("a sub-point remainder from rounding shows no fade")
+    @Test("a sub-point remainder from rounding hides the More button")
     func roundingSlack() {
         #expect(!SettingsView.hasMoreBelow(contentHeight: 440.5, visibleBottom: 440))
     }
 
-    @Test("exactly one point left shows no fade; just over one does")
+    @Test("exactly one point left hides the button; just over one shows it")
     func slackEdge() {
         #expect(!SettingsView.hasMoreBelow(contentHeight: 441, visibleBottom: 440))
         #expect(SettingsView.hasMoreBelow(contentHeight: 441.01, visibleBottom: 440))

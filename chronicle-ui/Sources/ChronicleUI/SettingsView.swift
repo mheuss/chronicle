@@ -16,7 +16,7 @@ struct SettingsView: View {
     /// alters no daemon state, so without this the picker would silently snap
     /// back with nothing said.
     @State private var provisionRejection: String?
-    @State private var showsBottomFade: Bool = false
+    @State private var showsMoreButton: Bool = false
 
     var body: some View {
         TabView {
@@ -68,27 +68,28 @@ struct SettingsView: View {
     /// view however tall the rows grow (CHR-199).
     private var generalTab: some View {
         VStack(spacing: 0) {
-            ScrollView(.vertical) {
-                generalRows
-            }
-            .scrollIndicatorsFlash(onAppear: true)
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                Self.hasMoreBelow(
-                    contentHeight: geometry.contentSize.height,
-                    visibleBottom: geometry.visibleRect.maxY)
-            } action: { _, more in
-                showsBottomFade = more
-            }
-            // A mask, not a coloured overlay, so the fade matches whatever
-            // background the tab draws.
-            .mask {
-                VStack(spacing: 0) {
-                    Rectangle()
-                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: showsBottomFade ? 28 : 0)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(spacing: 0) {
+                        generalRows
+                        Color.clear.frame(height: 0).id(Self.scrollEndID)
+                    }
                 }
+                .scrollIndicatorsFlash(onAppear: true)
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    Self.hasMoreBelow(
+                        contentHeight: geometry.contentSize.height,
+                        visibleBottom: geometry.visibleRect.maxY)
+                } action: { _, more in
+                    showsMoreButton = more
+                }
+                .overlay(alignment: .bottom) {
+                    if showsMoreButton {
+                        moreButton { proxy.scrollTo(Self.scrollEndID, anchor: .bottom) }
+                    }
+                }
+                .animation(.easeOut(duration: 0.15), value: showsMoreButton)
             }
-            .animation(.easeOut(duration: 0.15), value: showsBottomFade)
 
             Divider()
 
@@ -105,6 +106,24 @@ struct SettingsView: View {
             }
             .padding(.top, 12)
         }
+    }
+
+    private static let scrollEndID = "settings-general-end"
+
+    /// Shown while rows sit below the visible edge. A fade can't do this job:
+    /// when the edge falls between rows, nothing is cut off to fade.
+    private func moreButton(scrollToEnd: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation { scrollToEnd() }
+        } label: {
+            Label("More", systemImage: "chevron.down")
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .controlSize(.small)
+        .accessibilityLabel("Scroll to more settings")
+        .padding(.bottom, 8)
+        .transition(.opacity)
     }
 
     private var generalRows: some View {
@@ -491,8 +510,8 @@ struct SettingsView: View {
     }
 
     /// Whether rows sit below the scroll view's visible edge. The 1-point
-    /// slack absorbs layout rounding, which would otherwise leave the fade on
-    /// when the user has scrolled to the end.
+    /// slack absorbs layout rounding, which would otherwise leave the More
+    /// button showing when the user has scrolled to the end.
     nonisolated static func hasMoreBelow(contentHeight: Double, visibleBottom: Double) -> Bool {
         contentHeight - visibleBottom > 1
     }
