@@ -1923,7 +1923,7 @@ mod tests {
                 assert!(!ok);
                 assert_eq!(code, chronicle_ipc::ErrorCode::InvalidRequest);
                 assert!(
-                    message.starts_with("get_audio_segment failed: "),
+                    message.starts_with("get_audio_segment failed: database error: "),
                     "{message}"
                 );
             }
