@@ -34,6 +34,7 @@ struct TranscriptDetailView: View {
                     header(segment)
                     Divider()
                     transcriptBody(segment)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             case .removed:
                 ContentUnavailableView(
