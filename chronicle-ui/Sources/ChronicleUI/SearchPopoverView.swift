@@ -298,7 +298,18 @@ struct SearchPopoverView: View {
                         ResultRow(hit: hit)
                     }
                     .buttonStyle(.plain)
-                case .audio, .unknown:
+                case .audio:
+                    Button {
+                        NSApp.activate(ignoringOtherApps: true)
+                        openWindow(
+                            id: "transcript",
+                            value: TranscriptRef(id: hit.id, startTimestampMs: hit.timestampMs)
+                        )
+                    } label: {
+                        ResultRow(hit: hit)
+                    }
+                    .buttonStyle(.plain)
+                case .unknown:
                     ResultRow(hit: hit)
                         .accessibilityElement(children: .combine)
                 }
