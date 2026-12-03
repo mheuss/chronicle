@@ -84,11 +84,13 @@ struct SettingsView: View {
                     showsMoreButton = more
                 }
                 .overlay(alignment: .bottom) {
-                    if showsMoreButton {
-                        moreButton { proxy.scrollTo(Self.scrollEndID, anchor: .bottom) }
+                    ZStack {
+                        if showsMoreButton {
+                            moreButton { proxy.scrollTo(Self.scrollEndID, anchor: .bottom) }
+                        }
                     }
+                    .animation(.easeOut(duration: 0.15), value: showsMoreButton)
                 }
-                .animation(.easeOut(duration: 0.15), value: showsMoreButton)
             }
 
             Divider()
@@ -122,6 +124,7 @@ struct SettingsView: View {
         .buttonBorderShape(.capsule)
         .controlSize(.small)
         .accessibilityLabel("Scroll to more settings")
+        .accessibilityInputLabels(["More", "Scroll to more settings"])
         .padding(.bottom, 8)
         .transition(.opacity)
     }
