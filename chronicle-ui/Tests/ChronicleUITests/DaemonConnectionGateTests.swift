@@ -111,8 +111,8 @@ struct DaemonConnectionGateTests {
         let conn = DaemonConnection(testingSocketFD: pair.clientFD)
         let serverFD = pair.serverFD
 
-        // Valid UTF-8, valid JSON, but does NOT match StatusResponse OR
-        // ErrorResponse schemas — so we exit through the catch arm.
+        // Valid JSON with no `type` key, so the envelope check passes it
+        // through and the StatusResponse decode fails.
         let badResponse = #"{"unexpected":"shape"}"#
         let serverTask = blockingServer {
             respondToOneRequest(on: serverFD, with: badResponse)
@@ -137,9 +137,8 @@ struct DaemonConnectionGateTests {
         let conn = DaemonConnection(testingSocketFD: pair.clientFD)
         let serverFD = pair.serverFD
 
-        // Valid ErrorResponse JSON. After the Task 7 refactor, sendRequest
-        // must still route this through IPCError.daemonError, not wrap it in
-        // malformedResponse.
+        // Valid ErrorResponse JSON. sendRequest must route this through
+        // IPCError.daemonError, not wrap it in malformedResponse.
         // No `code` key: a daemon predating the field must still decode, which
         // is why `ErrorResponse.code` is Optional.
         let errorResponse = #"{"type":"error","ok":false,"message":"internal failure"}"#

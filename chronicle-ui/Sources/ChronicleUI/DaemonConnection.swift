@@ -317,7 +317,8 @@ final class DaemonConnection {
     }
 
     /// Fetch a single screenshot's metadata by id. Returns `nil` when the id
-    /// is unknown (e.g. retention cleanup removed the row).
+    /// is unknown (e.g. retention cleanup removed the row). Throws
+    /// `daemonError` when the daemon reports a failure.
     func getScreenshot(id: Int64) async throws -> SearchHit? {
         struct Req: Codable, Sendable {
             let type: String
@@ -837,7 +838,7 @@ struct ErrorResponse: Codable, Sendable {
     let message: String
 }
 
-/// The one field every daemon reply carries.
+/// The field every daemon reply carries.
 private struct ReplyEnvelope: Decodable {
     let type: String
 }
