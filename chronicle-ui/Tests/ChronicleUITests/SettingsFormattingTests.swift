@@ -218,3 +218,28 @@ struct StatusTranscriptionSpliceTests {
                 "without this the 1 Hz poll never starts and progress never shows")
     }
 }
+
+/// The bottom fade on the General tab shows only while rows sit below the
+/// visible edge.
+@Suite("Settings scroll cue", .watchdog)
+struct SettingsScrollCueTests {
+    @Test("content that fits shows no fade")
+    func fits() {
+        #expect(!SettingsView.hasMoreBelow(contentHeight: 300, visibleBottom: 400))
+    }
+
+    @Test("content past the bottom edge shows the fade")
+    func overflows() {
+        #expect(SettingsView.hasMoreBelow(contentHeight: 440, visibleBottom: 400))
+    }
+
+    @Test("scrolled to the end shows no fade")
+    func scrolledToEnd() {
+        #expect(!SettingsView.hasMoreBelow(contentHeight: 440, visibleBottom: 440))
+    }
+
+    @Test("a sub-point remainder from rounding shows no fade")
+    func roundingSlack() {
+        #expect(!SettingsView.hasMoreBelow(contentHeight: 440.5, visibleBottom: 440))
+    }
+}
