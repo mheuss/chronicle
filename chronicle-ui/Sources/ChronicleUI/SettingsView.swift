@@ -16,6 +16,7 @@ struct SettingsView: View {
     /// alters no daemon state, so without this the picker would silently snap
     /// back with nothing said.
     @State private var provisionRejection: String?
+    @State private var showsMoreButton: Bool = false
 
     var body: some View {
         TabView {
@@ -63,10 +64,66 @@ struct SettingsView: View {
         .onChange(of: pollKey) { _, _ in provisionRejection = nil }
     }
 
+    /// Pause/Resume sits in a footer outside the scroll view, so it stays in
+    /// view however tall the rows grow (CHR-199). The More button shares the
+    /// footer rather than floating over the rows, where it would swallow
+    /// scroll-wheel input.
     private var generalTab: some View {
-        ScrollView(.vertical) {
-            generalRows
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                ScrollView(.vertical) {
+                    VStack(spacing: 0) {
+                        generalRows
+                        Color.clear.frame(height: 0).id(Self.scrollEndID)
+                    }
+                }
+                .scrollIndicatorsFlash(onAppear: true)
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    Self.hasMoreBelow(
+                        contentHeight: geometry.contentSize.height,
+                        visibleBottom: geometry.visibleRect.maxY)
+                } action: { _, more in
+                    showsMoreButton = more
+                }
+
+                Divider()
+
+                HStack {
+                    if showsMoreButton {
+                        moreButton { proxy.scrollTo(Self.scrollEndID, anchor: .bottom) }
+                    }
+                    Spacer()
+                    Button(isPaused ? "Resume Capture" : "Pause Capture") {
+                        togglePause()
+                    }
+                    .controlSize(.large)
+                    .disabled(Self.pauseButtonDisabled(
+                        inFlight: isPauseInFlight,
+                        connected: connection.state == .connected,
+                        hasCurrentStatus: connection.currentStatus != nil))
+                }
+                .animation(.easeOut(duration: 0.15), value: showsMoreButton)
+                .padding(.top, 12)
+            }
         }
+    }
+
+    private static let scrollEndID = "settings-general-end"
+
+    /// Shown while rows sit below the visible edge. A fade can't do this job:
+    /// when the edge falls between rows, nothing is cut off to fade.
+    private func moreButton(scrollToEnd: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation { scrollToEnd() }
+        } label: {
+            Label("More", systemImage: "chevron.down")
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .controlSize(.small)
+        .accessibilityLabel("Scroll to more settings")
+        .accessibilityInputLabels(["More", "Scroll to more settings"])
+        .transition(.opacity)
     }
 
     private var generalRows: some View {
@@ -105,20 +162,6 @@ struct SettingsView: View {
                 }
             }
             row("Microphone") { microphoneRow }
-
-            Divider()
-
-            HStack {
-                Spacer()
-                Button(isPaused ? "Resume Capture" : "Pause Capture") {
-                    togglePause()
-                }
-                .controlSize(.large)
-                .disabled(Self.pauseButtonDisabled(
-                    inFlight: isPauseInFlight,
-                    connected: connection.state == .connected,
-                    hasCurrentStatus: connection.currentStatus != nil))
-            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -464,6 +507,13 @@ struct SettingsView: View {
         inFlight: Bool, connected: Bool, hasCurrentStatus: Bool
     ) -> Bool {
         inFlight || !connected || !hasCurrentStatus
+    }
+
+    /// Whether rows sit below the scroll view's visible edge. The 1-point
+    /// slack absorbs layout rounding, which would otherwise leave the More
+    /// button showing when the user has scrolled to the end.
+    nonisolated static func hasMoreBelow(contentHeight: Double, visibleBottom: Double) -> Bool {
+        contentHeight - visibleBottom > 1
     }
 
     private var isPaused: Bool {
