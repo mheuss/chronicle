@@ -58,7 +58,7 @@ struct TranscriptDetailView: View {
         let label = SourceLabel.of(segment.source)
         let start = Self.date(segment.startTimestampMs).formatted(date: .abbreviated, time: .standard)
         let end = Self.date(segment.endTimestampMs).formatted(date: .omitted, time: .standard)
-        let seconds = (segment.endTimestampMs - segment.startTimestampMs) / 1000
+        let seconds = max(0, segment.endTimestampMs - segment.startTimestampMs) / 1000
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(label)
@@ -104,9 +104,9 @@ struct TranscriptDetailView: View {
         } catch {
             result = .failure(error)
         }
-        // A newer load owns `state` now. It started when the connection
-        // dropped or came back.
-        if Task.isCancelled { return }
+        // Cancelled means the window closed or a newer load owns `state`. A
+        // dropped connection keeps the waiting view, not a connection error.
+        if Task.isCancelled || connection.state != .connected { return }
         switch result {
         case .success(let segment?) where ref.matches(segment):
             state = .loaded(segment)
