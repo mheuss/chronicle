@@ -331,6 +331,21 @@ final class DaemonConnection {
         return response.hit
     }
 
+    /// Fetch one audio segment by id. Returns `nil` when the id is unknown,
+    /// such as after retention cleanup. Throws `daemonError` when the daemon
+    /// reports a failure or doesn't know the request.
+    func getAudioSegment(id: Int64) async throws -> AudioSegmentDetail? {
+        struct Req: Codable, Sendable {
+            let type: String
+            let id: Int64
+        }
+        let response = try await sendRequest(
+            Req(type: "get_audio_segment", id: id),
+            expecting: GetAudioSegmentResponse.self
+        )
+        return response.segment
+    }
+
     /// Pause screen + audio capture. Returns the `paused` value from the
     /// daemon's reply, which is a snapshot when the reply is `pending`.
     /// Issues a status refresh on success so the menu bar icon, Settings,
@@ -899,6 +914,23 @@ struct GetScreenshotResponse: Codable, Sendable {
     let type: String
     let ok: Bool
     let hit: SearchHit?
+}
+
+struct AudioSegmentDetail: Codable, Sendable, Hashable {
+    let id: Int64
+    let startTimestampMs: Int64
+    let endTimestampMs: Int64
+    /// Kept as a String. A strict enum would throw on a new value and fail
+    /// the whole reply, the CHR-6 class.
+    let source: String
+    let transcript: String?
+    let transcribed: Bool
+}
+
+struct GetAudioSegmentResponse: Codable, Sendable {
+    let type: String
+    let ok: Bool
+    let segment: AudioSegmentDetail?
 }
 
 struct PauseResumeResponse: Codable, Sendable {
