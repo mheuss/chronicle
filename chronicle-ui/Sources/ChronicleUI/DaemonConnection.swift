@@ -979,8 +979,8 @@ enum IPCError: Error, LocalizedError, Equatable {
         }
     }
 
-    /// `true` for an error that ends the session, after which the reconnect
-    /// loop runs. The daemon never saw or never answered the request.
+    /// `true` when the session ended or was already gone, so no reply reached
+    /// the caller. A daemon reply is never one of these.
     var isConnectionLoss: Bool {
         switch self {
         case .notConnected, .writeFailed, .readFailed, .connectionClosed: true
