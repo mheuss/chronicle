@@ -1897,7 +1897,6 @@ mod tests {
     async fn get_audio_segment_text_without_model_is_transcribed() {
         let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
             handler_with_full_channels(8, true).await;
-        // Raw SQL: `insert_audio_segment` isn't meant to write text with no model.
         let conn = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
         conn.execute(
             "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path, transcript) \
