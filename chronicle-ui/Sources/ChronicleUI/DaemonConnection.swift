@@ -978,4 +978,13 @@ enum IPCError: Error, LocalizedError, Equatable {
         case .malformedResponse(let detail): "Malformed daemon response: \(detail)"
         }
     }
+
+    /// `true` for an error that ends the session, after which the reconnect
+    /// loop runs. The daemon never saw or never answered the request.
+    var isConnectionLoss: Bool {
+        switch self {
+        case .notConnected, .writeFailed, .readFailed, .connectionClosed: true
+        default: false
+        }
+    }
 }

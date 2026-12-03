@@ -104,14 +104,16 @@ struct TranscriptDetailView: View {
         } catch {
             result = .failure(error)
         }
-        // Cancelled means the window closed or a newer load owns `state`. A
-        // dropped connection keeps the waiting view, not a connection error.
-        if Task.isCancelled || connection.state != .connected { return }
+        // Cancelled means the window closed or a newer load owns `state`.
+        if Task.isCancelled { return }
         switch result {
         case .success(let segment?) where ref.matches(segment):
             state = .loaded(segment)
         case .success:
             state = .removed
+        case .failure(let error as IPCError) where error.isConnectionLoss:
+            // Stay loading. The reconnect flips the task key and loads again.
+            return
         case .failure(let error):
             state = .error(error.localizedDescription)
         }

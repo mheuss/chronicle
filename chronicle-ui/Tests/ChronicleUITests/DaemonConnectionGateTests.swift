@@ -18,6 +18,17 @@ struct DaemonConnectionGateTests {
         #expect(conn.state == .connected)
     }
 
+    @Test("connection-loss errors are told apart from daemon replies")
+    func isConnectionLossSplitsTheErrors() {
+        #expect(IPCError.connectionClosed.isConnectionLoss)
+        #expect(IPCError.notConnected.isConnectionLoss)
+        #expect(IPCError.readFailed(errno: EIO).isConnectionLoss)
+        #expect(IPCError.writeFailed(errno: EPIPE).isConnectionLoss)
+        #expect(!IPCError.daemonError("invalid request", code: .invalidRequest).isConnectionLoss)
+        #expect(!IPCError.malformedResponse("x").isConnectionLoss)
+        #expect(!IPCError.invalidUTF8.isConnectionLoss)
+    }
+
     @Test("DaemonConnection sets SO_NOSIGPIPE on its socket")
     func socketHasNoSigPipeOption() throws {
         let pair = try SocketPairHelper.make()
