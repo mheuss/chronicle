@@ -3,14 +3,7 @@ import SwiftUI
 struct TranscriptDetailView: View {
     let ref: TranscriptRef
     @Environment(DaemonConnection.self) private var connection
-    @State private var state: LoadState = .loading
-
-    enum LoadState {
-        case loading
-        case loaded(AudioSegmentDetail)
-        case removed
-        case error(String)
-    }
+    @State private var state: TranscriptLoadState = .loading
 
     private struct LoadKey: Hashable {
         let ref: TranscriptRef
@@ -107,16 +100,8 @@ struct TranscriptDetailView: View {
         }
         // Cancelled means the window closed or a newer load owns `state`.
         if Task.isCancelled { return }
-        switch result {
-        case .success(let segment?) where ref.matches(segment):
-            state = .loaded(segment)
-        case .success:
-            state = .removed
-        case .failure(let error as IPCError) where error.isConnectionLoss:
-            // Stay loading. The reconnect flips the task key and loads again.
-            return
-        case .failure(let error):
-            state = .error(error.localizedDescription)
+        if let next = TranscriptLoadState.after(result, for: ref) {
+            state = next
         }
     }
 

@@ -27,6 +27,7 @@ struct DaemonConnectionGateTests {
         #expect(!IPCError.daemonError("invalid request", code: .invalidRequest).isConnectionLoss)
         #expect(!IPCError.malformedResponse("x").isConnectionLoss)
         #expect(!IPCError.invalidUTF8.isConnectionLoss)
+        #expect(!IPCError.responseTooLarge.isConnectionLoss)
     }
 
     @Test("DaemonConnection sets SO_NOSIGPIPE on its socket")

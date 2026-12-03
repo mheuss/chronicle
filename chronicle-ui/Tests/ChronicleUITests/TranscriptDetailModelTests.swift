@@ -32,6 +32,20 @@ struct TranscriptDetailModelTests {
         #expect(TranscriptBody.of(segment(transcript: nil, transcribed: true)) == .noSpeech)
     }
 
+    @Test("a fetch result picks the next load state")
+    func loadStateAfterFetch() {
+        let ref = TranscriptRef(id: 3, startTimestampMs: 1_700_000_000_000)
+        #expect(TranscriptLoadState.after(.success(segment()), for: ref) == .loaded(segment()))
+        #expect(TranscriptLoadState.after(.success(nil), for: ref) == .removed)
+        #expect(TranscriptLoadState.after(.success(segment(start: 1_800_000_000_000)), for: ref) == .removed)
+        #expect(TranscriptLoadState.after(.failure(IPCError.connectionClosed), for: ref) == nil)
+        #expect(
+            TranscriptLoadState.after(
+                .failure(IPCError.daemonError("invalid request", code: .invalidRequest)), for: ref
+            ) == .error("Daemon error: invalid request")
+        )
+    }
+
     @Test("source labels name mic and system and pass anything else through")
     func sourceLabels() {
         #expect(SourceLabel.of("mic") == "Mic")

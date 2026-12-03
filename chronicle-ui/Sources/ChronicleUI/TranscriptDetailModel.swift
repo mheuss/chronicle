@@ -11,6 +11,31 @@ struct TranscriptRef: Codable, Hashable, Sendable {
     }
 }
 
+enum TranscriptLoadState: Equatable {
+    case loading
+    case loaded(AudioSegmentDetail)
+    case removed
+    case error(String)
+
+    /// The state after a fetch for `ref`, or `nil` to stay loading: a lost
+    /// connection reloads once the reconnect flips the window's task key.
+    static func after(
+        _ result: Result<AudioSegmentDetail?, any Error>,
+        for ref: TranscriptRef
+    ) -> TranscriptLoadState? {
+        switch result {
+        case .success(let segment?) where ref.matches(segment):
+            .loaded(segment)
+        case .success:
+            .removed
+        case .failure(let error as IPCError) where error.isConnectionLoss:
+            nil
+        case .failure(let error):
+            .error(error.localizedDescription)
+        }
+    }
+}
+
 /// The body to show for a loaded segment.
 enum TranscriptBody: Equatable {
     case text(String)
