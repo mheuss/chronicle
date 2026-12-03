@@ -1,6 +1,6 @@
 import Foundation
 
-/// The transcript window's value: a row id plus the recording's start time.
+/// An audio row id plus the recording's start time.
 struct TranscriptRef: Codable, Hashable, Sendable {
     let id: Int64
     let startTimestampMs: Int64
@@ -11,7 +11,7 @@ struct TranscriptRef: Codable, Hashable, Sendable {
     }
 }
 
-/// What the transcript window's body shows for a loaded segment.
+/// The body to show for a loaded segment.
 enum TranscriptBody: Equatable {
     case text(String)
     case notTranscribed
@@ -23,7 +23,7 @@ enum TranscriptBody: Equatable {
     }
 }
 
-/// The transcript window's name for a stored `source` value.
+/// The display name for a stored `source` value.
 enum SourceLabel {
     static func of(_ source: String) -> String {
         switch source {

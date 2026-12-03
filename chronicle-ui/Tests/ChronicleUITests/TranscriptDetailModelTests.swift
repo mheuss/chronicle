@@ -2,7 +2,7 @@ import Testing
 
 @testable import ChronicleUI
 
-@Suite("Transcript window model", .watchdog)
+@Suite("Transcript detail model", .watchdog)
 struct TranscriptDetailModelTests {
     private func segment(
         id: Int64 = 3,
