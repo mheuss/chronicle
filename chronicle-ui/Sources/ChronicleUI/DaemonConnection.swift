@@ -979,12 +979,16 @@ enum IPCError: Error, LocalizedError, Equatable {
         }
     }
 
-    /// `true` when the session ended or was already gone, so no reply reached
-    /// the caller. A daemon reply is never one of these.
+    /// `true` for a transport failure: the session ended or was already gone
+    /// before a reply arrived. A bad reply, such as `responseTooLarge`, also
+    /// ends the session but is not one of these.
     var isConnectionLoss: Bool {
         switch self {
-        case .notConnected, .writeFailed, .readFailed, .connectionClosed: true
-        default: false
+        case .notConnected, .writeFailed, .readFailed, .connectionClosed:
+            true
+        case .socketCreationFailed, .pathTooLong, .connectionFailed, .encodingFailed,
+             .responseTooLarge, .daemonError, .invalidUTF8, .malformedResponse:
+            false
         }
     }
 }
