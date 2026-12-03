@@ -231,8 +231,8 @@ impl Storage {
     }
 
     /// Fetch one audio segment by row id. Returns `None` when the row does
-    /// not exist. The IPC layer uses this to map not-found without
-    /// matching `rusqlite` errors.
+    /// not exist. Lets callers map not-found without matching `rusqlite`
+    /// errors.
     pub async fn get_audio_segment_opt(&self, id: i64) -> Result<Option<AudioSegment>> {
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || {
