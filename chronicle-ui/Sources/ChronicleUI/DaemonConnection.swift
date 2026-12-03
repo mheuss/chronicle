@@ -921,7 +921,7 @@ struct AudioSegmentDetail: Codable, Sendable, Hashable {
     let startTimestampMs: Int64
     let endTimestampMs: Int64
     /// Kept as a String. A strict enum would throw on a new value and fail
-    /// the whole reply, the CHR-6 class.
+    /// the whole reply.
     let source: String
     let transcript: String?
     let transcribed: Bool
