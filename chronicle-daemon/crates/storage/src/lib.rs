@@ -230,6 +230,22 @@ impl Storage {
         .await?
     }
 
+    /// Fetch one audio segment by row id. Returns `None` when the row does
+    /// not exist. The IPC layer uses this to map not-found without
+    /// matching `rusqlite` errors.
+    pub async fn get_audio_segment_opt(&self, id: i64) -> Result<Option<AudioSegment>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            match audio::get(&conn, id) {
+                Ok(s) => Ok(Some(s)),
+                Err(StorageError::Database(rusqlite::Error::QueryReturnedNoRows)) => Ok(None),
+                Err(e) => Err(e),
+            }
+        })
+        .await?
+    }
+
     /// Attach transcript + model variant + detected language in one update.
     /// Reuses the `audio_fts` reindex trigger that fires on any audio_segments
     /// update, so writing the transcript indexes it for search.
@@ -1517,6 +1533,45 @@ mod tests {
         .unwrap();
         let result = storage.get_screenshot_opt(999_999).await.unwrap();
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_audio_segment_opt_returns_the_row_or_none() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 1,
+        })
+        .await
+        .unwrap();
+        let id = storage
+            .insert_audio_segment(crate::models::AudioSegmentMetadata {
+                start_timestamp: 1_700_000_000_000,
+                end_timestamp: 1_700_000_030_000,
+                source: "system".into(),
+                audio_path: "/data/audio/seg.opus".into(),
+                transcript: Some("hello".into()),
+                whisper_model: Some("base".into()),
+                language: Some("en".into()),
+            })
+            .await
+            .unwrap();
+
+        let seg = storage
+            .get_audio_segment_opt(id)
+            .await
+            .unwrap()
+            .expect("the inserted row");
+        assert_eq!(seg.id, id);
+        assert_eq!(seg.start_timestamp, 1_700_000_000_000);
+        assert_eq!(seg.transcript.as_deref(), Some("hello"));
+        assert!(
+            storage
+                .get_audio_segment_opt(id + 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
