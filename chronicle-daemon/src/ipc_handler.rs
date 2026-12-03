@@ -580,6 +580,33 @@ impl RequestHandler for DaemonHandler {
                     },
                 }
             }
+            Request::GetAudioSegment { id } => {
+                let storage = Arc::clone(&self.storage);
+                let result = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(async { storage.get_audio_segment_opt(id).await })
+                });
+                match result {
+                    Ok(segment) => Response::GetAudioSegment {
+                        ok: true,
+                        segment: segment.map(|s| chronicle_ipc::AudioSegmentDetail {
+                            id: s.id,
+                            start_timestamp_ms: s.start_timestamp,
+                            end_timestamp_ms: s.end_timestamp,
+                            transcribed: s.whisper_model.is_some() || s.transcript.is_some(),
+                            source: s.source,
+                            transcript: s.transcript,
+                        }),
+                    },
+                    Err(e) => Response::Error {
+                        ok: false,
+                        code: chronicle_ipc::ErrorCode::InvalidRequest,
+                        // [Security] Use Display, not Debug, so we don't leak
+                        // internal enum variant names or file paths.
+                        message: format!("get_audio_segment failed: {e}"),
+                    },
+                }
+            }
             Request::PauseCapture => self.send_capture_command(CaptureAction::Pause),
             Request::ResumeCapture => self.send_capture_command(CaptureAction::Resume),
             Request::SetMicEnabled { enabled } => {
@@ -1789,6 +1816,133 @@ mod tests {
             }
             other => panic!("expected GetScreenshot with Some(hit), got {other:?}"),
         }
+    }
+
+    /// Insert one audio row in the given transcription state. Returns its id.
+    async fn insert_audio_at(
+        handler: &DaemonHandler,
+        start_timestamp: i64,
+        transcript: Option<&str>,
+        whisper_model: Option<&str>,
+    ) -> i64 {
+        handler
+            .storage_for_test()
+            .insert_audio_segment(chronicle_storage::AudioSegmentMetadata {
+                start_timestamp,
+                end_timestamp: start_timestamp + 30_000,
+                source: "system".into(),
+                audio_path: "/tmp/chr166.opus".into(),
+                transcript: transcript.map(Into::into),
+                whisper_model: whisper_model.map(Into::into),
+                language: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    fn fetch_audio(handler: &DaemonHandler, id: i64) -> Option<chronicle_ipc::AudioSegmentDetail> {
+        match handler.handle(Request::GetAudioSegment { id }) {
+            Response::GetAudioSegment { ok, segment } => {
+                assert!(ok);
+                segment
+            }
+            other => panic!("expected GetAudioSegment response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_audio_segment_transcribed_row_copies_every_field() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let id = insert_audio_at(
+            &handler,
+            1_700_000_000_000,
+            Some("hello world"),
+            Some("base"),
+        )
+        .await;
+
+        let seg = fetch_audio(&handler, id).expect("the inserted row");
+        assert_eq!(seg.id, id);
+        assert_eq!(seg.start_timestamp_ms, 1_700_000_000_000);
+        assert_eq!(seg.end_timestamp_ms, 1_700_000_030_000);
+        assert_eq!(seg.source, "system");
+        assert_eq!(seg.transcript.as_deref(), Some("hello world"));
+        assert!(seg.transcribed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_audio_segment_pending_row_is_not_transcribed() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let id = insert_audio_at(&handler, 1_700_000_000_000, None, None).await;
+
+        let seg = fetch_audio(&handler, id).expect("the inserted row");
+        assert!(seg.transcript.is_none());
+        assert!(!seg.transcribed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_audio_segment_no_speech_row_is_transcribed_without_text() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let id = insert_audio_at(&handler, 1_700_000_000_000, None, Some("base")).await;
+
+        let seg = fetch_audio(&handler, id).expect("the inserted row");
+        assert!(seg.transcript.is_none());
+        assert!(seg.transcribed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_audio_segment_text_without_model_is_transcribed() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let id = insert_audio_at(&handler, 1_700_000_000_000, Some("hello"), None).await;
+
+        let seg = fetch_audio(&handler, id).expect("the inserted row");
+        assert_eq!(seg.transcript.as_deref(), Some("hello"));
+        assert!(seg.transcribed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_audio_segment_unknown_id_returns_none() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        assert!(fetch_audio(&handler, 999_999).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_audio_segment_returns_none_after_retention_deletes_the_row() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let storage = handler.storage_for_test();
+        let id = insert_audio_at(&handler, 1_700_000_000_000, Some("old"), Some("base")).await;
+        storage.set_config("retention_days", "1").await.unwrap();
+        assert_eq!(
+            storage.run_cleanup().await.unwrap().audio_segments_deleted,
+            1
+        );
+
+        assert!(fetch_audio(&handler, id).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_audio_segment_reused_id_returns_the_new_recording() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let storage = handler.storage_for_test();
+        let id = insert_audio_at(&handler, 1_700_000_000_000, Some("old"), Some("base")).await;
+        storage.set_config("retention_days", "1").await.unwrap();
+        assert_eq!(
+            storage.run_cleanup().await.unwrap().audio_segments_deleted,
+            1
+        );
+        let reused = insert_audio_at(&handler, 1_800_000_000_000, Some("new"), Some("base")).await;
+        assert_eq!(reused, id, "fixture must reuse the id");
+
+        let seg = fetch_audio(&handler, id).expect("the new row");
+        assert_eq!(seg.start_timestamp_ms, 1_800_000_000_000);
+        assert_eq!(seg.transcript.as_deref(), Some("new"));
     }
 
     /// Like [`handler_with_full_channels`] but also accepts a `capture_ready`

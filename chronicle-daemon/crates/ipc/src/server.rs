@@ -310,6 +310,10 @@ mod tests {
                     ok: true,
                     hit: None,
                 },
+                Request::GetAudioSegment { .. } => Response::GetAudioSegment {
+                    ok: true,
+                    segment: None,
+                },
                 Request::PauseCapture => Response::PauseCapture {
                     ok: true,
                     paused: false,

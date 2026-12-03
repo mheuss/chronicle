@@ -36,6 +36,10 @@ pub enum Request {
     GetScreenshot {
         id: i64,
     },
+    /// Fetch one audio segment by row id, for the transcript window.
+    GetAudioSegment {
+        id: i64,
+    },
     /// Pause screen + audio capture. Persists across daemon restarts via
     /// the settings file. Mic toggle (CHR-103) remains a separate granular
     /// control; pause is the master switch.
@@ -142,6 +146,12 @@ pub enum Response {
     GetScreenshot {
         ok: bool,
         hit: Option<SearchHit>,
+    },
+    /// Result of a `GetAudioSegment` request. `segment: None` when the id is
+    /// not in the database, such as after retention cleanup.
+    GetAudioSegment {
+        ok: bool,
+        segment: Option<AudioSegmentDetail>,
     },
     /// Result of a `PauseCapture` request. `paused` is the state after the
     /// command, or the last known state when `ok` is false. `ok: false` when
@@ -383,6 +393,20 @@ pub struct SearchHit {
     /// FTS5 rank within this hit's own source (lower is better). Not
     /// comparable across sources.
     pub rank: f64,
+}
+
+/// One audio segment, as the transcript window shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioSegmentDetail {
+    pub id: i64,
+    pub start_timestamp_ms: i64,
+    pub end_timestamp_ms: i64,
+    /// `"mic"` or `"system"`, as stored.
+    pub source: String,
+    /// `None` when no result is recorded or when no speech was found.
+    pub transcript: Option<String>,
+    /// `true` when a completed transcription result is recorded.
+    pub transcribed: bool,
 }
 
 /// Backing source of a search hit.
@@ -862,6 +886,52 @@ mod tests {
         assert_eq!(v["type"], "get_screenshot");
         assert_eq!(v["ok"], true);
         assert!(v["hit"].is_null());
+    }
+
+    #[test]
+    fn request_get_audio_segment_serializes_to_tagged_json() {
+        let json = serde_json::to_string(&Request::GetAudioSegment { id: 42 }).unwrap();
+        assert_eq!(json, r#"{"type":"get_audio_segment","id":42}"#);
+    }
+
+    #[test]
+    fn response_get_audio_segment_serializes_none_as_null() {
+        let resp = Response::GetAudioSegment {
+            ok: true,
+            segment: None,
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["type"], "get_audio_segment");
+        assert_eq!(v["ok"], true);
+        assert!(v["segment"].is_null());
+        assert!(
+            v.as_object().unwrap().contains_key("segment"),
+            "null, not omitted"
+        );
+    }
+
+    #[test]
+    fn response_get_audio_segment_round_trips_a_segment() {
+        let resp = Response::GetAudioSegment {
+            ok: true,
+            segment: Some(AudioSegmentDetail {
+                id: 7,
+                start_timestamp_ms: 1_700_000_000_000,
+                end_timestamp_ms: 1_700_000_030_000,
+                source: "system".into(),
+                transcript: Some("hello".into()),
+                transcribed: true,
+            }),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["segment"]["start_timestamp_ms"], 1_700_000_000_000_i64);
+        assert_eq!(v["segment"]["end_timestamp_ms"], 1_700_000_030_000_i64);
+        assert_eq!(v["segment"]["source"], "system");
+        assert_eq!(v["segment"]["transcript"], "hello");
+        assert_eq!(v["segment"]["transcribed"], true);
+        let back: Response = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, resp);
     }
 
     #[test]
