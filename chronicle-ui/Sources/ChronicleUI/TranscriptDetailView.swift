@@ -65,7 +65,9 @@ struct TranscriptDetailView: View {
                 }
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(label) audio from \(start) to \(end)")
+            .accessibilityLabel(
+                "\(label) audio from \(start) to \(end), \(seconds) \(seconds == 1 ? "second" : "seconds")"
+            )
             Spacer()
         }
         .padding(8)
