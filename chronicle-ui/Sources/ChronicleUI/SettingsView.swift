@@ -65,10 +65,12 @@ struct SettingsView: View {
     }
 
     /// Pause/Resume sits in a footer outside the scroll view, so it stays in
-    /// view however tall the rows grow (CHR-199).
+    /// view however tall the rows grow (CHR-199). The More button shares the
+    /// footer rather than floating over the rows, where it would swallow
+    /// scroll-wheel input.
     private var generalTab: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
                 ScrollView(.vertical) {
                     VStack(spacing: 0) {
                         generalRows
@@ -83,30 +85,26 @@ struct SettingsView: View {
                 } action: { _, more in
                     showsMoreButton = more
                 }
-                .overlay(alignment: .bottom) {
-                    ZStack {
-                        if showsMoreButton {
-                            moreButton { proxy.scrollTo(Self.scrollEndID, anchor: .bottom) }
-                        }
+
+                Divider()
+
+                HStack {
+                    if showsMoreButton {
+                        moreButton { proxy.scrollTo(Self.scrollEndID, anchor: .bottom) }
                     }
-                    .animation(.easeOut(duration: 0.15), value: showsMoreButton)
+                    Spacer()
+                    Button(isPaused ? "Resume Capture" : "Pause Capture") {
+                        togglePause()
+                    }
+                    .controlSize(.large)
+                    .disabled(Self.pauseButtonDisabled(
+                        inFlight: isPauseInFlight,
+                        connected: connection.state == .connected,
+                        hasCurrentStatus: connection.currentStatus != nil))
                 }
+                .animation(.easeOut(duration: 0.15), value: showsMoreButton)
+                .padding(.top, 12)
             }
-
-            Divider()
-
-            HStack {
-                Spacer()
-                Button(isPaused ? "Resume Capture" : "Pause Capture") {
-                    togglePause()
-                }
-                .controlSize(.large)
-                .disabled(Self.pauseButtonDisabled(
-                    inFlight: isPauseInFlight,
-                    connected: connection.state == .connected,
-                    hasCurrentStatus: connection.currentStatus != nil))
-            }
-            .padding(.top, 12)
         }
     }
 
@@ -125,7 +123,6 @@ struct SettingsView: View {
         .controlSize(.small)
         .accessibilityLabel("Scroll to more settings")
         .accessibilityInputLabels(["More", "Scroll to more settings"])
-        .padding(.bottom, 8)
         .transition(.opacity)
     }
 
