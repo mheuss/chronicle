@@ -36,7 +36,7 @@ pub enum Request {
     GetScreenshot {
         id: i64,
     },
-    /// Fetch one audio segment by row id, for the transcript window.
+    /// Fetch one audio segment by row id.
     GetAudioSegment {
         id: i64,
     },
@@ -395,7 +395,7 @@ pub struct SearchHit {
     pub rank: f64,
 }
 
-/// One audio segment, as the transcript window shows it.
+/// One audio segment row, as sent over IPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioSegmentDetail {
     pub id: i64,

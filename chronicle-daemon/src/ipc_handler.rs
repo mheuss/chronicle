@@ -1897,7 +1897,7 @@ mod tests {
     async fn get_audio_segment_text_without_model_is_transcribed() {
         let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
             handler_with_full_channels(8, true).await;
-        // A legacy row shape that `insert_audio_segment` may refuse.
+        // Raw SQL: `insert_audio_segment` isn't meant to write text with no model.
         let conn = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
         conn.execute(
             "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path, transcript) \
@@ -1910,6 +1910,26 @@ mod tests {
         let seg = fetch_audio(&handler, id).expect("the inserted row");
         assert_eq!(seg.transcript.as_deref(), Some("hello"));
         assert!(seg.transcribed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_audio_segment_storage_error_returns_invalid_request() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let conn = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        conn.execute("DROP TABLE audio_segments", []).unwrap();
+
+        match handler.handle(Request::GetAudioSegment { id: 1 }) {
+            Response::Error { ok, code, message } => {
+                assert!(!ok);
+                assert_eq!(code, chronicle_ipc::ErrorCode::InvalidRequest);
+                assert!(
+                    message.starts_with("get_audio_segment failed: "),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Error response, got {other:?}"),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
