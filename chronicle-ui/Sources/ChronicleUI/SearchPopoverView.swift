@@ -289,8 +289,7 @@ struct SearchPopoverView: View {
             List(results, id: \.rowKey) { hit in
                 switch hit.source {
                 case .screen:
-                    // [A11y] Wrap each row in a Button so the result is keyboard-
-                    // accessible (Tab/Shift-Tab to focus, Return/Space to open).
+                    // [A11y] Button row. Keyboard opening doesn't work yet (CHR-201).
                     Button {
                         NSApp.activate(ignoringOtherApps: true)
                         openWindow(id: "screenshot", value: hit.id)
@@ -298,7 +297,18 @@ struct SearchPopoverView: View {
                         ResultRow(hit: hit)
                     }
                     .buttonStyle(.plain)
-                case .audio, .unknown:
+                case .audio:
+                    Button {
+                        NSApp.activate(ignoringOtherApps: true)
+                        openWindow(
+                            id: "transcript",
+                            value: TranscriptRef(id: hit.id, startTimestampMs: hit.timestampMs)
+                        )
+                    } label: {
+                        ResultRow(hit: hit)
+                    }
+                    .buttonStyle(.plain)
+                case .unknown:
                     ResultRow(hit: hit)
                         .accessibilityElement(children: .combine)
                 }

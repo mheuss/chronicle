@@ -71,5 +71,14 @@ struct ChronicleApp: App {
             }
         }
         .windowResizability(.contentMinSize)
+
+        WindowGroup("Transcript", id: "transcript", for: TranscriptRef.self) { $ref in
+            if let ref {
+                TranscriptDetailView(ref: ref)
+                    .environment(connection)
+                    .frame(minWidth: 480, minHeight: 320)
+            }
+        }
+        .windowResizability(.contentMinSize)
     }
 }

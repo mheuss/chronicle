@@ -317,7 +317,8 @@ final class DaemonConnection {
     }
 
     /// Fetch a single screenshot's metadata by id. Returns `nil` when the id
-    /// is unknown (e.g. retention cleanup removed the row).
+    /// is unknown (e.g. retention cleanup removed the row). Throws
+    /// `daemonError` when the daemon reports a failure.
     func getScreenshot(id: Int64) async throws -> SearchHit? {
         struct Req: Codable, Sendable {
             let type: String
@@ -328,6 +329,21 @@ final class DaemonConnection {
             expecting: GetScreenshotResponse.self
         )
         return response.hit
+    }
+
+    /// Fetch one audio segment by id. Returns `nil` when the id is unknown,
+    /// such as after retention cleanup. Throws `daemonError` when the daemon
+    /// reports a failure or doesn't know the request.
+    func getAudioSegment(id: Int64) async throws -> AudioSegmentDetail? {
+        struct Req: Codable, Sendable {
+            let type: String
+            let id: Int64
+        }
+        let response = try await sendRequest(
+            Req(type: "get_audio_segment", id: id),
+            expecting: GetAudioSegmentResponse.self
+        )
+        return response.segment
     }
 
     /// Pause screen + audio capture. Returns the `paused` value from the
@@ -406,13 +422,21 @@ final class DaemonConnection {
             let responseLine = try await mySession.send(line)
             if self.session === mySession { self.watchForReplies() }
             let responseData = Data(responseLine.utf8)
+            // Before `Res`: a `Res` whose payload is optional decodes an error
+            // reply as a success with no payload.
+            if (try? self.decoder.decode(ReplyEnvelope.self, from: responseData))?.type == "error" {
+                let err: ErrorResponse
+                do {
+                    err = try self.decoder.decode(ErrorResponse.self, from: responseData)
+                } catch {
+                    throw IPCError.malformedResponse(String(describing: error))
+                }
+                throw IPCError.daemonError(err.message, code: err.code)
+            }
             do {
                 return try self.decoder.decode(Res.self, from: responseData)
-            } catch let firstError {
-                if let err = try? self.decoder.decode(ErrorResponse.self, from: responseData) {
-                    throw IPCError.daemonError(err.message, code: err.code)
-                }
-                throw IPCError.malformedResponse(String(describing: firstError))
+            } catch {
+                throw IPCError.malformedResponse(String(describing: error))
             }
         }
         requestQueue = Task { _ = try? await task.value }
@@ -829,6 +853,11 @@ struct ErrorResponse: Codable, Sendable {
     let message: String
 }
 
+/// The field every daemon reply carries.
+private struct ReplyEnvelope: Decodable {
+    let type: String
+}
+
 // MARK: - Search
 
 struct SearchHit: Codable, Sendable, Hashable {
@@ -887,6 +916,23 @@ struct GetScreenshotResponse: Codable, Sendable {
     let hit: SearchHit?
 }
 
+struct AudioSegmentDetail: Codable, Sendable, Hashable {
+    let id: Int64
+    let startTimestampMs: Int64
+    let endTimestampMs: Int64
+    /// Kept as a String. A strict enum would throw on a new value and fail
+    /// the whole reply.
+    let source: String
+    let transcript: String?
+    let transcribed: Bool
+}
+
+struct GetAudioSegmentResponse: Codable, Sendable {
+    let type: String
+    let ok: Bool
+    let segment: AudioSegmentDetail?
+}
+
 struct PauseResumeResponse: Codable, Sendable {
     let type: String
     let ok: Bool
@@ -930,6 +976,19 @@ enum IPCError: Error, LocalizedError, Equatable {
         case .daemonError(let msg, _): "Daemon error: \(msg)"
         case .invalidUTF8: "Response contained invalid UTF-8"
         case .malformedResponse(let detail): "Malformed daemon response: \(detail)"
+        }
+    }
+
+    /// `true` for a transport failure: the session ended or was already gone
+    /// before a reply arrived. A bad reply, such as `responseTooLarge`, also
+    /// ends the session but is not one of these.
+    var isConnectionLoss: Bool {
+        switch self {
+        case .notConnected, .writeFailed, .readFailed, .connectionClosed:
+            true
+        case .socketCreationFailed, .pathTooLong, .connectionFailed, .encodingFailed,
+             .responseTooLarge, .daemonError, .invalidUTF8, .malformedResponse:
+            false
         }
     }
 }

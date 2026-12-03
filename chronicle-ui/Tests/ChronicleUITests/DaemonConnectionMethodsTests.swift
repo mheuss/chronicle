@@ -121,6 +121,119 @@ struct DaemonConnectionMethodsTests {
         #expect(hit == nil)
     }
 
+    @Test("getScreenshot throws daemonError on an error reply")
+    func getScreenshotErrorReplyThrows() async throws {
+        let pair = try SocketPairHelper.make()
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let serverFD = pair.serverFD
+
+        let reply = #"{"type":"error","ok":false,"code":"invalid_request","message":"get_screenshot failed: disk I/O error"}"#
+        let daemonTask = blockingServer {
+            respondToOneRequest(on: serverFD, with: reply)
+            Darwin.close(serverFD)
+        }
+
+        do {
+            let hit = try await conn.getScreenshot(id: 5)
+            Issue.record("Expected daemonError, got \(String(describing: hit))")
+        } catch IPCError.daemonError(let message, let code) {
+            #expect(message == "get_screenshot failed: disk I/O error")
+            #expect(code == .invalidRequest)
+        } catch {
+            Issue.record("Expected IPCError.daemonError, got \(error)")
+        }
+        _ = await daemonTask.value
+    }
+
+    @Test("getScreenshot throws malformedResponse on an error reply with no message")
+    func getScreenshotMalformedErrorReplyThrows() async throws {
+        let pair = try SocketPairHelper.make()
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let serverFD = pair.serverFD
+
+        let reply = #"{"type":"error","ok":false}"#
+        let daemonTask = blockingServer {
+            respondToOneRequest(on: serverFD, with: reply)
+            Darwin.close(serverFD)
+        }
+
+        do {
+            let hit = try await conn.getScreenshot(id: 5)
+            Issue.record("Expected malformedResponse, got \(String(describing: hit))")
+        } catch IPCError.malformedResponse {
+        } catch {
+            Issue.record("Expected IPCError.malformedResponse, got \(error)")
+        }
+        _ = await daemonTask.value
+    }
+
+    @Test("getAudioSegment sends the id and decodes the segment")
+    func getAudioSegmentFound() async throws {
+        let pair = try SocketPairHelper.make()
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let serverFD = pair.serverFD
+
+        let reply = """
+        {"type":"get_audio_segment","ok":true,"segment":{"id":3,"start_timestamp_ms":1700000000000,"end_timestamp_ms":1700000030000,"source":"system","transcript":"hello there","transcribed":true}}
+        """
+        let daemonTask = blockingServer {
+            let reqBytes = readLineSync(from: serverFD)
+            let req = reqBytes.flatMap { String(bytes: $0, encoding: .utf8) } ?? ""
+            #expect(req.contains("\"type\":\"get_audio_segment\""))
+            #expect(req.contains("\"id\":3"))
+            writeAll(reply + "\n", to: serverFD)
+            Darwin.close(serverFD)
+        }
+
+        let segment = try await conn.getAudioSegment(id: 3)
+        _ = await daemonTask.value
+
+        let seg = try #require(segment)
+        #expect(seg.id == 3)
+        #expect(seg.source == "system")
+        #expect(seg.transcript == "hello there")
+    }
+
+    @Test("getAudioSegment returns nil when the daemon reports no segment")
+    func getAudioSegmentNotFound() async throws {
+        let pair = try SocketPairHelper.make()
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let serverFD = pair.serverFD
+
+        let reply = #"{"type":"get_audio_segment","ok":true,"segment":null}"#
+        let daemonTask = blockingServer {
+            respondToOneRequest(on: serverFD, with: reply)
+            Darwin.close(serverFD)
+        }
+
+        let segment = try await conn.getAudioSegment(id: 999)
+        _ = await daemonTask.value
+
+        #expect(segment == nil)
+    }
+
+    @Test("getAudioSegment against an old daemon throws a readable daemonError")
+    func getAudioSegmentOldDaemonThrows() async throws {
+        let pair = try SocketPairHelper.make()
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let serverFD = pair.serverFD
+
+        let reply = #"{"type":"error","ok":false,"code":"invalid_request","message":"invalid request"}"#
+        let daemonTask = blockingServer {
+            respondToOneRequest(on: serverFD, with: reply)
+            Darwin.close(serverFD)
+        }
+
+        do {
+            let segment = try await conn.getAudioSegment(id: 3)
+            Issue.record("Expected daemonError, got \(String(describing: segment))")
+        } catch let error as IPCError {
+            #expect(error == .daemonError("invalid request", code: .invalidRequest))
+            #expect(error.errorDescription == "Daemon error: invalid request")
+        }
+        _ = await daemonTask.value
+    }
+
     @Test("pauseCapture returns true and triggers a status refresh")
     func pauseCaptureRoundTrip() async throws {
         let pair = try SocketPairHelper.make()

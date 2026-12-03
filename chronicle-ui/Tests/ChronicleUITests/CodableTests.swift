@@ -366,6 +366,37 @@ struct CodableTests {
         #expect(resp.hit == nil)
     }
 
+    @Test("GetAudioSegmentResponse decodes a segment, a null segment, and any source")
+    func getAudioSegmentResponseDecodes() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let present = """
+        {"type":"get_audio_segment","ok":true,"segment":{"id":3,"start_timestamp_ms":1700000000000,"end_timestamp_ms":1700000030000,"source":"mic","transcript":"hello there","transcribed":true}}
+        """
+        let seg = try #require(
+            try decoder.decode(GetAudioSegmentResponse.self, from: Data(present.utf8)).segment
+        )
+        #expect(seg.id == 3)
+        #expect(seg.startTimestampMs == 1_700_000_000_000)
+        #expect(seg.endTimestampMs == 1_700_000_030_000)
+        #expect(seg.source == "mic")
+        #expect(seg.transcript == "hello there")
+        #expect(seg.transcribed)
+
+        let null = #"{"type":"get_audio_segment","ok":true,"segment":null}"#
+        #expect(try decoder.decode(GetAudioSegmentResponse.self, from: Data(null.utf8)).segment == nil)
+
+        let newSource = """
+        {"type":"get_audio_segment","ok":true,"segment":{"id":4,"start_timestamp_ms":1,"end_timestamp_ms":2,"source":"bluetooth","transcript":null,"transcribed":false}}
+        """
+        let other = try #require(
+            try decoder.decode(GetAudioSegmentResponse.self, from: Data(newSource.utf8)).segment
+        )
+        #expect(other.source == "bluetooth")
+        #expect(other.transcript == nil)
+        #expect(!other.transcribed)
+    }
+
     @Test("PauseResumeResponse decodes both variants")
     func pauseResumeResponseDecodes() throws {
         let pauseJson = """
