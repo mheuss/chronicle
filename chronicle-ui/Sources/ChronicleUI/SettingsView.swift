@@ -16,7 +16,7 @@ struct SettingsView: View {
     /// alters no daemon state, so without this the picker would silently snap
     /// back with nothing said.
     @State private var provisionRejection: String?
-    @State private var hasMoreBelow: Bool = false
+    @State private var showsBottomFade: Bool = false
 
     var body: some View {
         TabView {
@@ -77,7 +77,7 @@ struct SettingsView: View {
                     contentHeight: geometry.contentSize.height,
                     visibleBottom: geometry.visibleRect.maxY)
             } action: { _, more in
-                hasMoreBelow = more
+                showsBottomFade = more
             }
             // A mask, not a coloured overlay, so the fade matches whatever
             // background the tab draws.
@@ -85,10 +85,10 @@ struct SettingsView: View {
                 VStack(spacing: 0) {
                     Rectangle()
                     LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: hasMoreBelow ? 28 : 0)
+                        .frame(height: showsBottomFade ? 28 : 0)
                 }
             }
-            .animation(.easeOut(duration: 0.15), value: hasMoreBelow)
+            .animation(.easeOut(duration: 0.15), value: showsBottomFade)
 
             Divider()
 

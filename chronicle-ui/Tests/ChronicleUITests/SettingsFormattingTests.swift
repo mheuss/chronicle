@@ -242,4 +242,10 @@ struct SettingsScrollCueTests {
     func roundingSlack() {
         #expect(!SettingsView.hasMoreBelow(contentHeight: 440.5, visibleBottom: 440))
     }
+
+    @Test("exactly one point left shows no fade; just over one does")
+    func slackEdge() {
+        #expect(!SettingsView.hasMoreBelow(contentHeight: 441, visibleBottom: 440))
+        #expect(SettingsView.hasMoreBelow(contentHeight: 441.01, visibleBottom: 440))
+    }
 }
