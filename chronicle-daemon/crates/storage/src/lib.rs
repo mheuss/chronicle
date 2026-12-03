@@ -204,7 +204,14 @@ impl Storage {
     }
 
     /// Insert an audio segment record and return the assigned row ID.
+    ///
+    /// Returns [`StorageError::TranscriptWithoutModel`] and writes nothing when
+    /// `meta.transcript` is `Some` but `meta.whisper_model` is `None`. That row
+    /// would read as both "has speech" and "needs transcription".
     pub async fn insert_audio_segment(&self, meta: AudioSegmentMetadata) -> Result<i64> {
+        if meta.transcript.is_some() && meta.whisper_model.is_none() {
+            return Err(StorageError::TranscriptWithoutModel);
+        }
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
@@ -219,41 +226,6 @@ impl Storage {
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
             audio::get(&conn, id)
-        })
-        .await?
-    }
-
-    /// Attach or replace **only** the transcript column for an audio segment.
-    ///
-    /// Prefer [`Storage::update_transcript_full`] — that is what the transcription
-    /// pipeline uses, and it also records the model variant and detected language.
-    /// This narrower setter is retained for the transcript-only case and
-    /// currently has no production caller.
-    ///
-    /// It can write two rows the row-state contract has no room for:
-    ///
-    /// 1. **It cannot express "transcribed, no speech found."** Taking `String`,
-    ///    the closest it can do is `""` — a blank shape that is neither NULL nor
-    ///    speech, and that nothing queries for.
-    /// 2. **It writes text without a model.** This setter never touches
-    ///    `whisper_model`, so any non-empty text it writes lands in a row that is
-    ///    simultaneously "has speech" (non-NULL `transcript`) and "needs
-    ///    transcription" (`whisper_model IS NULL`). [`Storage::pending_transcriptions`]
-    ///    excludes rows with text, so such a row is never re-queued, but it also
-    ///    never gets a model stamp.
-    ///    [`Storage::insert_audio_segment`] can produce the same shape, since
-    ///    `AudioSegmentMetadata` takes the two fields independently.
-    ///
-    /// Migration 003 will not clear such a row — its `whisper_model IS NOT NULL`
-    /// clause exists for exactly this — but nothing stops one being written.
-    /// To record a silent segment, call [`Storage::update_transcript_full`] with
-    /// `transcript: None` (CHR-38), whose docs also carry the backfill-predicate
-    /// guidance.
-    pub async fn update_transcript(&self, id: i64, transcript: String) -> Result<()> {
-        let pool = self.pool.clone();
-        tokio::task::spawn_blocking(move || {
-            let conn = pool.get()?;
-            audio::update_transcript(&conn, id, &transcript)
         })
         .await?
     }
@@ -283,8 +255,9 @@ impl Storage {
     ///
     /// It is **not** a storage-wide invariant, and do not read it as one.
     /// [`Storage::insert_audio_segment`] takes `transcript` and `language` as
-    /// independent fields of [`AudioSegmentMetadata`] and inserts them
-    /// unguarded, so that path can still create the shape this one prevents. No
+    /// independent fields of [`AudioSegmentMetadata`]. It refuses text without
+    /// a model, but it does not pair `language` with `transcript`, so that path
+    /// can still create the shape this one prevents. No
     /// caller does today — every production insert passes both as `None` — but
     /// an insert path that starts recording transcripts would need the pairing
     /// applied there too.
@@ -694,10 +667,6 @@ mod tests {
     /// a blank shape — neither NULL nor speech, and queried by nothing — so
     /// they collapse to NULL here, taking `language` with them.
     ///
-    /// Scoped deliberately: [`Storage::update_transcript`] is also public, takes
-    /// `String`, and CAN still write `""`. Its own docs say so. It has no
-    /// production caller, which is why the hole is documented rather than closed.
-    ///
     /// Today's only `update_transcript_full` caller trims first, which is exactly
     /// why this needs its own test: the guard is unreachable from production and
     /// would rot unnoticed.
@@ -719,7 +688,7 @@ mod tests {
                     source: "mic".into(),
                     audio_path: "/data/audio/seg.opus".into(),
                     transcript: Some("prior text".into()),
-                    whisper_model: None,
+                    whisper_model: Some("base".into()),
                     language: None,
                 })
                 .await
@@ -752,6 +721,38 @@ mod tests {
                 "the attempt is still recorded"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn insert_audio_segment_rejects_transcript_without_model() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        })
+        .await
+        .unwrap();
+
+        let result = storage
+            .insert_audio_segment(crate::models::AudioSegmentMetadata {
+                start_timestamp: 1_700_000_000_000,
+                end_timestamp: 1_700_000_030_000,
+                source: "mic".into(),
+                audio_path: "/data/audio/seg.opus".into(),
+                transcript: Some("hello".into()),
+                whisper_model: None,
+                language: None,
+            })
+            .await;
+
+        assert!(matches!(result, Err(StorageError::TranscriptWithoutModel)));
+        let rows: i64 = storage
+            .pool
+            .get()
+            .unwrap()
+            .query_row("SELECT count(*) FROM audio_segments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     /// The trim is real, not just a test: padding is stripped rather than

@@ -19,6 +19,11 @@ pub enum StorageError {
     #[error("task join error: {0}")]
     Join(#[from] tokio::task::JoinError),
 
+    /// An audio insert carried transcript text but no `whisper_model`. That
+    /// row would read as both "has speech" and "needs transcription".
+    #[error("audio segment has a transcript but no whisper_model")]
+    TranscriptWithoutModel,
+
     /// Catch-all for errors that don't fit another variant.
     #[error("{0}")]
     Other(String),

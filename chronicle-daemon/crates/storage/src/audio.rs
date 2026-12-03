@@ -46,20 +46,6 @@ pub(crate) fn get(conn: &Connection, id: i64) -> Result<AudioSegment> {
     Ok(segment)
 }
 
-pub(crate) fn update_transcript(conn: &Connection, id: i64, transcript: &str) -> Result<()> {
-    let rows_affected = conn.execute(
-        "UPDATE audio_segments SET transcript = ?1 WHERE id = ?2",
-        params![transcript, id],
-    )?;
-    if rows_affected == 0 {
-        return Err(crate::error::StorageError::Other(format!(
-            "not found: id {}",
-            id
-        )));
-    }
-    Ok(())
-}
-
 /// `transcript: None` records that transcription ran and found no speech — a
 /// different state from an untranscribed row, which has no `whisper_model`
 /// (CHR-38). Passing `None` also clears any previous transcript from
@@ -203,34 +189,10 @@ mod tests {
     }
 
     #[test]
-    fn update_transcript_updates_existing_row() {
-        let conn = setup_db();
-        let meta = sample_meta();
-        let id = insert(&conn, &meta).unwrap();
-
-        update_transcript(&conn, id, "Updated transcript content").unwrap();
-
-        let segment = get(&conn, id).unwrap();
-        assert_eq!(
-            segment.transcript.as_deref(),
-            Some("Updated transcript content")
-        );
-    }
-
-    #[test]
     fn get_nonexistent_id_returns_error() {
         let conn = setup_db();
         let result = get(&conn, 9999);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn update_transcript_nonexistent_id_returns_error() {
-        let conn = setup_db();
-        let result = update_transcript(&conn, 9999, "some text");
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("not found: id 9999"));
     }
 
     #[test]
@@ -247,35 +209,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn update_transcript_triggers_fts_reindex() {
-        let conn = setup_db();
-        let meta = sample_meta(); // transcript = "meeting notes about project timeline"
-        let id = insert(&conn, &meta).unwrap();
-
-        update_transcript(&conn, id, "quarterly budget review spreadsheet").unwrap();
-
-        // Old term should be gone
-        let old_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM audio_fts WHERE audio_fts MATCH 'timeline'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(old_count, 0);
-
-        // New term should be present
-        let new_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM audio_fts WHERE audio_fts MATCH 'budget'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(new_count, 1);
     }
 
     #[test]
