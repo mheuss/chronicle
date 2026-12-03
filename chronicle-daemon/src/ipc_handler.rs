@@ -1895,9 +1895,17 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn get_audio_segment_text_without_model_is_transcribed() {
-        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
             handler_with_full_channels(8, true).await;
-        let id = insert_audio_at(&handler, 1_700_000_000_000, Some("hello"), None).await;
+        // A legacy row shape that `insert_audio_segment` may refuse.
+        let conn = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        conn.execute(
+            "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path, transcript) \
+             VALUES (1700000000000, 1700000030000, 'system', '/tmp/chr166.opus', 'hello')",
+            [],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
 
         let seg = fetch_audio(&handler, id).expect("the inserted row");
         assert_eq!(seg.transcript.as_deref(), Some("hello"));
