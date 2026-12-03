@@ -121,6 +121,52 @@ struct DaemonConnectionMethodsTests {
         #expect(hit == nil)
     }
 
+    @Test("getScreenshot throws daemonError on an error reply")
+    func getScreenshotErrorReplyThrows() async throws {
+        let pair = try SocketPairHelper.make()
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let serverFD = pair.serverFD
+
+        let reply = #"{"type":"error","ok":false,"code":"invalid_request","message":"get_screenshot failed: disk I/O error"}"#
+        let daemonTask = blockingServer {
+            respondToOneRequest(on: serverFD, with: reply)
+            Darwin.close(serverFD)
+        }
+
+        do {
+            let hit = try await conn.getScreenshot(id: 5)
+            Issue.record("Expected daemonError, got \(String(describing: hit))")
+        } catch IPCError.daemonError(let message, let code) {
+            #expect(message == "get_screenshot failed: disk I/O error")
+            #expect(code == .invalidRequest)
+        } catch {
+            Issue.record("Expected IPCError.daemonError, got \(error)")
+        }
+        _ = await daemonTask.value
+    }
+
+    @Test("getScreenshot throws malformedResponse on an error reply with no message")
+    func getScreenshotMalformedErrorReplyThrows() async throws {
+        let pair = try SocketPairHelper.make()
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let serverFD = pair.serverFD
+
+        let reply = #"{"type":"error","ok":false}"#
+        let daemonTask = blockingServer {
+            respondToOneRequest(on: serverFD, with: reply)
+            Darwin.close(serverFD)
+        }
+
+        do {
+            let hit = try await conn.getScreenshot(id: 5)
+            Issue.record("Expected malformedResponse, got \(String(describing: hit))")
+        } catch IPCError.malformedResponse {
+        } catch {
+            Issue.record("Expected IPCError.malformedResponse, got \(error)")
+        }
+        _ = await daemonTask.value
+    }
+
     @Test("pauseCapture returns true and triggers a status refresh")
     func pauseCaptureRoundTrip() async throws {
         let pair = try SocketPairHelper.make()

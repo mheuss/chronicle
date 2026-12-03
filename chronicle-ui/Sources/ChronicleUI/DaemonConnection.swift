@@ -406,13 +406,21 @@ final class DaemonConnection {
             let responseLine = try await mySession.send(line)
             if self.session === mySession { self.watchForReplies() }
             let responseData = Data(responseLine.utf8)
+            // Before `Res`: a `Res` whose payload is optional decodes an error
+            // reply as a success with no payload.
+            if (try? self.decoder.decode(ReplyEnvelope.self, from: responseData))?.type == "error" {
+                let err: ErrorResponse
+                do {
+                    err = try self.decoder.decode(ErrorResponse.self, from: responseData)
+                } catch {
+                    throw IPCError.malformedResponse(String(describing: error))
+                }
+                throw IPCError.daemonError(err.message, code: err.code)
+            }
             do {
                 return try self.decoder.decode(Res.self, from: responseData)
-            } catch let firstError {
-                if let err = try? self.decoder.decode(ErrorResponse.self, from: responseData) {
-                    throw IPCError.daemonError(err.message, code: err.code)
-                }
-                throw IPCError.malformedResponse(String(describing: firstError))
+            } catch {
+                throw IPCError.malformedResponse(String(describing: error))
             }
         }
         requestQueue = Task { _ = try? await task.value }
@@ -827,6 +835,11 @@ struct ErrorResponse: Codable, Sendable {
     /// field still decodes.
     let code: DaemonErrorCode?
     let message: String
+}
+
+/// The one field every daemon reply carries.
+private struct ReplyEnvelope: Decodable {
+    let type: String
 }
 
 // MARK: - Search
