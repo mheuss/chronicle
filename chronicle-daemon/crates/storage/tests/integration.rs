@@ -130,7 +130,13 @@ async fn full_workflow() {
 
     // 10. Update transcript
     storage
-        .update_transcript(audio_id, "new transcript about CI pipeline".into())
+        .update_transcript_full(
+            audio_id,
+            &audio_path,
+            Some("new transcript about CI pipeline".into()),
+            "base".into(),
+            Some("en".into()),
+        )
         .await
         .unwrap();
 

@@ -44,8 +44,13 @@ before transcription completes. The crate handles this with update methods:
 1. `update_ocr_text(id, text)` runs an UPDATE on the `screenshots` table.
 2. The `screenshots_au` trigger fires, deletes the old FTS entry, and inserts
    the new one.
-3. The same pattern applies for `update_transcript(id, text)` on
-   `audio_segments`.
+3. The same pattern applies for
+   `update_transcript_full(id, audio_path, transcript, model, language)` on
+   `audio_segments`. It writes the transcript and the Whisper model together.
+   A transcript with no model would read as both "has speech" and "needs
+   transcription", so the crate gives you no way to write one.
+   `insert_audio_segment()` refuses that shape with
+   `StorageError::TranscriptWithoutModel`.
 
 This means a row can be inserted with `ocr_text = NULL`, and the FTS index
 updates correctly once the real text arrives.
@@ -55,7 +60,7 @@ updates correctly once the real text arrives.
 ```text
 chronicle-daemon/crates/storage/src/
 ├── lib.rs             Storage struct, async wrappers, connection pool setup
-├── error.rs           StorageError enum (Database, Pool, Io, Join, Other)
+├── error.rs           StorageError enum (Database, Pool, Io, Join, TranscriptWithoutModel, Other)
 ├── models.rs          All public data types (configs, metadata, results, stats)
 ├── schema.rs          Connection PRAGMAs, migration runner (user_version-based)
 ├── files.rs           Date-bucketed path generation, directory creation
