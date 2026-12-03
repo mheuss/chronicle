@@ -47,8 +47,8 @@ before transcription completes. The crate handles this with update methods:
 3. The same pattern applies for
    `update_transcript_full(id, audio_path, transcript, model, language)` on
    `audio_segments`. It writes the transcript and the Whisper model together.
-   A transcript with no model would look like a row that still needs
-   transcription, so the crate gives you no way to write one.
+   A transcript with no model would read as both "has speech" and "needs
+   transcription", so the crate gives you no way to write one.
    `insert_audio_segment()` refuses that shape with
    `StorageError::TranscriptWithoutModel`.
 

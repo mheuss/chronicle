@@ -257,10 +257,9 @@ impl Storage {
     /// [`Storage::insert_audio_segment`] takes `transcript` and `language` as
     /// independent fields of [`AudioSegmentMetadata`]. It refuses text without
     /// a model, but it does not pair `language` with `transcript`, so that path
-    /// can still create the shape this one prevents. No
-    /// caller does today — every production insert passes both as `None` — but
-    /// an insert path that starts recording transcripts would need the pairing
-    /// applied there too.
+    /// can still create the shape this one prevents. No caller does today —
+    /// every production insert passes both as `None` — but an insert path that
+    /// starts recording transcripts would need the pairing applied there too.
     ///
     /// # Backfill guidance
     ///
