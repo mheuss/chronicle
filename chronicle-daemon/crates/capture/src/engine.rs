@@ -485,7 +485,7 @@ impl<'a> CaptureEngine<'a> {
         if self.state() != EngineState::Running {
             return;
         }
-        let shareable = match enumerate_shareable_within(Duration::from_secs(1)) {
+        let shareable = match (self.deps.refresh_shareable)() {
             Ok(shareable) => shareable,
             Err(e) => {
                 log::warn!("ChronicleUI exclusion refresh: lookup failed: {e}");
@@ -695,6 +695,12 @@ fn update_filter(stream: &SCStream, filter: &SCContentFilter) -> std::result::Re
 /// Uses a synchronous channel + block2 callback to bridge the async SCK API.
 pub(crate) fn enumerate_shareable() -> Result<Shareable> {
     enumerate_shareable_within(Duration::from_secs(10))
+}
+
+/// As [`enumerate_shareable`], giving up after 1 s, for a running engine's
+/// exclusion refresh.
+pub(crate) fn refresh_shareable() -> Result<Shareable> {
+    enumerate_shareable_within(Duration::from_secs(1))
 }
 
 /// As [`enumerate_shareable`], giving up after `timeout`.
@@ -1040,6 +1046,7 @@ mod tests {
 
         let deps = crate::deps::EngineDeps {
             enumerate_shareable: empty_displays,
+            refresh_shareable: empty_displays,
             start_stream: unreachable_start,
             stop_stream: unreachable_stop,
         };
@@ -1080,6 +1087,7 @@ mod tests {
 
         let deps = crate::deps::EngineDeps {
             enumerate_shareable: crate::engine::enumerate_shareable,
+            refresh_shareable: crate::engine::refresh_shareable,
             start_stream: fail_on_third_start,
             stop_stream: fail_on_first_stop,
         };
@@ -1125,6 +1133,7 @@ mod tests {
 
         let deps = crate::deps::EngineDeps {
             enumerate_shareable: crate::engine::enumerate_shareable,
+            refresh_shareable: crate::engine::refresh_shareable,
             start_stream: fail_on_second_start,
             stop_stream: always_stop_ok,
         };
@@ -1231,9 +1240,47 @@ mod tests {
         }
     }
 
+    fn no_ui_running() -> Result<Shareable> {
+        Ok(Shareable {
+            displays: Vec::new(),
+            ui_apps: Vec::new(),
+        })
+    }
+
+    fn lookup_fails() -> Result<Shareable> {
+        Err(CaptureError::ScreenCaptureKit("lookup failed".into()))
+    }
+
+    fn lookup_must_not_run() -> Result<Shareable> {
+        panic!("a stopped engine must not look up shareable content")
+    }
+
+    fn engine_with_refresh_lookup(
+        state: EngineState,
+        lookup: fn() -> Result<Shareable>,
+    ) -> CaptureEngine<'static> {
+        let mut engine = test_engine_with_state(state);
+        engine.deps.refresh_shareable = lookup;
+        engine
+    }
+
     #[test]
     fn refresh_ui_exclusion_on_a_stopped_engine_does_nothing() {
-        let mut engine = test_engine_with_state(EngineState::Idle);
+        let mut engine = engine_with_refresh_lookup(EngineState::Idle, lookup_must_not_run);
+        engine.refresh_ui_exclusion();
+        assert_eq!(engine.excluded_pids, Some(vec![42]));
+    }
+
+    #[test]
+    fn refresh_ui_exclusion_records_the_processes_it_now_excludes() {
+        let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
+        engine.refresh_ui_exclusion();
+        assert_eq!(engine.excluded_pids, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_failed_refresh_lookup_keeps_the_recorded_processes() {
+        let mut engine = engine_with_refresh_lookup(EngineState::Running, lookup_fails);
         engine.refresh_ui_exclusion();
         assert_eq!(engine.excluded_pids, Some(vec![42]));
     }

@@ -1466,10 +1466,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     }
                 }
             }
-            _ = ui_refresh.requested() => {
-                ipc_handler::run_ui_refresh(&ui_refresh, || supervisor.refresh_ui_exclusion())
-                    .await;
-            }
             _ = lock_recheck_due(supervisor.gates().screen_locked, &mut lock_recheck) => {
                 if !recheck_finds_unlock(&mut supervisor) {
                     continue;
@@ -1493,6 +1489,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             _ = permission_gate::held_resume_due(held.due()) => held.on_deadline(),
+            _ = ui_refresh.requested() => {
+                ipc_handler::run_ui_refresh(&ui_refresh, || supervisor.refresh_ui_exclusion())
+                    .await;
+            }
         }
     }
     monitor_handle.abort();

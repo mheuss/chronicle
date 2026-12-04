@@ -467,7 +467,8 @@ pub enum SearchFilter {
 pub trait RequestHandler: Send + Sync + 'static {
     fn handle(&self, req: Request) -> Response;
 
-    /// Runs once for each accepted connection, before its first request.
+    /// Runs once for each accepted connection, before its first request. It
+    /// runs on the accept loop, so it must return quickly.
     fn on_connect(&self) {}
 }
 

@@ -12,6 +12,7 @@ use chronicle_ipc::{
 use tokio::sync::mpsc;
 
 use crate::pipeline::counters::PipelineCounters;
+use crate::provisioning::TranscriptionStatusCell;
 
 /// How long a `prepare_playback` waits for a requested exclusion refresh.
 const UI_REFRESH_WAIT: Duration = Duration::from_millis(500);
@@ -74,7 +75,6 @@ where
     refresh().await;
     ui.complete_through(through);
 }
-use crate::provisioning::TranscriptionStatusCell;
 
 /// Sample rate for the INFO search-latency log: 1 in N successful searches.
 /// DEBUG carries every search but is off by default; this sampled INFO line
@@ -192,7 +192,7 @@ pub struct DaemonHandler {
     /// Backstop for a wedged daemon — `try_begin` is a CAS plus one ArcSwap
     /// store, so a real accept/reject replies in microseconds.
     model_reply_timeout: Duration,
-    /// Exclusion refreshes, requested on each UI connection.
+    /// Exclusion refreshes, requested on every accepted IPC connection.
     ui_refresh: Arc<UiRefresh>,
 }
 
@@ -2153,22 +2153,28 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn prepare_playback_waits_for_a_requested_refresh() {
         let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        prepare(&handler, id, start);
         handler.on_connect();
         let target = handler.ui_refresh.target();
         let ui = Arc::clone(&handler.ui_refresh);
+        let started = Instant::now();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
             ui.complete_through(target);
         });
-        let started = Instant::now();
         let resp = prepare(&handler, id, start);
-        assert!(started.elapsed() >= Duration::from_millis(100));
+        let elapsed = started.elapsed();
+        assert!(
+            (Duration::from_millis(100)..UI_REFRESH_WAIT).contains(&elapsed),
+            "{elapsed:?}"
+        );
         assert!(prepared_playback(resp).is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn prepare_playback_replies_after_a_refresh_timeout() {
         let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        prepare(&handler, id, start);
         handler.on_connect();
         let started = Instant::now();
         let resp = prepare(&handler, id, start);
