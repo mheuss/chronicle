@@ -162,25 +162,27 @@ impl PlaybackCache {
             self.seq.fetch_add(1, Ordering::Relaxed)
         ));
         let written = (|| -> Result<()> {
-            self.media.write_file(&tmp, &wav_bytes(&samples))?;
+            self.media.write_new_file(&tmp, &wav_bytes(&samples))?;
             std::fs::File::open(&tmp)?.sync_all()?;
             std::fs::rename(&tmp, &path)?;
             Ok(())
         })();
         if let Err(e) = written {
-            remove_logged(&self.media, &tmp);
+            if std::fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_file()) {
+                remove_logged(&self.media, &tmp);
+            }
             return Err(e);
         }
-        self.evict_to_cap();
+        self.evict_to_cap(&path);
         Ok(Some(PreparedPlayback {
             path,
             duration_ms: duration_ms_from_samples(samples.len() as u64),
         }))
     }
 
-    /// Deletes the oldest cached files by mtime until `MAX_FILES` remain.
-    /// Caller holds the lock.
-    fn evict_to_cap(&self) {
+    /// Deletes the oldest cached files by mtime until `MAX_FILES` remain,
+    /// never `keep`, the file just written. Caller holds the lock.
+    fn evict_to_cap(&self, keep: &Path) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
@@ -188,13 +190,14 @@ impl PlaybackCache {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
             .filter(|e| e.file_name().to_str().and_then(parse_cache_name).is_some())
+            .filter(|e| e.path() != keep)
             .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
             .collect();
-        if cached.len() <= MAX_FILES {
+        if cached.len() < MAX_FILES {
             return;
         }
         cached.sort();
-        for (_, path) in &cached[..cached.len() - MAX_FILES] {
+        for (_, path) in &cached[..=cached.len() - MAX_FILES] {
             remove_logged(&self.media, path);
         }
     }
@@ -503,6 +506,49 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let r = s.prepare_playback(id, 1_000, one_second(&calls)).await;
         assert!(r.is_err());
+        assert!(!dir.join(cache_name(id, 1_000)).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cached_wav_is_not_served_after_its_row_is_deleted() {
+        let (_d, s) = storage(2).await;
+        let id = insert(&s, 1_000, "audio/a.opus").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        s.prepare_playback(id, 1_000, one_second(&calls))
+            .await
+            .unwrap()
+            .unwrap();
+        let c = rusqlite::Connection::open(s.base_dir().join("chronicle.db")).unwrap();
+        c.execute("DELETE FROM audio_segments WHERE id = ?1", [id])
+            .unwrap();
+        let r = s
+            .prepare_playback(id, 1_000, one_second(&calls))
+            .await
+            .unwrap();
+        assert_eq!(r, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_symlink_at_the_temp_name_is_not_followed() {
+        let (_d, s) = storage(2).await;
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("victim");
+        std::fs::write(&target, b"outside").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let id = insert(&s, 1_000, "audio/a.opus").await;
+        let dir = s.base_dir().join(SUBDIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(format!(".{id}-1000.wav.tmp-{}-0", std::process::id()));
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        assert!(
+            s.prepare_playback(id, 1_000, one_second(&calls))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"outside");
+        assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o777, 0o644);
         assert!(!dir.join(cache_name(id, 1_000)).exists());
     }
 

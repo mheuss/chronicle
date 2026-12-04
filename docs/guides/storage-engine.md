@@ -81,8 +81,8 @@ chronicle-daemon/crates/storage/src/
 `lib.rs` is the public API surface. Every public method is `async` and uses
 `tokio::task::spawn_blocking` to run synchronous rusqlite calls on the blocking
 thread pool. The inner modules (`screenshots`, `audio`, `search`, `retention`,
-`files`, `schema`, `playback_cache`) are all `pub(crate)` — callers only interact through the
-`Storage` struct.
+`files`, `schema`, `playback_cache`) are all `pub(crate)` — callers only
+interact through the `Storage` struct.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs
 `setup_connection()` on every new connection to set PRAGMAs: `journal_mode=WAL`,

@@ -90,6 +90,21 @@ impl MediaManager {
         Ok(())
     }
 
+    /// Create a new file with owner-only permissions and write bytes to it.
+    /// Fails if anything already sits at `path`, a symlink included, so the
+    /// write can never follow a planted link out of the storage root.
+    pub(crate) fn write_new_file(&self, path: &Path, data: &[u8]) -> Result<()> {
+        self.validate_path(path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE)
+            .open(path)?;
+        file.write_all(data)?;
+        file.set_permissions(std::fs::Permissions::from_mode(FILE_MODE))?;
+        Ok(())
+    }
+
     /// Move (rename) a file from one path to another, then set 0o600.
     /// The `from` path is not validated because it may be in a staging
     /// directory outside base_dir. The `to` path must be under base_dir.
