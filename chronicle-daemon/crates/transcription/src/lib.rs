@@ -923,10 +923,16 @@ mod tests {
             "expected ~48000 samples, got {}",
             pcm.len()
         );
-        // The same file at 16 kHz must be exactly a third as long. A pre-skip
-        // scaled for the wrong rate breaks this; the range above does not see it.
+        // Exact lengths: 50 frames of 960 samples at 48 kHz (320 at 16 kHz),
+        // less the pre-skip the encoder wrote. The range above does not see a
+        // pre-skip that is dropped or scaled wrong.
+        let bytes = std::fs::read(&path).unwrap();
+        let head = bytes.windows(8).position(|w| w == b"OpusHead").unwrap();
+        let pre_skip = u16::from_le_bytes([bytes[head + 10], bytes[head + 11]]) as usize;
+        assert!(pre_skip > 0);
+        assert_eq!(pcm.len(), 50 * 960 - pre_skip);
         let pcm16 = decode_opus_16k_mono(&path).unwrap();
-        assert_eq!(pcm.len(), 3 * pcm16.len());
+        assert_eq!(pcm16.len(), 50 * 320 - pre_skip / 3);
     }
 
     #[test]
