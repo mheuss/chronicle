@@ -8,7 +8,8 @@
 //!   build with `--no-default-features --features cpu` for CPU-only — the daemon
 //!   forwards this as its `transcription-cpu` feature). Loads a ggml model once
 //!   and shares it.
-//! - [`decode_opus_16k_mono`] — Opus → 16 kHz mono f32, the format whisper wants.
+//! - [`decode_opus_mono`] — Opus → mono f32 at a chosen rate. [`decode_opus_16k_mono`]
+//!   is its 16 kHz form, the format whisper wants.
 //! - The model-path convention and the [`ModelVariant`] allow-list, so the daemon's
 //!   startup presence check and the loader agree on what is valid and where to look.
 //!
@@ -228,16 +229,26 @@ pub fn concat_segment_text<'a>(segments: impl IntoIterator<Item = &'a str>) -> S
 const DECODE_RATE: usize = 16_000;
 /// The rate `chronicle-audio` encodes at. `encode_rate_matches_the_audio_crate` pins it.
 const ENCODE_RATE: usize = 48_000;
-/// Max samples libopus can return for one packet at 16 kHz mono (120 ms).
-const MAX_SAMPLES_PER_PACKET: usize = 1_920;
+/// Rates libopus decodes to.
+const SUPPORTED_RATES: [u32; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
 
-/// Decode an Ogg/Opus segment to 16 kHz mono f32 PCM.
-///
-/// libopus resamples and downmixes to the decoder's output format itself, so
-/// there is no separate resampler and the OpusHead channel count is not
-/// checked. Pre-skip is dropped per the OpusHead, and the final granule
-/// position clamps the tail.
+/// Decode an Ogg/Opus segment to 16 kHz mono f32 PCM, the format whisper wants.
 pub fn decode_opus_16k_mono(path: &Path) -> Result<Vec<f32>, TranscriptionError> {
+    decode_opus_mono(path, DECODE_RATE as u32)
+}
+
+/// Decode an Ogg/Opus segment to mono f32 PCM at `rate`.
+///
+/// libopus resamples and downmixes to the output format itself. There is no
+/// separate resampler, and the OpusHead channel count is not checked. Pre-skip
+/// is dropped per the OpusHead. The final granule position clamps the tail.
+pub fn decode_opus_mono(path: &Path, rate: u32) -> Result<Vec<f32>, TranscriptionError> {
+    if !SUPPORTED_RATES.contains(&rate) {
+        return Err(TranscriptionError::Decode("unsupported rate".into()));
+    }
+    let rate = rate as usize;
+    // 120 ms, the longest packet libopus returns.
+    let max_samples_per_packet = rate * 120 / 1_000;
     let file = std::fs::File::open(path)
         .map_err(|e| TranscriptionError::Decode(format!("open {}: {e}", path.display())))?;
     let mut reader = PacketReader::new(std::io::BufReader::new(file));
@@ -258,11 +269,11 @@ pub fn decode_opus_16k_mono(path: &Path) -> Result<Vec<f32>, TranscriptionError>
         .map_err(|e| TranscriptionError::Decode(format!("read OpusTags: {e}")))?
         .ok_or_else(|| TranscriptionError::Decode("missing OpusTags".into()))?;
 
-    let mut decoder = Decoder::new(DECODE_RATE as u32, Channels::Mono)
+    let mut decoder = Decoder::new(rate as u32, Channels::Mono)
         .map_err(|e| TranscriptionError::Decode(format!("decoder create: {e}")))?;
 
     let mut pcm: Vec<f32> = Vec::new();
-    let mut buf = vec![0f32; MAX_SAMPLES_PER_PACKET];
+    let mut buf = vec![0f32; max_samples_per_packet];
     let mut last_granule: u64 = 0;
     while let Some(packet) = reader
         .read_packet()
@@ -285,12 +296,12 @@ pub fn decode_opus_16k_mono(path: &Path) -> Result<Vec<f32>, TranscriptionError>
         last_granule = packet.absgp_page();
     }
 
-    // Drop encoder pre-skip (scale 48 kHz → 16 kHz).
-    let skip16 = pre_skip * DECODE_RATE / ENCODE_RATE;
-    if skip16 >= pcm.len() {
+    // Drop encoder pre-skip (scale 48 kHz → `rate`).
+    let skip = pre_skip * rate / ENCODE_RATE;
+    if skip >= pcm.len() {
         pcm.clear();
     } else {
-        pcm.drain(..skip16);
+        pcm.drain(..skip);
     }
 
     // Clamp to the granule-reported length. Our encoder writes the padded
@@ -299,10 +310,10 @@ pub fn decode_opus_16k_mono(path: &Path) -> Result<Vec<f32>, TranscriptionError>
     // Divide, never multiply: `last_granule` is a raw u64 off the Ogg page and
     // a page on which no packet completes carries `u64::MAX`, so multiplying
     // first would overflow.
-    let total16 = (last_granule.saturating_sub(pre_skip as u64)
-        / (ENCODE_RATE / DECODE_RATE) as u64) as usize;
-    if total16 > 0 && pcm.len() > total16 {
-        pcm.truncate(total16);
+    let total =
+        (last_granule.saturating_sub(pre_skip as u64) / (ENCODE_RATE / rate) as u64) as usize;
+    if total > 0 && pcm.len() > total {
+        pcm.truncate(total);
     }
 
     Ok(pcm)
@@ -891,6 +902,63 @@ mod tests {
         // Delete that trim and this is the only assertion that fails.
         let segs = ["hello", " [BLANK_AUDIO]", " world"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "hello world");
+    }
+
+    #[test]
+    fn decode_round_trips_to_48k_mono() {
+        use chronicle_audio::OggOpusEncoder;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("seg.opus");
+        let samples: Vec<f32> = (0..48_000)
+            .map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.2)
+            .collect();
+        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+            .encode_to_file(&samples, &path)
+            .unwrap();
+
+        let pcm = decode_opus_mono(&path, 48_000).unwrap();
+        // 1 s at 48 kHz, within one 20 ms frame of encoder padding.
+        assert!(
+            (47_040..=48_960).contains(&pcm.len()),
+            "expected ~48000 samples, got {}",
+            pcm.len()
+        );
+    }
+
+    #[test]
+    fn decode_rejects_an_unsupported_rate() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("any.opus");
+        std::fs::write(&path, b"unused").unwrap();
+        assert!(matches!(
+            decode_opus_mono(&path, 44_100),
+            Err(TranscriptionError::Decode(m)) if m == "unsupported rate"
+        ));
+    }
+
+    #[test]
+    fn decode_corrupt_page_errors_at_16k_and_48k() {
+        use chronicle_audio::OggOpusEncoder;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("seg.opus");
+        let samples = vec![0.1f32; 48_000];
+        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+            .encode_to_file(&samples, &path)
+            .unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 10;
+        bytes[last] ^= 0xFF; // breaks the final page's CRC
+        std::fs::write(&path, &bytes).unwrap();
+
+        for rate in [16_000, 48_000] {
+            assert!(
+                matches!(
+                    decode_opus_mono(&path, rate),
+                    Err(TranscriptionError::Decode(_))
+                ),
+                "rate {rate} must report a decode error"
+            );
+        }
     }
 
     #[test]
