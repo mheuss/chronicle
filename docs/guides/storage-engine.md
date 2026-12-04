@@ -182,16 +182,17 @@ rather than restarting it.
    of waiting out a full period.
 4. Same loop for audio segments. If the screenshot pass stopped, the run
    returns without touching them.
-5. After the batches, on every outcome, the run drops its connection and
+5. After the batches, whatever they return, the run drops its connection and
    reconciles the playback cache. A failed WAV delete is logged and retried by
    the next run.
 
 Batching at 500 rows keeps SQLite transactions short, and the DELETE triggers
 clean up FTS entries automatically. It also bounds how much work a shutdown leaves
 in flight. A run ends within one batch of `cancel.cancel()`, plus at most one
-connection checkout and at most one `busy_timeout`. Those two terms are small
-in the ordinary case, but a run blocked in `pool.get()` waits r2d2's 30 second
-default. `CLEANUP_GRACE` in the daemon is derived from a measured batch of 500
+connection checkout and at most one `busy_timeout`, plus the reconcile. Those
+terms are small in the ordinary case, but a run blocked in `pool.get()` waits
+r2d2's 30 second default. The reconcile waits for the playback cache lock,
+which a prepare holds through its decode, then walks the cache folder. `CLEANUP_GRACE` in the daemon is derived from a measured batch of 500
 rows. Changing the batch size means re-measuring it.
 
 **Files are deleted before rows.** The two

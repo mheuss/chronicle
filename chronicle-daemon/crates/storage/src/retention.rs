@@ -137,9 +137,10 @@ struct TableCleanup {
     stopped: bool,
 }
 
-/// Every caller reaches this through `Storage::run_cleanup_interruptible`,
-/// which reconciles the playback cache after it. A new path that deletes audio
-/// rows must reconcile too.
+/// In production this is reached only through `run_cleanup_interruptible`,
+/// called by `Storage::run_cleanup_interruptible`, which reconciles the
+/// playback cache after it. Tests in this file call it directly. A new path
+/// that deletes audio rows must reconcile too.
 ///
 /// Generic cleanup for one media table.
 ///

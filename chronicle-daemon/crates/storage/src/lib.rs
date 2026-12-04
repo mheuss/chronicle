@@ -481,9 +481,10 @@ impl Storage {
         self.run_cleanup_interruptible(Arc::new(|| false)).await
     }
 
-    /// As [`Storage::run_cleanup`], but ends at a batch boundary once `stop`
-    /// returns true. See docs/development/tokio-shutdown.md for why the daemon
-    /// signals early and joins late.
+    /// As [`Storage::run_cleanup`], but the batches end at a batch boundary once
+    /// `stop` returns true. The run then reconciles the playback cache. See
+    /// docs/development/tokio-shutdown.md for why the daemon signals early and
+    /// joins late.
     pub async fn run_cleanup_interruptible(&self, stop: StopSignal) -> Result<CleanupStats> {
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
