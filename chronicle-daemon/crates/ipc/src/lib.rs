@@ -75,7 +75,8 @@ pub enum ErrorCode {
     /// Request was valid UTF-8 but not a valid `Request` JSON value —
     /// malformed JSON, unknown `type`, or schema mismatch. Also sent when a
     /// valid request could not be carried out, such as `get_audio_segment` or
-    /// `prepare_playback` failing in storage. The message says which.
+    /// `prepare_playback` failing in storage. Most messages name the request.
+    /// `prepare_playback` sends a fixed message and logs the cause.
     InvalidRequest,
 }
 
