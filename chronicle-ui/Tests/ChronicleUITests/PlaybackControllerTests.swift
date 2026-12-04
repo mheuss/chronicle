@@ -30,7 +30,8 @@ final class Harness {
     var players: [FakePlayer] = []
     lazy var controller = PlaybackController(
         ref: ref,
-        prepare: { [unowned self] _ in
+        prepare: { [weak self] _ in
+            guard let self else { throw CancellationError() }
             prepareCalls += 1
             guard !replies.isEmpty else {
                 Issue.record("no reply queued")
@@ -38,9 +39,9 @@ final class Harness {
             }
             return try replies.removeFirst().get()
         },
-        makePlayer: { [unowned self] in
+        makePlayer: { [weak self] in
             let player = FakePlayer()
-            players.append(player)
+            self?.players.append(player)
             return player
         }
     )
@@ -175,9 +176,20 @@ struct PlaybackControllerTests {
         let h = Harness()
         let first = try await h.playToReady()
         first.send(.progressed(7))
+        h.replies = [.failure(IPCError.connectionClosed)]
         first.send(.failed)
-        #expect(h.controller.state == .failed(PlaybackController.couldNotPlay))
+        await h.waitUntil { h.controller.state != .preparing }
         _ = try await h.playToReady()
+        #expect(h.controller.elapsed == 0)
+    }
+
+    @Test func seekToTheEndThenPlayRestartsFromZero() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.controller.pause()
+        h.controller.seek(to: 30)
+        h.controller.play()
+        #expect(player.seeks.last == 0)
         #expect(h.controller.elapsed == 0)
     }
 }

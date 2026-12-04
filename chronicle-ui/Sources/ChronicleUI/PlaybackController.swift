@@ -64,7 +64,7 @@ final class PlaybackController {
             if state != .preparing { startPrepare(resumeAt: 0) }
             return
         }
-        if atEnd {
+        if atEnd || (duration > 0 && elapsed >= duration) {
             player.seek(to: 0)
             elapsed = 0
             atEnd = false
