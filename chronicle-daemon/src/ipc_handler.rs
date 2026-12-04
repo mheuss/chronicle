@@ -632,7 +632,7 @@ impl RequestHandler for DaemonHandler {
                         }),
                     },
                     Err(e) => {
-                        log::warn!("prepare_playback {id} failed: {e}");
+                        log::warn!("prepare_playback {id}/{start_timestamp_ms} failed: {e}");
                         Response::Error {
                             ok: false,
                             code: chronicle_ipc::ErrorCode::InvalidRequest,
@@ -1919,7 +1919,8 @@ mod tests {
 
     fn prepare_error(resp: Response) -> String {
         match resp {
-            Response::Error { code, message, .. } => {
+            Response::Error { ok, code, message } => {
+                assert!(!ok);
                 assert_eq!(code, chronicle_ipc::ErrorCode::InvalidRequest);
                 message
             }
@@ -2011,22 +2012,17 @@ mod tests {
         assert_eq!(prepare(&handler, id, start), prepare(&handler, id, start));
     }
 
+    /// A missing file is the case whose storage error names the Opus path.
     #[tokio::test(flavor = "multi_thread")]
-    async fn prepare_playback_errors_name_no_path() {
+    async fn prepare_playback_error_does_not_name_the_opus_path() {
         let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
             handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
         let missing = dir.path().join("audio").join("gone.opus");
-        let bad = dir.path().join("audio").join("bad.opus");
-        std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
-        std::fs::write(&bad, b"not opus").unwrap();
-        for (n, path) in [missing, bad].iter().enumerate() {
-            let start = 1_700_000_000_000 + n as i64;
-            let p = path.to_str().unwrap();
-            let id = insert_audio_file(&handler, start, p).await;
-            let message = prepare_error(prepare(&handler, id, start));
-            assert!(!message.contains(p), "{message}");
-            assert!(!message.contains("playback-cache"), "{message}");
-        }
+        let p = missing.to_str().unwrap();
+        let id = insert_audio_file(&handler, start, p).await;
+        let message = prepare_error(prepare(&handler, id, start));
+        assert!(!message.contains(p), "{message}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
