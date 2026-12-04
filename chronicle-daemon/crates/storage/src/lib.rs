@@ -451,6 +451,13 @@ impl Storage {
         tokio::task::spawn_blocking(move || cache.prepare(&pool, id, start_ts, decode)).await?
     }
 
+    /// Delete every file in the playback cache folder, creating it if missing.
+    /// The daemon calls this once at startup.
+    pub async fn wipe_playback_cache(&self) -> Result<()> {
+        let cache = Arc::clone(&self.playback);
+        tokio::task::spawn_blocking(move || cache.wipe()).await?
+    }
+
     // --- Retention operations ---
 
     /// The configured retention, parsed. `Storage::run_cleanup_interruptible`

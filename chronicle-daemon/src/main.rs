@@ -640,6 +640,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
             log::error!("Startup orphan sweep failed: {e}");
         }
     }
+    if let Err(e) = storage.wipe_playback_cache().await {
+        log::error!("Startup playback cache wipe failed: {e}");
+    }
 
     // --- Pipeline observability primitives (constructed before IPC server
     // so `DaemonHandler::new` can borrow them). The metadata provider is

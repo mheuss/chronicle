@@ -70,7 +70,7 @@ chronicle-daemon/crates/storage/src/
 ├── search.rs          Unified FTS5 search across screenshots and audio
 ├── media.rs           Path allocation, canonicalization, recursive walk, delete
 ├── retention.rs       Batch cleanup, orphan file sweep
-├── playback_cache.rs  Decoded WAV cache for playback: prepare, evict to a cap
+├── playback_cache.rs  Decoded WAV cache for playback: prepare, evict to a cap, wipe
 └── migrations/
     ├── 001_initial_schema.sql
     ├── 002_path_indexes.sql

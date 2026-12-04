@@ -180,6 +180,19 @@ impl PlaybackCache {
         }))
     }
 
+    /// Deletes every file in the folder and creates the folder if it is missing.
+    pub(crate) fn wipe(&self) -> Result<()> {
+        let _held = self.guard();
+        self.ensure_dir()?;
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                remove_logged(&self.media, &entry.path());
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes the oldest cached files by mtime until `MAX_FILES` remain,
     /// never `keep`, the file just written. Caller holds the lock.
     fn evict_to_cap(&self, keep: &Path) {
@@ -550,6 +563,31 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"outside");
         assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o777, 0o644);
         assert!(!dir.join(cache_name(id, 1_000)).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wipe_removes_cached_temp_and_foreign_files() {
+        let (_d, s) = storage(2).await;
+        let id = insert(&s, 1_000, "audio/a.opus").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        s.prepare_playback(id, 1_000, one_second(&calls))
+            .await
+            .unwrap()
+            .unwrap();
+        let dir = s.base_dir().join(SUBDIR);
+        std::fs::write(dir.join(".1-1.wav.tmp-1-0"), b"x").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        s.wipe_playback_cache().await.unwrap();
+        assert!(dir.is_dir());
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wipe_creates_the_folder_owner_only() {
+        let (_d, s) = storage(2).await;
+        s.wipe_playback_cache().await.unwrap();
+        let dir = s.base_dir().join(SUBDIR);
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
     }
 
     #[tokio::test(flavor = "multi_thread")]
