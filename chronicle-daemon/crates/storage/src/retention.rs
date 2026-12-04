@@ -1954,6 +1954,7 @@ mod tests {
             out.deleted, out.freed
         );
     }
+
     /// Fails when storage gains a second place that deletes audio rows. Such a
     /// site must also reconcile the playback cache. A text scan cannot see a
     /// table name built at runtime from a non-constant, so review covers that.
@@ -2041,7 +2042,7 @@ mod tests {
         out
     }
 
-    /// The name of the last `fn <name>(` in `before`.
+    /// The name of the last `fn <name>(` or `fn <name><` in `before`.
     fn enclosing_fn(before: &str) -> Option<String> {
         before.rmatch_indices("fn ").find_map(|(i, _)| {
             let rest = &before[i + 3..];
@@ -2049,7 +2050,7 @@ mod tests {
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
-            (!name.is_empty() && rest[name.len()..].starts_with('(')).then_some(name)
+            (!name.is_empty() && rest[name.len()..].starts_with(['(', '<'])).then_some(name)
         })
     }
 }
