@@ -44,8 +44,8 @@ final class PlaybackController {
     /// Bumped for each new item. Work tagged with an older value is dropped.
     private var generation = 0
     private var wantsPlaying = false
-    /// Set by `.ended` until the next seek or restart. A late progress event
-    /// does not move `elapsed` back from the end.
+    /// Set by `.ended` until the next seek, restart, or load. A late progress
+    /// event does not move `elapsed` back from the end.
     private var atEnd = false
 
     init(
