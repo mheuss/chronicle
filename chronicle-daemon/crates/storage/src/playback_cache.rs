@@ -251,6 +251,15 @@ impl PlaybackCache {
                 None => remove_logged(&self.media, &entry.path()),
             }
         }
+        // The cutoff rule needs no database, so it runs before the lookup and
+        // still holds when the lookup or `pool.get()` fails.
+        keyed.retain(|((_, start), path)| {
+            let expired = cutoff.is_some_and(|c| *start < c);
+            if expired {
+                remove_logged(&self.media, path);
+            }
+            !expired
+        });
         if keyed.is_empty() {
             return Ok(());
         }
@@ -258,7 +267,7 @@ impl PlaybackCache {
         let ids: Vec<i64> = keyed.iter().map(|((id, _), _)| *id).collect();
         let live = lookup(&conn, &ids)?;
         for ((id, start), path) in keyed {
-            if cutoff.is_some_and(|c| start < c) || !live.contains(&(id, start)) {
+            if !live.contains(&(id, start)) {
                 remove_logged(&self.media, &path);
             }
         }
@@ -929,15 +938,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_row_lookup_failure_keeps_the_cleanup_result_and_is_retried() {
+    async fn a_row_lookup_failure_still_applies_the_cutoff_and_is_retried() {
         let (_d, s) = storage(2).await;
         retention(&s, "30").await;
-        let (id, start) = aged_with_opus(&s, 0).await;
-        prepared(&s, id, start).await;
+        let (aged, aged_start) = aged_with_opus(&s, 0).await;
+        prepared(&s, aged, aged_start).await;
+        // A recent WAV whose row is gone: only the row lookup can remove it.
+        let recent_start = now_ms();
+        let recent = insert(&s, recent_start, "audio/recent.opus").await;
+        prepared(&s, recent, recent_start).await;
+        direct(&s)
+            .execute("DELETE FROM audio_segments WHERE id = ?1", [recent])
+            .unwrap();
+
         s.playback.fail_row_lookup.store(true, Ordering::SeqCst);
         let stats = s.run_cleanup().await.unwrap();
         assert_eq!(stats.audio_segments_deleted, 1);
-        assert_eq!(cache_files(&s).len(), 1);
+        assert_eq!(cache_files(&s), vec![cache_name(recent, recent_start)]);
+
         s.playback.fail_row_lookup.store(false, Ordering::SeqCst);
         s.run_cleanup().await.unwrap();
         assert!(cache_files(&s).is_empty());
