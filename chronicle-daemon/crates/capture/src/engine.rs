@@ -87,7 +87,8 @@ pub struct CaptureEngine<'a> {
     active_displays_atom: Arc<AtomicUsize>,
     deps: EngineDeps,
     /// Sorted pids of the ChronicleUI processes every stream's filter
-    /// excludes. `None` when a refresh failed, so the filters are unknown.
+    /// excludes. `None` after a refresh failed to update a stream's filter, so
+    /// the filters are unknown. A failed lookup leaves it as it was.
     excluded_pids: Option<Vec<i32>>,
     /// Borrows the `AudioPipeline` for as long as the engine lives. Lets
     /// the borrow checker enforce that callers keep the pipeline alive
