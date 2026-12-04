@@ -607,6 +607,40 @@ impl RequestHandler for DaemonHandler {
                     },
                 }
             }
+            Request::PreparePlayback {
+                id,
+                start_timestamp_ms,
+            } => {
+                let storage = Arc::clone(&self.storage);
+                let result = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        storage
+                            .prepare_playback(id, start_timestamp_ms, |path| {
+                                chronicle_transcription::decode_opus_mono(path, 48_000)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                    })
+                });
+                match result {
+                    Ok(playback) => Response::PreparePlayback {
+                        ok: true,
+                        playback: playback.map(|p| chronicle_ipc::Playback {
+                            path: p.path.to_string_lossy().into_owned(),
+                            start_offset_ms: 0,
+                            duration_ms: p.duration_ms,
+                        }),
+                    },
+                    Err(e) => {
+                        log::warn!("prepare_playback {id} failed: {e}");
+                        Response::Error {
+                            ok: false,
+                            code: chronicle_ipc::ErrorCode::InvalidRequest,
+                            message: "audio could not be prepared".into(),
+                        }
+                    }
+                }
+            }
             Request::PauseCapture => self.send_capture_command(CaptureAction::Pause),
             Request::ResumeCapture => self.send_capture_command(CaptureAction::Resume),
             Request::SetMicEnabled { enabled } => {
@@ -1838,6 +1872,182 @@ mod tests {
             })
             .await
             .unwrap()
+    }
+
+    fn write_opus(dir: &std::path::Path, name: &str, seconds: usize) -> String {
+        let path = dir.join("audio").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let samples = vec![0.05f32; 48_000 * seconds];
+        chronicle_audio::OggOpusEncoder::new(1, 64_000, opus::Application::Voip)
+            .encode_to_file(&samples, &path)
+            .unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    async fn insert_audio_file(handler: &DaemonHandler, start: i64, path: &str) -> i64 {
+        handler
+            .storage_for_test()
+            .insert_audio_segment(chronicle_storage::AudioSegmentMetadata {
+                start_timestamp: start,
+                end_timestamp: start + 30_000,
+                source: "system".into(),
+                audio_path: path.into(),
+                transcript: None,
+                whisper_model: None,
+                language: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    fn prepare(handler: &DaemonHandler, id: i64, start: i64) -> Response {
+        handler.handle(Request::PreparePlayback {
+            id,
+            start_timestamp_ms: start,
+        })
+    }
+
+    fn prepared_playback(resp: Response) -> Option<chronicle_ipc::Playback> {
+        match resp {
+            Response::PreparePlayback { ok, playback } => {
+                assert!(ok);
+                playback
+            }
+            other => panic!("expected PreparePlayback response, got {other:?}"),
+        }
+    }
+
+    fn prepare_error(resp: Response) -> String {
+        match resp {
+            Response::Error { code, message, .. } => {
+                assert_eq!(code, chronicle_ipc::ErrorCode::InvalidRequest);
+                message
+            }
+            other => panic!("expected an error response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_returns_an_existing_path_with_zero_offset() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let path = write_opus(dir.path(), "one.opus", 1);
+        let id = insert_audio_file(&handler, start, &path).await;
+        let p = prepared_playback(prepare(&handler, id, start)).expect("a playback");
+        assert!(std::path::Path::new(&p.path).exists());
+        assert!(
+            p.path
+                .ends_with(&format!("/playback-cache/{id}-{start}.wav"))
+        );
+        assert_eq!(p.start_offset_ms, 0);
+        assert!((980..=1_020).contains(&p.duration_ms), "{}", p.duration_ms);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_returns_none_for_a_different_start() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let path = write_opus(dir.path(), "one.opus", 1);
+        let id = insert_audio_file(&handler, start, &path).await;
+        assert_eq!(prepared_playback(prepare(&handler, id, start + 1)), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_returns_none_for_a_reused_id_and_the_old_start() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let storage = handler.storage_for_test();
+        let id = insert_audio_at(&handler, 1_700_000_000_000, Some("old"), Some("base")).await;
+        storage.set_config("retention_days", "1").await.unwrap();
+        assert_eq!(
+            storage.run_cleanup().await.unwrap().audio_segments_deleted,
+            1
+        );
+        let reused = insert_audio_at(&handler, 1_800_000_000_000, Some("new"), Some("base")).await;
+        assert_eq!(reused, id, "fixture must reuse the id");
+        assert_eq!(
+            prepared_playback(prepare(&handler, id, 1_700_000_000_000)),
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_with_a_missing_opus_file_is_a_fixed_error() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let missing = dir.path().join("audio").join("gone.opus");
+        let id = insert_audio_file(&handler, start, missing.to_str().unwrap()).await;
+        assert_eq!(
+            prepare_error(prepare(&handler, id, start)),
+            "audio could not be prepared"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_with_a_corrupt_opus_file_is_a_fixed_error() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let path = dir.path().join("audio").join("bad.opus");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not opus").unwrap();
+        let id = insert_audio_file(&handler, start, path.to_str().unwrap()).await;
+        assert_eq!(
+            prepare_error(prepare(&handler, id, start)),
+            "audio could not be prepared"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_prepare_playback_returns_the_same_reply() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let path = write_opus(dir.path(), "one.opus", 1);
+        let id = insert_audio_file(&handler, start, &path).await;
+        assert_eq!(prepare(&handler, id, start), prepare(&handler, id, start));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_errors_name_no_path() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let missing = dir.path().join("audio").join("gone.opus");
+        let bad = dir.path().join("audio").join("bad.opus");
+        std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        std::fs::write(&bad, b"not opus").unwrap();
+        for (n, path) in [missing, bad].iter().enumerate() {
+            let start = 1_700_000_000_000 + n as i64;
+            let p = path.to_str().unwrap();
+            let id = insert_audio_file(&handler, start, p).await;
+            let message = prepare_error(prepare(&handler, id, start));
+            assert!(!message.contains(p), "{message}");
+            assert!(!message.contains("playback-cache"), "{message}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "timing; run in release by hand"]
+    async fn prepare_playback_miss_time_for_a_30_second_segment() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let path = write_opus(dir.path(), "thirty.opus", 30);
+        let id = insert_audio_file(&handler, 1_700_000_000_000, &path).await;
+        let started = std::time::Instant::now();
+        let resp = prepare(&handler, id, 1_700_000_000_000);
+        let elapsed = started.elapsed();
+        assert!(matches!(
+            resp,
+            Response::PreparePlayback {
+                playback: Some(_),
+                ..
+            }
+        ));
+        println!("prepare_playback miss for 30 s: {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_millis(250));
     }
 
     fn fetch_audio(handler: &DaemonHandler, id: i64) -> Option<chronicle_ipc::AudioSegmentDetail> {

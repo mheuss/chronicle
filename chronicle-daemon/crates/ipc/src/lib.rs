@@ -40,6 +40,12 @@ pub enum Request {
     GetAudioSegment {
         id: i64,
     },
+    /// Decode one audio segment for playback. `start_timestamp_ms` must match
+    /// the row, because SQLite reuses row ids after retention deletes rows.
+    PreparePlayback {
+        id: i64,
+        start_timestamp_ms: i64,
+    },
     /// Pause screen + audio capture. Persists across daemon restarts via
     /// the settings file. Mic toggle (CHR-103) remains a separate granular
     /// control; pause is the master switch.
@@ -152,6 +158,12 @@ pub enum Response {
     GetAudioSegment {
         ok: bool,
         segment: Option<AudioSegmentDetail>,
+    },
+    /// Result of a `PreparePlayback` request. `playback: None` when no row has
+    /// this id and start, such as after retention cleanup.
+    PreparePlayback {
+        ok: bool,
+        playback: Option<Playback>,
     },
     /// Result of a `PauseCapture` request. `paused` is the state after the
     /// command, or the last known state when `ok` is false. `ok: false` when
@@ -407,6 +419,16 @@ pub struct AudioSegmentDetail {
     pub transcript: Option<String>,
     /// `true` when a completed transcription result is recorded.
     pub transcribed: bool,
+}
+
+/// A playable file for one audio segment, as sent over IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Playback {
+    pub path: String,
+    /// Where the segment starts inside `path`. Always 0 while each segment has
+    /// its own file.
+    pub start_offset_ms: i64,
+    pub duration_ms: i64,
 }
 
 /// Backing source of a search hit.
@@ -886,6 +908,54 @@ mod tests {
         assert_eq!(v["type"], "get_screenshot");
         assert_eq!(v["ok"], true);
         assert!(v["hit"].is_null());
+    }
+
+    #[test]
+    fn prepare_playback_request_round_trips() {
+        let json = serde_json::to_string(&Request::PreparePlayback {
+            id: 42,
+            start_timestamp_ms: 1_700_000_000_000,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"prepare_playback","id":42,"start_timestamp_ms":1700000000000}"#
+        );
+        let back: Request = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back,
+            Request::PreparePlayback {
+                id: 42,
+                start_timestamp_ms: 1_700_000_000_000
+            }
+        );
+    }
+
+    #[test]
+    fn prepare_playback_response_carries_path_offset_and_duration() {
+        let resp = Response::PreparePlayback {
+            ok: true,
+            playback: Some(Playback {
+                path: "/x/playback-cache/42-1.wav".into(),
+                start_offset_ms: 0,
+                duration_ms: 30_000,
+            }),
+        };
+        let value: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(value["type"], "prepare_playback");
+        assert_eq!(value["playback"]["path"], "/x/playback-cache/42-1.wav");
+        assert_eq!(value["playback"]["start_offset_ms"], 0);
+        assert_eq!(value["playback"]["duration_ms"], 30_000);
+    }
+
+    #[test]
+    fn prepare_playback_response_without_playback_is_null() {
+        let resp = Response::PreparePlayback {
+            ok: true,
+            playback: None,
+        };
+        let value: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert!(value["playback"].is_null());
     }
 
     #[test]

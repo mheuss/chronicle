@@ -314,6 +314,10 @@ mod tests {
                     ok: true,
                     segment: None,
                 },
+                Request::PreparePlayback { .. } => Response::PreparePlayback {
+                    ok: true,
+                    playback: None,
+                },
                 Request::PauseCapture => Response::PauseCapture {
                     ok: true,
                     paused: false,
