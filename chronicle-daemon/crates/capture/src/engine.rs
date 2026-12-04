@@ -183,13 +183,16 @@ impl<'a> CaptureEngine<'a> {
 
         let (sender, receiver) = mpsc::channel(config.channel_buffer_size);
 
-        let Shareable { displays, ui_app } = (deps.enumerate_shareable)()?;
+        let Shareable { displays, ui_apps } = (deps.enumerate_shareable)()?;
         if displays.is_empty() {
             return Err(CaptureError::NoDisplays);
         }
         start_log.line(
             log::Level::Info,
-            format!("Capture filter excludes ChronicleUI: {}", ui_app.is_some()),
+            format!(
+                "Capture filter excludes ChronicleUI: {}",
+                !ui_apps.is_empty()
+            ),
         );
 
         let frames_captured = Arc::new(AtomicU64::new(0));
@@ -244,7 +247,7 @@ impl<'a> CaptureEngine<'a> {
 
             // Build the content filter and stream configuration.
             let (filter, stream_config) = autoreleasepool(|_| {
-                let filter = content_filter(display, ui_app.as_deref());
+                let filter = content_filter(display, &ui_apps);
 
                 let sc_config = unsafe { SCStreamConfiguration::new() };
                 unsafe {
@@ -558,28 +561,33 @@ impl Drop for CaptureEngine<'_> {
 /// Bundle id of the menu bar app, whose audio and windows capture leaves out.
 pub const UI_BUNDLE_ID: &str = "dev.heuss.chronicle.ui";
 
-/// Index of the ChronicleUI entry in a list of bundle ids.
-fn ui_app_index<'s>(mut ids: impl Iterator<Item = &'s str>) -> Option<usize> {
-    ids.position(|id| id == UI_BUNDLE_ID)
+/// Indexes of every ChronicleUI entry in a list of bundle ids. Two can run at
+/// once, such as a quitting instance during Quit & Reopen, or a dev build next
+/// to the installed app.
+fn ui_app_indices<'s>(ids: impl Iterator<Item = &'s str>) -> Vec<usize> {
+    ids.enumerate()
+        .filter(|(_, id)| *id == UI_BUNDLE_ID)
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// What one `SCShareableContent` lookup returns to the engine.
 pub(crate) struct Shareable {
     pub displays: Vec<Retained<SCDisplay>>,
-    /// ChronicleUI, when it is running.
-    pub ui_app: Option<Retained<SCRunningApplication>>,
+    /// Every running ChronicleUI process.
+    pub ui_apps: Vec<Retained<SCRunningApplication>>,
 }
 
-/// The filter for one display: ChronicleUI's windows and audio left out when it
-/// is running, and nothing left out otherwise.
+/// The filter for one display: the windows and audio of every ChronicleUI
+/// process left out, and nothing left out when none is running.
 fn content_filter(
     display: &SCDisplay,
-    ui_app: Option<&SCRunningApplication>,
+    ui_apps: &[Retained<SCRunningApplication>],
 ) -> Retained<SCContentFilter> {
     let no_windows = NSArray::new();
-    match ui_app {
-        Some(app) => {
-            let apps = NSArray::from_slice(&[app]);
+    match ui_apps {
+        [_, ..] => {
+            let apps = NSArray::from_retained_slice(ui_apps);
             unsafe {
                 SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
                     SCContentFilter::alloc(),
@@ -589,7 +597,7 @@ fn content_filter(
                 )
             }
         }
-        None => unsafe {
+        [] => unsafe {
             SCContentFilter::initWithDisplay_excludingWindows(
                 SCContentFilter::alloc(),
                 display,
@@ -628,11 +636,13 @@ pub(crate) fn enumerate_shareable() -> Result<Shareable> {
             let ids: Vec<String> = (0..apps.len())
                 .map(|i| unsafe { apps.objectAtIndex(i).bundleIdentifier() }.to_string())
                 .collect();
-            let ui_app =
-                ui_app_index(ids.iter().map(String::as_str)).map(|i| apps.objectAtIndex(i));
+            let ui_apps = ui_app_indices(ids.iter().map(String::as_str))
+                .into_iter()
+                .map(|i| apps.objectAtIndex(i))
+                .collect();
             let _ = tx.send(Ok(Shareable {
                 displays: result,
-                ui_app,
+                ui_apps,
             }));
         },
     );
@@ -907,18 +917,16 @@ mod tests {
     }
 
     #[test]
-    fn ui_app_index_picks_the_chronicle_ui_bundle_id() {
+    fn ui_app_indices_picks_every_chronicle_ui_bundle_id() {
         let ids = [
             "com.apple.finder",
             "dev.heuss.chronicle.ui",
             "dev.heuss.chronicle.daemon",
+            "dev.heuss.chronicle.ui",
         ];
-        assert_eq!(ui_app_index(ids.iter().copied()), Some(1));
-        assert_eq!(ui_app_index(["com.apple.finder"].iter().copied()), None);
-        assert_eq!(
-            ui_app_index(["dev.heuss.chronicle.ui.helper"].iter().copied()),
-            None
-        );
+        assert_eq!(ui_app_indices(ids.iter().copied()), vec![1, 3]);
+        assert!(ui_app_indices(["com.apple.finder"].iter().copied()).is_empty());
+        assert!(ui_app_indices(["dev.heuss.chronicle.ui.helper"].iter().copied()).is_empty());
     }
 
     #[test]
@@ -932,7 +940,7 @@ mod tests {
         fn empty_displays() -> Result<Shareable> {
             Ok(Shareable {
                 displays: Vec::new(),
-                ui_app: None,
+                ui_apps: Vec::new(),
             })
         }
         fn unreachable_start(_: &SCStream) -> std::result::Result<(), StartStreamError> {

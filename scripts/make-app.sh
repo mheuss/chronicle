@@ -68,6 +68,17 @@ if [ -z "$DAEMON_SOCKET" ] || [ "$DAEMON_SOCKET" != "$UI_SOCKET" ]; then
     exit 1
 fi
 
+# Capture leaves ChronicleUI out by bundle id. If the copies differ, the UI's
+# audio is recorded and only a log line says so.
+UI_PLIST_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' chronicle-ui/Sources/ChronicleUI/Info.plist 2>/dev/null || true)"
+DAEMON_UI_ID="$(sed -nE 's/^pub const UI_BUNDLE_ID: &str = "([^"]+)";$/\1/p' chronicle-daemon/crates/capture/src/engine.rs)"
+if [ -z "$UI_PLIST_ID" ] || [ "$UI_PLIST_ID" != "$DAEMON_UI_ID" ]; then
+    echo "The UI bundle id is missing or differs between its copies:" >&2
+    echo "chronicle-ui/Sources/ChronicleUI/Info.plist: $UI_PLIST_ID" >&2
+    echo "chronicle-daemon/crates/capture/src/engine.rs: $DAEMON_UI_ID" >&2
+    exit 1
+fi
+
 resolve_identity() {
     local matches
     matches="$(security find-identity -v -p codesigning | grep '"Developer ID Application: ' | awk '!seen[$2]++' || true)"
