@@ -10,6 +10,7 @@
 - inside: the schema and the ordered migration runner that applies it — `chronicle-daemon/crates/storage/src/schema.rs` — `migrate`
 - inside: the public data types every caller speaks in — `chronicle-daemon/crates/storage/src/models.rs` — `ScreenshotMetadata`
 - inside: the media tree under the base dir, and the only path that deletes from it — `chronicle-daemon/crates/storage/src/media.rs` — `MediaManager`
+- inside: decoded WAV copies of audio segments for playback, and their cleanup — `chronicle-daemon/crates/storage/src/playback_cache.rs` — `PlaybackCache`
 - inside: where a captured file lands, bucketed by date — `chronicle-daemon/crates/storage/src/files.rs` — `screenshot_path`
 - inside: row access for each capture kind — `chronicle-daemon/crates/storage/src/screenshots.rs` — `update_ocr_text`
 - inside: deleting rows past the cutoff, in batches, interruptibly — `chronicle-daemon/crates/storage/src/retention.rs` — `run_cleanup_interruptible`
@@ -35,6 +36,7 @@
 - chronicle-daemon/crates/storage/src/migrations/003_null_marker_transcripts.sql
 - chronicle-daemon/crates/storage/src/migrations/004_transcribe_attempts.sql
 - chronicle-daemon/crates/storage/src/models.rs
+- chronicle-daemon/crates/storage/src/playback_cache.rs
 - chronicle-daemon/crates/storage/src/retention.rs
 - chronicle-daemon/crates/storage/src/schema.rs
 - chronicle-daemon/crates/storage/src/screenshots.rs

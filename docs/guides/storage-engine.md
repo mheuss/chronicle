@@ -60,7 +60,7 @@ updates correctly once the real text arrives.
 ```text
 chronicle-daemon/crates/storage/src/
 ├── lib.rs             Storage struct, async wrappers, connection pool setup
-├── error.rs           StorageError enum (Database, Pool, Io, Join, TranscriptWithoutModel, Other)
+├── error.rs           StorageError enum (Database, Pool, Io, Join, TranscriptWithoutModel, Decode, Other)
 ├── models.rs          All public data types (configs, metadata, results, stats)
 ├── schema.rs          Connection PRAGMAs, migration runner (user_version-based)
 ├── files.rs           Date-bucketed path generation, directory creation
@@ -69,6 +69,7 @@ chronicle-daemon/crates/storage/src/
 ├── search.rs          Unified FTS5 search across screenshots and audio
 ├── media.rs           Path allocation, canonicalization, recursive walk, delete
 ├── retention.rs       Batch cleanup, orphan file sweep
+├── playback_cache.rs  Decoded WAV cache for playback: prepare, evict to a cap
 └── migrations/
     ├── 001_initial_schema.sql
     ├── 002_path_indexes.sql
@@ -79,7 +80,7 @@ chronicle-daemon/crates/storage/src/
 `lib.rs` is the public API surface. Every public method is `async` and uses
 `tokio::task::spawn_blocking` to run synchronous rusqlite calls on the blocking
 thread pool. The inner modules (`screenshots`, `audio`, `search`, `retention`,
-`files`, `schema`) are all `pub(crate)` — callers only interact through the
+`files`, `schema`, `playback_cache`) are all `pub(crate)` — callers only interact through the
 `Storage` struct.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs

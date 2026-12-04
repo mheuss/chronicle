@@ -18,6 +18,7 @@ pub(crate) mod files;
 pub mod media;
 /// Data models, configuration, and query types.
 pub mod models;
+pub(crate) mod playback_cache;
 pub(crate) mod retention;
 pub(crate) mod schema;
 pub(crate) mod screenshots;
@@ -29,6 +30,7 @@ pub use models::{
     PendingTranscription, Screenshot, ScreenshotMetadata, SearchFilter, SearchResult, SearchSource,
     StorageConfig, StorageStatus, data_root,
 };
+pub use playback_cache::PreparedPlayback;
 /// Largest accepted `retention_days`. Exposed so a caller can validate or
 /// render the limit without hardcoding the number or scraping an error string —
 /// `set_config` rejects anything above it.
@@ -49,6 +51,7 @@ pub struct Storage {
     pub(crate) pool: Pool<SqliteConnectionManager>,
     pub(crate) base_dir: PathBuf,
     media_mgr: MediaManager,
+    playback: Arc<playback_cache::PlaybackCache>,
 }
 
 impl Storage {
@@ -97,10 +100,12 @@ impl Storage {
 
         let base_dir = config.base_dir;
         let media_mgr = MediaManager::new(base_dir.clone())?;
+        let playback = Arc::new(playback_cache::PlaybackCache::new(media_mgr.clone()));
         Ok(Self {
             pool,
             base_dir,
             media_mgr,
+            playback,
         })
     }
 
@@ -426,6 +431,24 @@ impl Storage {
             search::search(&conn, &query, &filter, limit, offset)
         })
         .await?
+    }
+
+    // --- Playback operations ---
+
+    /// Decode the audio segment `id` to a cached WAV, or reuse the cached one.
+    /// `Ok(None)` when no row has this id and start.
+    pub async fn prepare_playback<D>(
+        &self,
+        id: i64,
+        start_ts: i64,
+        decode: D,
+    ) -> Result<Option<PreparedPlayback>>
+    where
+        D: FnOnce(&Path) -> std::result::Result<Vec<f32>, String> + Send + 'static,
+    {
+        let pool = self.pool.clone();
+        let cache = Arc::clone(&self.playback);
+        tokio::task::spawn_blocking(move || cache.prepare(&pool, id, start_ts, decode)).await?
     }
 
     // --- Retention operations ---

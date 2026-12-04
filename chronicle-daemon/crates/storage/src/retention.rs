@@ -14,7 +14,7 @@ use crate::models::{CleanupOutcome, CleanupStats};
 /// `chronicle-daemon/src/main.rs`, which is four times a measured batch at this
 /// size, and the row counts quoted in the `measure_one_*` tests below. Nothing
 /// gates that — re-run the measurements.
-const CLEANUP_BATCH_SIZE: usize = 500;
+pub(crate) const CLEANUP_BATCH_SIZE: usize = 500;
 
 /// Descriptor for a media table's columns. Parameterizes generic cleanup/sweep.
 struct MediaTable {

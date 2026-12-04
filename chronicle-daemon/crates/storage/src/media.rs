@@ -52,7 +52,7 @@ impl MediaManager {
     ///
     /// Always uses canonical (resolved) paths so that symlinks and `..`
     /// segments cannot bypass the check.
-    fn validate_path(&self, path: &Path) -> Result<()> {
+    pub(crate) fn validate_path(&self, path: &Path) -> Result<()> {
         // Try to canonicalize the full path first.
         if let Ok(canonical_path) = std::fs::canonicalize(path)
             && canonical_path.starts_with(&self.canonical_base)

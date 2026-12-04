@@ -1,0 +1,525 @@
+//! Decoded WAV copies of audio segments, for playback in the UI.
+//!
+//! Lock order: take `PlaybackCache::lock` first, then a pooled connection.
+//! No caller holds a pooled connection while it waits for the lock.
+
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+use r2d2::Pool;
+use r2d2_sqlite::SqliteConnectionManager;
+use rusqlite::{Connection, params};
+
+use crate::error::{Result, StorageError};
+use crate::media::MediaManager;
+
+pub(crate) const SUBDIR: &str = "playback-cache";
+const MAX_FILES: usize = 8;
+const RATE: u64 = 48_000;
+const HEADER_LEN: u64 = 44;
+
+/// A decoded WAV, ready to play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedPlayback {
+    pub path: PathBuf,
+    pub duration_ms: i64,
+}
+
+pub(crate) fn cache_name(id: i64, start_ts: i64) -> String {
+    format!("{id}-{start_ts}.wav")
+}
+
+/// The `(id, start_ts)` a cached file was written for. `None` for any other
+/// name, temp files included.
+pub(crate) fn parse_cache_name(name: &str) -> Option<(i64, i64)> {
+    let (id, start) = name.strip_suffix(".wav")?.split_once('-')?;
+    if !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let key = (id.parse().ok()?, start.parse().ok()?);
+    (cache_name(key.0, key.1) == name).then_some(key)
+}
+
+fn duration_ms_from_samples(samples: u64) -> i64 {
+    (samples * 1_000 / RATE) as i64
+}
+
+fn duration_ms_from_len(len: u64) -> i64 {
+    duration_ms_from_samples(len.saturating_sub(HEADER_LEN) / 2)
+}
+
+/// 16-bit PCM, 48 kHz, mono.
+pub(crate) fn wav_bytes(samples: &[f32]) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(HEADER_LEN as usize + samples.len() * 2);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(RATE as u32).to_le_bytes());
+    out.extend_from_slice(&(RATE as u32 * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        out.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32_767.0) as i16).to_le_bytes());
+    }
+    out
+}
+
+pub(crate) struct PlaybackCache {
+    dir: PathBuf,
+    media: MediaManager,
+    lock: Mutex<()>,
+    seq: AtomicU64,
+}
+
+impl PlaybackCache {
+    pub(crate) fn new(media: MediaManager) -> Self {
+        Self {
+            dir: media.base_dir().join(SUBDIR),
+            media,
+            lock: Mutex::new(()),
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    fn guard(&self) -> MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ensure_dir(&self) -> Result<()> {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(StorageError::Other(
+                "playback cache folder is a symlink".into(),
+            ));
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.dir)?;
+        std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    pub(crate) fn prepare<D>(
+        &self,
+        pool: &Pool<SqliteConnectionManager>,
+        id: i64,
+        start_ts: i64,
+        decode: D,
+    ) -> Result<Option<PreparedPlayback>>
+    where
+        D: FnOnce(&Path) -> std::result::Result<Vec<f32>, String>,
+    {
+        let _held = self.guard();
+        let conn = pool.get()?;
+        let Some(audio_path) = live_audio_path(&conn, id, start_ts)? else {
+            return Ok(None);
+        };
+        self.ensure_dir()?;
+        let path = self.dir.join(cache_name(id, start_ts));
+        self.media.validate_path(&path)?;
+
+        // `validate_path` accepts a symlinked file that points outside the
+        // root (CHR-203), so a hit must be a regular file.
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                self.media.delete_file(&path)?;
+            }
+            _ => {}
+        }
+        if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+            file.set_modified(std::time::SystemTime::now())?;
+            let len = file.metadata()?.len();
+            return Ok(Some(PreparedPlayback {
+                path,
+                duration_ms: duration_ms_from_len(len),
+            }));
+        }
+
+        let samples = match decode(Path::new(&audio_path)) {
+            Ok(samples) => samples,
+            Err(msg) => {
+                return match live_audio_path(&conn, id, start_ts)? {
+                    None => Ok(None),
+                    Some(_) => Err(StorageError::Decode(msg)),
+                };
+            }
+        };
+
+        let tmp = self.dir.join(format!(
+            ".{}.tmp-{}-{}",
+            cache_name(id, start_ts),
+            std::process::id(),
+            self.seq.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written = (|| -> Result<()> {
+            self.media.write_file(&tmp, &wav_bytes(&samples))?;
+            std::fs::File::open(&tmp)?.sync_all()?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            remove_logged(&self.media, &tmp);
+            return Err(e);
+        }
+        self.evict_to_cap();
+        Ok(Some(PreparedPlayback {
+            path,
+            duration_ms: duration_ms_from_samples(samples.len() as u64),
+        }))
+    }
+
+    /// Deletes the oldest cached files by mtime until `MAX_FILES` remain.
+    /// Caller holds the lock.
+    fn evict_to_cap(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut cached: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter(|e| e.file_name().to_str().and_then(parse_cache_name).is_some())
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        if cached.len() <= MAX_FILES {
+            return;
+        }
+        cached.sort();
+        for (_, path) in &cached[..cached.len() - MAX_FILES] {
+            remove_logged(&self.media, path);
+        }
+    }
+}
+
+fn live_audio_path(conn: &Connection, id: i64, start_ts: i64) -> Result<Option<String>> {
+    match conn.query_row(
+        "SELECT audio_path FROM audio_segments WHERE id = ?1 AND start_timestamp = ?2",
+        params![id, start_ts],
+        |r| r.get(0),
+    ) {
+        Ok(path) => Ok(Some(path)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Deletes through `MediaManager::delete_file`, which checks the path is
+/// inside the data root.
+fn remove_logged(media: &MediaManager, path: &Path) {
+    if let Err(e) = media.delete_file(path) {
+        log::warn!("playback cache: failed to delete {}: {e}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AudioSegmentMetadata, Storage, StorageConfig};
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn storage(pool_size: usize) -> (tempfile::TempDir, Storage) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::open(StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size,
+        })
+        .await
+        .unwrap();
+        (dir, s)
+    }
+
+    async fn insert(s: &Storage, start: i64, audio_path: &str) -> i64 {
+        s.insert_audio_segment(AudioSegmentMetadata {
+            start_timestamp: start,
+            end_timestamp: start + 30_000,
+            source: "system".into(),
+            audio_path: audio_path.into(),
+            transcript: None,
+            whisper_model: None,
+            language: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    /// One second of silence at 48 kHz, counting each call.
+    fn one_second(
+        calls: &Arc<AtomicUsize>,
+    ) -> impl FnOnce(&Path) -> std::result::Result<Vec<f32>, String> + Send + 'static {
+        let calls = Arc::clone(calls);
+        move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![0.0; 48_000])
+        }
+    }
+
+    fn cache_files(s: &Storage) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(s.base_dir().join(SUBDIR))
+            .map(|rd| {
+                rd.map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn wav_header_is_44_bytes_pcm16_48k_mono() {
+        let b = wav_bytes(&[0.0, 1.0, -1.0, 2.0]);
+        assert_eq!(b.len(), 52);
+        assert_eq!(&b[0..4], b"RIFF");
+        assert_eq!(&b[8..12], b"WAVE");
+        assert_eq!(u16::from_le_bytes([b[20], b[21]]), 1);
+        assert_eq!(u16::from_le_bytes([b[22], b[23]]), 1);
+        assert_eq!(u32::from_le_bytes([b[24], b[25], b[26], b[27]]), 48_000);
+        assert_eq!(u16::from_le_bytes([b[34], b[35]]), 16);
+        let samples: Vec<i16> = b[44..]
+            .chunks(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(samples, vec![0, 32_767, -32_767, 32_767]);
+    }
+
+    #[test]
+    fn cache_names_round_trip() {
+        assert_eq!(
+            parse_cache_name(&cache_name(42, 1_700_000_000_000)),
+            Some((42, 1_700_000_000_000))
+        );
+    }
+
+    #[test]
+    fn parse_rejects_temp_and_foreign_names() {
+        for name in [
+            ".42-1.wav.tmp-1-0",
+            "42-1.wav.tmp",
+            "x-1.wav",
+            "42.wav",
+            "42-1.mp3",
+            "042-1.wav",
+            "42-+1.wav",
+        ] {
+            assert_eq!(parse_cache_name(name), None, "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_returns_none_for_a_missing_row() {
+        let (_d, s) = storage(2).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let r = s
+            .prepare_playback(999, 1, one_second(&calls))
+            .await
+            .unwrap();
+        assert_eq!(r, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_returns_none_for_a_start_mismatch() {
+        let (_d, s) = storage(2).await;
+        let id = insert(&s, 1_000, "audio/a.opus").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let r = s
+            .prepare_playback(id, 2_000, one_second(&calls))
+            .await
+            .unwrap();
+        assert_eq!(r, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_writes_an_owner_only_wav_named_by_id_and_start() {
+        let (_d, s) = storage(2).await;
+        let id = insert(&s, 1_000, "audio/a.opus").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let r = s
+            .prepare_playback(id, 1_000, one_second(&calls))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            r.path,
+            s.base_dir().join(SUBDIR).join(format!("{id}-1000.wav"))
+        );
+        assert_eq!(std::fs::metadata(&r.path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(s.base_dir().join(SUBDIR)).unwrap().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(r.duration_ms, 1_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_replaces_a_symlinked_cached_wav() {
+        let (_d, s) = storage(2).await;
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("x.wav");
+        std::fs::write(&target, b"outside").unwrap();
+        let before = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let id = insert(&s, 1_000, "audio/a.opus").await;
+        let dir = s.base_dir().join(SUBDIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join(format!("{id}-1000.wav"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let r = s
+            .prepare_playback(id, 1_000, one_second(&calls))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.path, link);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"outside");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().modified().unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_refuses_a_symlinked_cache_folder() {
+        let (_d, s) = storage(2).await;
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), s.base_dir().join(SUBDIR)).unwrap();
+        let id = insert(&s, 1_000, "audio/a.opus").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        assert!(
+            s.prepare_playback(id, 1_000, one_second(&calls))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_prepare_is_a_hit_with_the_same_duration() {
+        let (_d, s) = storage(2).await;
+        let id = insert(&s, 1_000, "audio/a.opus").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let a = s
+            .prepare_playback(id, 1_000, one_second(&calls))
+            .await
+            .unwrap();
+        let b = s
+            .prepare_playback(id, 1_000, one_second(&calls))
+            .await
+            .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hit_touches_mtime_so_a_replayed_file_survives_eviction() {
+        let (_d, s) = storage(2).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut rows = Vec::new();
+        for i in 0..9 {
+            let start = 1_000 * (i + 1);
+            let id = insert(&s, start, &format!("audio/{i}.opus")).await;
+            rows.push((id, start));
+        }
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(1_000);
+        for (n, (id, start)) in rows[..8].iter().enumerate() {
+            let p = s
+                .prepare_playback(*id, *start, one_second(&calls))
+                .await
+                .unwrap()
+                .unwrap()
+                .path;
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(base + std::time::Duration::from_secs(10 * n as u64))
+                .unwrap();
+        }
+        let (a_id, a_start) = rows[0];
+        s.prepare_playback(a_id, a_start, one_second(&calls))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
+        let (i_id, i_start) = rows[8];
+        s.prepare_playback(i_id, i_start, one_second(&calls))
+            .await
+            .unwrap();
+        let files = cache_files(&s);
+        assert_eq!(files.len(), 8);
+        assert!(files.contains(&cache_name(a_id, a_start)));
+        assert!(!files.contains(&cache_name(rows[1].0, rows[1].1)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_cap_keeps_at_most_eight_files() {
+        let (_d, s) = storage(2).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        for i in 0..10 {
+            let start = 1_000 * (i + 1);
+            let id = insert(&s, start, &format!("audio/{i}.opus")).await;
+            s.prepare_playback(id, start, one_second(&calls))
+                .await
+                .unwrap();
+        }
+        assert_eq!(cache_files(&s).len(), 8);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_decode_failure_with_a_live_row_is_a_decode_error() {
+        let (_d, s) = storage(2).await;
+        let id = insert(&s, 1_000, "audio/a.opus").await;
+        let r = s
+            .prepare_playback(id, 1_000, |_| Err("bad".to_string()))
+            .await;
+        assert!(matches!(r, Err(StorageError::Decode(m)) if m == "bad"));
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_write_returns_an_error_and_caches_nothing() {
+        let (_d, s) = storage(2).await;
+        let id = insert(&s, 1_000, "audio/a.opus").await;
+        let dir = s.base_dir().join(SUBDIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A directory where the first temp file would go makes its write fail.
+        let tmp = dir.join(format!(".{id}-1000.wav.tmp-{}-0", std::process::id()));
+        std::fs::create_dir(&tmp).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let r = s.prepare_playback(id, 1_000, one_second(&calls)).await;
+        assert!(r.is_err());
+        assert!(!dir.join(cache_name(id, 1_000)).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_decode_failure_after_the_row_is_deleted_returns_none() {
+        let (_d, s) = storage(2).await;
+        let id = insert(&s, 1_000, "audio/a.opus").await;
+        let db = s.base_dir().join("chronicle.db");
+        let r = s
+            .prepare_playback(id, 1_000, move |_| {
+                let c = rusqlite::Connection::open(&db).unwrap();
+                c.execute("DELETE FROM audio_segments WHERE id = ?1", [id])
+                    .unwrap();
+                Err("gone".to_string())
+            })
+            .await
+            .unwrap();
+        assert_eq!(r, None);
+    }
+}
