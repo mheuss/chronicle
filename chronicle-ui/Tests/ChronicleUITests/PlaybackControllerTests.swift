@@ -475,6 +475,22 @@ struct PlaybackControllerTests {
         #expect(!changes.changed)
     }
 
+    @Test func aTornDownControllerLeavesANewWindowsRequestAlone() async {
+        let requests = AutoplayRequests()
+        let h = Harness(autoplay: requests)
+        let held = HeldRead()
+        h.held = held
+        h.replies = [.success(Harness.file)]
+        h.controller.play()
+        await h.waitUntil { h.prepareCalls == 1 }
+        h.controller.teardown()
+        requests.request(h.ref)
+        await Task.yield()
+        await Task.yield()
+        #expect(requests.pending.contains(h.ref))
+        await releaseAndSettle(h, held)
+    }
+
     @Test func anAutoplayInterruptedByAConnectionLossLeavesIdle() async {
         let h = Harness()
         h.replies = [.failure(IPCError.connectionClosed)]

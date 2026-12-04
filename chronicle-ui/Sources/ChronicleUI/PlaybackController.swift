@@ -57,6 +57,9 @@ final class PlaybackController {
     private var lastFailureAt: Double?
 
     private let autoplay: AutoplayRequests?
+    /// Cleared by teardown, so a closed window's controller that a prepare
+    /// still holds stops consuming requests meant for a new window.
+    private var watching = true
 
     init(
         ref: TranscriptRef,
@@ -84,7 +87,7 @@ final class PlaybackController {
             _ = autoplay.pending
         } onChange: { [weak self] in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.watching else { return }
                 _ = self.autoplay?.shouldAutoplay(self.ref, windowIsNew: false)
                 self.watchRequests()
             }
@@ -120,8 +123,10 @@ final class PlaybackController {
 
     /// Stops playback for a closing window. Any reply or player event still in
     /// flight is dropped. A ready controller stays `.ready` with no player, and a
-    /// later `play()` prepares again from 0.
+    /// later `play()` prepares again from 0. It stops consuming autoplay requests
+    /// for good.
     func teardown() {
+        watching = false
         generation += 1
         wantsPlaying = false
         releasePlayer()

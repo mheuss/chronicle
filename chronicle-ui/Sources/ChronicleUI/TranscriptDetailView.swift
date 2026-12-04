@@ -58,7 +58,7 @@ struct TranscriptDetailView: View {
         }
         .onAppear { autoplayWanted = autoplay.shouldAutoplay(ref, windowIsNew: true) }
         .onChange(of: autoplay.pending) {
-            // A click while the transcript loads; once it exists the controller consumes them.
+            // A click while this window has no controller; once it has one, the controller consumes them.
             if playback == nil { _ = autoplay.shouldAutoplay(ref, windowIsNew: false) }
         }
         .onDisappear { playback?.teardown() }
@@ -139,6 +139,10 @@ struct TranscriptDetailView: View {
         if Task.isCancelled { return }
         if let next = TranscriptLoadState.after(result, for: ref) {
             state = next
+            switch next {
+            case .removed, .error: autoplayWanted = false
+            case .loading, .loaded: break
+            }
             if case .loaded = next, playback == nil {
                 let controller = PlaybackController(
                     ref: ref,
