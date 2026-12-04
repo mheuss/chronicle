@@ -32,6 +32,10 @@ final class Harness {
         ref: ref,
         prepare: { [unowned self] _ in
             prepareCalls += 1
+            guard !replies.isEmpty else {
+                Issue.record("no reply queued")
+                throw CancellationError()
+            }
             return try replies.removeFirst().get()
         },
         makePlayer: { [unowned self] in
@@ -143,5 +147,37 @@ struct PlaybackControllerTests {
         #expect(player.seeks.last == 0)
         #expect(player.plays == 2)
         #expect(h.prepareCalls == 1)
+    }
+
+    @Test func aProgressEventAfterTheEndStillRestartsFromZero() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        player.send(.ended)
+        player.send(.progressed(29.9))
+        #expect(h.controller.elapsed == h.controller.duration)
+        h.controller.play()
+        #expect(player.seeks.last == 0)
+        #expect(h.controller.elapsed == 0)
+    }
+
+    @Test func pauseWhilePreparingLoadsWithoutPlaying() async throws {
+        let h = Harness()
+        h.replies = [.success(Harness.file)]
+        h.controller.play()
+        h.controller.pause()
+        await h.waitUntil { h.controller.state == .ready }
+        let player = try #require(h.players.last)
+        #expect(player.plays == 0)
+        #expect(!h.controller.isPlaying)
+    }
+
+    @Test func aNewItemAtZeroResetsElapsed() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        first.send(.progressed(7))
+        first.send(.failed)
+        #expect(h.controller.state == .failed(PlaybackController.couldNotPlay))
+        _ = try await h.playToReady()
+        #expect(h.controller.elapsed == 0)
     }
 }

@@ -44,6 +44,9 @@ final class PlaybackController {
     /// Bumped for each new item. Work tagged with an older value is dropped.
     private var generation = 0
     private var wantsPlaying = false
+    /// Set by `.ended` until the next seek or restart. A late progress event
+    /// does not move `elapsed` back from the end.
+    private var atEnd = false
 
     init(
         ref: TranscriptRef,
@@ -61,9 +64,10 @@ final class PlaybackController {
             if state != .preparing { startPrepare(resumeAt: 0) }
             return
         }
-        if duration > 0, elapsed >= duration {
+        if atEnd {
             player.seek(to: 0)
             elapsed = 0
+            atEnd = false
         }
         player.play()
         isPlaying = true
@@ -78,6 +82,7 @@ final class PlaybackController {
     func seek(to seconds: Double) {
         player?.seek(to: seconds)
         elapsed = seconds
+        atEnd = false
     }
 
     private func startPrepare(resumeAt position: Double) {
@@ -123,9 +128,10 @@ final class PlaybackController {
             self?.handle(event, from: gen)
         }
         state = .ready
+        atEnd = false
+        elapsed = position
         if position > 0 {
             next.seek(to: position)
-            elapsed = position
         }
         if wantsPlaying {
             next.play()
@@ -139,10 +145,11 @@ final class PlaybackController {
         case .ready:
             break
         case .progressed(let seconds):
-            elapsed = seconds
+            if !atEnd { elapsed = seconds }
         case .ended:
             isPlaying = false
             wantsPlaying = false
+            atEnd = true
             elapsed = duration
         case .failed:
             releasePlayer()
