@@ -1,0 +1,39 @@
+import Testing
+@testable import ChronicleUI
+
+@Suite("Player bar scrubber", .watchdog)
+struct PlayerBarTests {
+    @Test func withNoDragTheScrubberShowsElapsed() {
+        let scrub = ScrubState()
+        #expect(scrub.shown(elapsed: 5) == 5)
+    }
+
+    @Test func aMoveWithNoDragSeeksAtOnce() {
+        var scrub = ScrubState()
+        #expect(scrub.moved(to: 12) == 12)
+        #expect(scrub.shown(elapsed: 3) == 3)
+    }
+
+    @Test func aDragHoldsItsValueAndIgnoresProgress() {
+        var scrub = ScrubState()
+        #expect(scrub.editingChanged(true) == nil)
+        #expect(scrub.moved(to: 20) == nil)
+        #expect(scrub.shown(elapsed: 7) == 20)
+        #expect(scrub.shown(elapsed: 7.25) == 20)
+    }
+
+    @Test func releasingADragSeeksToWhereItEnded() {
+        var scrub = ScrubState()
+        _ = scrub.editingChanged(true)
+        _ = scrub.moved(to: 20)
+        _ = scrub.moved(to: 22)
+        #expect(scrub.editingChanged(false) == 22)
+        #expect(scrub.shown(elapsed: 7) == 7)
+    }
+
+    @Test func releasingWithNoMoveSeeksNowhere() {
+        var scrub = ScrubState()
+        _ = scrub.editingChanged(true)
+        #expect(scrub.editingChanged(false) == nil)
+    }
+}

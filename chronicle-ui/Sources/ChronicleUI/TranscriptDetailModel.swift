@@ -48,6 +48,20 @@ enum TranscriptBody: Equatable {
     }
 }
 
+/// Text for the player bar's time labels.
+enum PlaybackTime {
+    static func clock(_ seconds: Double) -> String {
+        let whole = max(0, Int(seconds))
+        return "\(whole / 60):" + String(format: "%02d", whole % 60)
+    }
+
+    static func spoken(elapsed: Double, total: Double) -> String {
+        "\(unit(Int(elapsed))) of \(unit(Int(total)))"
+    }
+
+    private static func unit(_ n: Int) -> String { n == 1 ? "1 second" : "\(n) seconds" }
+}
+
 /// The display name for a stored `source` value.
 enum SourceLabel {
     static func of(_ source: String) -> String {

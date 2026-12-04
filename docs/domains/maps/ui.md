@@ -46,6 +46,7 @@
 - chronicle-ui/Sources/ChronicleUI/OnboardingWindowController.swift
 - chronicle-ui/Sources/ChronicleUI/OnboardingWindowPresenter.swift
 - chronicle-ui/Sources/ChronicleUI/PlaybackController.swift
+- chronicle-ui/Sources/ChronicleUI/PlayerBar.swift
 - chronicle-ui/Sources/ChronicleUI/ResultRow.swift
 - chronicle-ui/Sources/ChronicleUI/RetentionCopy.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenRecordingPermission.swift

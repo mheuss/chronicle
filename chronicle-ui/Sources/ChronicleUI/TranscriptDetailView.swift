@@ -4,6 +4,7 @@ struct TranscriptDetailView: View {
     let ref: TranscriptRef
     @Environment(DaemonConnection.self) private var connection
     @State private var state: TranscriptLoadState = .loading
+    @State private var playback: PlaybackController?
 
     private struct LoadKey: Hashable {
         let ref: TranscriptRef
@@ -26,6 +27,10 @@ struct TranscriptDetailView: View {
                 VStack(spacing: 0) {
                     header(segment)
                     Divider()
+                    if let playback {
+                        playerArea(playback)
+                        Divider()
+                    }
                     transcriptBody(segment)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -45,6 +50,19 @@ struct TranscriptDetailView: View {
         }
         .task(id: LoadKey(ref: ref, connected: connection.state == .connected)) {
             await load(connected: connection.state == .connected)
+        }
+        .onDisappear { playback?.teardown() }
+    }
+
+    @ViewBuilder
+    private func playerArea(_ playback: PlaybackController) -> some View {
+        switch playback.state {
+        case .idle, .preparing, .ready:
+            PlayerBar(controller: playback)
+        case .removed:
+            ContentUnavailableView("Audio removed", systemImage: "trash")
+        case .failed:
+            ContentUnavailableView(PlaybackController.couldNotPlay, systemImage: "exclamationmark.triangle")
         }
     }
 
@@ -104,6 +122,17 @@ struct TranscriptDetailView: View {
         if Task.isCancelled { return }
         if let next = TranscriptLoadState.after(result, for: ref) {
             state = next
+            if case .loaded = next, playback == nil {
+                playback = PlaybackController(
+                    ref: ref,
+                    prepare: { [connection] ref in
+                        try await connection.preparePlayback(
+                            id: ref.id, startTimestampMs: ref.startTimestampMs
+                        )
+                    },
+                    makePlayer: { AVAudioPlayback() }
+                )
+            }
         }
     }
 

@@ -4,6 +4,14 @@ import Testing
 
 @Suite("Transcript detail model", .watchdog)
 struct TranscriptDetailModelTests {
+    @Test("playback time reads as minutes and seconds, and as elapsed of total")
+    func playbackTimeText() {
+        #expect(PlaybackTime.clock(0) == "0:00")
+        #expect(PlaybackTime.clock(65.9) == "1:05")
+        #expect(PlaybackTime.spoken(elapsed: 5, total: 30) == "5 seconds of 30 seconds")
+        #expect(PlaybackTime.spoken(elapsed: 1, total: 1) == "1 second of 1 second")
+    }
+
     private func segment(
         id: Int64 = 3,
         start: Int64 = 1_700_000_000_000,
