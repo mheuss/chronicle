@@ -29,6 +29,7 @@ struct PlayerBarTests {
         _ = scrub.moved(to: 22)
         #expect(scrub.editingChanged(false) == 22)
         #expect(scrub.shown(elapsed: 7) == 7)
+        #expect(scrub.moved(to: 30) == 30)
     }
 
     @Test func releasingWithNoMoveSeeksNowhere() {

@@ -12,6 +12,48 @@ struct TranscriptDetailModelTests {
         #expect(PlaybackTime.spoken(elapsed: 1, total: 1) == "1 second of 1 second")
     }
 
+    @Test("leaving the loaded transcript pauses playback")
+    @MainActor
+    func leavingLoadedPauses() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        TranscriptLoadState.pauseOnLeavingLoaded(from: .loaded(segment()), to: .loading, h.controller)
+        #expect(player.pauses == 1)
+        #expect(!h.controller.isPlaying)
+        #expect(h.controller.state == .ready)
+    }
+
+    @Test("coming back to the loaded transcript does not resume playback")
+    @MainActor
+    func returningToLoadedDoesNotResume() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        TranscriptLoadState.pauseOnLeavingLoaded(from: .loaded(segment()), to: .loading, h.controller)
+        TranscriptLoadState.pauseOnLeavingLoaded(from: .loading, to: .loaded(segment()), h.controller)
+        #expect(player.plays == 1)
+        #expect(!h.controller.isPlaying)
+    }
+
+    @Test("a change between other states leaves playback alone")
+    @MainActor
+    func otherChangesLeavePlaybackAlone() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        TranscriptLoadState.pauseOnLeavingLoaded(from: .loading, to: .removed, h.controller)
+        TranscriptLoadState.pauseOnLeavingLoaded(
+            from: .loaded(segment()), to: .loaded(segment(id: 4)), h.controller
+        )
+        #expect(player.pauses == 0)
+        #expect(h.controller.isPlaying)
+    }
+
+    @Test("a time that is not a finite number reads as zero")
+    func playbackTimeNotFinite() {
+        #expect(PlaybackTime.clock(.nan) == "0:00")
+        #expect(PlaybackTime.clock(.infinity) == "0:00")
+        #expect(PlaybackTime.spoken(elapsed: .nan, total: 30) == "0 seconds of 30 seconds")
+    }
+
     private func segment(
         id: Int64 = 3,
         start: Int64 = 1_700_000_000_000,

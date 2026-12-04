@@ -51,6 +51,9 @@ struct TranscriptDetailView: View {
         .task(id: LoadKey(ref: ref, connected: connection.state == .connected)) {
             await load(connected: connection.state == .connected)
         }
+        .onChange(of: state) { old, new in
+            TranscriptLoadState.pauseOnLeavingLoaded(from: old, to: new, playback)
+        }
         .onDisappear { playback?.teardown() }
     }
 
@@ -60,10 +63,17 @@ struct TranscriptDetailView: View {
         case .idle, .preparing, .ready:
             PlayerBar(controller: playback)
         case .removed:
-            ContentUnavailableView("Audio removed", systemImage: "trash")
+            notice("Audio removed", systemImage: "trash")
         case .failed:
-            ContentUnavailableView(PlaybackController.couldNotPlay, systemImage: "exclamationmark.triangle")
+            notice(PlaybackController.couldNotPlay, systemImage: "exclamationmark.triangle")
         }
+    }
+
+    private func notice(_ text: String, systemImage: String) -> some View {
+        Label(text, systemImage: systemImage)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
     }
 
     private func header(_ segment: AudioSegmentDetail) -> some View {

@@ -36,6 +36,20 @@ enum TranscriptLoadState: Equatable {
     }
 }
 
+extension TranscriptLoadState {
+    /// Pauses `playback` when the window moves out of `.loaded`, which takes
+    /// its player bar away. Coming back to `.loaded` never resumes it: the
+    /// person presses Play.
+    @MainActor
+    static func pauseOnLeavingLoaded(
+        from old: TranscriptLoadState, to new: TranscriptLoadState, _ playback: PlaybackController?
+    ) {
+        guard case .loaded = old else { return }
+        if case .loaded = new { return }
+        playback?.pause()
+    }
+}
+
 /// The body to show for a loaded segment.
 enum TranscriptBody: Equatable {
     case text(String)
@@ -51,12 +65,19 @@ enum TranscriptBody: Equatable {
 /// Text for the player bar's time labels.
 enum PlaybackTime {
     static func clock(_ seconds: Double) -> String {
-        let whole = max(0, Int(seconds))
+        let whole = wholeSeconds(seconds)
         return "\(whole / 60):" + String(format: "%02d", whole % 60)
     }
 
     static func spoken(elapsed: Double, total: Double) -> String {
-        "\(unit(Int(elapsed))) of \(unit(Int(total)))"
+        "\(unit(wholeSeconds(elapsed))) of \(unit(wholeSeconds(total)))"
+    }
+
+    /// Whole seconds, or 0 for a negative time or one that is not a finite
+    /// number, such as a player's time before it has one.
+    private static func wholeSeconds(_ seconds: Double) -> Int {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return Int(seconds)
     }
 
     private static func unit(_ n: Int) -> String { n == 1 ? "1 second" : "\(n) seconds" }

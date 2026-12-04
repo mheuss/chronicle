@@ -32,6 +32,8 @@ struct PlayerBar: View {
             Text(PlaybackTime.clock(controller.duration)).monospacedDigit()
         }
         .padding(8)
+        // A drag cut off when the slider is disabled may never report its end.
+        .onChange(of: controller.state) { scrub = ScrubState() }
     }
 
     private var shown: Double { scrub.shown(elapsed: controller.elapsed) }
