@@ -137,12 +137,12 @@ struct TableCleanup {
     stopped: bool,
 }
 
+/// Generic cleanup for one media table.
+///
 /// In production this is reached only through `run_cleanup_interruptible`,
 /// called by `Storage::run_cleanup_interruptible`, which reconciles the
 /// playback cache after it. Tests in this file call it directly. A new path
 /// that deletes audio rows must reconcile too.
-///
-/// Generic cleanup for one media table.
 ///
 /// **Single-caller assumption:** This function is not safe for concurrent
 /// execution. The SELECT runs outside the transaction, so a concurrent call

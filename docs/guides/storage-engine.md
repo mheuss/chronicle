@@ -192,8 +192,9 @@ in flight. A run ends within one batch of `cancel.cancel()`, plus at most one
 connection checkout and at most one `busy_timeout`, plus the reconcile. Those
 terms are small in the ordinary case, but a run blocked in `pool.get()` waits
 r2d2's 30 second default. The reconcile waits for the playback cache lock,
-which a prepare holds through its decode, then walks the cache folder. `CLEANUP_GRACE` in the daemon is derived from a measured batch of 500
-rows. Changing the batch size means re-measuring it.
+which a prepare holds through its decode, then walks the cache folder.
+`CLEANUP_GRACE` in the daemon is derived from a measured batch of 500 rows.
+Changing the batch size means re-measuring it.
 
 **Files are deleted before rows.** The two
 ways a batch can fail leave different wreckage, and it is worth being precise

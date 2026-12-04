@@ -227,11 +227,19 @@ impl PlaybackCache {
         F: FnOnce(&Connection, &[i64]) -> Result<HashSet<(i64, i64)>>,
     {
         let _held = self.guard();
-        let entries = match std::fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
+        // `read_dir` follows a symlink, and an unparseable name is deleted, so a
+        // linked folder would let this walk delete files elsewhere in the root.
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(StorageError::Other(
+                    "playback cache folder is a symlink".into(),
+                ));
+            }
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
-        };
+        }
+        let entries = std::fs::read_dir(&self.dir)?;
         let mut keyed = Vec::new();
         for entry in entries {
             let entry = entry?;
@@ -686,8 +694,6 @@ mod tests {
             .unwrap();
         assert_eq!(r, None);
     }
-    // --- Task 7: reconcile ---
-
     const DAY_MS: i64 = 86_400_000;
 
     fn now_ms() -> i64 {
@@ -786,6 +792,36 @@ mod tests {
             .execute("DELETE FROM audio_segments WHERE id = ?1", [id])
             .unwrap();
         s.run_cleanup().await.unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_refuses_a_symlinked_cache_folder() {
+        let (_d, s) = storage(2).await;
+        retention(&s, "30").await;
+        let audio = s.base_dir().join("audio");
+        std::fs::create_dir_all(&audio).unwrap();
+        let recording = audio.join("1733000000000_7.opus");
+        std::fs::write(&recording, b"opus").unwrap();
+        std::os::unix::fs::symlink(&audio, s.base_dir().join(SUBDIR)).unwrap();
+        assert!(s.playback.reconcile(&s.pool, None).is_err());
+        s.run_cleanup().await.unwrap();
+        assert!(recording.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_deletes_a_wav_whose_id_now_has_another_start() {
+        let (_d, s) = storage(2).await;
+        let start = now_ms();
+        let id = insert(&s, start, "audio/a.opus").await;
+        prepared(&s, id, start).await;
+        direct(&s)
+            .execute(
+                "UPDATE audio_segments SET start_timestamp = ?1 WHERE id = ?2",
+                [start + 1, id],
+            )
+            .unwrap();
+        s.playback.reconcile(&s.pool, None).unwrap();
         assert!(cache_files(&s).is_empty());
     }
 
@@ -948,12 +984,18 @@ mod tests {
         .unwrap();
     }
 
-    async fn wait_rows_gone(s: &Storage) {
+    /// Whether the rows were purged within 5 s. The caller releases the
+    /// barrier before asserting this, so a failure cannot leave the decoder
+    /// parked and hang the runtime's shutdown.
+    async fn rows_gone_within_5s(s: &Storage) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while row_count(s) > 0 {
-            assert!(std::time::Instant::now() < deadline, "rows never purged");
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        true
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -967,8 +1009,9 @@ mod tests {
         wait_entered(entered).await;
         let s2 = Arc::clone(&s);
         let cleanup = tokio::spawn(async move { s2.run_cleanup().await });
-        wait_rows_gone(&s).await;
+        let gone = rows_gone_within_5s(&s).await;
         release(&barrier).await;
+        assert!(gone, "rows never purged");
         prepare.await.unwrap().unwrap();
         cleanup.await.unwrap().unwrap();
         assert!(cache_files(&s).is_empty());
@@ -989,8 +1032,9 @@ mod tests {
         wait_entered(entered).await;
         let s2 = Arc::clone(&s);
         let cleanup = tokio::spawn(async move { s2.run_cleanup().await });
-        wait_rows_gone(&s).await;
+        let gone = rows_gone_within_5s(&s).await;
         release(&barrier).await;
+        assert!(gone, "rows never purged");
         assert_eq!(prepare.await.unwrap().unwrap(), None);
         cleanup.await.unwrap().unwrap();
         assert!(cache_files(&s).is_empty());
