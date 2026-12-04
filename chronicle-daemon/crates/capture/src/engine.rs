@@ -13,8 +13,8 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2_core_media::CMTime;
 use objc2_foundation::{NSArray, NSError, NSInteger};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamErrorCode, SCStreamErrorDomain, SCStreamOutputType,
+    SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream,
+    SCStreamConfiguration, SCStreamErrorCode, SCStreamErrorDomain, SCStreamOutputType,
 };
 use tokio::sync::mpsc;
 
@@ -183,10 +183,14 @@ impl<'a> CaptureEngine<'a> {
 
         let (sender, receiver) = mpsc::channel(config.channel_buffer_size);
 
-        let displays = (deps.enumerate_displays)()?;
+        let Shareable { displays, ui_app } = (deps.enumerate_shareable)()?;
         if displays.is_empty() {
             return Err(CaptureError::NoDisplays);
         }
+        start_log.line(
+            log::Level::Info,
+            format!("Capture filter excludes ChronicleUI: {}", ui_app.is_some()),
+        );
 
         let frames_captured = Arc::new(AtomicU64::new(0));
         let frames_dropped = Arc::new(AtomicU64::new(0));
@@ -240,14 +244,7 @@ impl<'a> CaptureEngine<'a> {
 
             // Build the content filter and stream configuration.
             let (filter, stream_config) = autoreleasepool(|_| {
-                let empty_windows: Retained<NSArray<_>> = NSArray::new();
-                let filter = unsafe {
-                    SCContentFilter::initWithDisplay_excludingWindows(
-                        SCContentFilter::alloc(),
-                        display,
-                        &empty_windows,
-                    )
-                };
+                let filter = content_filter(display, ui_app.as_deref());
 
                 let sc_config = unsafe { SCStreamConfiguration::new() };
                 unsafe {
@@ -558,12 +555,55 @@ impl Drop for CaptureEngine<'_> {
 // SCK helpers
 // ---------------------------------------------------------------------------
 
-/// Enumerate all connected displays via SCShareableContent.
+/// Bundle id of the menu bar app, whose playback and windows capture leaves out.
+pub const UI_BUNDLE_ID: &str = "dev.heuss.chronicle.ui";
+
+/// Index of the ChronicleUI entry in a list of bundle ids.
+fn ui_app_index<'s>(mut ids: impl Iterator<Item = &'s str>) -> Option<usize> {
+    ids.position(|id| id == UI_BUNDLE_ID)
+}
+
+/// What one `SCShareableContent` lookup returns to the engine.
+pub(crate) struct Shareable {
+    pub displays: Vec<Retained<SCDisplay>>,
+    /// ChronicleUI, when it is running.
+    pub ui_app: Option<Retained<SCRunningApplication>>,
+}
+
+/// The filter for one display: ChronicleUI's windows and audio left out when it
+/// is running, and nothing left out otherwise.
+fn content_filter(
+    display: &SCDisplay,
+    ui_app: Option<&SCRunningApplication>,
+) -> Retained<SCContentFilter> {
+    let no_windows = NSArray::new();
+    match ui_app {
+        Some(app) => {
+            let apps = NSArray::from_slice(&[app]);
+            unsafe {
+                SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+                    SCContentFilter::alloc(),
+                    display,
+                    &apps,
+                    &no_windows,
+                )
+            }
+        }
+        None => unsafe {
+            SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                display,
+                &no_windows,
+            )
+        },
+    }
+}
+
+/// Enumerate connected displays and find ChronicleUI via SCShareableContent.
 ///
 /// Uses a synchronous channel + block2 callback to bridge the async SCK API.
-pub(crate) fn enumerate_displays() -> Result<Vec<Retained<SCDisplay>>> {
-    let (tx, rx) =
-        std::sync::mpsc::sync_channel::<std::result::Result<Vec<Retained<SCDisplay>>, String>>(1);
+pub(crate) fn enumerate_shareable() -> Result<Shareable> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::result::Result<Shareable, String>>(1);
 
     let block = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -584,7 +624,16 @@ pub(crate) fn enumerate_displays() -> Result<Vec<Retained<SCDisplay>>> {
             for i in 0..displays.len() {
                 result.push(displays.objectAtIndex(i));
             }
-            let _ = tx.send(Ok(result));
+            let apps = unsafe { content.applications() };
+            let ids: Vec<String> = (0..apps.len())
+                .map(|i| unsafe { apps.objectAtIndex(i).bundleIdentifier() }.to_string())
+                .collect();
+            let ui_app =
+                ui_app_index(ids.iter().map(String::as_str)).map(|i| apps.objectAtIndex(i));
+            let _ = tx.send(Ok(Shareable {
+                displays: result,
+                ui_app,
+            }));
         },
     );
 
@@ -858,6 +907,21 @@ mod tests {
     }
 
     #[test]
+    fn ui_app_index_picks_the_chronicle_ui_bundle_id() {
+        let ids = [
+            "com.apple.finder",
+            "dev.heuss.chronicle.ui",
+            "dev.heuss.chronicle.daemon",
+        ];
+        assert_eq!(ui_app_index(ids.iter().copied()), Some(1));
+        assert_eq!(ui_app_index(["com.apple.finder"].iter().copied()), None);
+        assert_eq!(
+            ui_app_index(["dev.heuss.chronicle.ui.helper"].iter().copied()),
+            None
+        );
+    }
+
+    #[test]
     fn engine_deps_default_uses_real_implementations() {
         // Compile-time check: Default::default() builds.
         let _deps = crate::deps::EngineDeps::default();
@@ -865,8 +929,11 @@ mod tests {
 
     #[test]
     fn start_with_deps_rejects_empty_display_list() {
-        fn empty_displays() -> Result<Vec<Retained<SCDisplay>>> {
-            Ok(Vec::new())
+        fn empty_displays() -> Result<Shareable> {
+            Ok(Shareable {
+                displays: Vec::new(),
+                ui_app: None,
+            })
         }
         fn unreachable_start(_: &SCStream) -> std::result::Result<(), StartStreamError> {
             unreachable!("start should not be called when there are no displays")
@@ -876,7 +943,7 @@ mod tests {
         }
 
         let deps = crate::deps::EngineDeps {
-            enumerate_displays: empty_displays,
+            enumerate_shareable: empty_displays,
             start_stream: unreachable_start,
             stop_stream: unreachable_stop,
         };
@@ -916,7 +983,7 @@ mod tests {
         }
 
         let deps = crate::deps::EngineDeps {
-            enumerate_displays: crate::engine::enumerate_displays,
+            enumerate_shareable: crate::engine::enumerate_shareable,
             start_stream: fail_on_third_start,
             stop_stream: fail_on_first_stop,
         };
@@ -961,7 +1028,7 @@ mod tests {
         }
 
         let deps = crate::deps::EngineDeps {
-            enumerate_displays: crate::engine::enumerate_displays,
+            enumerate_shareable: crate::engine::enumerate_shareable,
             start_stream: fail_on_second_start,
             stop_stream: always_stop_ok,
         };

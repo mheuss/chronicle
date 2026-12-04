@@ -11,8 +11,7 @@
 //! returns `StartStreamError` so the engine can tell a failed start from one
 //! SCK never confirmed.
 
-use objc2::rc::Retained;
-use objc2_screen_capture_kit::{SCDisplay, SCStream};
+use objc2_screen_capture_kit::SCStream;
 
 use crate::error::Result;
 
@@ -23,7 +22,7 @@ use crate::error::Result;
 /// default implementation binds to the real SCK helpers.
 #[derive(Clone, Copy)]
 pub(crate) struct EngineDeps {
-    pub enumerate_displays: fn() -> Result<Vec<Retained<SCDisplay>>>,
+    pub enumerate_shareable: fn() -> Result<crate::engine::Shareable>,
     pub start_stream: fn(&SCStream) -> std::result::Result<(), crate::engine::StartStreamError>,
     pub stop_stream: fn(&SCStream) -> std::result::Result<(), String>,
 }
@@ -31,7 +30,7 @@ pub(crate) struct EngineDeps {
 impl Default for EngineDeps {
     fn default() -> Self {
         Self {
-            enumerate_displays: crate::engine::enumerate_displays,
+            enumerate_shareable: crate::engine::enumerate_shareable,
             start_stream: crate::engine::start_stream,
             stop_stream: crate::engine::stop_stream,
         }
