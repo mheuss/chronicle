@@ -90,9 +90,9 @@ pub struct CaptureEngine<'a> {
     /// excludes. `None` after a refresh failed to update a stream's filter, so
     /// the filters are unknown. A failed lookup leaves it as it was.
     excluded_pids: Option<Vec<i32>>,
-    /// True while `excluded_pids` is `Some` and empty: the last refresh, or
-    /// the start, found no ChronicleUI. Shared through the status probe.
-    excludes_no_ui: Arc<AtomicBool>,
+    /// True only while `excluded_pids` is `Some` and not empty: the filters are
+    /// known to exclude a running ChronicleUI. Shared through the status probe.
+    ui_exclusion_known: Arc<AtomicBool>,
     /// Borrows the `AudioPipeline` for as long as the engine lives. Lets
     /// the borrow checker enforce that callers keep the pipeline alive
     /// until the engine is dropped. Not read in the body — the field's
@@ -417,7 +417,7 @@ impl<'a> CaptureEngine<'a> {
             active_displays_atom,
             deps,
             excluded_pids: Some(sorted_pids(&ui_apps)),
-            excludes_no_ui: Arc::new(AtomicBool::new(ui_apps.is_empty())),
+            ui_exclusion_known: Arc::new(AtomicBool::new(!ui_apps.is_empty())),
             _audio_token: config.audio,
         };
 
@@ -522,11 +522,11 @@ impl<'a> CaptureEngine<'a> {
                 "Capture filter excludes ChronicleUI: {}",
                 !shareable.ui_apps.is_empty()
             );
-            self.excludes_no_ui
-                .store(pids.is_empty(), Ordering::Release);
+            self.ui_exclusion_known
+                .store(!pids.is_empty(), Ordering::Release);
             self.excluded_pids = Some(pids);
         } else {
-            self.excludes_no_ui.store(false, Ordering::Release);
+            self.ui_exclusion_known.store(false, Ordering::Release);
             self.excluded_pids = None;
         }
     }
@@ -544,7 +544,7 @@ impl<'a> CaptureEngine<'a> {
             state: Arc::clone(&self.state_atom),
             active_displays: Arc::clone(&self.active_displays_atom),
             display_buffers: Arc::clone(&self.display_buffers),
-            excludes_no_ui: Arc::clone(&self.excludes_no_ui),
+            ui_exclusion_known: Arc::clone(&self.ui_exclusion_known),
         }
     }
 }
@@ -568,9 +568,8 @@ pub struct EngineStatusProbe {
     pub state: Arc<AtomicU8>,
     pub active_displays: Arc<AtomicUsize>,
     pub display_buffers: Arc<[DisplayBuffers]>,
-    /// True when the engine's last refresh, or its start, found no
-    /// ChronicleUI to exclude.
-    pub excludes_no_ui: Arc<AtomicBool>,
+    /// True only while the filters are known to exclude a running ChronicleUI.
+    pub ui_exclusion_known: Arc<AtomicBool>,
 }
 
 /// One point-in-time read of engine status.
@@ -583,10 +582,10 @@ pub struct EngineStatusSnapshot {
 }
 
 impl EngineStatusProbe {
-    /// True when the engine's last refresh, or its start, found no
-    /// ChronicleUI to exclude.
-    pub fn excludes_no_ui(&self) -> bool {
-        self.excludes_no_ui.load(Ordering::Acquire)
+    /// True only while the filters are known to exclude a running
+    /// ChronicleUI. False when the last lookup found none, or a refresh failed.
+    pub fn ui_exclusion_known(&self) -> bool {
+        self.ui_exclusion_known.load(Ordering::Acquire)
     }
 
     /// Move the engine from Running to Failed. True only for the call that
@@ -1253,7 +1252,7 @@ mod tests {
             active_displays_atom: Arc::new(AtomicUsize::new(0)),
             deps: EngineDeps::default(),
             excluded_pids: Some(vec![42]),
-            excludes_no_ui: Arc::new(AtomicBool::new(false)),
+            ui_exclusion_known: Arc::new(AtomicBool::new(false)),
             _audio_token: None,
         }
     }
@@ -1294,7 +1293,7 @@ mod tests {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
         engine.refresh_ui_exclusion();
         assert_eq!(engine.excluded_pids, Some(Vec::new()));
-        assert!(engine.status_probe().excludes_no_ui());
+        assert!(!engine.status_probe().ui_exclusion_known());
     }
 
     #[test]
@@ -1435,7 +1434,7 @@ mod tests {
             state: Arc::clone(&state),
             active_displays: Arc::clone(&active),
             display_buffers: Arc::from(Vec::<crate::DisplayBuffers>::new()),
-            excludes_no_ui: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ui_exclusion_known: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let snap = probe.snapshot();
         assert_eq!(snap.frames_captured, 42);

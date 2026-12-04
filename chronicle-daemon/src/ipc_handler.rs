@@ -687,15 +687,16 @@ impl RequestHandler for DaemonHandler {
                 id,
                 start_timestamp_ms,
             } => {
-                // A refresh at UI launch can run before macOS lists the app.
-                // A Play press means the UI is up, so look again.
-                let no_ui_excluded = self
+                // A refresh at UI launch can run before macOS lists the app,
+                // and a refresh can fail. A Play press means the UI is up, so
+                // look again unless the filters are known to exclude it.
+                let look_again = self
                     .capture_probe
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .is_some_and(|probe| probe.excludes_no_ui());
-                let target = if no_ui_excluded {
+                    .is_some_and(|probe| !probe.ui_exclusion_known());
+                let target = if look_again {
                     self.ui_refresh.request()
                 } else {
                     self.ui_refresh.target()
@@ -1327,7 +1328,7 @@ mod tests {
             state: Arc::new(AtomicU8::new(state as u8)),
             active_displays: Arc::new(AtomicUsize::new(2)),
             display_buffers: Arc::from(Vec::<chronicle_capture::DisplayBuffers>::new()),
-            excludes_no_ui: Arc::new(AtomicBool::new(false)),
+            ui_exclusion_known: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -2218,9 +2219,7 @@ mod tests {
     async fn prepare_playback_requests_a_refresh_while_no_ui_is_excluded() {
         let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
         prepare(&handler, id, start);
-        let probe = probe_in(EngineState::Running);
-        probe.excludes_no_ui.store(true, Ordering::SeqCst);
-        *handler.capture_probe.lock().unwrap() = Some(probe);
+        *handler.capture_probe.lock().unwrap() = Some(probe_in(EngineState::Running));
         let started = Instant::now();
         let resp = prepare(&handler, id, start);
         assert!(started.elapsed() >= UI_REFRESH_WAIT);
@@ -2228,11 +2227,26 @@ mod tests {
         assert!(prepared_playback(resp).is_some());
     }
 
+    /// A failed refresh clears the probe's flag, the same as finding no UI.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_requests_a_refresh_after_a_failed_refresh() {
+        let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        prepare(&handler, id, start);
+        let probe = probe_in(EngineState::Running);
+        probe.ui_exclusion_known.store(true, Ordering::SeqCst);
+        *handler.capture_probe.lock().unwrap() = Some(probe.clone());
+        probe.ui_exclusion_known.store(false, Ordering::SeqCst);
+        prepare(&handler, id, start);
+        assert_eq!(handler.ui_refresh.target(), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn prepare_playback_does_not_request_a_refresh_while_the_ui_is_excluded() {
         let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
         prepare(&handler, id, start);
-        *handler.capture_probe.lock().unwrap() = Some(probe_in(EngineState::Running));
+        let probe = probe_in(EngineState::Running);
+        probe.ui_exclusion_known.store(true, Ordering::SeqCst);
+        *handler.capture_probe.lock().unwrap() = Some(probe);
         let started = Instant::now();
         let resp = prepare(&handler, id, start);
         assert!(started.elapsed() < Duration::from_millis(100));

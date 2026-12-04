@@ -178,7 +178,7 @@ mod tests {
                     count: Arc::new(AtomicU64::new(count)),
                 })
                 .collect(),
-            excludes_no_ui: Arc::new(AtomicBool::new(false)),
+            ui_exclusion_known: Arc::new(AtomicBool::new(false)),
         }
     }
 
