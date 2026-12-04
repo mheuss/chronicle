@@ -3,8 +3,10 @@ import SwiftUI
 struct TranscriptDetailView: View {
     let ref: TranscriptRef
     @Environment(DaemonConnection.self) private var connection
+    @Environment(AutoplayRequests.self) private var autoplay
     @State private var state: TranscriptLoadState = .loading
     @State private var playback: PlaybackController?
+    @State private var autoplayWanted = false
 
     private struct LoadKey: Hashable {
         let ref: TranscriptRef
@@ -53,6 +55,11 @@ struct TranscriptDetailView: View {
         }
         .onChange(of: state) { old, new in
             TranscriptLoadState.pauseOnLeavingLoaded(from: old, to: new, playback)
+        }
+        .onAppear { autoplayWanted = autoplay.shouldAutoplay(ref, windowIsNew: true) }
+        .onChange(of: autoplay.pending) {
+            // A click while the transcript loads; once it exists the controller consumes them.
+            if playback == nil { _ = autoplay.shouldAutoplay(ref, windowIsNew: false) }
         }
         .onDisappear { playback?.teardown() }
     }
@@ -133,8 +140,9 @@ struct TranscriptDetailView: View {
         if let next = TranscriptLoadState.after(result, for: ref) {
             state = next
             if case .loaded = next, playback == nil {
-                playback = PlaybackController(
+                let controller = PlaybackController(
                     ref: ref,
+                    autoplay: autoplay,
                     prepare: { [connection] ref in
                         try await connection.preparePlayback(
                             id: ref.id, startTimestampMs: ref.startTimestampMs
@@ -142,6 +150,9 @@ struct TranscriptDetailView: View {
                     },
                     makePlayer: { AVAudioPlayback() }
                 )
+                playback = controller
+                controller.start(autoplay: autoplayWanted)
+                autoplayWanted = false
             }
         }
     }

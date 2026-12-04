@@ -6,6 +6,7 @@ struct SearchPopoverView: View {
     @Environment(StartupAlertState.self) private var startupAlert
     @Environment(TranscriptionAlertState.self) private var transcriptionAlert
     @Environment(SearchFilterState.self) private var searchFilter
+    @Environment(AutoplayRequests.self) private var autoplay
     @Environment(BackgroundService.self) private var background
     @Environment(OnboardingWindowController.self) private var onboarding
     @Environment(\.openWindow) private var openWindow
@@ -300,10 +301,9 @@ struct SearchPopoverView: View {
                 case .audio:
                     Button {
                         NSApp.activate(ignoringOtherApps: true)
-                        openWindow(
-                            id: "transcript",
-                            value: TranscriptRef(id: hit.id, startTimestampMs: hit.timestampMs)
-                        )
+                        let ref = TranscriptRef(id: hit.id, startTimestampMs: hit.timestampMs)
+                        autoplay.request(ref)
+                        openWindow(id: "transcript", value: ref)
                     } label: {
                         ResultRow(hit: hit)
                     }

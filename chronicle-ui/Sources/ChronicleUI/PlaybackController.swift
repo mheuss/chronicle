@@ -56,14 +56,39 @@ final class PlaybackController {
     /// 1 s past it, by a fresh Play, or by a restart from the end.
     private var lastFailureAt: Double?
 
+    private let autoplay: AutoplayRequests?
+
     init(
         ref: TranscriptRef,
+        autoplay: AutoplayRequests? = nil,
         prepare: @escaping @MainActor (TranscriptRef) async throws -> Playback?,
         makePlayer: @escaping @MainActor () -> any AudioPlaying
     ) {
         self.ref = ref
+        self.autoplay = autoplay
         self.prepare = prepare
         self.makePlayer = makePlayer
+        watchRequests()
+    }
+
+    /// Plays at once when a search-result click opened this window.
+    func start(autoplay wanted: Bool) {
+        if wanted { play() }
+    }
+
+    /// Consumes a request a click makes while this window is open, and leaves
+    /// playback alone. Re-arms after each change.
+    private func watchRequests() {
+        guard let autoplay else { return }
+        withObservationTracking {
+            _ = autoplay.pending
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                _ = self.autoplay?.shouldAutoplay(self.ref, windowIsNew: false)
+                self.watchRequests()
+            }
+        }
     }
 
     func play() {

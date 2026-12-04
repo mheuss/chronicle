@@ -24,14 +24,24 @@ final class FakePlayer: AudioPlaying {
 
 @MainActor
 final class Harness {
-    let ref = TranscriptRef(id: 3, startTimestampMs: 1_700_000_000_000)
+    let ref: TranscriptRef
+    let autoplay: AutoplayRequests?
     var replies: [Result<Playback?, any Error>] = []
     var prepareCalls = 0
     var players: [FakePlayer] = []
     /// When set, a prepare waits until it is released before it replies.
     var held: HeldRead?
+    init(
+        ref: TranscriptRef = TranscriptRef(id: 3, startTimestampMs: 1_700_000_000_000),
+        autoplay: AutoplayRequests? = nil
+    ) {
+        self.ref = ref
+        self.autoplay = autoplay
+    }
+
     lazy var controller = PlaybackController(
         ref: ref,
+        autoplay: autoplay,
         prepare: { [weak self] _ in
             guard let self else { throw CancellationError() }
             return try await reply()
@@ -396,6 +406,81 @@ struct PlaybackControllerTests {
         h.controller.teardown()
         #expect(player.stopped)
         #expect(!h.controller.isPlaying)
+    }
+
+    // MARK: Autoplay
+
+    /// Records whether `requests.pending` changes after it is armed.
+    @MainActor
+    final class PendingChanges {
+        var changed = false
+        init(_ requests: AutoplayRequests) {
+            withObservationTracking {
+                _ = requests.pending
+            } onChange: { [weak self] in
+                Task { @MainActor in self?.changed = true }
+            }
+        }
+    }
+
+    @Test func aWindowOpenedByAClickAutoplays() async {
+        let requests = AutoplayRequests()
+        let h = Harness()
+        requests.request(h.ref)
+        h.replies = [.success(Harness.file)]
+        h.controller.start(autoplay: requests.shouldAutoplay(h.ref, windowIsNew: true))
+        await h.waitUntil { h.players.first?.plays == 1 }
+        #expect(h.players.first?.plays == 1)
+    }
+
+    @Test func aRestoredWindowStaysIdle() {
+        let requests = AutoplayRequests()
+        let h = Harness()
+        h.controller.start(autoplay: requests.shouldAutoplay(h.ref, windowIsNew: true))
+        #expect(h.controller.state == .idle)
+        #expect(h.prepareCalls == 0)
+    }
+
+    @Test func aClickOnAnOpenWindowDoesNotRestartIt() async throws {
+        let requests = AutoplayRequests()
+        let h = Harness(autoplay: requests)
+        let player = try await h.playToReady()
+        player.send(.progressed(12))
+        requests.request(h.ref)
+        await h.waitUntil { requests.pending.isEmpty }
+        #expect(requests.pending.isEmpty)
+        #expect(player.plays == 1)
+        #expect(player.seeks.isEmpty)
+        #expect(h.controller.elapsed == 12)
+    }
+
+    @Test func twoOpenWindowsConsumeOneRequestOnce() async throws {
+        let requests = AutoplayRequests()
+        let a = Harness(ref: TranscriptRef(id: 3, startTimestampMs: 1), autoplay: requests)
+        let b = Harness(ref: TranscriptRef(id: 4, startTimestampMs: 2), autoplay: requests)
+        _ = a.controller
+        _ = b.controller
+        requests.request(a.ref)
+        await a.waitUntil { requests.pending.isEmpty }
+        let changes = PendingChanges(requests)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!changes.changed)
+    }
+
+    @Test func takingAnAbsentRequestChangesNothing() async {
+        let requests = AutoplayRequests()
+        let changes = PendingChanges(requests)
+        #expect(!requests.take(TranscriptRef(id: 4, startTimestampMs: 2)))
+        await Task.yield()
+        #expect(!changes.changed)
+    }
+
+    @Test func anAutoplayInterruptedByAConnectionLossLeavesIdle() async {
+        let h = Harness()
+        h.replies = [.failure(IPCError.connectionClosed)]
+        h.controller.start(autoplay: true)
+        await h.waitUntil { h.prepareCalls == 1 && h.controller.state != .preparing }
+        #expect(h.controller.state == .idle)
     }
 
     @Test func seekToTheEndThenPlayRestartsFromZero() async throws {

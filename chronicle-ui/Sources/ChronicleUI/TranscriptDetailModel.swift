@@ -50,6 +50,28 @@ extension TranscriptLoadState {
     }
 }
 
+/// Transcript windows a search-result click asked to play. In memory only, so
+/// a window macOS restores at launch finds nothing here.
+@MainActor
+@Observable
+final class AutoplayRequests {
+    private(set) var pending: Set<TranscriptRef> = []
+
+    func request(_ ref: TranscriptRef) { pending.insert(ref) }
+
+    /// `true` once per request.
+    func take(_ ref: TranscriptRef) -> Bool {
+        guard pending.contains(ref) else { return false }
+        pending.remove(ref)
+        return true
+    }
+
+    /// Consumes any request for `ref`. Only a window that just opened plays.
+    func shouldAutoplay(_ ref: TranscriptRef, windowIsNew: Bool) -> Bool {
+        take(ref) && windowIsNew
+    }
+}
+
 /// The body to show for a loaded segment.
 enum TranscriptBody: Equatable {
     case text(String)
