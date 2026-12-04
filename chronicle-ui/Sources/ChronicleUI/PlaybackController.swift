@@ -41,12 +41,19 @@ final class PlaybackController {
     private let prepare: @MainActor (TranscriptRef) async throws -> Playback?
     private let makePlayer: @MainActor () -> any AudioPlaying
     private var player: (any AudioPlaying)?
-    /// Bumped for each new item. Work tagged with an older value is dropped.
+    /// Bumped for each new item and by recovery. Work tagged with an older
+    /// value is dropped.
     private var generation = 0
     private var wantsPlaying = false
     /// Set by `.ended` until the next seek, restart, or load. A late progress
     /// event does not move `elapsed` back from the end.
     private var atEnd = false
+    /// False once a failure uses the retry. 1 s of good playback past that
+    /// failure, or a fresh Play, restores it.
+    private var retryAvailable = true
+    /// Where the last retried failure happened. Cleared once playback gets
+    /// 1 s past it, or by a fresh Play.
+    private var lastFailureAt: Double?
 
     init(
         ref: TranscriptRef,
@@ -61,7 +68,11 @@ final class PlaybackController {
     func play() {
         wantsPlaying = true
         guard state == .ready, let player else {
-            if state != .preparing { startPrepare(resumeAt: 0) }
+            if state != .preparing {
+                retryAvailable = true
+                lastFailureAt = nil
+                startPrepare(resumeAt: 0)
+            }
             return
         }
         if atEnd || (duration > 0 && elapsed >= duration) {
@@ -146,15 +157,32 @@ final class PlaybackController {
             break
         case .progressed(let seconds):
             if !atEnd { elapsed = seconds }
+            if let failedAt = lastFailureAt, seconds >= failedAt + 1 {
+                retryAvailable = true
+                lastFailureAt = nil
+            }
         case .ended:
             isPlaying = false
             wantsPlaying = false
             atEnd = true
             elapsed = duration
         case .failed:
-            releasePlayer()
-            state = .failed(Self.couldNotPlay)
+            recover()
         }
+    }
+
+    private func recover() {
+        let position = elapsed
+        // Retires the failed item, so its second failure signal is dropped.
+        generation += 1
+        releasePlayer()
+        guard retryAvailable else {
+            state = .failed(Self.couldNotPlay)
+            return
+        }
+        retryAvailable = false
+        lastFailureAt = position
+        startPrepare(resumeAt: position)
     }
 
     private func releasePlayer() {

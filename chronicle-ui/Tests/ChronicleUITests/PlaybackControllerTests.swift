@@ -183,6 +183,138 @@ struct PlaybackControllerTests {
         #expect(h.controller.elapsed == 0)
     }
 
+    // MARK: Recovery (design 4.4)
+
+    static let otherFile = Playback(path: "/c/3-other.wav", startOffsetMs: 0, durationMs: 30_000)
+
+    /// Fails `player` with `reply` queued and waits for player number `count`
+    /// to be ready.
+    func failAndRecover(
+        _ h: Harness, _ player: FakePlayer, reply: Playback = Harness.file, count: Int = 2
+    ) async throws -> FakePlayer {
+        h.replies = [.success(reply)]
+        player.send(.failed)
+        await h.waitUntil { h.players.count == count && h.controller.state == .ready }
+        return try #require(h.players.last)
+    }
+
+    @Test func anEvictedFileIsPreparedAgainAndResumes() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        first.send(.progressed(7))
+        let second = try await failAndRecover(h, first)
+        #expect(second.loadedURL == URL(fileURLWithPath: Harness.file.path))
+        #expect(second.seeks == [7])
+        #expect(second.plays == 1)
+        #expect(h.controller.state == .ready)
+    }
+
+    @Test func aPurgedFileMovesToRemoved() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        h.replies = [.success(nil)]
+        first.send(.failed)
+        await h.waitUntil { h.controller.state == .removed }
+        #expect(h.controller.state == .removed)
+    }
+
+    @Test func aWipedCacheIsPreparedAgain() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        first.send(.progressed(7))
+        let second = try await failAndRecover(h, first, reply: Self.otherFile)
+        #expect(second.loadedURL == URL(fileURLWithPath: Self.otherFile.path))
+        #expect(second.seeks == [7])
+        #expect(second.plays == 1)
+    }
+
+    @Test func anUnlinkedFileIsPreparedAgain() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        first.send(.ready)
+        let second = try await failAndRecover(h, first)
+        #expect(second.loadedURL == URL(fileURLWithPath: Harness.file.path))
+        #expect(second.seeks.isEmpty)
+        #expect(second.plays == 1)
+        #expect(h.controller.state == .ready)
+    }
+
+    @Test func aPausedWindowRecoversWithoutPlaying() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        h.controller.pause()
+        let second = try await failAndRecover(h, first)
+        #expect(second.plays == 0)
+        #expect(!h.controller.isPlaying)
+    }
+
+    @Test func readyThenFailAtTheSameSpotEndsFailed() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        first.send(.progressed(5))
+        let second = try await failAndRecover(h, first)
+        second.send(.ready)
+        second.send(.progressed(5.4))
+        second.send(.failed)
+        #expect(h.controller.state == .failed(PlaybackController.couldNotPlay))
+        #expect(h.prepareCalls == 2)
+    }
+
+    @Test func oneSecondOfProgressRestoresTheRetry() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        first.send(.progressed(5))
+        let second = try await failAndRecover(h, first)
+        second.send(.progressed(6.1))
+        _ = try await failAndRecover(h, second, count: 3)
+        #expect(h.players.count == 3)
+        #expect(h.controller.state == .ready)
+    }
+
+    @Test func twoSignalsForOneFailureStartOneRecovery() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        h.replies = [.success(Harness.file)]
+        first.send(.failed)
+        first.send(.failed)
+        await h.waitUntil { h.players.count == 2 && h.controller.state == .ready }
+        #expect(h.prepareCalls == 2)
+    }
+
+    @Test func eventsFromARetiredPlayerAreIgnored() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        first.send(.progressed(7))
+        _ = try await failAndRecover(h, first)
+        first.send(.progressed(29))
+        first.send(.ended)
+        #expect(h.controller.elapsed == 7)
+        #expect(h.controller.isPlaying)
+    }
+
+    @Test func aRecoveryAtTheEndRestartsFromZeroOnPlay() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        first.send(.ended)
+        let second = try await failAndRecover(h, first)
+        h.controller.play()
+        #expect(second.seeks.last == 0)
+        #expect(second.plays == 1)
+    }
+
+    @Test func aFreshPlayAfterAnExhaustedRetryGetsOneRetry() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        h.replies = [.failure(IPCError.connectionClosed)]
+        first.send(.failed)
+        await h.waitUntil { h.prepareCalls == 2 && h.controller.state == .idle }
+        #expect(h.controller.state == .idle)
+        let second = try await h.playToReady()
+        #expect(h.players.count == 2)
+        _ = try await failAndRecover(h, second, count: 3)
+        #expect(h.prepareCalls == 4)
+    }
+
     @Test func seekToTheEndThenPlayRestartsFromZero() async throws {
         let h = Harness()
         let player = try await h.playToReady()

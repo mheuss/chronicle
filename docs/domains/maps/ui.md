@@ -17,7 +17,7 @@
 - inside: carrying out the person's background-capture switch by registering the daemon's login agent and the app's login item, and showing what went wrong when that fails — `chronicle-ui/Sources/ChronicleUI/BackgroundService.swift` — `BackgroundService`
 - inside: running every microphone operation one at a time: toggles, the consent request and re-checks — `chronicle-ui/Sources/ChronicleUI/MicController.swift` — `MicController`
 - inside: what the Microphone row shows, chosen from the permission read, Status and the connection — `chronicle-ui/Sources/ChronicleUI/MicRowState.swift` — `MicRowState`
-- inside: playing a Transcript window's segment — `chronicle-ui/Sources/ChronicleUI/PlaybackController.swift` — `PlaybackController`
+- inside: playing a Transcript window's segment, and recovering when its file goes away — `chronicle-ui/Sources/ChronicleUI/PlaybackController.swift` — `PlaybackController`
 - inside: asking macOS for microphone access — `chronicle-ui/Sources/ChronicleUI/MicrophonePermission.swift` — `MicrophonePermission`
 - inside: the bundle keys that make this process a menu bar agent with no Dock icon — `chronicle-ui/Sources/ChronicleUI/Info.plist` — `LSUIElement`
 - outside: the socket, the reconnect loop, and the request methods these views call — `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift` — `DaemonConnection`
