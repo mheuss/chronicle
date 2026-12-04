@@ -3,14 +3,17 @@
 //! Lock order: take `PlaybackCache::lock` first, then a pooled connection.
 //! No caller holds a pooled connection while it waits for the lock.
 
+use std::collections::HashSet;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, params_from_iter};
 
 use crate::error::{Result, StorageError};
 use crate::media::MediaManager;
@@ -77,6 +80,8 @@ pub(crate) struct PlaybackCache {
     media: MediaManager,
     lock: Mutex<()>,
     seq: AtomicU64,
+    #[cfg(test)]
+    pub(crate) fail_row_lookup: AtomicBool,
 }
 
 impl PlaybackCache {
@@ -86,6 +91,8 @@ impl PlaybackCache {
             media,
             lock: Mutex::new(()),
             seq: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_row_lookup: AtomicBool::new(false),
         }
     }
 
@@ -194,6 +201,62 @@ impl PlaybackCache {
         Ok(())
     }
 
+    /// Deletes cached files whose row is gone, whose start is below `cutoff`,
+    /// or whose name does not parse.
+    pub(crate) fn reconcile(
+        &self,
+        pool: &Pool<SqliteConnectionManager>,
+        cutoff: Option<i64>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_row_lookup.load(Ordering::SeqCst) {
+            return self.reconcile_with(pool, cutoff, |_, _| {
+                Err(StorageError::Other("injected row lookup failure".into()))
+            });
+        }
+        self.reconcile_with(pool, cutoff, live_keys)
+    }
+
+    pub(crate) fn reconcile_with<F>(
+        &self,
+        pool: &Pool<SqliteConnectionManager>,
+        cutoff: Option<i64>,
+        lookup: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&Connection, &[i64]) -> Result<HashSet<(i64, i64)>>,
+    {
+        let _held = self.guard();
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut keyed = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            match entry.file_name().to_str().and_then(parse_cache_name) {
+                Some(key) => keyed.push((key, entry.path())),
+                None => remove_logged(&self.media, &entry.path()),
+            }
+        }
+        if keyed.is_empty() {
+            return Ok(());
+        }
+        let conn = pool.get()?;
+        let ids: Vec<i64> = keyed.iter().map(|((id, _), _)| *id).collect();
+        let live = lookup(&conn, &ids)?;
+        for ((id, start), path) in keyed {
+            if cutoff.is_some_and(|c| start < c) || !live.contains(&(id, start)) {
+                remove_logged(&self.media, &path);
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes the oldest cached files by mtime until `MAX_FILES` remain,
     /// never `keep`, the file just written. Caller holds the lock.
     fn evict_to_cap(&self, keep: &Path) {
@@ -227,6 +290,22 @@ fn live_audio_path(conn: &Connection, id: i64, start_ts: i64) -> Result<Option<S
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+fn live_keys(conn: &Connection, ids: &[i64]) -> Result<HashSet<(i64, i64)>> {
+    let mut live = HashSet::new();
+    for chunk in ids.chunks(crate::retention::CLEANUP_BATCH_SIZE) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT id, start_timestamp FROM audio_segments WHERE id IN ({marks})");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        for row in rows {
+            live.insert(row?);
+        }
+    }
+    Ok(live)
 }
 
 /// Deletes through `MediaManager::delete_file`, which checks the path is
@@ -606,5 +685,381 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r, None);
+    }
+    // --- Task 7: reconcile ---
+
+    const DAY_MS: i64 = 86_400_000;
+
+    fn now_ms() -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+
+    /// An aged row (100 days old, `n` ms apart) with a small Opus file under
+    /// `<base>/audio/`.
+    async fn aged_with_opus(s: &Storage, n: i64) -> (i64, i64) {
+        let start = now_ms() - 100 * DAY_MS + n;
+        let dir = s.base_dir().join("audio");
+        std::fs::create_dir_all(&dir).unwrap();
+        let opus = dir.join(format!("{n}.opus"));
+        s.media_manager().write_file(&opus, b"opus").unwrap();
+        let id = insert(s, start, opus.to_str().unwrap()).await;
+        (id, start)
+    }
+
+    async fn retention(s: &Storage, days: &str) {
+        s.set_config("retention_days", days).await.unwrap();
+    }
+
+    fn direct(s: &Storage) -> rusqlite::Connection {
+        rusqlite::Connection::open(s.base_dir().join("chronicle.db")).unwrap()
+    }
+
+    fn row_count(s: &Storage) -> i64 {
+        direct(s)
+            .query_row("SELECT COUNT(*) FROM audio_segments", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    async fn prepared(s: &Storage, id: i64, start: i64) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        s.prepare_playback(id, start, one_second(&calls))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_deletes_a_wav_whose_row_is_gone() {
+        let (_d, s) = storage(2).await;
+        let start = now_ms();
+        let id = insert(&s, start, "audio/a.opus").await;
+        prepared(&s, id, start).await;
+        direct(&s)
+            .execute("DELETE FROM audio_segments WHERE id = ?1", [id])
+            .unwrap();
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_deletes_a_wav_below_the_cutoff_even_with_a_live_row() {
+        let (_d, s) = storage(2).await;
+        let id = insert(&s, 1_000, "audio/a.opus").await;
+        prepared(&s, id, 1_000).await;
+        s.playback.reconcile(&s.pool, Some(2_000)).unwrap();
+        assert!(cache_files(&s).is_empty());
+        assert_eq!(row_count(&s), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_keeps_a_live_wav_when_retention_is_disabled() {
+        let (_d, s) = storage(2).await;
+        retention(&s, "0").await;
+        let (id, start) = aged_with_opus(&s, 0).await;
+        prepared(&s, id, start).await;
+        let stats = s.run_cleanup().await.unwrap();
+        assert_eq!(stats.outcome, crate::CleanupOutcome::Disabled);
+        assert_eq!(cache_files(&s).len(), 1);
+        direct(&s)
+            .execute("DELETE FROM audio_segments WHERE id = ?1", [id])
+            .unwrap();
+        s.run_cleanup().await.unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_keeps_a_live_wav_when_retention_is_invalid() {
+        let (_d, s) = storage(2).await;
+        // set_config refuses this value, so write it the way a hand edit would.
+        direct(&s)
+            .execute(
+                "INSERT OR REPLACE INTO config (key, value) VALUES ('retention_days', 'abc')",
+                [],
+            )
+            .unwrap();
+        let (id, start) = aged_with_opus(&s, 0).await;
+        prepared(&s, id, start).await;
+        let stats = s.run_cleanup().await.unwrap();
+        assert_eq!(stats.outcome, crate::CleanupOutcome::ConfigInvalid);
+        assert_eq!(cache_files(&s).len(), 1);
+        direct(&s)
+            .execute("DELETE FROM audio_segments WHERE id = ?1", [id])
+            .unwrap();
+        s.run_cleanup().await.unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_deletes_unparseable_names() {
+        let (_d, s) = storage(2).await;
+        let dir = s.base_dir().join(SUBDIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        std::fs::write(dir.join(".1-1.wav.tmp-1-0"), b"x").unwrap();
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ordinary_cleanup_deletes_the_expired_wav() {
+        let (_d, s) = storage(2).await;
+        retention(&s, "30").await;
+        let (id, start) = aged_with_opus(&s, 0).await;
+        prepared(&s, id, start).await;
+        let stats = s.run_cleanup().await.unwrap();
+        assert_eq!(stats.audio_segments_deleted, 1);
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupted_cleanup_still_reconciles() {
+        let (_d, s) = storage(2).await;
+        retention(&s, "30").await;
+        let total = crate::retention::CLEANUP_BATCH_SIZE as i64 + 1;
+        let mut oldest = None;
+        for n in 0..total {
+            let row = aged_with_opus(&s, n).await;
+            oldest.get_or_insert(row);
+        }
+        let (id, start) = oldest.unwrap();
+        prepared(&s, id, start).await;
+        let db = s.base_dir().join("chronicle.db");
+        // True once the first audio batch has committed.
+        let stop: crate::StopSignal = Arc::new(move || {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            let left: i64 = c
+                .query_row("SELECT COUNT(*) FROM audio_segments", [], |r| r.get(0))
+                .unwrap();
+            left < total
+        });
+        let stats = s.run_cleanup_interruptible(stop).await.unwrap();
+        assert_eq!(stats.outcome, crate::CleanupOutcome::StopObserved);
+        let still: i64 = direct(&s)
+            .query_row(
+                "SELECT COUNT(*) FROM audio_segments WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still, 0);
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_row_delete_still_removes_expired_wavs() {
+        let (_d, s) = storage(2).await;
+        retention(&s, "30").await;
+        let (id, start) = aged_with_opus(&s, 0).await;
+        prepared(&s, id, start).await;
+        direct(&s)
+            .execute_batch(
+                "CREATE TRIGGER block_audio_delete BEFORE DELETE ON audio_segments \
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+            )
+            .unwrap();
+        assert!(s.run_cleanup().await.is_err());
+        assert_eq!(row_count(&s), 1);
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wav_unlink_failure_is_retried_by_the_next_run() {
+        let (_d, s) = storage(2).await;
+        retention(&s, "30").await;
+        let (id, start) = aged_with_opus(&s, 0).await;
+        prepared(&s, id, start).await;
+        let dir = s.base_dir().join(SUBDIR);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let first = s.run_cleanup().await;
+        let left = cache_files(&s).len();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(first.is_ok());
+        assert_eq!(left, 1);
+        s.run_cleanup().await.unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reconcile_failure_does_not_hide_the_cleanup_result() {
+        let (_d, s) = storage(2).await;
+        retention(&s, "30").await;
+        let (id, start) = aged_with_opus(&s, 0).await;
+        prepared(&s, id, start).await;
+        let dir = s.base_dir().join(SUBDIR);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, b"not a folder").unwrap();
+        let stats = s.run_cleanup().await.unwrap();
+        assert_eq!(stats.audio_segments_deleted, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_lookup_failure_keeps_the_cleanup_result_and_is_retried() {
+        let (_d, s) = storage(2).await;
+        retention(&s, "30").await;
+        let (id, start) = aged_with_opus(&s, 0).await;
+        prepared(&s, id, start).await;
+        s.playback.fail_row_lookup.store(true, Ordering::SeqCst);
+        let stats = s.run_cleanup().await.unwrap();
+        assert_eq!(stats.audio_segments_deleted, 1);
+        assert_eq!(cache_files(&s).len(), 1);
+        s.playback.fail_row_lookup.store(false, Ordering::SeqCst);
+        s.run_cleanup().await.unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    /// Runs `prepare_playback` on the aged row with a decoder that signals
+    /// `entered`, waits on `barrier`, then runs `after`.
+    fn held_prepare(
+        s: &Arc<Storage>,
+        id: i64,
+        start: i64,
+        barrier: &Arc<std::sync::Barrier>,
+        after: impl FnOnce(&Path) -> std::result::Result<Vec<f32>, String> + Send + 'static,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        tokio::task::JoinHandle<Result<Option<PreparedPlayback>>>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let barrier = Arc::clone(barrier);
+        let s = Arc::clone(s);
+        let task = tokio::spawn(async move {
+            s.prepare_playback(id, start, move |p| {
+                tx.send(()).unwrap();
+                barrier.wait();
+                after(p)
+            })
+            .await
+        });
+        (rx, task)
+    }
+
+    async fn wait_entered(rx: std::sync::mpsc::Receiver<()>) {
+        tokio::task::spawn_blocking(move || rx.recv().unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn release(barrier: &Arc<std::sync::Barrier>) {
+        let b = Arc::clone(barrier);
+        tokio::task::spawn_blocking(move || {
+            b.wait();
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn wait_rows_gone(s: &Storage) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while row_count(s) > 0 {
+            assert!(std::time::Instant::now() < deadline, "rows never purged");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prepare_racing_a_purge_leaves_no_wav() {
+        let (_d, s) = storage(3).await;
+        let s = Arc::new(s);
+        retention(&s, "30").await;
+        let (id, start) = aged_with_opus(&s, 0).await;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (entered, prepare) = held_prepare(&s, id, start, &barrier, |_| Ok(vec![0.0; 48_000]));
+        wait_entered(entered).await;
+        let s2 = Arc::clone(&s);
+        let cleanup = tokio::spawn(async move { s2.run_cleanup().await });
+        wait_rows_gone(&s).await;
+        release(&barrier).await;
+        prepare.await.unwrap().unwrap();
+        cleanup.await.unwrap().unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_decode_after_the_purge_deleted_the_file_returns_none() {
+        let (_d, s) = storage(3).await;
+        let s = Arc::new(s);
+        retention(&s, "30").await;
+        let (id, start) = aged_with_opus(&s, 0).await;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (entered, prepare) = held_prepare(&s, id, start, &barrier, |p| {
+            std::fs::read(p)
+                .map(|_| vec![0.0; 48_000])
+                .map_err(|e| e.to_string())
+        });
+        wait_entered(entered).await;
+        let s2 = Arc::clone(&s);
+        let cleanup = tokio::spawn(async move { s2.run_cleanup().await });
+        wait_rows_gone(&s).await;
+        release(&barrier).await;
+        assert_eq!(prepare.await.unwrap().unwrap(), None);
+        cleanup.await.unwrap().unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_and_cleanup_finish_with_one_pooled_connection() {
+        let (_d, s) = storage(1).await;
+        let s = Arc::new(s);
+        retention(&s, "30").await;
+        aged_with_opus(&s, 0).await;
+        let live_start = now_ms();
+        let live = insert(&s, live_start, "audio/live.opus").await;
+
+        let barrier_a = Arc::new(std::sync::Barrier::new(2));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stop: crate::StopSignal = {
+            let barrier_a = Arc::clone(&barrier_a);
+            let held_tx = std::sync::Mutex::new(held_tx);
+            Arc::new(move || {
+                if first.swap(false, Ordering::SeqCst) {
+                    held_tx.lock().unwrap().send(()).unwrap();
+                    barrier_a.wait();
+                }
+                false
+            })
+        };
+        let s2 = Arc::clone(&s);
+        let cleanup = tokio::spawn(async move { s2.run_cleanup_interruptible(stop).await });
+        wait_entered(held_rx).await;
+
+        let s3 = Arc::clone(&s);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let decode = one_second(&calls);
+        let prepare =
+            tokio::spawn(async move { s3.prepare_playback(live, live_start, decode).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        release(&barrier_a).await;
+
+        let both = async {
+            cleanup.await.unwrap().unwrap();
+            prepare.await.unwrap().unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), both)
+            .await
+            .expect("prepare and cleanup deadlocked");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_decode_blocked_prepare_and_cleanup_both_finish() {
+        let (_d, s) = storage(1).await;
+        let s = Arc::new(s);
+        retention(&s, "30").await;
+        let (id, start) = aged_with_opus(&s, 0).await;
+        let barrier_b = Arc::new(std::sync::Barrier::new(2));
+        let (entered, prepare) = held_prepare(&s, id, start, &barrier_b, |_| Ok(vec![0.0; 48_000]));
+        wait_entered(entered).await;
+        let s2 = Arc::clone(&s);
+        let cleanup = tokio::spawn(async move { s2.run_cleanup().await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        release(&barrier_b).await;
+        let both = async {
+            prepare.await.unwrap().unwrap();
+            cleanup.await.unwrap().unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), both)
+            .await
+            .expect("prepare and cleanup deadlocked");
+        assert!(cache_files(&s).is_empty());
     }
 }

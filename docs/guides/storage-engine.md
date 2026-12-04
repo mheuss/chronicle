@@ -70,7 +70,7 @@ chronicle-daemon/crates/storage/src/
 ├── search.rs          Unified FTS5 search across screenshots and audio
 ├── media.rs           Path allocation, canonicalization, recursive walk, delete
 ├── retention.rs       Batch cleanup, orphan file sweep
-├── playback_cache.rs  Decoded WAV cache for playback: prepare, evict to a cap, wipe
+├── playback_cache.rs  Decoded WAV cache for playback: prepare, evict to a cap, wipe, reconcile
 └── migrations/
     ├── 001_initial_schema.sql
     ├── 002_path_indexes.sql
@@ -182,6 +182,9 @@ rather than restarting it.
    of waiting out a full period.
 4. Same loop for audio segments. If the screenshot pass stopped, the run
    returns without touching them.
+5. After the batches, on every outcome, the run drops its connection and
+   reconciles the playback cache. A failed WAV delete is logged and retried by
+   the next run.
 
 Batching at 500 rows keeps SQLite transactions short, and the DELETE triggers
 clean up FTS entries automatically. It also bounds how much work a shutdown leaves

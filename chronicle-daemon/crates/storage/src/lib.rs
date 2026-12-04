@@ -487,45 +487,72 @@ impl Storage {
     pub async fn run_cleanup_interruptible(&self, stop: StopSignal) -> Result<CleanupStats> {
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
+        let cache = Arc::clone(&self.playback);
         tokio::task::spawn_blocking(move || {
-            let conn = pool.get()?;
-            let stored: Option<String> = match conn.query_row(
-                "SELECT value FROM config WHERE key = 'retention_days'",
-                [],
-                |row| row.get(0),
-            ) {
-                Ok(val) => Some(val),
-                Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                Err(e) => return Err(e.into()),
-            };
+            // The block drops `conn` before the reconcile, which takes the
+            // cache lock and then a pooled connection.
+            let (result, cutoff) = {
+                let conn = pool.get()?;
+                let stored: Option<String> = match conn.query_row(
+                    "SELECT value FROM config WHERE key = 'retention_days'",
+                    [],
+                    |row| row.get(0),
+                ) {
+                    Ok(val) => Some(val),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(e) => return Err(e.into()),
+                };
 
-            match chronicle_ipc::Retention::from_stored(stored.as_deref()) {
-                chronicle_ipc::Retention::Days { value } => {
-                    retention::run_cleanup_interruptible(&conn, &media_mgr, i64::from(value), &stop)
-                }
-                chronicle_ipc::Retention::Disabled => Ok(CleanupStats {
-                    outcome: CleanupOutcome::Disabled,
-                    ..CleanupStats::default()
-                }),
-                chronicle_ipc::Retention::Invalid => {
-                    // `from_stored(None)` is the default, never `Invalid`, so
-                    // this arm is only reached with a row present.
-                    let raw = stored.as_deref().unwrap_or_default();
-                    // Bounded because a hand-written row can hold a string of
-                    // any length and the log applies no limit — the same hazard
-                    // that keeps the value off the wire. 64 chars, not bytes;
-                    // `{:?}` escaping can expand what is emitted further.
-                    let mut shown: String = raw.chars().take(64).collect();
-                    if raw.chars().count() > 64 {
-                        shown.push('…');
+                match chronicle_ipc::Retention::from_stored(stored.as_deref()) {
+                    chronicle_ipc::Retention::Days { value } => (
+                        retention::run_cleanup_interruptible(
+                            &conn,
+                            &media_mgr,
+                            i64::from(value),
+                            &stop,
+                        ),
+                        retention::compute_cutoff(
+                            chrono::Utc::now().timestamp_millis(),
+                            i64::from(value),
+                        )
+                        .ok(),
+                    ),
+                    chronicle_ipc::Retention::Disabled => (
+                        Ok(CleanupStats {
+                            outcome: CleanupOutcome::Disabled,
+                            ..CleanupStats::default()
+                        }),
+                        None,
+                    ),
+                    chronicle_ipc::Retention::Invalid => {
+                        // `from_stored(None)` is the default, never `Invalid`, so
+                        // this arm is only reached with a row present.
+                        let raw = stored.as_deref().unwrap_or_default();
+                        // Bounded because a hand-written row can hold a string of
+                        // any length and the log applies no limit — the same hazard
+                        // that keeps the value off the wire. 64 chars, not bytes;
+                        // `{:?}` escaping can expand what is emitted further.
+                        let mut shown: String = raw.chars().take(64).collect();
+                        if raw.chars().count() > 64 {
+                            shown.push('…');
+                        }
+                        log::warn!(
+                            "retention_days is not a usable value ({shown:?}); cleanup skipped"
+                        );
+                        (
+                            Ok(CleanupStats {
+                                outcome: CleanupOutcome::ConfigInvalid,
+                                ..CleanupStats::default()
+                            }),
+                            None,
+                        )
                     }
-                    log::warn!("retention_days is not a usable value ({shown:?}); cleanup skipped");
-                    Ok(CleanupStats {
-                        outcome: CleanupOutcome::ConfigInvalid,
-                        ..CleanupStats::default()
-                    })
                 }
+            };
+            if let Err(e) = cache.reconcile(&pool, cutoff) {
+                log::warn!("playback cache reconcile failed: {e}");
             }
+            result
         })
         .await?
     }

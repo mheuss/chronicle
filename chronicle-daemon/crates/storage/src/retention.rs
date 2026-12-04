@@ -48,7 +48,7 @@ const AUDIO_TABLE: MediaTable = MediaTable {
 /// separate `fn` so that guard can be called — and therefore pinned — directly;
 /// see
 /// `compute_cutoff_rejects_a_window_that_overflows`.
-fn compute_cutoff(now_millis: i64, retention_days: i64) -> Result<i64> {
+pub(crate) fn compute_cutoff(now_millis: i64, retention_days: i64) -> Result<i64> {
     retention_days
         .checked_mul(86_400 * 1000)
         .and_then(|window| now_millis.checked_sub(window))
@@ -137,6 +137,10 @@ struct TableCleanup {
     stopped: bool,
 }
 
+/// Every caller reaches this through `Storage::run_cleanup_interruptible`,
+/// which reconciles the playback cache after it. A new path that deletes audio
+/// rows must reconcile too.
+///
 /// Generic cleanup for one media table.
 ///
 /// **Single-caller assumption:** This function is not safe for concurrent
