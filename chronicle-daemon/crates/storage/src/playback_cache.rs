@@ -180,7 +180,8 @@ impl PlaybackCache {
         }))
     }
 
-    /// Deletes every file in the folder and creates the folder if it is missing.
+    /// Deletes every regular file in the folder, leaving symlinks and
+    /// subfolders, and creates the folder if it is missing.
     pub(crate) fn wipe(&self) -> Result<()> {
         let _held = self.guard();
         self.ensure_dir()?;
