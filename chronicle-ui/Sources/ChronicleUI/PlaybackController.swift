@@ -41,8 +41,8 @@ final class PlaybackController {
     private let prepare: @MainActor (TranscriptRef) async throws -> Playback?
     private let makePlayer: @MainActor () -> any AudioPlaying
     private var player: (any AudioPlaying)?
-    /// Bumped for each new item and by recovery. Work tagged with an older
-    /// value is dropped.
+    /// Bumped for each new item, by recovery, and by teardown. Work tagged with
+    /// an older value is dropped.
     private var generation = 0
     private var wantsPlaying = false
     /// Set by `.ended` until the next seek, restart, or load. A late progress
@@ -90,6 +90,15 @@ final class PlaybackController {
         wantsPlaying = false
         player?.pause()
         isPlaying = false
+    }
+
+    /// Stops playback for a closing window. Any reply or player event still in
+    /// flight is dropped.
+    func teardown() {
+        generation += 1
+        wantsPlaying = false
+        releasePlayer()
+        if state == .preparing { state = .idle }
     }
 
     func seek(to seconds: Double) {

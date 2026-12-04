@@ -28,16 +28,13 @@ final class Harness {
     var replies: [Result<Playback?, any Error>] = []
     var prepareCalls = 0
     var players: [FakePlayer] = []
+    /// When set, a prepare waits until it is released before it replies.
+    var held: HeldRead?
     lazy var controller = PlaybackController(
         ref: ref,
         prepare: { [weak self] _ in
             guard let self else { throw CancellationError() }
-            prepareCalls += 1
-            guard !replies.isEmpty else {
-                Issue.record("no reply queued")
-                throw CancellationError()
-            }
-            return try replies.removeFirst().get()
+            return try await reply()
         },
         makePlayer: { [weak self] in
             let player = FakePlayer()
@@ -46,6 +43,19 @@ final class Harness {
         }
     )
     static let file = Playback(path: "/c/3-1700000000000.wav", startOffsetMs: 0, durationMs: 30_000)
+
+    /// Counts the call, waits for `held` if set, then takes the next reply.
+    func reply() async throws -> Playback? {
+        prepareCalls += 1
+        if let held {
+            await held.wait()
+        }
+        guard !replies.isEmpty else {
+            Issue.record("no reply queued")
+            throw CancellationError()
+        }
+        return try replies.removeFirst().get()
+    }
 
     /// Yields until `condition` holds, or records a failure after `timeout`.
     func waitUntil(
@@ -327,6 +337,52 @@ struct PlaybackControllerTests {
         #expect(h.players.count == 2)
         _ = try await failAndRecover(h, second, count: 3)
         #expect(h.prepareCalls == 4)
+    }
+
+    // MARK: Teardown
+
+    /// Releases `held`, waits until its prepare has taken the queued reply,
+    /// and gives the reply's main-actor work one more turn.
+    func releaseAndSettle(_ h: Harness, _ held: HeldRead) async {
+        await held.release()
+        await h.waitUntil { h.replies.isEmpty }
+        await Task.yield()
+    }
+
+    @Test func closingDuringTheFirstPrepareBuildsNoPlayer() async {
+        let h = Harness()
+        let held = HeldRead()
+        h.held = held
+        h.replies = [.success(Harness.file)]
+        h.controller.play()
+        await h.waitUntil { h.prepareCalls == 1 }
+        h.controller.teardown()
+        await releaseAndSettle(h, held)
+        #expect(h.players.isEmpty)
+        #expect(h.controller.state == .idle)
+        #expect(!h.controller.isPlaying)
+    }
+
+    @Test func closingDuringARecoveryBuildsNoPlayer() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        let held = HeldRead()
+        h.held = held
+        h.replies = [.success(Harness.file)]
+        first.send(.failed)
+        await h.waitUntil { h.prepareCalls == 2 }
+        h.controller.teardown()
+        await releaseAndSettle(h, held)
+        #expect(h.players.count == 1)
+        #expect(first.stopped)
+    }
+
+    @Test func teardownStopsThePlayer() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.controller.teardown()
+        #expect(player.stopped)
+        #expect(!h.controller.isPlaying)
     }
 
     @Test func seekToTheEndThenPlayRestartsFromZero() async throws {
