@@ -107,6 +107,13 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureRuntime<'a, M> {
             .status_probe()
     }
 
+    /// Points every stream's filter at the ChronicleUI processes running now.
+    pub fn refresh_ui_exclusion(&mut self) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.refresh_ui_exclusion();
+        }
+    }
+
     /// Stop the engine, then await the downstream task joins.
     ///
     /// Order matters in two ways:

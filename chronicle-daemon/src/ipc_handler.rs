@@ -12,6 +12,68 @@ use chronicle_ipc::{
 use tokio::sync::mpsc;
 
 use crate::pipeline::counters::PipelineCounters;
+
+/// How long a `prepare_playback` waits for a requested exclusion refresh.
+const UI_REFRESH_WAIT: Duration = Duration::from_millis(500);
+
+/// Counts exclusion refreshes asked for and finished. The main loop runs
+/// them; a `prepare_playback` waits for the ones asked for before it.
+pub(crate) struct UiRefresh {
+    requested: AtomicU64,
+    completed: tokio::sync::watch::Sender<u64>,
+    wake: tokio::sync::Notify,
+}
+
+impl UiRefresh {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            requested: AtomicU64::new(0),
+            completed: tokio::sync::watch::Sender::new(0),
+            wake: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// Asks for a refresh. Returns the count a waiter needs.
+    pub(crate) fn request(&self) -> u64 {
+        let target = self.requested.fetch_add(1, Ordering::SeqCst) + 1;
+        self.wake.notify_one();
+        target
+    }
+
+    pub(crate) fn target(&self) -> u64 {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn requested(&self) {
+        self.wake.notified().await;
+    }
+
+    fn complete_through(&self, n: u64) {
+        self.completed.send_if_modified(|c| {
+            let newer = n > *c;
+            if newer {
+                *c = n;
+            }
+            newer
+        });
+    }
+
+    async fn wait_for(&self, target: u64) {
+        let mut rx = self.completed.subscribe();
+        let _ = rx.wait_for(|&c| c >= target).await;
+    }
+}
+
+/// Runs one refresh and marks every request made before it as done.
+pub(crate) async fn run_ui_refresh<F, Fut>(ui: &UiRefresh, refresh: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let through = ui.target();
+    refresh().await;
+    ui.complete_through(through);
+}
 use crate::provisioning::TranscriptionStatusCell;
 
 /// Sample rate for the INFO search-latency log: 1 in N successful searches.
@@ -130,6 +192,8 @@ pub struct DaemonHandler {
     /// Backstop for a wedged daemon — `try_begin` is a CAS plus one ArcSwap
     /// store, so a real accept/reject replies in microseconds.
     model_reply_timeout: Duration,
+    /// Exclusion refreshes, requested on each UI connection.
+    ui_refresh: Arc<UiRefresh>,
 }
 
 impl DaemonHandler {
@@ -324,7 +388,15 @@ impl DaemonHandler {
             transcription_status,
             model_tx,
             model_reply_timeout: Duration::from_secs(20),
+            ui_refresh: UiRefresh::new(),
         }
+    }
+
+    /// Share the main loop's exclusion refresh counter instead of the
+    /// handler's own.
+    pub(crate) fn with_ui_refresh(mut self, ui_refresh: Arc<UiRefresh>) -> Self {
+        self.ui_refresh = ui_refresh;
+        self
     }
 
     /// Read `Status` permissions from a shared snapshot and Screen Recording
@@ -387,6 +459,10 @@ pub(crate) fn wire_permission(
 }
 
 impl RequestHandler for DaemonHandler {
+    fn on_connect(&self) {
+        self.ui_refresh.request();
+    }
+
     fn handle(&self, req: Request) -> Response {
         match req {
             Request::Status => {
@@ -611,6 +687,18 @@ impl RequestHandler for DaemonHandler {
                 id,
                 start_timestamp_ms,
             } => {
+                let target = self.ui_refresh.target();
+                let started = Instant::now();
+                let waited = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(tokio::time::timeout(
+                        UI_REFRESH_WAIT,
+                        self.ui_refresh.wait_for(target),
+                    ))
+                });
+                log::debug!("ui refresh wait {} ms", started.elapsed().as_millis());
+                if waited.is_err() {
+                    log::warn!("exclusion refresh took over 500 ms; playing anyway");
+                }
                 let storage = Arc::clone(&self.storage);
                 let result = tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(async {
@@ -1345,6 +1433,15 @@ mod tests {
         // twelve-way positional destructure at every one of those sites.
         let (handler, mic_rx, mic_state, cap_rx, cap_paused, ss, tcell, _model_rx, dir) =
             handler_with_full_channels_and_capture_ready(capacity, mic_ready, true).await;
+        // Stands in for the main loop with no running stream: every requested
+        // exclusion refresh finishes at once.
+        let ui = Arc::clone(&handler.ui_refresh);
+        tokio::spawn(async move {
+            loop {
+                ui.requested().await;
+                run_ui_refresh(&ui, || async {}).await;
+            }
+        });
         (
             handler, mic_rx, mic_state, cap_rx, cap_paused, ss, tcell, dir,
         )
@@ -2023,6 +2120,89 @@ mod tests {
         let id = insert_audio_file(&handler, start, p).await;
         let message = prepare_error(prepare(&handler, id, start));
         assert!(!message.contains(p), "{message}");
+    }
+
+    #[tokio::test]
+    async fn on_connect_requests_a_ui_refresh() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _model_rx, _dir) =
+            handler_with_full_channels_and_capture_ready(8, true, true).await;
+        handler.on_connect();
+        assert_eq!(handler.ui_refresh.target(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_ui_refresh_completes_everything_requested_before_it_ran() {
+        let ui = UiRefresh::new();
+        ui.request();
+        ui.request();
+        run_ui_refresh(&ui, || async {}).await;
+        assert_eq!(*ui.completed.borrow(), 2);
+    }
+
+    /// A handler with no refresh runner and a prepared 1 s row.
+    async fn handler_with_a_row_and_no_refresh_runner()
+    -> (DaemonHandler, i64, i64, tempfile::TempDir) {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _model_rx, dir) =
+            handler_with_full_channels_and_capture_ready(8, true, true).await;
+        let start = 1_700_000_000_000;
+        let path = write_opus(dir.path(), "one.opus", 1);
+        let id = insert_audio_file(&handler, start, &path).await;
+        (handler, id, start, dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_waits_for_a_requested_refresh() {
+        let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        handler.on_connect();
+        let target = handler.ui_refresh.target();
+        let ui = Arc::clone(&handler.ui_refresh);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ui.complete_through(target);
+        });
+        let started = Instant::now();
+        let resp = prepare(&handler, id, start);
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(prepared_playback(resp).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_replies_after_a_refresh_timeout() {
+        let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        handler.on_connect();
+        let started = Instant::now();
+        let resp = prepare(&handler, id, start);
+        let elapsed = started.elapsed();
+        assert!(
+            (Duration::from_millis(500)..=Duration::from_millis(1_500)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+        assert!(prepared_playback(resp).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_does_not_wait_while_capture_is_off() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let path = write_opus(dir.path(), "one.opus", 1);
+        let id = insert_audio_file(&handler, start, &path).await;
+        prepare(&handler, id, start);
+        handler.on_connect();
+        let started = Instant::now();
+        let resp = prepare(&handler, id, start);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(prepared_playback(resp).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_does_not_wait_without_a_requested_refresh() {
+        let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        prepare(&handler, id, start);
+        let started = Instant::now();
+        let resp = prepare(&handler, id, start);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(prepared_playback(resp).is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]

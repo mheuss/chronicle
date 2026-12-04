@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -85,6 +86,9 @@ pub struct CaptureEngine<'a> {
     state_atom: Arc<AtomicU8>,
     active_displays_atom: Arc<AtomicUsize>,
     deps: EngineDeps,
+    /// Sorted pids of the ChronicleUI processes every stream's filter
+    /// excludes. `None` when a refresh failed, so the filters are unknown.
+    excluded_pids: Option<Vec<i32>>,
     /// Borrows the `AudioPipeline` for as long as the engine lives. Lets
     /// the borrow checker enforce that callers keep the pipeline alive
     /// until the engine is dropped. Not read in the body — the field's
@@ -408,6 +412,7 @@ impl<'a> CaptureEngine<'a> {
             state_atom,
             active_displays_atom,
             deps,
+            excluded_pids: Some(sorted_pids(&ui_apps)),
             _audio_token: config.audio,
         };
 
@@ -469,6 +474,52 @@ impl<'a> CaptureEngine<'a> {
             active_displays: self.streams.len(),
             total_frames_captured: self.frames_captured.load(Ordering::Relaxed),
             total_frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Points every running stream's filter at the ChronicleUI processes
+    /// running now. Skips the update when they are the ones already excluded.
+    /// Blocks for at most 1 s for the lookup plus 1 s per stream.
+    pub fn refresh_ui_exclusion(&mut self) {
+        if self.state() != EngineState::Running {
+            return;
+        }
+        let shareable = match enumerate_shareable_within(Duration::from_secs(1)) {
+            Ok(shareable) => shareable,
+            Err(e) => {
+                log::warn!("ChronicleUI exclusion refresh: lookup failed: {e}");
+                return;
+            }
+        };
+        let pids = sorted_pids(&shareable.ui_apps);
+        if self.excluded_pids.as_ref() == Some(&pids) {
+            return;
+        }
+        let mut all_updated = true;
+        for (stream, display_id) in self.streams.iter().zip(&self.display_ids) {
+            let Some(display) = shareable
+                .displays
+                .iter()
+                .find(|d| unsafe { d.displayID() } == *display_id)
+            else {
+                log::warn!("ChronicleUI exclusion refresh: display {display_id} not listed");
+                all_updated = false;
+                continue;
+            };
+            let filter = content_filter(display, &shareable.ui_apps);
+            if let Err(e) = update_filter(stream, &filter) {
+                log::warn!("ChronicleUI exclusion refresh: display {display_id}: {e}");
+                all_updated = false;
+            }
+        }
+        if all_updated {
+            log::info!(
+                "Capture filter excludes ChronicleUI: {}",
+                !shareable.ui_apps.is_empty()
+            );
+            self.excluded_pids = Some(pids);
+        } else {
+            self.excluded_pids = None;
         }
     }
 
@@ -607,10 +658,46 @@ fn content_filter(
     }
 }
 
+/// Sorted process ids of `apps`.
+fn sorted_pids(apps: &[Retained<SCRunningApplication>]) -> Vec<i32> {
+    let mut pids: Vec<i32> = apps.iter().map(|a| unsafe { a.processID() }).collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// Swaps `stream`'s filter, waiting up to 1 s for SCK to confirm.
+fn update_filter(stream: &SCStream, filter: &SCContentFilter) -> std::result::Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
+    let block = RcBlock::new(move |error: *mut NSError| {
+        if error.is_null() {
+            let _ = tx.send(None);
+        } else {
+            let desc = unsafe { (*error).localizedDescription() };
+            let _ = tx.send(Some(desc.to_string()));
+        }
+    });
+    unsafe {
+        stream.updateContentFilter_completionHandler(filter, Some(&block));
+    }
+    match rx.recv_timeout(Duration::from_secs(1)) {
+        Ok(None) => Ok(()),
+        Ok(Some(err)) => Err(err),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("filter update timed out".into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("filter update completion handler channel closed".into())
+        }
+    }
+}
+
 /// Enumerate connected displays and find ChronicleUI via SCShareableContent.
 ///
 /// Uses a synchronous channel + block2 callback to bridge the async SCK API.
 pub(crate) fn enumerate_shareable() -> Result<Shareable> {
+    enumerate_shareable_within(Duration::from_secs(10))
+}
+
+/// As [`enumerate_shareable`], giving up after `timeout`.
+fn enumerate_shareable_within(timeout: Duration) -> Result<Shareable> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<std::result::Result<Shareable, String>>(1);
 
     let block = RcBlock::new(
@@ -651,7 +738,7 @@ pub(crate) fn enumerate_shareable() -> Result<Shareable> {
         SCShareableContent::getShareableContentWithCompletionHandler(&block);
     }
 
-    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+    match rx.recv_timeout(timeout) {
         Ok(result) => result.map_err(CaptureError::ScreenCaptureKit),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(CaptureError::ScreenCaptureKit(
             "display enumeration timed out".into(),
@@ -1138,8 +1225,16 @@ mod tests {
             state_atom: Arc::new(AtomicU8::new(state as u8)),
             active_displays_atom: Arc::new(AtomicUsize::new(0)),
             deps: EngineDeps::default(),
+            excluded_pids: Some(vec![42]),
             _audio_token: None,
         }
+    }
+
+    #[test]
+    fn refresh_ui_exclusion_on_a_stopped_engine_does_nothing() {
+        let mut engine = test_engine_with_state(EngineState::Idle);
+        engine.refresh_ui_exclusion();
+        assert_eq!(engine.excluded_pids, Some(vec![42]));
     }
 
     #[test]

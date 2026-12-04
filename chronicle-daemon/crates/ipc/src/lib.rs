@@ -466,6 +466,9 @@ pub enum SearchFilter {
 /// calls this for each parsed request.
 pub trait RequestHandler: Send + Sync + 'static {
     fn handle(&self, req: Request) -> Response;
+
+    /// Runs once for each accepted connection, before its first request.
+    fn on_connect(&self) {}
 }
 
 mod server;

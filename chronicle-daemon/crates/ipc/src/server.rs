@@ -149,6 +149,7 @@ impl IpcServer {
                 result = listener.accept() => {
                     match result {
                         Ok((stream, _addr)) => {
+                            handler.on_connect();
                             let conn_handler = Arc::clone(&handler);
                             let conn_cancel = cancel.clone();
                             tokio::spawn(async move {
@@ -334,6 +335,42 @@ mod tests {
                 },
             }
         }
+    }
+
+    /// Counts `on_connect` calls and answers every request like `MockHandler`.
+    struct CountingHandler(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl RequestHandler for CountingHandler {
+        fn handle(&self, req: Request) -> Response {
+            MockHandler.handle(req)
+        }
+
+        fn on_connect(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn on_connect_runs_once_per_accepted_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("test.sock");
+        let cancel = CancellationToken::new();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _server = IpcServer::start(&sock, CountingHandler(Arc::clone(&count)), cancel.clone())
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let (reader, mut writer) = tokio::io::split(stream);
+            let mut buf_reader = BufReader::new(reader);
+            writer.write_all(b"{\"type\":\"status\"}\n").await.unwrap();
+            let mut line = String::new();
+            buf_reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("\"status\""));
+        }
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        cancel.cancel();
     }
 
     #[tokio::test]
