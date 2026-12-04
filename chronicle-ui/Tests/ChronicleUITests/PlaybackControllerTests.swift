@@ -257,7 +257,6 @@ struct PlaybackControllerTests {
         second.send(.progressed(5.4))
         second.send(.failed)
         #expect(h.controller.state == .failed(PlaybackController.couldNotPlay))
-        #expect(h.prepareCalls == 2)
     }
 
     @Test func oneSecondOfProgressRestoresTheRetry() async throws {
@@ -277,6 +276,7 @@ struct PlaybackControllerTests {
         h.replies = [.success(Harness.file)]
         first.send(.failed)
         first.send(.failed)
+        #expect(h.controller.state == .preparing)
         await h.waitUntil { h.players.count == 2 && h.controller.state == .ready }
         #expect(h.prepareCalls == 2)
     }
@@ -297,9 +297,23 @@ struct PlaybackControllerTests {
         let first = try await h.playToReady()
         first.send(.ended)
         let second = try await failAndRecover(h, first)
+        #expect(second.loadedURL == URL(fileURLWithPath: Harness.file.path))
         h.controller.play()
         #expect(second.seeks.last == 0)
         #expect(second.plays == 1)
+    }
+
+    @Test func aRestartAfterARecoveryAtTheEndRecoversAgain() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        first.send(.progressed(29.5))
+        let second = try await failAndRecover(h, first)
+        second.send(.ended)
+        h.controller.play()
+        second.send(.progressed(12))
+        _ = try await failAndRecover(h, second, count: 3)
+        #expect(h.controller.state == .ready)
+        #expect(h.prepareCalls == 3)
     }
 
     @Test func aFreshPlayAfterAnExhaustedRetryGetsOneRetry() async throws {

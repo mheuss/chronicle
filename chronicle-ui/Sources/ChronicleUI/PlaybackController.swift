@@ -48,11 +48,11 @@ final class PlaybackController {
     /// Set by `.ended` until the next seek, restart, or load. A late progress
     /// event does not move `elapsed` back from the end.
     private var atEnd = false
-    /// False once a failure uses the retry. 1 s of good playback past that
-    /// failure, or a fresh Play, restores it.
+    /// False once a failure uses the retry. Progress 1 s past that failure, a
+    /// fresh Play, or a restart from the end restores it.
     private var retryAvailable = true
-    /// Where the last retried failure happened. Cleared once playback gets
-    /// 1 s past it, or by a fresh Play.
+    /// Where the last retried failure happened. Cleared once progress gets
+    /// 1 s past it, by a fresh Play, or by a restart from the end.
     private var lastFailureAt: Double?
 
     init(
@@ -79,6 +79,8 @@ final class PlaybackController {
             player.seek(to: 0)
             elapsed = 0
             atEnd = false
+            retryAvailable = true
+            lastFailureAt = nil
         }
         player.play()
         isPlaying = true
