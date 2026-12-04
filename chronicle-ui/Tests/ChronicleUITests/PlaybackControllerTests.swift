@@ -375,6 +375,19 @@ struct PlaybackControllerTests {
         await releaseAndSettle(h, held)
         #expect(h.players.count == 1)
         #expect(first.stopped)
+        #expect(h.controller.state == .idle)
+    }
+
+    @Test func aFailureAfterTeardownStartsNoRecovery() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.controller.teardown()
+        h.replies = [.success(Harness.file)]
+        player.send(.failed)
+        #expect(h.controller.state != .preparing)
+        await Task.yield()
+        #expect(h.prepareCalls == 1)
+        #expect(h.players.count == 1)
     }
 
     @Test func teardownStopsThePlayer() async throws {

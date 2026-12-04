@@ -93,7 +93,8 @@ final class PlaybackController {
     }
 
     /// Stops playback for a closing window. Any reply or player event still in
-    /// flight is dropped.
+    /// flight is dropped. A ready controller stays `.ready` with no player, and a
+    /// later `play()` prepares again from 0.
     func teardown() {
         generation += 1
         wantsPlaying = false
