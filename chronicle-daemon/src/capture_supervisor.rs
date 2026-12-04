@@ -2381,6 +2381,7 @@ mod tests {
                         display_id: 1,
                         count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     }]),
+                    excludes_no_ui: Arc::new(AtomicBool::new(false)),
                 };
                 supervisor.note_started(t);
                 watch.reset(t, stall_watch::buffer_counts(&probe));

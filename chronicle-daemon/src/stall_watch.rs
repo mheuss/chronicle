@@ -153,7 +153,7 @@ pub fn decide_stall(
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize};
 
     use chronicle_capture::{DisplayBuffers, EngineState};
 
@@ -178,6 +178,7 @@ mod tests {
                     count: Arc::new(AtomicU64::new(count)),
                 })
                 .collect(),
+            excludes_no_ui: Arc::new(AtomicBool::new(false)),
         }
     }
 
