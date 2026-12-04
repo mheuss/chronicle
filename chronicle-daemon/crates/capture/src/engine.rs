@@ -4,7 +4,8 @@
 //! per display, and delivers frames over a bounded mpsc channel.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -13,8 +14,8 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2_core_media::CMTime;
 use objc2_foundation::{NSArray, NSError, NSInteger};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamErrorCode, SCStreamErrorDomain, SCStreamOutputType,
+    SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream,
+    SCStreamConfiguration, SCStreamErrorCode, SCStreamErrorDomain, SCStreamOutputType,
 };
 use tokio::sync::mpsc;
 
@@ -85,6 +86,14 @@ pub struct CaptureEngine<'a> {
     state_atom: Arc<AtomicU8>,
     active_displays_atom: Arc<AtomicUsize>,
     deps: EngineDeps,
+    /// Sorted pids of the ChronicleUI processes every stream's filter
+    /// excludes. `None` after a refresh failed to update a stream's filter, so
+    /// the filters are unknown. A failed lookup leaves it as it was.
+    excluded_pids: Option<Vec<i32>>,
+    /// True only while `excluded_pids` is `Some` and not empty, and the last
+    /// lookup succeeded: the filters are known to exclude a running ChronicleUI.
+    /// Shared through the status probe.
+    ui_exclusion_known: Arc<AtomicBool>,
     /// Borrows the `AudioPipeline` for as long as the engine lives. Lets
     /// the borrow checker enforce that callers keep the pipeline alive
     /// until the engine is dropped. Not read in the body — the field's
@@ -183,10 +192,17 @@ impl<'a> CaptureEngine<'a> {
 
         let (sender, receiver) = mpsc::channel(config.channel_buffer_size);
 
-        let displays = (deps.enumerate_displays)()?;
+        let Shareable { displays, ui_apps } = (deps.enumerate_shareable)()?;
         if displays.is_empty() {
             return Err(CaptureError::NoDisplays);
         }
+        start_log.line(
+            log::Level::Info,
+            format!(
+                "Capture filter excludes ChronicleUI: {}",
+                !ui_apps.is_empty()
+            ),
+        );
 
         let frames_captured = Arc::new(AtomicU64::new(0));
         let frames_dropped = Arc::new(AtomicU64::new(0));
@@ -240,14 +256,7 @@ impl<'a> CaptureEngine<'a> {
 
             // Build the content filter and stream configuration.
             let (filter, stream_config) = autoreleasepool(|_| {
-                let empty_windows: Retained<NSArray<_>> = NSArray::new();
-                let filter = unsafe {
-                    SCContentFilter::initWithDisplay_excludingWindows(
-                        SCContentFilter::alloc(),
-                        display,
-                        &empty_windows,
-                    )
-                };
+                let filter = content_filter(display, &ui_apps);
 
                 let sc_config = unsafe { SCStreamConfiguration::new() };
                 unsafe {
@@ -408,6 +417,8 @@ impl<'a> CaptureEngine<'a> {
             state_atom,
             active_displays_atom,
             deps,
+            excluded_pids: Some(sorted_pids(&ui_apps)),
+            ui_exclusion_known: Arc::new(AtomicBool::new(!ui_apps.is_empty())),
             _audio_token: config.audio,
         };
 
@@ -472,6 +483,59 @@ impl<'a> CaptureEngine<'a> {
         }
     }
 
+    /// Points every running stream's filter at the ChronicleUI processes
+    /// running now. Skips the update when they are the ones already excluded.
+    /// Blocks for at most 1 s for the lookup plus 1 s per stream.
+    pub fn refresh_ui_exclusion(&mut self) {
+        if self.state() != EngineState::Running {
+            return;
+        }
+        let shareable = match (self.deps.refresh_shareable)() {
+            Ok(shareable) => shareable,
+            Err(e) => {
+                log::warn!("ChronicleUI exclusion refresh: lookup failed: {e}");
+                // A relaunched ChronicleUI may be one the filters miss.
+                self.ui_exclusion_known.store(false, Ordering::Release);
+                return;
+            }
+        };
+        let pids = sorted_pids(&shareable.ui_apps);
+        if self.excluded_pids.as_ref() == Some(&pids) {
+            self.ui_exclusion_known
+                .store(!pids.is_empty(), Ordering::Release);
+            return;
+        }
+        let mut all_updated = true;
+        for (stream, display_id) in self.streams.iter().zip(&self.display_ids) {
+            let Some(display) = shareable
+                .displays
+                .iter()
+                .find(|d| unsafe { d.displayID() } == *display_id)
+            else {
+                log::warn!("ChronicleUI exclusion refresh: display {display_id} not listed");
+                all_updated = false;
+                continue;
+            };
+            let filter = content_filter(display, &shareable.ui_apps);
+            if let Err(e) = update_filter(stream, &filter) {
+                log::warn!("ChronicleUI exclusion refresh: display {display_id}: {e}");
+                all_updated = false;
+            }
+        }
+        if all_updated {
+            log::info!(
+                "Capture filter excludes ChronicleUI: {}",
+                !shareable.ui_apps.is_empty()
+            );
+            self.ui_exclusion_known
+                .store(!pids.is_empty(), Ordering::Release);
+            self.excluded_pids = Some(pids);
+        } else {
+            self.ui_exclusion_known.store(false, Ordering::Release);
+            self.excluded_pids = None;
+        }
+    }
+
     /// Return the current post-construction state.
     pub fn state(&self) -> EngineState {
         EngineState::from_u8(self.state_atom.load(Ordering::Acquire))
@@ -485,6 +549,7 @@ impl<'a> CaptureEngine<'a> {
             state: Arc::clone(&self.state_atom),
             active_displays: Arc::clone(&self.active_displays_atom),
             display_buffers: Arc::clone(&self.display_buffers),
+            ui_exclusion_known: Arc::clone(&self.ui_exclusion_known),
         }
     }
 }
@@ -508,6 +573,8 @@ pub struct EngineStatusProbe {
     pub state: Arc<AtomicU8>,
     pub active_displays: Arc<AtomicUsize>,
     pub display_buffers: Arc<[DisplayBuffers]>,
+    /// True only while the filters are known to exclude a running ChronicleUI.
+    pub ui_exclusion_known: Arc<AtomicBool>,
 }
 
 /// One point-in-time read of engine status.
@@ -520,6 +587,13 @@ pub struct EngineStatusSnapshot {
 }
 
 impl EngineStatusProbe {
+    /// True only while the filters are known to exclude a running
+    /// ChronicleUI. False when the last lookup failed or found none, or a
+    /// filter update failed.
+    pub fn ui_exclusion_known(&self) -> bool {
+        self.ui_exclusion_known.load(Ordering::Acquire)
+    }
+
     /// Move the engine from Running to Failed. True only for the call that
     /// made the move.
     pub fn fail_if_running(&self) -> bool {
@@ -558,12 +632,102 @@ impl Drop for CaptureEngine<'_> {
 // SCK helpers
 // ---------------------------------------------------------------------------
 
-/// Enumerate all connected displays via SCShareableContent.
+/// Bundle id of the menu bar app, whose audio and windows capture leaves out.
+pub const UI_BUNDLE_ID: &str = "dev.heuss.chronicle.ui";
+
+/// Indexes of every ChronicleUI entry in a list of bundle ids. Two can run at
+/// once, such as a quitting instance during Quit & Reopen, or a dev build next
+/// to the installed app.
+fn ui_app_indices<'s>(ids: impl Iterator<Item = &'s str>) -> Vec<usize> {
+    ids.enumerate()
+        .filter(|(_, id)| *id == UI_BUNDLE_ID)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// What one `SCShareableContent` lookup returns to the engine.
+pub(crate) struct Shareable {
+    pub displays: Vec<Retained<SCDisplay>>,
+    /// Every running ChronicleUI process.
+    pub ui_apps: Vec<Retained<SCRunningApplication>>,
+}
+
+/// The filter for one display: the windows and audio of every ChronicleUI
+/// process left out, and nothing left out when none is running.
+fn content_filter(
+    display: &SCDisplay,
+    ui_apps: &[Retained<SCRunningApplication>],
+) -> Retained<SCContentFilter> {
+    let no_windows = NSArray::new();
+    match ui_apps {
+        [_, ..] => {
+            let apps = NSArray::from_retained_slice(ui_apps);
+            unsafe {
+                SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+                    SCContentFilter::alloc(),
+                    display,
+                    &apps,
+                    &no_windows,
+                )
+            }
+        }
+        [] => unsafe {
+            SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                display,
+                &no_windows,
+            )
+        },
+    }
+}
+
+/// Sorted process ids of `apps`.
+fn sorted_pids(apps: &[Retained<SCRunningApplication>]) -> Vec<i32> {
+    let mut pids: Vec<i32> = apps.iter().map(|a| unsafe { a.processID() }).collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// Swaps `stream`'s filter, waiting up to 1 s for SCK to confirm.
+fn update_filter(stream: &SCStream, filter: &SCContentFilter) -> std::result::Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
+    let block = RcBlock::new(move |error: *mut NSError| {
+        if error.is_null() {
+            let _ = tx.send(None);
+        } else {
+            let desc = unsafe { (*error).localizedDescription() };
+            let _ = tx.send(Some(desc.to_string()));
+        }
+    });
+    unsafe {
+        stream.updateContentFilter_completionHandler(filter, Some(&block));
+    }
+    match rx.recv_timeout(Duration::from_secs(1)) {
+        Ok(None) => Ok(()),
+        Ok(Some(err)) => Err(err),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("filter update timed out".into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("filter update completion handler channel closed".into())
+        }
+    }
+}
+
+/// Enumerate connected displays and find ChronicleUI via SCShareableContent.
 ///
 /// Uses a synchronous channel + block2 callback to bridge the async SCK API.
-pub(crate) fn enumerate_displays() -> Result<Vec<Retained<SCDisplay>>> {
-    let (tx, rx) =
-        std::sync::mpsc::sync_channel::<std::result::Result<Vec<Retained<SCDisplay>>, String>>(1);
+pub(crate) fn enumerate_shareable() -> Result<Shareable> {
+    enumerate_shareable_within(Duration::from_secs(10))
+}
+
+/// As [`enumerate_shareable`], giving up after 1 s, for a running engine's
+/// exclusion refresh.
+pub(crate) fn refresh_shareable() -> Result<Shareable> {
+    enumerate_shareable_within(Duration::from_secs(1))
+}
+
+/// As [`enumerate_shareable`], giving up after `timeout`.
+fn enumerate_shareable_within(timeout: Duration) -> Result<Shareable> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::result::Result<Shareable, String>>(1);
 
     let block = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -584,7 +748,18 @@ pub(crate) fn enumerate_displays() -> Result<Vec<Retained<SCDisplay>>> {
             for i in 0..displays.len() {
                 result.push(displays.objectAtIndex(i));
             }
-            let _ = tx.send(Ok(result));
+            let apps = unsafe { content.applications() };
+            let ids: Vec<String> = (0..apps.len())
+                .map(|i| unsafe { apps.objectAtIndex(i).bundleIdentifier() }.to_string())
+                .collect();
+            let ui_apps = ui_app_indices(ids.iter().map(String::as_str))
+                .into_iter()
+                .map(|i| apps.objectAtIndex(i))
+                .collect();
+            let _ = tx.send(Ok(Shareable {
+                displays: result,
+                ui_apps,
+            }));
         },
     );
 
@@ -592,7 +767,7 @@ pub(crate) fn enumerate_displays() -> Result<Vec<Retained<SCDisplay>>> {
         SCShareableContent::getShareableContentWithCompletionHandler(&block);
     }
 
-    match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+    match rx.recv_timeout(timeout) {
         Ok(result) => result.map_err(CaptureError::ScreenCaptureKit),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(CaptureError::ScreenCaptureKit(
             "display enumeration timed out".into(),
@@ -858,6 +1033,19 @@ mod tests {
     }
 
     #[test]
+    fn ui_app_indices_picks_every_chronicle_ui_bundle_id() {
+        let ids = [
+            "com.apple.finder",
+            "dev.heuss.chronicle.ui",
+            "dev.heuss.chronicle.daemon",
+            "dev.heuss.chronicle.ui",
+        ];
+        assert_eq!(ui_app_indices(ids.iter().copied()), vec![1, 3]);
+        assert!(ui_app_indices(["com.apple.finder"].iter().copied()).is_empty());
+        assert!(ui_app_indices(["dev.heuss.chronicle.ui.helper"].iter().copied()).is_empty());
+    }
+
+    #[test]
     fn engine_deps_default_uses_real_implementations() {
         // Compile-time check: Default::default() builds.
         let _deps = crate::deps::EngineDeps::default();
@@ -865,8 +1053,11 @@ mod tests {
 
     #[test]
     fn start_with_deps_rejects_empty_display_list() {
-        fn empty_displays() -> Result<Vec<Retained<SCDisplay>>> {
-            Ok(Vec::new())
+        fn empty_displays() -> Result<Shareable> {
+            Ok(Shareable {
+                displays: Vec::new(),
+                ui_apps: Vec::new(),
+            })
         }
         fn unreachable_start(_: &SCStream) -> std::result::Result<(), StartStreamError> {
             unreachable!("start should not be called when there are no displays")
@@ -876,7 +1067,8 @@ mod tests {
         }
 
         let deps = crate::deps::EngineDeps {
-            enumerate_displays: empty_displays,
+            enumerate_shareable: empty_displays,
+            refresh_shareable: empty_displays,
             start_stream: unreachable_start,
             stop_stream: unreachable_stop,
         };
@@ -916,7 +1108,8 @@ mod tests {
         }
 
         let deps = crate::deps::EngineDeps {
-            enumerate_displays: crate::engine::enumerate_displays,
+            enumerate_shareable: crate::engine::enumerate_shareable,
+            refresh_shareable: crate::engine::refresh_shareable,
             start_stream: fail_on_third_start,
             stop_stream: fail_on_first_stop,
         };
@@ -961,7 +1154,8 @@ mod tests {
         }
 
         let deps = crate::deps::EngineDeps {
-            enumerate_displays: crate::engine::enumerate_displays,
+            enumerate_shareable: crate::engine::enumerate_shareable,
+            refresh_shareable: crate::engine::refresh_shareable,
             start_stream: fail_on_second_start,
             stop_stream: always_stop_ok,
         };
@@ -1063,8 +1257,66 @@ mod tests {
             state_atom: Arc::new(AtomicU8::new(state as u8)),
             active_displays_atom: Arc::new(AtomicUsize::new(0)),
             deps: EngineDeps::default(),
+            excluded_pids: Some(vec![42]),
+            ui_exclusion_known: Arc::new(AtomicBool::new(true)),
             _audio_token: None,
         }
+    }
+
+    fn no_ui_running() -> Result<Shareable> {
+        Ok(Shareable {
+            displays: Vec::new(),
+            ui_apps: Vec::new(),
+        })
+    }
+
+    fn lookup_fails() -> Result<Shareable> {
+        Err(CaptureError::ScreenCaptureKit("lookup failed".into()))
+    }
+
+    fn lookup_must_not_run() -> Result<Shareable> {
+        panic!("a stopped engine must not look up shareable content")
+    }
+
+    fn engine_with_refresh_lookup(
+        state: EngineState,
+        lookup: fn() -> Result<Shareable>,
+    ) -> CaptureEngine<'static> {
+        let mut engine = test_engine_with_state(state);
+        engine.deps.refresh_shareable = lookup;
+        engine
+    }
+
+    #[test]
+    fn refresh_ui_exclusion_on_a_stopped_engine_does_nothing() {
+        let mut engine = engine_with_refresh_lookup(EngineState::Idle, lookup_must_not_run);
+        engine.refresh_ui_exclusion();
+        assert_eq!(engine.excluded_pids, Some(vec![42]));
+    }
+
+    #[test]
+    fn refresh_ui_exclusion_records_the_processes_it_now_excludes() {
+        let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
+        engine.refresh_ui_exclusion();
+        assert_eq!(engine.excluded_pids, Some(Vec::new()));
+        assert!(!engine.status_probe().ui_exclusion_known());
+    }
+
+    #[test]
+    fn a_failed_refresh_lookup_keeps_the_processes_but_not_the_known_flag() {
+        let mut engine = engine_with_refresh_lookup(EngineState::Running, lookup_fails);
+        engine.refresh_ui_exclusion();
+        assert_eq!(engine.excluded_pids, Some(vec![42]));
+        assert!(!engine.status_probe().ui_exclusion_known());
+    }
+
+    #[test]
+    fn an_unchanged_refresh_sets_the_known_flag_from_the_processes() {
+        let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
+        engine.excluded_pids = Some(Vec::new());
+        engine.refresh_ui_exclusion();
+        assert_eq!(engine.excluded_pids, Some(Vec::new()));
+        assert!(!engine.status_probe().ui_exclusion_known());
     }
 
     #[test]
@@ -1198,6 +1450,7 @@ mod tests {
             state: Arc::clone(&state),
             active_displays: Arc::clone(&active),
             display_buffers: Arc::from(Vec::<crate::DisplayBuffers>::new()),
+            ui_exclusion_known: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let snap = probe.snapshot();
         assert_eq!(snap.frames_captured, 42);

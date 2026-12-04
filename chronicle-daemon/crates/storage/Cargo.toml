@@ -17,6 +17,6 @@ log = "0.4"
 chronicle-ipc = { path = "../ipc" }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
 tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

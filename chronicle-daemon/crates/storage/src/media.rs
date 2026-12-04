@@ -52,7 +52,7 @@ impl MediaManager {
     ///
     /// Always uses canonical (resolved) paths so that symlinks and `..`
     /// segments cannot bypass the check.
-    fn validate_path(&self, path: &Path) -> Result<()> {
+    pub(crate) fn validate_path(&self, path: &Path) -> Result<()> {
         // Try to canonicalize the full path first.
         if let Ok(canonical_path) = std::fs::canonicalize(path)
             && canonical_path.starts_with(&self.canonical_base)
@@ -87,6 +87,21 @@ impl MediaManager {
         file.write_all(data)?;
         // Enforce permissions even if the file already existed.
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(FILE_MODE))?;
+        Ok(())
+    }
+
+    /// Create a new file with owner-only permissions and write bytes to it.
+    /// Fails if anything already sits at `path`, a symlink included, so the
+    /// write can never follow a planted link out of the storage root.
+    pub(crate) fn write_new_file(&self, path: &Path, data: &[u8]) -> Result<()> {
+        self.validate_path(path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE)
+            .open(path)?;
+        file.write_all(data)?;
+        file.set_permissions(std::fs::Permissions::from_mode(FILE_MODE))?;
         Ok(())
     }
 

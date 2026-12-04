@@ -7,7 +7,7 @@
 ## Boundary
 
 - inside: running whisper over decoded PCM — `chronicle-daemon/crates/transcription/src/lib.rs` — `TranscriptionEngine`
-- inside: decoding a stored Ogg/Opus segment to the PCM whisper needs — `chronicle-daemon/crates/transcription/src/lib.rs` — `decode_opus_16k_mono`
+- inside: decoding a stored Ogg/Opus segment to mono PCM at a chosen rate, 16 kHz for whisper — `chronicle-daemon/crates/transcription/src/lib.rs` — `decode_opus_mono`
 - inside: which model variants exist and where they live on disk — `chronicle-daemon/crates/transcription/src/lib.rs` — `model_path`
 - inside: acquiring and verifying a model file — `chronicle-daemon/src/provisioning.rs` — `download_model`
 - inside: holding the loaded engine and swapping it — `chronicle-daemon/src/provisioning.rs` — `EngineHandle`
@@ -39,7 +39,7 @@
 
 ## Seams
 
-- SEAM-opus-segment-file — audio — `audio` writes an Ogg/Opus file at 48 kHz and hand-builds its OpusHead; this domain hand-parses that header, reading pre-skip as a u16 LE at byte offset 10 in the 48 kHz domain, and neither crate imports the other in production; `audio` decides what lands on disk — owner: audio — `chronicle-daemon/crates/transcription/src/lib.rs` — `decode_opus_16k_mono`
+- SEAM-opus-segment-file — audio — `audio` writes an Ogg/Opus file at 48 kHz and hand-builds its OpusHead; this domain hand-parses that header, reading pre-skip as a u16 LE at byte offset 10 in the 48 kHz domain, and neither crate imports the other in production; `audio` decides what lands on disk — owner: audio — `chronicle-daemon/crates/transcription/src/lib.rs` — `decode_opus_mono`
 - SEAM-transcription-wire — IPC — this domain converts its own state into IPC's independently-declared `TranscriptionState`, `TranscriptionStats` and `ModelEntry`, and decides which provisioning states exist — owner: transcription — `chronicle-daemon/src/provisioning.rs` — `TranscriptionStatusCell`
 
 ## How The Existing Documents Saw This

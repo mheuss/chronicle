@@ -8,6 +8,7 @@ struct ChronicleApp: App {
     @State private var startupAlert = StartupAlertState()
     @State private var transcriptionAlert = TranscriptionAlertState()
     @State private var searchFilter = SearchFilterState()
+    @State private var autoplay = AutoplayRequests()
     @State private var background: BackgroundService
     @State private var onboarding: OnboardingWindowController
 
@@ -29,6 +30,7 @@ struct ChronicleApp: App {
         MenuBarExtra {
             SearchPopoverView()
                 .environment(connection)
+                .environment(autoplay)
                 .environment(startupAlert)
                 .environment(transcriptionAlert)
                 .environment(searchFilter)
@@ -76,6 +78,7 @@ struct ChronicleApp: App {
             if let ref {
                 TranscriptDetailView(ref: ref)
                     .environment(connection)
+                    .environment(autoplay)
                     .frame(minWidth: 480, minHeight: 320)
             }
         }

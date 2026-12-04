@@ -10,6 +10,7 @@
 - inside: the schema and the ordered migration runner that applies it — `chronicle-daemon/crates/storage/src/schema.rs` — `migrate`
 - inside: the public data types every caller speaks in — `chronicle-daemon/crates/storage/src/models.rs` — `ScreenshotMetadata`
 - inside: the media tree under the base dir, and the only path that deletes from it — `chronicle-daemon/crates/storage/src/media.rs` — `MediaManager`
+- inside: decoded WAV copies of audio segments for playback, and their cleanup — `chronicle-daemon/crates/storage/src/playback_cache.rs` — `PlaybackCache`
 - inside: where a captured file lands, bucketed by date — `chronicle-daemon/crates/storage/src/files.rs` — `screenshot_path`
 - inside: row access for each capture kind — `chronicle-daemon/crates/storage/src/screenshots.rs` — `update_ocr_text`
 - inside: deleting rows past the cutoff, in batches, interruptibly — `chronicle-daemon/crates/storage/src/retention.rs` — `run_cleanup_interruptible`
@@ -21,7 +22,7 @@
 - outside: the status shape that crosses the wire — `chronicle-daemon/crates/ipc/src/lib.rs` — `StorageStats`
 
 **Placement test:** Does the file put a capture on disk, get it back, or define the shape it is stored in? Deciding *when* to do that, and showing the user what came back, belong elsewhere.
-**Document comparison:** deliberately matches — `docs/guides/storage-engine.md:73` already draws this line. It states that the inner modules are `pub(crate)` and "callers only interact through the `Storage` struct". Measured 2026-09-17 and re-measured 2026-09-21: all seven importers reach the crate through `Storage` or a `models` type. None names a `pub(crate)` module.
+**Document comparison:** deliberately matches — `docs/guides/storage-engine.md:83` already draws this line. It states that the inner modules are `pub(crate)` and "callers only interact through the `Storage` struct". Measured 2026-09-17 and re-measured 2026-09-21: all seven importers reach the crate through `Storage` or a `models` type. None names a `pub(crate)` module.
 
 ## Owned Files
 
@@ -35,6 +36,7 @@
 - chronicle-daemon/crates/storage/src/migrations/003_null_marker_transcripts.sql
 - chronicle-daemon/crates/storage/src/migrations/004_transcribe_attempts.sql
 - chronicle-daemon/crates/storage/src/models.rs
+- chronicle-daemon/crates/storage/src/playback_cache.rs
 - chronicle-daemon/crates/storage/src/retention.rs
 - chronicle-daemon/crates/storage/src/schema.rs
 - chronicle-daemon/crates/storage/src/screenshots.rs
@@ -61,7 +63,7 @@
 
 | Document | Said | Verdict |
 |---|---|---|
-| `docs/guides/storage-engine.md:73` | "The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`, `schema`) are all `pub(crate)` — callers only interact through the `Storage` struct" | accurate — verified against `lib.rs:14-24`, and against all seven importers |
+| `docs/guides/storage-engine.md:83` | "The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`, `schema`, `playback_cache`) are all `pub(crate)` — callers only interact through the `Storage` struct" | accurate — verified against `lib.rs:14-25`, and against all seven importers |
 | `docs/guides/storage-engine.md:64-68` | Its `migrations/` listing shows `001_initial_schema.sql` through `004_transcribe_attempts.sql` | accurate (was stale: the CHR-38 omission of `003_null_marker_transcripts.sql`, which is 123 lines and embedded at `schema.rs:8`). CHR-15 added `004_transcribe_attempts.sql` and listed 001 to 004 |
 | `docs/guides/storage-engine.md:144-145` | "Retention cleanup and orphan sweeping are two independent operations in `retention.rs`, with different callers. They are not two phases of one pass." | accurate |
 | `docs/use-cases/storage.md` | Nine solutions, located in `migrations/001`, `schema.rs`, `media.rs`, `search.rs`, `lib.rs`, and the daemon's `main.rs` | accurate — including its `search.rs` entry, which the sitting-10 merge confirmed belongs here. The `main.rs` entry, on creating the app group container, was added for CHR-169 |

@@ -14,7 +14,7 @@ use crate::models::{CleanupOutcome, CleanupStats};
 /// `chronicle-daemon/src/main.rs`, which is four times a measured batch at this
 /// size, and the row counts quoted in the `measure_one_*` tests below. Nothing
 /// gates that — re-run the measurements.
-const CLEANUP_BATCH_SIZE: usize = 500;
+pub(crate) const CLEANUP_BATCH_SIZE: usize = 500;
 
 /// Descriptor for a media table's columns. Parameterizes generic cleanup/sweep.
 struct MediaTable {
@@ -41,14 +41,14 @@ const AUDIO_TABLE: MediaTable = MediaTable {
 /// Timestamp before which records are expired, or an error if the window does
 /// not fit in an `i64`.
 ///
-/// Its error branch is unreachable from its only production caller:
-/// `run_cleanup_interruptible` rejects everything that could overflow before
-/// calling here. The arithmetic stays checked anyway, because a future caller
+/// Its error branch is unreachable from both production callers. This file's
+/// `run_cleanup_interruptible` checks the value against `MAX_RETENTION_DAYS`,
+/// and `Storage::run_cleanup_interruptible` takes it from a parsed `Retention`. The arithmetic stays checked anyway, because a future caller
 /// that skips the bound must not be able to turn a wrap into data loss. It is a
 /// separate `fn` so that guard can be called — and therefore pinned — directly;
 /// see
 /// `compute_cutoff_rejects_a_window_that_overflows`.
-fn compute_cutoff(now_millis: i64, retention_days: i64) -> Result<i64> {
+pub(crate) fn compute_cutoff(now_millis: i64, retention_days: i64) -> Result<i64> {
     retention_days
         .checked_mul(86_400 * 1000)
         .and_then(|window| now_millis.checked_sub(window))
@@ -138,6 +138,11 @@ struct TableCleanup {
 }
 
 /// Generic cleanup for one media table.
+///
+/// `Storage::run_cleanup_interruptible` reconciles the playback cache after
+/// this runs. Any new path that deletes audio rows must do the same.
+/// `audio_rows_are_deleted_only_by_cleanup_media` catches a literal one, but
+/// not a table name built at runtime.
 ///
 /// **Single-caller assumption:** This function is not safe for concurrent
 /// execution. The SELECT runs outside the transaction, so a concurrent call
@@ -1946,5 +1951,104 @@ mod tests {
             "audio batch: {} rows, {} bytes freed, in {elapsed:?}",
             out.deleted, out.freed
         );
+    }
+
+    /// Fails when storage gains a second place that deletes audio rows. Such a
+    /// site must also reconcile the playback cache. A text scan cannot see a
+    /// table name built at runtime from a non-constant, so review covers that.
+    #[test]
+    fn audio_rows_are_deleted_only_by_cleanup_media() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits = Vec::new();
+        let mut files = vec![src.clone()];
+        while let Some(path) = files.pop() {
+            if path.is_dir() {
+                files.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str());
+            if !matches!(ext, Some("rs" | "sql")) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let squashed = text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            let prod = without_test_module(&squashed);
+            let prod = prod.as_str();
+            if prod.contains("delete from audio_segments") {
+                hits.push(format!("{}: delete from audio_segments", path.display()));
+            }
+            if ext == Some("rs") {
+                let in_retention = path.file_name() == Some("retention.rs".as_ref());
+                for (at, _) in prod.match_indices("audio_table") {
+                    let before = &prod[..at];
+                    let declaration = before.ends_with("const ");
+                    let enclosing = enclosing_fn(before);
+                    let allowed = in_retention
+                        && (declaration
+                            || matches!(
+                                enclosing.as_deref(),
+                                Some("run_cleanup_interruptible" | "sweep_orphans")
+                            ));
+                    if !allowed {
+                        hits.push(format!(
+                            "{}: audio_table in fn {enclosing:?}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "new audio-row deleter; reconcile the playback cache there too:\n{}",
+            hits.join("\n")
+        );
+    }
+
+    /// `text` with each `#[cfg(test)] mod <name> { ... }` block removed, braces
+    /// matched by depth.
+    fn without_test_module(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find("#[cfg(test)] mod ") {
+            out.push_str(&rest[..at]);
+            let Some(open) = rest[at..].find('{') else {
+                return out;
+            };
+            let mut depth = 0usize;
+            let mut end = rest.len();
+            for (i, c) in rest[at + open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = at + open + i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The name of the last `fn <name>(` or `fn <name><` in `before`.
+    fn enclosing_fn(before: &str) -> Option<String> {
+        before.rmatch_indices("fn ").find_map(|(i, _)| {
+            let rest = &before[i + 3..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            (!name.is_empty() && rest[name.len()..].starts_with(['(', '<'])).then_some(name)
+        })
     }
 }

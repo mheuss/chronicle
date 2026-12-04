@@ -14,6 +14,68 @@ use tokio::sync::mpsc;
 use crate::pipeline::counters::PipelineCounters;
 use crate::provisioning::TranscriptionStatusCell;
 
+/// How long a `prepare_playback` waits for a requested exclusion refresh.
+const UI_REFRESH_WAIT: Duration = Duration::from_millis(500);
+
+/// Counts exclusion refreshes asked for and finished. The main loop runs
+/// them; a `prepare_playback` waits for the ones asked for before it.
+pub(crate) struct UiRefresh {
+    requested: AtomicU64,
+    completed: tokio::sync::watch::Sender<u64>,
+    wake: tokio::sync::Notify,
+}
+
+impl UiRefresh {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            requested: AtomicU64::new(0),
+            completed: tokio::sync::watch::Sender::new(0),
+            wake: tokio::sync::Notify::new(),
+        })
+    }
+
+    /// Asks for a refresh. Returns the count a waiter needs.
+    pub(crate) fn request(&self) -> u64 {
+        let target = self.requested.fetch_add(1, Ordering::SeqCst) + 1;
+        self.wake.notify_one();
+        target
+    }
+
+    pub(crate) fn target(&self) -> u64 {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn requested(&self) {
+        self.wake.notified().await;
+    }
+
+    fn complete_through(&self, n: u64) {
+        self.completed.send_if_modified(|c| {
+            let newer = n > *c;
+            if newer {
+                *c = n;
+            }
+            newer
+        });
+    }
+
+    async fn wait_for(&self, target: u64) {
+        let mut rx = self.completed.subscribe();
+        let _ = rx.wait_for(|&c| c >= target).await;
+    }
+}
+
+/// Runs one refresh and marks every request made before it as done.
+pub(crate) async fn run_ui_refresh<F, Fut>(ui: &UiRefresh, refresh: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let through = ui.target();
+    refresh().await;
+    ui.complete_through(through);
+}
+
 /// Sample rate for the INFO search-latency log: 1 in N successful searches.
 /// DEBUG carries every search but is off by default; this sampled INFO line
 /// keeps NFR-1 (search p95 < 200ms) observable in production without flooding
@@ -130,6 +192,9 @@ pub struct DaemonHandler {
     /// Backstop for a wedged daemon — `try_begin` is a CAS plus one ArcSwap
     /// store, so a real accept/reject replies in microseconds.
     model_reply_timeout: Duration,
+    /// Exclusion refreshes, requested on every accepted IPC connection, and by
+    /// a `prepare_playback` while ChronicleUI is not known to be excluded.
+    ui_refresh: Arc<UiRefresh>,
 }
 
 impl DaemonHandler {
@@ -324,7 +389,15 @@ impl DaemonHandler {
             transcription_status,
             model_tx,
             model_reply_timeout: Duration::from_secs(20),
+            ui_refresh: UiRefresh::new(),
         }
+    }
+
+    /// Share the main loop's exclusion refresh counter instead of the
+    /// handler's own.
+    pub(crate) fn with_ui_refresh(mut self, ui_refresh: Arc<UiRefresh>) -> Self {
+        self.ui_refresh = ui_refresh;
+        self
     }
 
     /// Read `Status` permissions from a shared snapshot and Screen Recording
@@ -387,6 +460,10 @@ pub(crate) fn wire_permission(
 }
 
 impl RequestHandler for DaemonHandler {
+    fn on_connect(&self) {
+        self.ui_refresh.request();
+    }
+
     fn handle(&self, req: Request) -> Response {
         match req {
             Request::Status => {
@@ -605,6 +682,65 @@ impl RequestHandler for DaemonHandler {
                         // internal enum variant names or file paths.
                         message: format!("get_audio_segment failed: {e}"),
                     },
+                }
+            }
+            Request::PreparePlayback {
+                id,
+                start_timestamp_ms,
+            } => {
+                // A refresh at UI launch can run before macOS lists the app,
+                // and a refresh can fail. A Play press means the UI is up, so
+                // look again unless the filters are known to exclude it.
+                let look_again = self
+                    .capture_probe
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|probe| !probe.ui_exclusion_known());
+                let target = if look_again {
+                    self.ui_refresh.request()
+                } else {
+                    self.ui_refresh.target()
+                };
+                let started = Instant::now();
+                let waited = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(tokio::time::timeout(
+                        UI_REFRESH_WAIT,
+                        self.ui_refresh.wait_for(target),
+                    ))
+                });
+                log::debug!("ui refresh wait {} ms", started.elapsed().as_millis());
+                if waited.is_err() {
+                    log::warn!("exclusion refresh took over 500 ms; playing anyway");
+                }
+                let storage = Arc::clone(&self.storage);
+                let result = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        storage
+                            .prepare_playback(id, start_timestamp_ms, |path| {
+                                chronicle_transcription::decode_opus_mono(path, 48_000)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                    })
+                });
+                match result {
+                    Ok(playback) => Response::PreparePlayback {
+                        ok: true,
+                        playback: playback.map(|p| chronicle_ipc::Playback {
+                            path: p.path.to_string_lossy().into_owned(),
+                            start_offset_ms: 0,
+                            duration_ms: p.duration_ms,
+                        }),
+                    },
+                    Err(e) => {
+                        log::warn!("prepare_playback {id}/{start_timestamp_ms} failed: {e}");
+                        Response::Error {
+                            ok: false,
+                            code: chronicle_ipc::ErrorCode::InvalidRequest,
+                            message: "audio could not be prepared".into(),
+                        }
+                    }
                 }
             }
             Request::PauseCapture => self.send_capture_command(CaptureAction::Pause),
@@ -1193,6 +1329,7 @@ mod tests {
             state: Arc::new(AtomicU8::new(state as u8)),
             active_displays: Arc::new(AtomicUsize::new(2)),
             display_buffers: Arc::from(Vec::<chronicle_capture::DisplayBuffers>::new()),
+            ui_exclusion_known: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1311,6 +1448,15 @@ mod tests {
         // twelve-way positional destructure at every one of those sites.
         let (handler, mic_rx, mic_state, cap_rx, cap_paused, ss, tcell, _model_rx, dir) =
             handler_with_full_channels_and_capture_ready(capacity, mic_ready, true).await;
+        // Stands in for the main loop with no running stream: every requested
+        // exclusion refresh finishes at once.
+        let ui = Arc::clone(&handler.ui_refresh);
+        tokio::spawn(async move {
+            loop {
+                ui.requested().await;
+                run_ui_refresh(&ui, || async {}).await;
+            }
+        });
         (
             handler, mic_rx, mic_state, cap_rx, cap_paused, ss, tcell, dir,
         )
@@ -1838,6 +1984,307 @@ mod tests {
             })
             .await
             .unwrap()
+    }
+
+    fn write_opus(dir: &std::path::Path, name: &str, seconds: usize) -> String {
+        let path = dir.join("audio").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let samples = vec![0.05f32; 48_000 * seconds];
+        chronicle_audio::OggOpusEncoder::new(1, 64_000, opus::Application::Voip)
+            .encode_to_file(&samples, &path)
+            .unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    async fn insert_audio_file(handler: &DaemonHandler, start: i64, path: &str) -> i64 {
+        handler
+            .storage_for_test()
+            .insert_audio_segment(chronicle_storage::AudioSegmentMetadata {
+                start_timestamp: start,
+                end_timestamp: start + 30_000,
+                source: "system".into(),
+                audio_path: path.into(),
+                transcript: None,
+                whisper_model: None,
+                language: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    fn prepare(handler: &DaemonHandler, id: i64, start: i64) -> Response {
+        handler.handle(Request::PreparePlayback {
+            id,
+            start_timestamp_ms: start,
+        })
+    }
+
+    fn prepared_playback(resp: Response) -> Option<chronicle_ipc::Playback> {
+        match resp {
+            Response::PreparePlayback { ok, playback } => {
+                assert!(ok);
+                playback
+            }
+            other => panic!("expected PreparePlayback response, got {other:?}"),
+        }
+    }
+
+    fn prepare_error(resp: Response) -> String {
+        match resp {
+            Response::Error { ok, code, message } => {
+                assert!(!ok);
+                assert_eq!(code, chronicle_ipc::ErrorCode::InvalidRequest);
+                message
+            }
+            other => panic!("expected an error response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_returns_an_existing_path_with_zero_offset() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let path = write_opus(dir.path(), "one.opus", 1);
+        let id = insert_audio_file(&handler, start, &path).await;
+        let p = prepared_playback(prepare(&handler, id, start)).expect("a playback");
+        assert!(std::path::Path::new(&p.path).exists());
+        assert!(
+            p.path
+                .ends_with(&format!("/playback-cache/{id}-{start}.wav"))
+        );
+        assert_eq!(p.start_offset_ms, 0);
+        assert!((980..=1_020).contains(&p.duration_ms), "{}", p.duration_ms);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_returns_none_for_a_different_start() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let path = write_opus(dir.path(), "one.opus", 1);
+        let id = insert_audio_file(&handler, start, &path).await;
+        assert_eq!(prepared_playback(prepare(&handler, id, start + 1)), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_returns_none_for_a_reused_id_and_the_old_start() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let storage = handler.storage_for_test();
+        let id = insert_audio_at(&handler, 1_700_000_000_000, Some("old"), Some("base")).await;
+        storage.set_config("retention_days", "1").await.unwrap();
+        assert_eq!(
+            storage.run_cleanup().await.unwrap().audio_segments_deleted,
+            1
+        );
+        let reused = insert_audio_at(&handler, 1_800_000_000_000, Some("new"), Some("base")).await;
+        assert_eq!(reused, id, "fixture must reuse the id");
+        assert_eq!(
+            prepared_playback(prepare(&handler, id, 1_700_000_000_000)),
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_with_a_missing_opus_file_is_a_fixed_error() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let missing = dir.path().join("audio").join("gone.opus");
+        let id = insert_audio_file(&handler, start, missing.to_str().unwrap()).await;
+        assert_eq!(
+            prepare_error(prepare(&handler, id, start)),
+            "audio could not be prepared"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_with_a_corrupt_opus_file_is_a_fixed_error() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let path = dir.path().join("audio").join("bad.opus");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not opus").unwrap();
+        let id = insert_audio_file(&handler, start, path.to_str().unwrap()).await;
+        assert_eq!(
+            prepare_error(prepare(&handler, id, start)),
+            "audio could not be prepared"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_prepare_playback_returns_the_same_reply() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let path = write_opus(dir.path(), "one.opus", 1);
+        let id = insert_audio_file(&handler, start, &path).await;
+        assert_eq!(prepare(&handler, id, start), prepare(&handler, id, start));
+    }
+
+    /// A missing file is the case whose storage error names the Opus path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_error_does_not_name_the_opus_path() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let missing = dir.path().join("audio").join("gone.opus");
+        let p = missing.to_str().unwrap();
+        let id = insert_audio_file(&handler, start, p).await;
+        let message = prepare_error(prepare(&handler, id, start));
+        assert!(!message.contains(p), "{message}");
+    }
+
+    #[tokio::test]
+    async fn on_connect_requests_a_ui_refresh() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _model_rx, _dir) =
+            handler_with_full_channels_and_capture_ready(8, true, true).await;
+        handler.on_connect();
+        assert_eq!(handler.ui_refresh.target(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_ui_refresh_completes_everything_requested_before_it_ran() {
+        let ui = UiRefresh::new();
+        ui.request();
+        ui.request();
+        run_ui_refresh(&ui, || async {}).await;
+        assert_eq!(*ui.completed.borrow(), 2);
+    }
+
+    /// A handler with no refresh runner and a prepared 1 s row.
+    async fn handler_with_a_row_and_no_refresh_runner()
+    -> (DaemonHandler, i64, i64, tempfile::TempDir) {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _model_rx, dir) =
+            handler_with_full_channels_and_capture_ready(8, true, true).await;
+        let start = 1_700_000_000_000;
+        let path = write_opus(dir.path(), "one.opus", 1);
+        let id = insert_audio_file(&handler, start, &path).await;
+        (handler, id, start, dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_waits_for_a_requested_refresh() {
+        let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        prepare(&handler, id, start);
+        handler.on_connect();
+        let target = handler.ui_refresh.target();
+        let ui = Arc::clone(&handler.ui_refresh);
+        let started = Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ui.complete_through(target);
+        });
+        let resp = prepare(&handler, id, start);
+        let elapsed = started.elapsed();
+        assert!(
+            (Duration::from_millis(100)..UI_REFRESH_WAIT).contains(&elapsed),
+            "{elapsed:?}"
+        );
+        assert!(prepared_playback(resp).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_replies_after_a_refresh_timeout() {
+        let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        prepare(&handler, id, start);
+        handler.on_connect();
+        let started = Instant::now();
+        let resp = prepare(&handler, id, start);
+        let elapsed = started.elapsed();
+        assert!(
+            (Duration::from_millis(500)..=Duration::from_millis(1_500)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+        assert!(prepared_playback(resp).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_does_not_wait_while_capture_is_off() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let path = write_opus(dir.path(), "one.opus", 1);
+        let id = insert_audio_file(&handler, start, &path).await;
+        prepare(&handler, id, start);
+        handler.on_connect();
+        let started = Instant::now();
+        let resp = prepare(&handler, id, start);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(prepared_playback(resp).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_requests_a_refresh_while_no_ui_is_excluded() {
+        let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        prepare(&handler, id, start);
+        *handler.capture_probe.lock().unwrap() = Some(probe_in(EngineState::Running));
+        let started = Instant::now();
+        let resp = prepare(&handler, id, start);
+        assert!(started.elapsed() >= UI_REFRESH_WAIT);
+        assert_eq!(handler.ui_refresh.target(), 1);
+        assert!(prepared_playback(resp).is_some());
+    }
+
+    /// Clearing the flag on the installed probe stands in for a failed filter
+    /// update, which the engine reports the same way as finding no UI.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_requests_a_refresh_after_a_failed_refresh() {
+        let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        prepare(&handler, id, start);
+        let probe = probe_in(EngineState::Running);
+        probe.ui_exclusion_known.store(true, Ordering::SeqCst);
+        *handler.capture_probe.lock().unwrap() = Some(probe.clone());
+        probe.ui_exclusion_known.store(false, Ordering::SeqCst);
+        prepare(&handler, id, start);
+        assert_eq!(handler.ui_refresh.target(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_does_not_request_a_refresh_while_the_ui_is_excluded() {
+        let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        prepare(&handler, id, start);
+        let probe = probe_in(EngineState::Running);
+        probe.ui_exclusion_known.store(true, Ordering::SeqCst);
+        *handler.capture_probe.lock().unwrap() = Some(probe);
+        let started = Instant::now();
+        let resp = prepare(&handler, id, start);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(handler.ui_refresh.target(), 0);
+        assert!(prepared_playback(resp).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_does_not_wait_without_a_requested_refresh() {
+        let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        prepare(&handler, id, start);
+        let started = Instant::now();
+        let resp = prepare(&handler, id, start);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(prepared_playback(resp).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "timing; run in release by hand"]
+    async fn prepare_playback_miss_time_for_a_30_second_segment() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let path = write_opus(dir.path(), "thirty.opus", 30);
+        let id = insert_audio_file(&handler, 1_700_000_000_000, &path).await;
+        let started = std::time::Instant::now();
+        let resp = prepare(&handler, id, 1_700_000_000_000);
+        let elapsed = started.elapsed();
+        assert!(matches!(
+            resp,
+            Response::PreparePlayback {
+                playback: Some(_),
+                ..
+            }
+        ));
+        println!("prepare_playback miss for 30 s: {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_millis(250));
     }
 
     fn fetch_audio(handler: &DaemonHandler, id: i64) -> Option<chronicle_ipc::AudioSegmentDetail> {

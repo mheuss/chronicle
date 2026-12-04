@@ -12,6 +12,18 @@ struct CodableTests {
         return try decoder.decode(StatusResponse.self, from: Data(json.utf8))
     }
 
+    @Test func preparePlaybackResponseDecodes() throws {
+        let json = """
+        {"type":"prepare_playback","ok":true,"playback":{"path":"/c/3-1700000000000.wav","start_offset_ms":0,"duration_ms":30000}}
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let response = try decoder.decode(PreparePlaybackResponse.self, from: Data(json.utf8))
+        let playback = try #require(response.playback)
+        #expect(playback.startOffsetMs == 0)
+        #expect(playback.durationMs == 30_000)
+    }
+
     @Test func statusDecodesThePermissionsBlock() throws {
         let json = #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"v","permissions":{"screen_recording":"denied","screen_recording_checked_at_ms":42,"microphone":"not_determined","microphone_checked_at_ms":43}}}"#
         let status = try decodeStatus(json)

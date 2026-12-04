@@ -493,6 +493,14 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self.runtime.is_some()
     }
 
+    /// Refreshes the running engine's ChronicleUI exclusion. Returns at once
+    /// when no capture runtime exists.
+    pub async fn refresh_ui_exclusion(&mut self) {
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.refresh_ui_exclusion();
+        }
+    }
+
     /// `reconcile_with` with `quiet` off.
     pub async fn reconcile(&mut self, audio: &'a AudioPipeline) -> ReconcileOutcome {
         self.reconcile_with(audio, false).await
@@ -2373,6 +2381,7 @@ mod tests {
                         display_id: 1,
                         count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     }]),
+                    ui_exclusion_known: Arc::new(AtomicBool::new(false)),
                 };
                 supervisor.note_started(t);
                 watch.reset(t, stall_watch::buffer_counts(&probe));

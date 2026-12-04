@@ -8,7 +8,9 @@
 The daemon is Chronicle's background process. It captures screens, records
 audio, runs OCR, and stores everything in SQLite with full-text search. It runs
 headless, independent of the UI. The UI communicates with it over a
-Unix socket. The current IPC surface is status-only.
+Unix socket. It asks for status and search results, screenshots and
+transcripts, playable audio, capture and microphone changes, and the Whisper
+model.
 
 The daemon is a Cargo workspace with six crates, each owning one concern. The
 root binary (`chronicle-daemon`) orchestrates startup, wires crates into
@@ -81,7 +83,7 @@ flowchart TD
    `Status` request doesn't see zeros. If the read fails, the snapshot keeps
    zero counters until a refresh succeeds. It also walks the media directory. A
    task refreshes the snapshot every 30 seconds after that.
-10. `IpcServer::start()` — starts the Unix-socket status server. The sleep and
+10. `IpcServer::start()` — starts the Unix-socket request server. The sleep and
    wake observer and the screen lock watcher start earlier in `run()`, before
    it.
 11. `AudioPipeline::create()` — prepares the audio handler, dispatch queue, and
@@ -349,7 +351,7 @@ tells you which device is selected.
 | `chronicle-storage` | SQLite + FTS5 storage engine | `rusqlite` (bundled), `r2d2` |
 | `chronicle-ocr` | Text extraction via Vision framework | `objc2-vision` |
 | `chronicle-transcription` | Local speech-to-text via whisper.cpp | `whisper-rs`, `opus`, `ogg`, `sha1` |
-| `chronicle-ipc` | JSON over Unix socket status server | `serde`, `serde_json` |
+| `chronicle-ipc` | JSON requests and replies over a Unix socket | `serde`, `serde_json` |
 
 The daemon binary depends on every crate above, `chronicle-transcription`
 included: `provisioning.rs` loads and calls it, and `transcription-metal` is a

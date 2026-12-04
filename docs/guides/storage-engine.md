@@ -10,7 +10,8 @@ triggers, manages on-disk media files in a date-bucketed directory tree, and
 handles retention-based cleanup.
 
 The database file lives at `<base_dir>/chronicle.db`. Media files live under
-`<base_dir>/screenshots/` and `<base_dir>/audio/`. On macOS the default base
+`<base_dir>/screenshots/` and `<base_dir>/audio/`. Decoded WAV copies for
+playback live under `<base_dir>/playback-cache/`. On macOS the default base
 directory is the App Group container
 `~/Library/Group Containers/7TJEE2YF4G.chronicle`.
 `StorageConfig::from_env()` resolves it with `data_root`. An absolute
@@ -60,7 +61,7 @@ updates correctly once the real text arrives.
 ```text
 chronicle-daemon/crates/storage/src/
 ├── lib.rs             Storage struct, async wrappers, connection pool setup
-├── error.rs           StorageError enum (Database, Pool, Io, Join, TranscriptWithoutModel, Other)
+├── error.rs           StorageError enum (Database, Pool, Io, Join, TranscriptWithoutModel, Decode, Other)
 ├── models.rs          All public data types (configs, metadata, results, stats)
 ├── schema.rs          Connection PRAGMAs, migration runner (user_version-based)
 ├── files.rs           Date-bucketed path generation, directory creation
@@ -69,6 +70,7 @@ chronicle-daemon/crates/storage/src/
 ├── search.rs          Unified FTS5 search across screenshots and audio
 ├── media.rs           Path allocation, canonicalization, recursive walk, delete
 ├── retention.rs       Batch cleanup, orphan file sweep
+├── playback_cache.rs  Decoded WAV cache for playback: prepare, evict to a cap, wipe, reconcile
 └── migrations/
     ├── 001_initial_schema.sql
     ├── 002_path_indexes.sql
@@ -79,8 +81,8 @@ chronicle-daemon/crates/storage/src/
 `lib.rs` is the public API surface. Every public method is `async` and uses
 `tokio::task::spawn_blocking` to run synchronous rusqlite calls on the blocking
 thread pool. The inner modules (`screenshots`, `audio`, `search`, `retention`,
-`files`, `schema`) are all `pub(crate)` — callers only interact through the
-`Storage` struct.
+`files`, `schema`, `playback_cache`) are all `pub(crate)` — callers only
+interact through the `Storage` struct.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs
 `setup_connection()` on every new connection to set PRAGMAs: `journal_mode=WAL`,
@@ -180,14 +182,20 @@ rather than restarting it.
    of waiting out a full period.
 4. Same loop for audio segments. If the screenshot pass stopped, the run
    returns without touching them.
+5. After the batches, the run drops its connection and reconciles the
+   playback cache. This happens whatever the batches return. A failed WAV
+   delete is logged and retried by the next run.
 
 Batching at 500 rows keeps SQLite transactions short, and the DELETE triggers
 clean up FTS entries automatically. It also bounds how much work a shutdown leaves
 in flight. A run ends within one batch of `cancel.cancel()`, plus at most one
-connection checkout and at most one `busy_timeout`. Those two terms are small
-in the ordinary case, but a run blocked in `pool.get()` waits r2d2's 30 second
-default. `CLEANUP_GRACE` in the daemon is derived from a measured batch of 500
-rows. Changing the batch size means re-measuring it.
+connection checkout and at most one `busy_timeout`, plus the reconcile. Those
+terms are small in the ordinary case, but a run blocked in `pool.get()` waits
+r2d2's 30 second default. The reconcile waits for the playback cache lock. A
+prepare holds that lock through its decode. The reconcile then walks the cache
+folder.
+`CLEANUP_GRACE` in the daemon is derived from a measured batch of 500 rows.
+Changing the batch size means re-measuring it.
 
 **Files are deleted before rows.** The two
 ways a batch can fail leave different wreckage, and it is worth being precise

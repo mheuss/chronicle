@@ -346,6 +346,27 @@ final class DaemonConnection {
         return response.segment
     }
 
+    /// Ask the daemon for a playable file for one audio segment. Returns `nil`
+    /// when no row has this id and start, such as after retention cleanup.
+    /// Throws `daemonError` when the daemon could not prepare the audio.
+    func preparePlayback(id: Int64, startTimestampMs: Int64) async throws -> Playback? {
+        struct Req: Codable, Sendable {
+            let type: String
+            let id: Int64
+            let startTimestampMs: Int64
+
+            enum CodingKeys: String, CodingKey {
+                case type, id
+                case startTimestampMs = "start_timestamp_ms"
+            }
+        }
+        let response = try await sendRequest(
+            Req(type: "prepare_playback", id: id, startTimestampMs: startTimestampMs),
+            expecting: PreparePlaybackResponse.self
+        )
+        return response.playback
+    }
+
     /// Pause screen + audio capture. Returns the `paused` value from the
     /// daemon's reply, which is a snapshot when the reply is `pending`.
     /// Issues a status refresh on success so the menu bar icon, Settings,
@@ -931,6 +952,18 @@ struct GetAudioSegmentResponse: Codable, Sendable {
     let type: String
     let ok: Bool
     let segment: AudioSegmentDetail?
+}
+
+struct Playback: Codable, Sendable, Hashable {
+    let path: String
+    let startOffsetMs: Int64
+    let durationMs: Int64
+}
+
+struct PreparePlaybackResponse: Codable, Sendable {
+    let type: String
+    let ok: Bool
+    let playback: Playback?
 }
 
 struct PauseResumeResponse: Codable, Sendable {

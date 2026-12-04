@@ -31,6 +31,7 @@ chronicle-daemon/crates/storage/src/migrations/002_path_indexes.sql
 chronicle-daemon/crates/storage/src/migrations/003_null_marker_transcripts.sql
 chronicle-daemon/crates/storage/src/migrations/004_transcribe_attempts.sql
 chronicle-daemon/crates/storage/src/models.rs
+chronicle-daemon/crates/storage/src/playback_cache.rs
 chronicle-daemon/crates/storage/src/retention.rs
 chronicle-daemon/crates/storage/src/schema.rs
 chronicle-daemon/crates/storage/src/screenshots.rs
@@ -78,6 +79,8 @@ chronicle-ui/Sources/ChronicleUI/OnboardingSteps.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingView.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingWindowController.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingWindowPresenter.swift
+chronicle-ui/Sources/ChronicleUI/PlaybackController.swift
+chronicle-ui/Sources/ChronicleUI/PlayerBar.swift
 chronicle-ui/Sources/ChronicleUI/ResultRow.swift
 chronicle-ui/Sources/ChronicleUI/RetentionCopy.swift
 chronicle-ui/Sources/ChronicleUI/ScreenRecordingPermission.swift

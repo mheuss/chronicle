@@ -640,6 +640,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
             log::error!("Startup orphan sweep failed: {e}");
         }
     }
+    if let Err(e) = storage.wipe_playback_cache().await {
+        log::error!("Startup playback cache wipe failed: {e}");
+    }
 
     // --- Pipeline observability primitives (constructed before IPC server
     // so `DaemonHandler::new` can borrow them). The metadata provider is
@@ -772,6 +775,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let capture_probe_holder: Arc<std::sync::Mutex<Option<chronicle_capture::EngineStatusProbe>>> =
         Arc::new(std::sync::Mutex::new(None));
     let capture_ready = Arc::new(AtomicBool::new(false));
+    let ui_refresh = ipc_handler::UiRefresh::new();
     let handler = ipc_handler::DaemonHandler::new(
         Arc::clone(&counters),
         Arc::clone(&capture_probe_holder),
@@ -790,7 +794,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::clone(&permissions_snapshot),
         Arc::clone(&sr_denied_mirror),
     )
-    .with_capture_failed(Arc::clone(&capture_failed_mirror));
+    .with_capture_failed(Arc::clone(&capture_failed_mirror))
+    .with_ui_refresh(Arc::clone(&ui_refresh));
     let ipc_server = IpcServer::start(&socket_path, handler, cancel.clone()).await?;
     log::info!("IPC server started");
 
@@ -1484,6 +1489,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             _ = permission_gate::held_resume_due(held.due()) => held.on_deadline(),
+            _ = ui_refresh.requested() => {
+                ipc_handler::run_ui_refresh(&ui_refresh, || supervisor.refresh_ui_exclusion())
+                    .await;
+            }
         }
     }
     monitor_handle.abort();

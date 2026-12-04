@@ -3,7 +3,10 @@ import SwiftUI
 struct TranscriptDetailView: View {
     let ref: TranscriptRef
     @Environment(DaemonConnection.self) private var connection
+    @Environment(AutoplayRequests.self) private var autoplay
     @State private var state: TranscriptLoadState = .loading
+    @State private var playback: PlaybackController?
+    @State private var autoplayWanted = false
 
     private struct LoadKey: Hashable {
         let ref: TranscriptRef
@@ -26,6 +29,10 @@ struct TranscriptDetailView: View {
                 VStack(spacing: 0) {
                     header(segment)
                     Divider()
+                    if let playback {
+                        playerArea(playback)
+                        Divider()
+                    }
                     transcriptBody(segment)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -46,6 +53,34 @@ struct TranscriptDetailView: View {
         .task(id: LoadKey(ref: ref, connected: connection.state == .connected)) {
             await load(connected: connection.state == .connected)
         }
+        .onChange(of: state) { old, new in
+            TranscriptLoadState.pauseOnLeavingLoaded(from: old, to: new, playback)
+        }
+        .onAppear { autoplayWanted = autoplay.shouldAutoplay(ref, windowIsNew: true) }
+        .onChange(of: autoplay.pending) {
+            // A click while this window has no controller; once it has one, the controller consumes them.
+            if playback == nil { _ = autoplay.shouldAutoplay(ref, windowIsNew: false) }
+        }
+        .onDisappear { playback?.teardown() }
+    }
+
+    @ViewBuilder
+    private func playerArea(_ playback: PlaybackController) -> some View {
+        switch playback.state {
+        case .idle, .preparing, .ready:
+            PlayerBar(controller: playback)
+        case .removed:
+            notice("Audio removed", systemImage: "trash")
+        case .failed:
+            notice(PlaybackController.couldNotPlay, systemImage: "exclamationmark.triangle")
+        }
+    }
+
+    private func notice(_ text: String, systemImage: String) -> some View {
+        Label(text, systemImage: systemImage)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
     }
 
     private func header(_ segment: AudioSegmentDetail) -> some View {
@@ -104,6 +139,25 @@ struct TranscriptDetailView: View {
         if Task.isCancelled { return }
         if let next = TranscriptLoadState.after(result, for: ref) {
             state = next
+            switch next {
+            case .removed, .error: autoplayWanted = false
+            case .loading, .loaded: break
+            }
+            if case .loaded = next, playback == nil {
+                let controller = PlaybackController(
+                    ref: ref,
+                    autoplay: autoplay,
+                    prepare: { [connection] ref in
+                        try await connection.preparePlayback(
+                            id: ref.id, startTimestampMs: ref.startTimestampMs
+                        )
+                    },
+                    makePlayer: { AVAudioPlayback() }
+                )
+                playback = controller
+                controller.start(autoplay: autoplayWanted)
+                autoplayWanted = false
+            }
         }
     }
 

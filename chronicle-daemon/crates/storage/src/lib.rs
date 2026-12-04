@@ -18,6 +18,7 @@ pub(crate) mod files;
 pub mod media;
 /// Data models, configuration, and query types.
 pub mod models;
+pub(crate) mod playback_cache;
 pub(crate) mod retention;
 pub(crate) mod schema;
 pub(crate) mod screenshots;
@@ -29,6 +30,7 @@ pub use models::{
     PendingTranscription, Screenshot, ScreenshotMetadata, SearchFilter, SearchResult, SearchSource,
     StorageConfig, StorageStatus, data_root,
 };
+pub use playback_cache::PreparedPlayback;
 /// Largest accepted `retention_days`. Exposed so a caller can validate or
 /// render the limit without hardcoding the number or scraping an error string —
 /// `set_config` rejects anything above it.
@@ -49,6 +51,7 @@ pub struct Storage {
     pub(crate) pool: Pool<SqliteConnectionManager>,
     pub(crate) base_dir: PathBuf,
     media_mgr: MediaManager,
+    playback: Arc<playback_cache::PlaybackCache>,
 }
 
 impl Storage {
@@ -97,10 +100,12 @@ impl Storage {
 
         let base_dir = config.base_dir;
         let media_mgr = MediaManager::new(base_dir.clone())?;
+        let playback = Arc::new(playback_cache::PlaybackCache::new(media_mgr.clone()));
         Ok(Self {
             pool,
             base_dir,
             media_mgr,
+            playback,
         })
     }
 
@@ -428,6 +433,32 @@ impl Storage {
         .await?
     }
 
+    // --- Playback operations ---
+
+    /// Decode the audio segment `id` to a cached WAV, or reuse the cached one.
+    /// `Ok(None)` when no row has this id and start.
+    pub async fn prepare_playback<D>(
+        &self,
+        id: i64,
+        start_ts: i64,
+        decode: D,
+    ) -> Result<Option<PreparedPlayback>>
+    where
+        D: FnOnce(&Path) -> std::result::Result<Vec<f32>, String> + Send + 'static,
+    {
+        let pool = self.pool.clone();
+        let cache = Arc::clone(&self.playback);
+        tokio::task::spawn_blocking(move || cache.prepare(&pool, id, start_ts, decode)).await?
+    }
+
+    /// Delete every regular file in the playback cache folder, creating the
+    /// folder if missing.
+    /// The daemon calls this once at startup.
+    pub async fn wipe_playback_cache(&self) -> Result<()> {
+        let cache = Arc::clone(&self.playback);
+        tokio::task::spawn_blocking(move || cache.wipe()).await?
+    }
+
     // --- Retention operations ---
 
     /// The configured retention, parsed. `Storage::run_cleanup_interruptible`
@@ -450,51 +481,79 @@ impl Storage {
         self.run_cleanup_interruptible(Arc::new(|| false)).await
     }
 
-    /// As [`Storage::run_cleanup`], but ends at a batch boundary once `stop`
-    /// returns true. See docs/development/tokio-shutdown.md for why the daemon
-    /// signals early and joins late.
+    /// As [`Storage::run_cleanup`], but the batches end at a batch boundary once
+    /// `stop` returns true. The run then reconciles the playback cache. See
+    /// docs/development/tokio-shutdown.md for why the daemon signals early and
+    /// joins late.
     pub async fn run_cleanup_interruptible(&self, stop: StopSignal) -> Result<CleanupStats> {
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
+        let cache = Arc::clone(&self.playback);
         tokio::task::spawn_blocking(move || {
-            let conn = pool.get()?;
-            let stored: Option<String> = match conn.query_row(
-                "SELECT value FROM config WHERE key = 'retention_days'",
-                [],
-                |row| row.get(0),
-            ) {
-                Ok(val) => Some(val),
-                Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                Err(e) => return Err(e.into()),
-            };
+            // The block drops `conn` before the reconcile, which takes the
+            // cache lock and then a pooled connection.
+            let (result, cutoff) = {
+                let conn = pool.get()?;
+                let stored: Option<String> = match conn.query_row(
+                    "SELECT value FROM config WHERE key = 'retention_days'",
+                    [],
+                    |row| row.get(0),
+                ) {
+                    Ok(val) => Some(val),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(e) => return Err(e.into()),
+                };
 
-            match chronicle_ipc::Retention::from_stored(stored.as_deref()) {
-                chronicle_ipc::Retention::Days { value } => {
-                    retention::run_cleanup_interruptible(&conn, &media_mgr, i64::from(value), &stop)
-                }
-                chronicle_ipc::Retention::Disabled => Ok(CleanupStats {
-                    outcome: CleanupOutcome::Disabled,
-                    ..CleanupStats::default()
-                }),
-                chronicle_ipc::Retention::Invalid => {
-                    // `from_stored(None)` is the default, never `Invalid`, so
-                    // this arm is only reached with a row present.
-                    let raw = stored.as_deref().unwrap_or_default();
-                    // Bounded because a hand-written row can hold a string of
-                    // any length and the log applies no limit — the same hazard
-                    // that keeps the value off the wire. 64 chars, not bytes;
-                    // `{:?}` escaping can expand what is emitted further.
-                    let mut shown: String = raw.chars().take(64).collect();
-                    if raw.chars().count() > 64 {
-                        shown.push('…');
+                match chronicle_ipc::Retention::from_stored(stored.as_deref()) {
+                    chronicle_ipc::Retention::Days { value } => (
+                        retention::run_cleanup_interruptible(
+                            &conn,
+                            &media_mgr,
+                            i64::from(value),
+                            &stop,
+                        ),
+                        retention::compute_cutoff(
+                            chrono::Utc::now().timestamp_millis(),
+                            i64::from(value),
+                        )
+                        .ok(),
+                    ),
+                    chronicle_ipc::Retention::Disabled => (
+                        Ok(CleanupStats {
+                            outcome: CleanupOutcome::Disabled,
+                            ..CleanupStats::default()
+                        }),
+                        None,
+                    ),
+                    chronicle_ipc::Retention::Invalid => {
+                        // `from_stored(None)` is the default, never `Invalid`, so
+                        // this arm is only reached with a row present.
+                        let raw = stored.as_deref().unwrap_or_default();
+                        // Bounded because a hand-written row can hold a string of
+                        // any length and the log applies no limit — the same hazard
+                        // that keeps the value off the wire. 64 chars, not bytes;
+                        // `{:?}` escaping can expand what is emitted further.
+                        let mut shown: String = raw.chars().take(64).collect();
+                        if raw.chars().count() > 64 {
+                            shown.push('…');
+                        }
+                        log::warn!(
+                            "retention_days is not a usable value ({shown:?}); cleanup skipped"
+                        );
+                        (
+                            Ok(CleanupStats {
+                                outcome: CleanupOutcome::ConfigInvalid,
+                                ..CleanupStats::default()
+                            }),
+                            None,
+                        )
                     }
-                    log::warn!("retention_days is not a usable value ({shown:?}); cleanup skipped");
-                    Ok(CleanupStats {
-                        outcome: CleanupOutcome::ConfigInvalid,
-                        ..CleanupStats::default()
-                    })
                 }
+            };
+            if let Err(e) = cache.reconcile(&pool, cutoff) {
+                log::warn!("playback cache reconcile failed: {e}");
             }
+            result
         })
         .await?
     }

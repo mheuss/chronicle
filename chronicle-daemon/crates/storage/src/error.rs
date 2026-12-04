@@ -24,6 +24,10 @@ pub enum StorageError {
     #[error("audio segment has a transcript but no whisper_model")]
     TranscriptWithoutModel,
 
+    /// The playback decoder failed for a row that still exists.
+    #[error("audio decode failed: {0}")]
+    Decode(String),
+
     /// Catch-all for errors that don't fit another variant.
     #[error("{0}")]
     Other(String),
