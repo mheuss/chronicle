@@ -1252,7 +1252,7 @@ mod tests {
             active_displays_atom: Arc::new(AtomicUsize::new(0)),
             deps: EngineDeps::default(),
             excluded_pids: Some(vec![42]),
-            ui_exclusion_known: Arc::new(AtomicBool::new(false)),
+            ui_exclusion_known: Arc::new(AtomicBool::new(true)),
             _audio_token: None,
         }
     }
@@ -1301,6 +1301,7 @@ mod tests {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, lookup_fails);
         engine.refresh_ui_exclusion();
         assert_eq!(engine.excluded_pids, Some(vec![42]));
+        assert!(engine.status_probe().ui_exclusion_known());
     }
 
     #[test]
