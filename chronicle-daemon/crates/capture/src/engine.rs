@@ -555,7 +555,7 @@ impl Drop for CaptureEngine<'_> {
 // SCK helpers
 // ---------------------------------------------------------------------------
 
-/// Bundle id of the menu bar app, whose playback and windows capture leaves out.
+/// Bundle id of the menu bar app, whose audio and windows capture leaves out.
 pub const UI_BUNDLE_ID: &str = "dev.heuss.chronicle.ui";
 
 /// Index of the ChronicleUI entry in a list of bundle ids.
