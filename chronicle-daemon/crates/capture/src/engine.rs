@@ -583,7 +583,7 @@ pub struct EngineStatusSnapshot {
 
 impl EngineStatusProbe {
     /// True only while the filters are known to exclude a running
-    /// ChronicleUI. False when the last lookup found none, or a refresh failed.
+    /// ChronicleUI. False when the last lookup found none, or a filter update failed.
     pub fn ui_exclusion_known(&self) -> bool {
         self.ui_exclusion_known.load(Ordering::Acquire)
     }

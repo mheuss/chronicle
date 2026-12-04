@@ -2227,8 +2227,8 @@ mod tests {
         assert!(prepared_playback(resp).is_some());
     }
 
-    /// Clearing the flag on the installed probe stands in for a failed
-    /// refresh, which the engine reports the same way as finding no UI.
+    /// Clearing the flag on the installed probe stands in for a failed filter
+    /// update, which the engine reports the same way as finding no UI.
     #[tokio::test(flavor = "multi_thread")]
     async fn prepare_playback_requests_a_refresh_after_a_failed_refresh() {
         let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
