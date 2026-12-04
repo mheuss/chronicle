@@ -924,8 +924,8 @@ mod tests {
             pcm.len()
         );
         // Exact lengths: 50 frames of 960 samples at 48 kHz (320 at 16 kHz),
-        // less the pre-skip the encoder wrote. The range above does not see a
-        // pre-skip that is dropped or scaled wrong.
+        // less the encoder's pre-skip scaled to each rate. The range above does
+        // not see a pre-skip that is dropped or scaled wrong.
         let bytes = std::fs::read(&path).unwrap();
         let head = bytes.windows(8).position(|w| w == b"OpusHead").unwrap();
         let pre_skip = u16::from_le_bytes([bytes[head + 10], bytes[head + 11]]) as usize;
