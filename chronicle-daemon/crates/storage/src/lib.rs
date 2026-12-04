@@ -529,7 +529,10 @@ impl Storage {
                         // `from_stored(None)` is the default, never `Invalid`, so
                         // this arm is only reached with a row present.
                         let raw = stored.as_deref().unwrap_or_default();
-                        // A hand-written row can hold any length, and the log has no limit.
+                        // Bounded because a hand-written row can hold a string of
+                        // any length and the log applies no limit — the same hazard
+                        // that keeps the value off the wire. 64 chars, not bytes;
+                        // `{:?}` escaping can expand what is emitted further.
                         let mut shown: String = raw.chars().take(64).collect();
                         if raw.chars().count() > 64 {
                             shown.push('…');

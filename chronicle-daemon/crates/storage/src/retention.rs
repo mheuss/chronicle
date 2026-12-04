@@ -41,9 +41,9 @@ const AUDIO_TABLE: MediaTable = MediaTable {
 /// Timestamp before which records are expired, or an error if the window does
 /// not fit in an `i64`.
 ///
-/// Its error branch is unreachable from its only production caller:
-/// `run_cleanup_interruptible` rejects everything that could overflow before
-/// calling here. The arithmetic stays checked anyway, because a future caller
+/// Its error branch is unreachable from both production callers. This file's
+/// `run_cleanup_interruptible` checks the value against `MAX_RETENTION_DAYS`,
+/// and `Storage::run_cleanup_interruptible` takes it from a parsed `Retention`. The arithmetic stays checked anyway, because a future caller
 /// that skips the bound must not be able to turn a wrap into data loss. It is a
 /// separate `fn` so that guard can be called — and therefore pinned — directly;
 /// see
@@ -141,6 +141,8 @@ struct TableCleanup {
 ///
 /// `Storage::run_cleanup_interruptible` reconciles the playback cache after
 /// this runs. Any new path that deletes audio rows must do the same.
+/// `audio_rows_are_deleted_only_by_cleanup_media` catches a literal one, but
+/// not a table name built at runtime.
 ///
 /// **Single-caller assumption:** This function is not safe for concurrent
 /// execution. The SELECT runs outside the transaction, so a concurrent call

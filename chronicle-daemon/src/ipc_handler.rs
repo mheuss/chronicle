@@ -192,7 +192,8 @@ pub struct DaemonHandler {
     /// Backstop for a wedged daemon — `try_begin` is a CAS plus one ArcSwap
     /// store, so a real accept/reject replies in microseconds.
     model_reply_timeout: Duration,
-    /// Exclusion refreshes, requested on every accepted IPC connection.
+    /// Exclusion refreshes, requested on every accepted IPC connection, and by
+    /// a `prepare_playback` while ChronicleUI is not known to be excluded.
     ui_refresh: Arc<UiRefresh>,
 }
 
