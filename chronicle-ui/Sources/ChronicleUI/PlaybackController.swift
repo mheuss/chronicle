@@ -1,0 +1,158 @@
+import Foundation
+
+/// What a player reports about the item it was given.
+enum PlayerEvent: Equatable {
+    case ready
+    case progressed(Double)
+    case ended
+    case failed
+}
+
+/// The slice of a media player the controller drives.
+@MainActor
+protocol AudioPlaying: AnyObject {
+    func load(url: URL, events: @escaping @MainActor (PlayerEvent) -> Void)
+    func play()
+    func pause()
+    func seek(to seconds: Double)
+    func stop()
+}
+
+/// Plays one Transcript window's segment.
+@MainActor
+@Observable
+final class PlaybackController {
+    enum State: Equatable {
+        case idle
+        case preparing
+        case ready
+        case removed
+        case failed(String)
+    }
+
+    static let couldNotPlay = "Couldn't play this audio"
+
+    private(set) var state: State = .idle
+    private(set) var isPlaying = false
+    private(set) var elapsed: Double = 0
+    private(set) var duration: Double = 0
+
+    private let ref: TranscriptRef
+    private let prepare: @MainActor (TranscriptRef) async throws -> Playback?
+    private let makePlayer: @MainActor () -> any AudioPlaying
+    private var player: (any AudioPlaying)?
+    /// Bumped for each new item. Work tagged with an older value is dropped.
+    private var generation = 0
+    private var wantsPlaying = false
+
+    init(
+        ref: TranscriptRef,
+        prepare: @escaping @MainActor (TranscriptRef) async throws -> Playback?,
+        makePlayer: @escaping @MainActor () -> any AudioPlaying
+    ) {
+        self.ref = ref
+        self.prepare = prepare
+        self.makePlayer = makePlayer
+    }
+
+    func play() {
+        wantsPlaying = true
+        guard state == .ready, let player else {
+            if state != .preparing { startPrepare(resumeAt: 0) }
+            return
+        }
+        if duration > 0, elapsed >= duration {
+            player.seek(to: 0)
+            elapsed = 0
+        }
+        player.play()
+        isPlaying = true
+    }
+
+    func pause() {
+        wantsPlaying = false
+        player?.pause()
+        isPlaying = false
+    }
+
+    func seek(to seconds: Double) {
+        player?.seek(to: seconds)
+        elapsed = seconds
+    }
+
+    private func startPrepare(resumeAt position: Double) {
+        state = .preparing
+        let gen = generation
+        Task {
+            let result: Result<Playback?, any Error>
+            do {
+                result = .success(try await prepare(ref))
+            } catch {
+                result = .failure(error)
+            }
+            guard gen == generation else { return }
+            apply(result, resumeAt: position)
+        }
+    }
+
+    private func apply(_ result: Result<Playback?, any Error>, resumeAt position: Double) {
+        switch result {
+        case .success(let playback?):
+            load(playback, resumeAt: position)
+        case .success(nil):
+            releasePlayer()
+            state = .removed
+        case .failure(let error as IPCError) where error.isConnectionLoss:
+            releasePlayer()
+            wantsPlaying = false
+            state = .idle
+        case .failure:
+            releasePlayer()
+            state = .failed(Self.couldNotPlay)
+        }
+    }
+
+    private func load(_ playback: Playback, resumeAt position: Double) {
+        releasePlayer()
+        generation += 1
+        let gen = generation
+        let next = makePlayer()
+        player = next
+        duration = Double(playback.durationMs) / 1000
+        next.load(url: URL(fileURLWithPath: playback.path)) { [weak self] event in
+            self?.handle(event, from: gen)
+        }
+        state = .ready
+        if position > 0 {
+            next.seek(to: position)
+            elapsed = position
+        }
+        if wantsPlaying {
+            next.play()
+            isPlaying = true
+        }
+    }
+
+    private func handle(_ event: PlayerEvent, from gen: Int) {
+        guard gen == generation else { return }
+        switch event {
+        case .ready:
+            break
+        case .progressed(let seconds):
+            elapsed = seconds
+        case .ended:
+            isPlaying = false
+            wantsPlaying = false
+            elapsed = duration
+        case .failed:
+            releasePlayer()
+            state = .failed(Self.couldNotPlay)
+        }
+    }
+
+    private func releasePlayer() {
+        player?.stop()
+        player = nil
+        isPlaying = false
+    }
+}
