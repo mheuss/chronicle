@@ -90,8 +90,9 @@ pub struct CaptureEngine<'a> {
     /// excludes. `None` after a refresh failed to update a stream's filter, so
     /// the filters are unknown. A failed lookup leaves it as it was.
     excluded_pids: Option<Vec<i32>>,
-    /// True only while `excluded_pids` is `Some` and not empty: the filters are
-    /// known to exclude a running ChronicleUI. Shared through the status probe.
+    /// True only while `excluded_pids` is `Some` and not empty, and the last
+    /// lookup succeeded: the filters are known to exclude a running ChronicleUI.
+    /// Shared through the status probe.
     ui_exclusion_known: Arc<AtomicBool>,
     /// Borrows the `AudioPipeline` for as long as the engine lives. Lets
     /// the borrow checker enforce that callers keep the pipeline alive
@@ -493,11 +494,15 @@ impl<'a> CaptureEngine<'a> {
             Ok(shareable) => shareable,
             Err(e) => {
                 log::warn!("ChronicleUI exclusion refresh: lookup failed: {e}");
+                // A relaunched ChronicleUI may be one the filters miss.
+                self.ui_exclusion_known.store(false, Ordering::Release);
                 return;
             }
         };
         let pids = sorted_pids(&shareable.ui_apps);
         if self.excluded_pids.as_ref() == Some(&pids) {
+            self.ui_exclusion_known
+                .store(!pids.is_empty(), Ordering::Release);
             return;
         }
         let mut all_updated = true;
@@ -583,7 +588,8 @@ pub struct EngineStatusSnapshot {
 
 impl EngineStatusProbe {
     /// True only while the filters are known to exclude a running
-    /// ChronicleUI. False when the last lookup found none, or a filter update failed.
+    /// ChronicleUI. False when the last lookup failed or found none, or a
+    /// filter update failed.
     pub fn ui_exclusion_known(&self) -> bool {
         self.ui_exclusion_known.load(Ordering::Acquire)
     }
@@ -1297,11 +1303,20 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_refresh_lookup_keeps_the_recorded_processes() {
+    fn a_failed_refresh_lookup_keeps_the_processes_but_not_the_known_flag() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, lookup_fails);
         engine.refresh_ui_exclusion();
         assert_eq!(engine.excluded_pids, Some(vec![42]));
-        assert!(engine.status_probe().ui_exclusion_known());
+        assert!(!engine.status_probe().ui_exclusion_known());
+    }
+
+    #[test]
+    fn an_unchanged_refresh_sets_the_known_flag_from_the_processes() {
+        let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
+        engine.excluded_pids = Some(Vec::new());
+        engine.refresh_ui_exclusion();
+        assert_eq!(engine.excluded_pids, Some(Vec::new()));
+        assert!(!engine.status_probe().ui_exclusion_known());
     }
 
     #[test]
