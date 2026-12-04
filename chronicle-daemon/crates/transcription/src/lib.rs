@@ -923,6 +923,10 @@ mod tests {
             "expected ~48000 samples, got {}",
             pcm.len()
         );
+        // The same file at 16 kHz must be exactly a third as long. A pre-skip
+        // scaled for the wrong rate breaks this; the range above does not see it.
+        let pcm16 = decode_opus_16k_mono(&path).unwrap();
+        assert_eq!(pcm.len(), 3 * pcm16.len());
     }
 
     #[test]

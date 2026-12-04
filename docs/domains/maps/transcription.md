@@ -7,7 +7,7 @@
 ## Boundary
 
 - inside: running whisper over decoded PCM — `chronicle-daemon/crates/transcription/src/lib.rs` — `TranscriptionEngine`
-- inside: decoding a stored Ogg/Opus segment to the PCM whisper needs — `chronicle-daemon/crates/transcription/src/lib.rs` — `decode_opus_mono`
+- inside: decoding a stored Ogg/Opus segment to mono PCM at a chosen rate, 16 kHz for whisper — `chronicle-daemon/crates/transcription/src/lib.rs` — `decode_opus_mono`
 - inside: which model variants exist and where they live on disk — `chronicle-daemon/crates/transcription/src/lib.rs` — `model_path`
 - inside: acquiring and verifying a model file — `chronicle-daemon/src/provisioning.rs` — `download_model`
 - inside: holding the loaded engine and swapping it — `chronicle-daemon/src/provisioning.rs` — `EngineHandle`
