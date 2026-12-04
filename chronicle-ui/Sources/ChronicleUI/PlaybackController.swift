@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 /// What a player reports about the item it was given.
@@ -201,5 +202,62 @@ final class PlaybackController {
         player?.stop()
         player = nil
         isPlaying = false
+    }
+}
+
+/// `AudioPlaying` backed by AVPlayer. `PlaybackController` makes a new
+/// instance for each item and stops the old one first. A second `load()` on one
+/// instance would leave the first load's notification and time observers
+/// registered.
+@MainActor
+final class AVAudioPlayback: AudioPlaying {
+    private let player = AVPlayer()
+    private var statusObservation: NSKeyValueObservation?
+    private var timeObserver: Any?
+    private var notificationTokens: [any NSObjectProtocol] = []
+
+    func load(url: URL, events: @escaping @MainActor (PlayerEvent) -> Void) {
+        let item = AVPlayerItem(url: url)
+        statusObservation = item.observe(\.status) { item, _ in
+            let status = item.status
+            Task { @MainActor in
+                switch status {
+                case .readyToPlay: events(.ready)
+                case .failed: events(.failed)
+                default: break
+                }
+            }
+        }
+        let center = NotificationCenter.default
+        notificationTokens = [
+            center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { _ in
+                Task { @MainActor in events(.failed) }
+            },
+            center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { _ in
+                Task { @MainActor in events(.ended) }
+            },
+        ]
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(value: 1, timescale: 4), queue: .main
+        ) { time in
+            Task { @MainActor in events(.progressed(time.seconds)) }
+        }
+        player.replaceCurrentItem(with: item)
+    }
+
+    func play() { player.play() }
+    func pause() { player.pause() }
+    func seek(to seconds: Double) {
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 1000))
+    }
+
+    func stop() {
+        player.pause()
+        if let timeObserver { player.removeTimeObserver(timeObserver) }
+        timeObserver = nil
+        notificationTokens.forEach(NotificationCenter.default.removeObserver)
+        notificationTokens = []
+        statusObservation = nil
+        player.replaceCurrentItem(with: nil)
     }
 }
