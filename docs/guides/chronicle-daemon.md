@@ -180,6 +180,42 @@ lock is held. A new daemon cannot start until that work is done. The two
 `exit(3)` paths in `run` skip this. The process ends with its blocking work
 still running. The kernel releases the lock when the process exits.
 
+### Loop Watchdog
+
+`loop_watchdog` ends the process when the daemon stops making progress, so
+launchd starts a fresh one (CHR-198). The event loop records each `select!`
+arm it enters in a `LoopBeacon`. The `run` function also holds a `Boot` entry
+from the boot reconcile through `provisioning::boot`. A std thread reads the
+beacon every second. The thread writes a fatal line with
+`logging::fatal_direct` and exits with code 5 in four cases:
+
+- One arm, or `Boot`, has run longer than 120 s (`ARM_LIMIT`).
+- No arm has started for 120 s since boot ended or since the last arm started.
+  `StallTick` enters an arm every 5 s, so an idle event loop never trips this.
+- The process is still running 28 s after `SIGTERM` or `SIGINT`
+  (`SIGNAL_DEADLINE`). A separate listener task records the signal, so this
+  works when the event loop is hung.
+- The process is still running 24 s after the event loop exits with no signal
+  (`SHUTDOWN_LIMIT`).
+
+The event loop's own `SIGTERM` and `SIGINT` streams are created before boot.
+A signal that arrives during boot is held and starts the normal shutdown on
+the loop's first pass.
+
+Const assertions in `main.rs` keep both shutdown deadlines above the sum of the
+shutdown grace periods. They also keep `SIGNAL_DEADLINE` plus one poll under
+launchd's 30 s `ExitTimeOut`. A unit test keeps `EXIT_TIMEOUT` equal to the
+plist.
+
+Debug builds also compile `fault_hook`. Its trigger files go in
+`~/Library/Caches/dev.heuss.chronicle/`, which you create first. Creating
+`hang-arm` there hangs the `StallTick` arm once. Creating `hang-stop-join`
+makes `capture_store_loop` hang once, at the next capture stop of any kind.
+That loop holds the OCR sender, so `ocr_loop` stays parked too, and the stop
+join detaches both. Each file is deleted before its hang starts.
+`scripts/make-app.sh` fails a release build whose daemon binary contains
+either name.
+
 ## Key Concepts
 
 **Two-process architecture:** The daemon and UI are separate
