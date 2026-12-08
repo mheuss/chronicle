@@ -274,8 +274,9 @@ pub(crate) fn spawn(beacon: Arc<LoopBeacon>) {
         .spawn(move || {
             loop {
                 std::thread::sleep(WATCHDOG_POLL);
-                // Clock first: a stamp written after it reads as no time, while
-                // a stall between the reads can't age a finished arm past 120 s.
+                // Clock first: a stamp written after it reads as under 1 µs,
+                // so a stall between the reads can't age a finished arm past
+                // 120 s.
                 let now = beacon.now();
                 let snapshot = beacon.snapshot();
                 if let Some(message) = fatal_message(decide(snapshot, now), snapshot) {
