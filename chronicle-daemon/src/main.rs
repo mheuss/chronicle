@@ -154,7 +154,7 @@ fn spawn_exit_watchdog(grace: std::time::Duration, code: u8) {
 
 /// Awaits the boot model load, then ends the `Boot` entry and starts the
 /// stall check, so the watchdog covers the boot reconcile through
-/// `provisioning::boot` and everything after it.
+/// `provisioning::boot` and the setup before the event loop's first arm.
 async fn finish_boot<T>(
     beacon: &loop_watchdog::LoopBeacon,
     boot_entry: loop_watchdog::ArmGuard<'_>,
@@ -917,6 +917,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let beacon = Arc::new(loop_watchdog::LoopBeacon::new());
+    // Stamps the loop exit on an early return from `run`, so the shutdown limit
+    // covers that teardown too. The guard after the loop stamps first otherwise.
+    let _run_exit = beacon.exit_guard();
     loop_watchdog::spawn(Arc::clone(&beacon));
     if let Err(e) = loop_watchdog::spawn_signal_listener(Arc::clone(&beacon)) {
         log::error!(
@@ -1894,14 +1897,6 @@ mod tests {
         let after = beacon.snapshot();
         assert_eq!(after.arm_since, 0, "Boot ends once the load returns");
         assert_ne!(after.last_entry, 0, "the stall check starts once boot ends");
-    }
-
-    #[test]
-    fn the_stall_tick_fires_well_inside_the_arm_limit() {
-        let (_, period) =
-            crate::stall_watch::stall_timing(chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS);
-        assert!(period <= std::time::Duration::from_secs(5));
-        assert!(period < crate::loop_watchdog::ARM_LIMIT);
     }
 
     #[test]

@@ -106,8 +106,16 @@ pub fn fatal_direct(message: &str) {
         FATAL_SINK
             .get()
             .map(|handle| move |line: &str| handle.with_level(oslog::Level::Fault, line)),
-        |line| eprintln!("{line}"),
+        write_stderr,
     );
+}
+
+/// Writes straight to fd 2: no Rust stderr lock to wait on, and no panic on a
+/// write error, so a watchdog always reaches its exit.
+fn write_stderr(line: &str) {
+    let bytes = format!("{line}\n").into_bytes();
+    // SAFETY: the pointer and length come from a live Vec that outlives the call.
+    let _ = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
 }
 
 fn route_fatal(message: &str, oslog: Option<impl FnOnce(&str)>, stderr: impl FnOnce(&str)) {
