@@ -1624,8 +1624,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     ipc_server.shutdown().await;
 
     // Stop the capture runtime FIRST (if active) — stops SCStream and joins
-    // the downstream store/ocr tasks (aborts them if the stop poisoned the
-    // engine). Must run before `audio_pipeline.stop()`
+    // the downstream store/ocr tasks for up to `STOP_JOIN_LIMIT`, detaching
+    // any still running (aborts them if the stop poisoned the engine). Must
+    // run before `audio_pipeline.stop()`
     // so the handler Retained ref is released and the audio buffer channel
     // can close. If no runtime is active (paused at shutdown), this is a
     // no-op.
@@ -1677,8 +1678,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         log::error!("audio bridge thread panicked; continuing shutdown");
     }
 
-    // Wait for the audio store task (the capture/OCR tasks are owned and
-    // joined by `CaptureRuntime::stop()` above).
+    // Wait for the audio store task (the capture/OCR tasks are owned by
+    // `CaptureRuntime::stop()` above, which joins or detaches them).
     if let Err(e) = audio_store_handle.await {
         shutdown_failed = true;
         log::error!("Audio store task failed: {e}");
