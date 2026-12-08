@@ -4,8 +4,12 @@
 # (CHR-198). Exit 1 means a name was found; exit 2 means the check could not run.
 set -euo pipefail
 
-bin="${1:?usage: check-no-fault-hook.sh <daemon binary>}"
-if [ ! -r "$bin" ]; then
+if [ $# -ne 1 ] || [ -z "$1" ]; then
+    echo "usage: check-no-fault-hook.sh <daemon binary>" >&2
+    exit 2
+fi
+bin="$1"
+if [ ! -f "$bin" ] || [ ! -r "$bin" ]; then
     echo "check-no-fault-hook.sh: cannot read $bin" >&2
     exit 2
 fi
