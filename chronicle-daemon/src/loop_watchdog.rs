@@ -19,8 +19,21 @@ pub(crate) const WATCHDOG_POLL: Duration = Duration::from_secs(1);
 pub(crate) const EXIT_CODE: u8 = 5;
 
 /// `arm_state` keeps the arm id in its top 8 bits and the running arm's start
-/// time in these low 56 bits.
+/// time, in microseconds, in these low 56 bits. That holds about 2,285 years.
 const SINCE_MASK: u64 = (1 << 56) - 1;
+
+fn pack(arm: LoopArm, now: u64) -> u64 {
+    (u64::from(arm as u8) << 56) | (now / 1_000).clamp(1, SINCE_MASK)
+}
+
+fn unpack_arm(state: u64) -> Option<LoopArm> {
+    LoopArm::from_id((state >> 56) as u8)
+}
+
+/// The start time in nanoseconds, or 0 when no arm is running.
+fn unpack_since(state: u64) -> u64 {
+    (state & SINCE_MASK) * 1_000
+}
 
 /// The event loop's `select!` arms, plus `Boot` for the boot reconcile
 /// through `provisioning::boot`.
@@ -109,10 +122,7 @@ impl LoopBeacon {
     /// `last_entry` unset; `boot_done` starts the stall check.
     pub(crate) fn enter(&self, arm: LoopArm) -> ArmGuard<'_> {
         let now = self.now();
-        self.arm_state.store(
-            (u64::from(arm as u8) << 56) | now.min(SINCE_MASK),
-            Ordering::Release,
-        );
+        self.arm_state.store(pack(arm, now), Ordering::Release);
         if arm != LoopArm::Boot {
             self.last_entry.store(now, Ordering::Release);
         }
@@ -140,8 +150,8 @@ impl LoopBeacon {
     pub(crate) fn snapshot(&self) -> Snapshot {
         let state = self.arm_state.load(Ordering::Acquire);
         Snapshot {
-            arm: LoopArm::from_id((state >> 56) as u8),
-            arm_since: state & SINCE_MASK,
+            arm: unpack_arm(state),
+            arm_since: unpack_since(state),
             last_entry: self.last_entry.load(Ordering::Acquire),
             signal_at: self.signal_at.load(Ordering::Acquire),
             loop_exited_at: self.loop_exited_at.load(Ordering::Acquire),
@@ -454,6 +464,15 @@ mod tests {
     }
 
     #[test]
+    fn packed_start_times_stay_exact_to_the_microsecond_past_2_pow_56_ns() {
+        let late = ((1u64 << 56) / 1_000 + 123_456) * 1_000;
+        let state = pack(LoopArm::Power, late);
+        assert_eq!(unpack_since(state), late);
+        assert_eq!(unpack_arm(state), Some(LoopArm::Power));
+        assert_ne!(unpack_since(pack(LoopArm::Power, 1)), 0);
+    }
+
+    #[test]
     fn arm_guard_clears_running_and_keeps_the_arm() {
         let beacon = LoopBeacon::new();
         {
@@ -461,7 +480,7 @@ mod tests {
             let s = beacon.snapshot();
             assert_eq!(s.arm, Some(LoopArm::Power));
             assert_ne!(s.arm_since, 0);
-            assert_eq!(s.last_entry, s.arm_since);
+            assert!(s.last_entry.abs_diff(s.arm_since) < 1_000);
         }
         let s = beacon.snapshot();
         assert_eq!(s.arm, Some(LoopArm::Power));
