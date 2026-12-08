@@ -4,6 +4,7 @@ mod drop_reporter;
 mod instance_lock;
 mod ipc_handler;
 mod logging;
+mod loop_watchdog;
 mod media_presence;
 mod mic_gate;
 mod permission_gate;
@@ -106,6 +107,24 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// (`crates/storage/src/schema.rs`), so a contended commit can outlast any
 /// grace, and the timeout arm re-awaits to completion either way.
 const CLEANUP_GRACE: Duration = Duration::from_millis(600);
+
+/// launchd's `ExitTimeOut` for the daemon's agent: SIGKILL follows SIGTERM by
+/// this much. `exit_timeout_matches_the_launch_agent_plist` keeps it equal to
+/// the plist.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The shutdown waits that have a grace period. Each shutdown deadline must
+/// exceed their sum (CHR-198).
+const GRACE_FLOOR_MS: u128 = LAND_GRACE.as_millis()
+    + capture_runtime::STOP_JOIN_LIMIT.as_millis()
+    + DRAIN_GRACE.as_millis()
+    + CLEANUP_GRACE.as_millis();
+const _: () = assert!(loop_watchdog::SHUTDOWN_LIMIT.as_millis() > GRACE_FLOOR_MS);
+const _: () = assert!(loop_watchdog::SIGNAL_DEADLINE.as_millis() > GRACE_FLOOR_MS);
+const _: () = assert!(
+    loop_watchdog::SIGNAL_DEADLINE.as_millis() + loop_watchdog::WATCHDOG_POLL.as_millis()
+        < EXIT_TIMEOUT.as_millis()
+);
 
 /// Exit with code 3 after `grace` if the poisoned shutdown has not finished.
 /// A survivor stream can hold an audio sender and block `audio_pipeline.stop()`.
@@ -589,6 +608,7 @@ fn boot_permissions_snapshot(
 /// | 1 | Startup or runtime error |
 /// | 3 | Capture start or stop left streams possibly running, or the permission monitor stopped (`process::exit`) |
 /// | 4 | Restart for fresh permissions, after the full shutdown (design §4) |
+/// | 5 | The loop watchdog ended a process that stopped making progress (`process::exit`, see `loop_watchdog`) |
 ///
 /// The `--permission-status` helper has its own codes, 0 to 2, documented on
 /// `permissions::run_status_command`.
@@ -875,6 +895,14 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         log::info!("Capture is paused (persisted setting); skipping runtime start");
     }
 
+    let beacon = Arc::new(loop_watchdog::LoopBeacon::new());
+    loop_watchdog::spawn(Arc::clone(&beacon));
+    if let Err(e) = loop_watchdog::spawn_signal_listener(Arc::clone(&beacon)) {
+        log::error!(
+            "shutdown signal listener failed to start: {e}; \
+             a shutdown after a signal is bounded only by `SHUTDOWN_LIMIT`"
+        );
+    }
     let mut boot_incident = true;
     let outcome = supervisor.reconcile(&audio_pipeline).await;
     if route_reconcile_outcome(&outcome, &mut boot_incident, &mut start_retry, &retry_tx)
@@ -1135,6 +1163,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let mut stall_tick = stall_watch::stall_heartbeat(supervisor.stall_heartbeat_period());
     let mut lock_recheck = lock_recheck_interval();
     let mut held = permission_gate::HeldSlot::default();
+    let exit_guard = beacon.exit_guard();
     loop {
         tokio::select! {
             biased;
@@ -1514,6 +1543,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
             }
         }
     }
+    drop(exit_guard);
     monitor_handle.abort();
     if let Some(code) = exit_watchdog_code(loop_poisoned, loop_exit) {
         spawn_exit_watchdog(POISON_EXIT_GRACE, code);
@@ -1729,9 +1759,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         // never the sole consumer of, and is less so now that the provision
         // wait above can add up to 5s. The unbounded steps between them
         // (`ipc_server.shutdown`, `supervisor.shutdown`, the bridge join, the
-        // audio-store await, the backfill join) are the ones with no ceiling
-        // on a clean shutdown; a poisoned or exit-4 one is cut off by the exit
-        // watchdog. Neither is this one.
+        // audio-store await, the backfill join) have no ceiling of their own.
+        // The loop watchdog ends the process if the whole shutdown outruns
+        // `SIGNAL_DEADLINE` or `SHUTDOWN_LIMIT`.
         // The three graces differ in what expiry does. The provision wait
         // aborts its task, though not a `spawn_blocking` load already running.
         // This one raises `stop_transcription`, so the loop abandons whatever
@@ -1802,6 +1832,24 @@ fn after_drain(loop_exit: Option<u8>, shutdown_failed: bool) -> Result<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exit_timeout_matches_the_launch_agent_plist() {
+        let plist = include_str!("../../packaging/dev.heuss.chronicle.daemon.plist");
+        let after_key = plist
+            .split("<key>ExitTimeOut</key>")
+            .nth(1)
+            .expect("the plist sets ExitTimeOut");
+        let secs: u64 = after_key
+            .split("<integer>")
+            .nth(1)
+            .and_then(|rest| rest.split("</integer>").next())
+            .expect("ExitTimeOut is an integer")
+            .trim()
+            .parse()
+            .expect("ExitTimeOut parses as seconds");
+        assert_eq!(std::time::Duration::from_secs(secs), super::EXIT_TIMEOUT);
+    }
+
     fn base_for_socket_len(total: usize) -> std::path::PathBuf {
         let name_len = 1 + SOCKET_NAME.len();
         let base = std::path::PathBuf::from(format!("/{}", "a".repeat(total - 1 - name_len)));
