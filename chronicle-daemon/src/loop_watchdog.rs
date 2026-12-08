@@ -265,6 +265,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_signal_raised_before_the_first_recv_is_still_received() {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut stream = signal(SignalKind::user_defined1()).unwrap();
+        // SAFETY: raise sends SIGUSR1 to this process only, and tokio's handler
+        // for it is installed above.
+        assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let wait = Duration::from_secs(2);
+        assert!(
+            tokio::time::timeout(wait, stream.recv()).await.is_ok(),
+            "a stream created before the signal holds it until the first recv"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_signal_listener_stamps_sigterm() {
+        let beacon = Arc::new(LoopBeacon::new());
+        spawn_signal_listener(Arc::clone(&beacon)).unwrap();
+        // SAFETY: raise sends SIGTERM to this process only, and the listener
+        // installed tokio's handler for it before returning.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while beacon.snapshot().signal_at == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_ne!(beacon.snapshot().signal_at, 0);
+    }
+
+    #[tokio::test]
     async fn two_listeners_for_one_signal_both_receive_it() {
         use tokio::signal::unix::{SignalKind, signal};
         let mut first = signal(SignalKind::user_defined2()).unwrap();

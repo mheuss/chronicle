@@ -608,7 +608,7 @@ fn boot_permissions_snapshot(
 /// | 1 | Startup or runtime error |
 /// | 3 | Capture start or stop left streams possibly running, or the permission monitor stopped (`process::exit`) |
 /// | 4 | Restart for fresh permissions, after the full shutdown (design §4) |
-/// | 5 | The loop watchdog ended a process that stopped making progress (`process::exit`, see `loop_watchdog`) |
+/// | 5 | The loop watchdog ended a shutdown that stopped making progress (`process::exit`, see `loop_watchdog`) |
 ///
 /// The `--permission-status` helper has its own codes, 0 to 2, documented on
 /// `permissions::run_status_command`.
@@ -895,12 +895,16 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         log::info!("Capture is paused (persisted setting); skipping runtime start");
     }
 
+    // Created before boot, so a signal during boot is held for the event
+    // loop's first pass instead of being lost.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let beacon = Arc::new(loop_watchdog::LoopBeacon::new());
     loop_watchdog::spawn(Arc::clone(&beacon));
     if let Err(e) = loop_watchdog::spawn_signal_listener(Arc::clone(&beacon)) {
         log::error!(
             "shutdown signal listener failed to start: {e}; \
-             a shutdown after a signal is bounded only by `SHUTDOWN_LIMIT`"
+             a hung event loop will not end the process after a signal"
         );
     }
     let mut boot_incident = true;
@@ -1119,7 +1123,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // The two permission arms (`screen_rx`, `mic_rx_perm`) follow the same
     // rule. They are the only callers of `set_sr_denied` and the only
     // permission-driven callers of `reapply_mic_gate` (design N5).
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     // Open the readiness gates: from here the loop drains `mic_rx`,
     // `capture_rx` and `model_rx`, so the IPC handler can forward toggles
     // instead of rejecting them. All gates open together, which is why the
@@ -1167,8 +1170,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     loop {
         tokio::select! {
             biased;
-            res = tokio::signal::ctrl_c() => {
-                res?;
+            _ = sigint.recv() => {
                 log::info!("SIGINT received, shutting down");
                 break;
             }
