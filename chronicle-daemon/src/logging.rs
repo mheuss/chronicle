@@ -110,12 +110,37 @@ pub fn fatal_direct(message: &str) {
     );
 }
 
-/// Writes straight to fd 2: no Rust stderr lock to wait on, and no panic on a
-/// write error, so a watchdog always reaches its exit.
+/// How long a watchdog waits for its stderr line before it exits anyway.
+const STDERR_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Writes straight to fd 2 on a helper thread. A full pipe or a stopped
+/// terminal can block that write, so the caller waits at most
+/// `STDERR_WRITE_LIMIT`. No stderr lock and no write error can stop a
+/// watchdog from reaching its exit.
 fn write_stderr(line: &str) {
     let bytes = format!("{line}\n").into_bytes();
-    // SAFETY: the pointer and length come from a live Vec that outlives the call.
-    let _ = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+    run_bounded(
+        move || {
+            // SAFETY: the pointer and length come from a Vec the closure owns.
+            let _ = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+        },
+        STDERR_WRITE_LIMIT,
+    );
+}
+
+/// Runs `write` on its own thread and returns when it finishes or `limit`
+/// passes, whichever comes first.
+fn run_bounded(write: impl FnOnce() + Send + 'static, limit: std::time::Duration) {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("fatal-stderr".into())
+        .spawn(move || {
+            write();
+            let _ = done_tx.send(());
+        });
+    if spawned.is_ok() {
+        let _ = done_rx.recv_timeout(limit);
+    }
 }
 
 fn route_fatal(message: &str, oslog: Option<impl FnOnce(&str)>, stderr: impl FnOnce(&str)) {
@@ -157,6 +182,26 @@ impl<L: log::Log> log::Log for Filtered<L> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn run_bounded_returns_at_the_limit_when_the_write_never_finishes() {
+        let started = std::time::Instant::now();
+        run_bounded(
+            || std::thread::sleep(std::time::Duration::from_secs(3600)),
+            std::time::Duration::from_millis(100),
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn run_bounded_runs_a_quick_write_to_completion() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_bounded(
+            move || tx.send(()).unwrap(),
+            std::time::Duration::from_secs(5),
+        );
+        assert!(rx.try_recv().is_ok());
+    }
 
     #[test]
     fn route_fatal_prefers_the_direct_oslog_sink_and_falls_back_to_stderr() {
