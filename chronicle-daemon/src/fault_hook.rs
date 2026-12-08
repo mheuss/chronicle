@@ -1,0 +1,76 @@
+//! Debug-only hangs that a VM run triggers on purpose (CHR-198). Each one
+//! fires once: `take` deletes its trigger file before the hang starts, and
+//! never reads the file or follows a symlink.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+/// Makes `capture_store_loop` hang once after its frame channel closes.
+pub(crate) const HANG_STOP_JOIN: &str = "hang-stop-join";
+/// Makes the `StallTick` arm hang once.
+pub(crate) const HANG_ARM: &str = "hang-arm";
+
+fn trigger_dir(home: &OsStr) -> Option<PathBuf> {
+    let home = Path::new(home);
+    home.is_absolute()
+        .then(|| home.join("Library/Caches/dev.heuss.chronicle"))
+}
+
+fn take_in(dir: &Path, name: &str) -> bool {
+    let path = dir.join(name);
+    std::fs::symlink_metadata(&path).is_ok() && std::fs::remove_file(&path).is_ok()
+}
+
+/// Returns true when the trigger file `name` exists under
+/// `~/Library/Caches/dev.heuss.chronicle/` and was deleted.
+pub(crate) fn take(name: &str) -> bool {
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    let fired = trigger_dir(&home).is_some_and(|dir| take_in(&dir, name));
+    if fired {
+        log::warn!("fault hook {name} fired; hanging on purpose");
+    }
+    fired
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_in_fires_once_and_deletes_the_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(HANG_ARM), b"").unwrap();
+        assert!(take_in(dir.path(), HANG_ARM));
+        assert!(!dir.path().join(HANG_ARM).exists());
+        assert!(!take_in(dir.path(), HANG_ARM));
+    }
+
+    #[test]
+    fn take_in_is_false_without_a_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!take_in(dir.path(), HANG_STOP_JOIN));
+    }
+
+    #[test]
+    fn take_in_removes_a_symlink_and_leaves_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join(HANG_ARM)).unwrap();
+        assert!(take_in(dir.path(), HANG_ARM));
+        assert!(std::fs::symlink_metadata(dir.path().join(HANG_ARM)).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn trigger_dir_needs_an_absolute_home() {
+        assert_eq!(
+            trigger_dir(OsStr::new("/Users/someone")),
+            Some(PathBuf::from(
+                "/Users/someone/Library/Caches/dev.heuss.chronicle"
+            ))
+        );
+        assert_eq!(trigger_dir(OsStr::new("")), None);
+        assert_eq!(trigger_dir(OsStr::new("relative")), None);
+    }
+}

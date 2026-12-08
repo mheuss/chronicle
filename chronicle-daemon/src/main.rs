@@ -1,6 +1,8 @@
 mod capture_runtime;
 mod capture_supervisor;
 mod drop_reporter;
+#[cfg(debug_assertions)]
+mod fault_hook;
 mod instance_lock;
 mod ipc_handler;
 mod logging;
@@ -1507,6 +1509,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
             }
             _ = stall_tick.tick() => {
                 let _arm = beacon.enter(LoopArm::StallTick);
+                #[cfg(debug_assertions)]
+                if fault_hook::take(fault_hook::HANG_ARM) {
+                    std::future::pending::<()>().await;
+                }
                 let now = Instant::now();
                 match supervisor.check_stall(now) {
                     StallCheck::Quiet => {}
