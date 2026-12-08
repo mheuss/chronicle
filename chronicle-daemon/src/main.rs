@@ -92,13 +92,16 @@ fn retry_is_current(generation: u64, start_retry: &StartRetry) -> bool {
 
 const POISON_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Shutdown wait for an in-flight provision that is verifying or loading.
+/// Shutdown wait for an in-flight provision in any phase but downloading.
 const LAND_GRACE: Duration = Duration::from_secs(5);
 
 /// Shutdown wait for the transcription queue to drain before
 /// `stop_transcription` is raised.
 const DRAIN_GRACE: Duration = Duration::from_secs(5);
 
+/// How long shutdown waits on the retention cleanup task before it logs a
+/// warning. Expiry stops nothing.
+///
 /// Four times a measured batch (NFR-3), rounded up to a whole hundred: eight
 /// runs per table of 500 rows (`CLEANUP_BATCH_SIZE`) spanned 29-49 ms idle
 /// and 131 ms under load, so 4 x 131.2 = 524.8, rounded up to 600 ms. Sized

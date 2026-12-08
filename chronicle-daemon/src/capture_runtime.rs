@@ -5,8 +5,8 @@
 //! channel closes when the engine drops, the loop exits, and the next
 //! engine's frames have no consumer. `CaptureRuntime` keeps the engine,
 //! the store loop's JoinHandle, and the OCR loop's JoinHandle together.
-//! Pause stops them together, unless a loop is still running when
-//! `STOP_JOIN_LIMIT` runs out, which `stop` then detaches. Resume
+//! Pause stops them together. If a loop is still running when
+//! `STOP_JOIN_LIMIT` runs out, `stop` detaches that loop instead. Resume
 //! constructs a fresh set either way.
 //!
 //! Shutdown semantics:
