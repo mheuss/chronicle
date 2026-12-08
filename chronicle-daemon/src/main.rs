@@ -88,6 +88,25 @@ fn retry_is_current(generation: u64, start_retry: &StartRetry) -> bool {
 
 const POISON_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Shutdown wait for an in-flight provision that is verifying or loading.
+const LAND_GRACE: Duration = Duration::from_secs(5);
+
+/// Shutdown wait for the transcription queue to drain before
+/// `stop_transcription` is raised.
+const DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// Four times a measured batch (NFR-3), rounded up to a whole hundred: eight
+/// runs per table of 500 rows (`CLEANUP_BATCH_SIZE`) spanned 29-49 ms idle
+/// and 131 ms under load, so 4 x 131.2 = 524.8, rounded up to 600 ms. Sized
+/// to the loaded figure, because a machine shutting down is often a busy
+/// one.
+///
+/// Do not raise this to silence the "cleanup running long" warning. No
+/// value here bounds anything: `busy_timeout` is 5000 ms
+/// (`crates/storage/src/schema.rs`), so a contended commit can outlast any
+/// grace, and the timeout arm re-awaits to completion either way.
+const CLEANUP_GRACE: Duration = Duration::from_millis(600);
+
 /// Exit with code 3 after `grace` if the poisoned shutdown has not finished.
 /// A survivor stream can hold an audio sender and block `audio_pipeline.stop()`.
 fn spawn_poison_exit_watchdog(grace: std::time::Duration) {
@@ -1568,7 +1587,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // awaiting, and it is why the longer grace below costs little in practice.
     if let Some(mut task) = provision_task {
         const DOWNLOAD_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-        const LAND_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
         let grace = match transcription_status.stats(storage.base_dir()).state {
             chronicle_ipc::TranscriptionState::Downloading => DOWNLOAD_GRACE,
             _ => LAND_GRACE,
@@ -1720,7 +1738,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         // is still queued. CLEANUP_GRACE raises nothing at all — its signal
         // went up at `cancel.cancel()` long before — which makes it the only
         // one of the three that is purely a reporting threshold.
-        const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
         // Borrow the handle — do NOT let `timeout` consume it. Dropping a JoinHandle
         // detaches the task, and runtime drop then destroys its future *without
         // polling it*, while the blocking pool separately waits out the whisper call
@@ -1752,18 +1769,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // tied with DRAIN_GRACE for the longest at 5s — moving the cancel above it
     // would buy that time too, at the cost of stopping IPC and the storage
     // refresher earlier.
-    //
-    // Four times a measured batch (NFR-3), rounded up to a whole hundred: eight
-    // runs per table of 500 rows (`CLEANUP_BATCH_SIZE`) spanned 29-49 ms idle
-    // and 131 ms under load, so 4 x 131.2 = 524.8, rounded up to 600 ms. Sized
-    // to the loaded figure, because a machine shutting down is often a busy
-    // one.
-    //
-    // Do not raise this to silence the "cleanup running long" warning. No
-    // value here bounds anything: `busy_timeout` is 5000 ms
-    // (`crates/storage/src/schema.rs`), so a contended commit can outlast any
-    // grace, and the timeout arm re-awaits to completion either way.
-    const CLEANUP_GRACE: std::time::Duration = std::time::Duration::from_millis(600);
     if join_cleanup_task(cleanup_handle, CLEANUP_GRACE).await {
         shutdown_failed = true;
     }
