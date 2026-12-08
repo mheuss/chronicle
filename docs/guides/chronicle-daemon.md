@@ -196,33 +196,35 @@ beacon every second. The thread writes a fatal line with
   (`SIGNAL_DEADLINE`). A separate listener task records the signal, so this
   works when the event loop is hung.
 - The process is still running 24 s after the event loop exits with no signal
-  (`SHUTDOWN_LIMIT`). A signal that arrives later turns this limit off and
-  starts the 28 s one.
+  (`SHUTDOWN_LIMIT`). An error return from `run` before the loop starts this
+  limit too. A signal that arrives later turns this limit off and starts the
+  28 s one.
 
 The beacon's clock stops while the Mac sleeps, so sleep never trips these
 limits. It keeps running while a debugger holds the process. A debug daemon
-paused at a breakpoint for more than 120 s exits with code 5 when it resumes.
+paused at a breakpoint for more than 120 s can exit with code 5 when it
+resumes.
 
 The event loop's own `SIGTERM` and `SIGINT` streams are created before boot.
 A signal that arrives during boot is held and starts the normal shutdown on
 the loop's first pass.
 
 Const assertions in `main.rs` keep both shutdown deadlines above the sum of
-`LAND_GRACE`, `STOP_JOIN_LIMIT`, `DRAIN_GRACE` and `CLEANUP_GRACE`. They also keep `SIGNAL_DEADLINE` plus one poll under
-launchd's 30 s `ExitTimeOut`. A unit test keeps `EXIT_TIMEOUT` equal to the
+`LAND_GRACE`, `STOP_JOIN_LIMIT`, `DRAIN_GRACE` and `CLEANUP_GRACE`. They also
+keep `SIGNAL_DEADLINE` plus one poll under launchd's 30 s `ExitTimeOut`. A unit test keeps `EXIT_TIMEOUT` equal to the
 plist.
 
 Debug builds also compile `fault_hook`. Its trigger files go in
 `~/Library/Caches/dev.heuss.chronicle/`. Create that directory first.
-Creating `hang-arm` there hangs the `StallTick` arm once, which ends in a
+Creating `hang-arm` there hangs the `StallTick` arm once. That ends in a
 code-5 exit after 120 s. Creating `hang-stop-join` makes `capture_store_loop`
 hang once, at the next capture stop that closes its frame channel. That loop
 holds the OCR sender, so `ocr_loop` stays parked too. The stop join logs both
-loops and detaches them after `STOP_JOIN_LIMIT`, with no code-5 exit. A
+loops and detaches them after `STOP_JOIN_LIMIT`. It causes no code-5 exit. A
 poisoned stop aborts them instead. Each file is deleted before its hang
-starts. Every debug process on the Mac reads the same directory, including
-`cargo test` runs. Remove a trigger you no longer want, or a test may take it
-and hang.
+starts. Every debug daemon on the Mac reads the same directory. So do
+`cargo test -- --ignored` runs that start a real capture runtime. Remove a
+trigger you no longer want. A test that takes it hangs.
 `scripts/make-app.sh` fails a release build whose daemon binary contains
 either name.
 

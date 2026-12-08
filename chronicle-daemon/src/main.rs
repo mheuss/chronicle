@@ -921,7 +921,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let beacon = Arc::new(loop_watchdog::LoopBeacon::new());
     // Stamps the loop exit on an early return from `run`, so the shutdown limit
-    // covers that teardown too. The guard after the loop stamps first otherwise.
+    // covers that teardown too. The guard dropped after the loop stamps first otherwise.
     let _run_exit = beacon.exit_guard();
     loop_watchdog::spawn(Arc::clone(&beacon));
     if let Err(e) = loop_watchdog::spawn_signal_listener(Arc::clone(&beacon)) {
