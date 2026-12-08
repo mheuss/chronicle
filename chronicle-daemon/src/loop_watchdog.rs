@@ -1,11 +1,14 @@
-//! Ends the process when a shutdown stops making progress, so launchd starts
-//! a fresh one (CHR-198). A std thread reads `LoopBeacon` every
-//! `WATCHDOG_POLL` and exits with `EXIT_CODE` after a fatal line.
+//! Ends the process when the daemon stops making progress, so launchd starts
+//! a fresh one (CHR-198). The event loop records each `select!` arm it enters
+//! in `LoopBeacon`, and a std thread reads it every `WATCHDOG_POLL`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// Longest one arm, or boot, may run. Also the longest the event loop may go
+/// without entering an arm once boot is done.
+pub(crate) const ARM_LIMIT: Duration = Duration::from_secs(120);
 /// Longest the process may run after SIGTERM or SIGINT.
 pub(crate) const SIGNAL_DEADLINE: Duration = Duration::from_secs(28);
 /// Longest a shutdown may run after the event loop exits with no signal.
@@ -15,10 +18,68 @@ pub(crate) const WATCHDOG_POLL: Duration = Duration::from_secs(1);
 /// The exit code of every watchdog exit.
 pub(crate) const EXIT_CODE: u8 = 5;
 
-/// What the signal listener and the event loop record for the watchdog.
+/// `arm_state` keeps the arm id in its top 8 bits and the running arm's start
+/// time in these low 56 bits.
+const SINCE_MASK: u64 = (1 << 56) - 1;
+
+/// The event loop's `select!` arms, plus `Boot` for the boot reconcile
+/// through `provisioning::boot`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum LoopArm {
+    Boot = 1,
+    Sigint,
+    Sigterm,
+    MonitorStopped,
+    StreamStop,
+    ScreenRead,
+    MicRead,
+    MicCommand,
+    CaptureCommand,
+    ModelCommand,
+    ProvisionEvent,
+    Power,
+    LockPost,
+    StartRetry,
+    StallTick,
+    LockRecheck,
+    HeldResume,
+    UiRefresh,
+}
+
+impl LoopArm {
+    const ALL: [LoopArm; 18] = [
+        LoopArm::Boot,
+        LoopArm::Sigint,
+        LoopArm::Sigterm,
+        LoopArm::MonitorStopped,
+        LoopArm::StreamStop,
+        LoopArm::ScreenRead,
+        LoopArm::MicRead,
+        LoopArm::MicCommand,
+        LoopArm::CaptureCommand,
+        LoopArm::ModelCommand,
+        LoopArm::ProvisionEvent,
+        LoopArm::Power,
+        LoopArm::LockPost,
+        LoopArm::StartRetry,
+        LoopArm::StallTick,
+        LoopArm::LockRecheck,
+        LoopArm::HeldResume,
+        LoopArm::UiRefresh,
+    ];
+
+    fn from_id(id: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|arm| *arm as u8 == id)
+    }
+}
+
+/// What the event loop and the signal listener record for the watchdog.
 /// Each time is nanoseconds from `base` plus 1, so 0 means unset.
 pub(crate) struct LoopBeacon {
     base: Instant,
+    arm_state: AtomicU64,
+    last_entry: AtomicU64,
     signal_at: AtomicU64,
     loop_exited_at: AtomicU64,
 }
@@ -27,6 +88,8 @@ impl LoopBeacon {
     pub(crate) fn new() -> Self {
         Self {
             base: Instant::now(),
+            arm_state: AtomicU64::new(0),
+            last_entry: AtomicU64::new(0),
             signal_at: AtomicU64::new(0),
             loop_exited_at: AtomicU64::new(0),
         }
@@ -42,6 +105,20 @@ impl LoopBeacon {
             .saturating_add(1)
     }
 
+    /// Records `arm` as running until the guard drops. `Boot` leaves
+    /// `last_entry` unset, so the stall check starts with the first real arm.
+    pub(crate) fn enter(&self, arm: LoopArm) -> ArmGuard<'_> {
+        let now = self.now();
+        self.arm_state.store(
+            (u64::from(arm as u8) << 56) | now.min(SINCE_MASK),
+            Ordering::Release,
+        );
+        if arm != LoopArm::Boot {
+            self.last_entry.store(now, Ordering::Release);
+        }
+        ArmGuard(self)
+    }
+
     /// Records the first shutdown signal. A later one keeps the first time.
     pub(crate) fn mark_signal(&self) {
         let _ = self
@@ -55,10 +132,24 @@ impl LoopBeacon {
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
+        let state = self.arm_state.load(Ordering::Acquire);
         Snapshot {
+            arm: LoopArm::from_id((state >> 56) as u8),
+            arm_since: state & SINCE_MASK,
+            last_entry: self.last_entry.load(Ordering::Acquire),
             signal_at: self.signal_at.load(Ordering::Acquire),
             loop_exited_at: self.loop_exited_at.load(Ordering::Acquire),
         }
+    }
+}
+
+/// Clears the running arm's start time on drop and keeps the arm, so the
+/// fatal line can name the arm entered last.
+pub(crate) struct ArmGuard<'a>(&'a LoopBeacon);
+
+impl Drop for ArmGuard<'_> {
+    fn drop(&mut self) {
+        self.0.arm_state.fetch_and(!SINCE_MASK, Ordering::AcqRel);
     }
 }
 
@@ -78,6 +169,9 @@ impl Drop for ExitGuard<'_> {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Snapshot {
+    pub(crate) arm: Option<LoopArm>,
+    pub(crate) arm_since: u64,
+    pub(crate) last_entry: u64,
     pub(crate) signal_at: u64,
     pub(crate) loop_exited_at: u64,
 }
@@ -87,6 +181,8 @@ pub(crate) enum Verdict {
     Fine,
     SignalDeadline { elapsed: Duration },
     ShutdownHung { elapsed: Duration },
+    ArmHung { arm: LoopArm, elapsed: Duration },
+    LoopStalled { elapsed: Duration },
 }
 
 fn elapsed(now: u64, at: u64) -> Option<Duration> {
@@ -106,6 +202,18 @@ pub(crate) fn decide(s: Snapshot, now: u64) -> Verdict {
     {
         return Verdict::ShutdownHung { elapsed: e };
     }
+    if let (Some(arm), Some(e)) = (s.arm, elapsed(now, s.arm_since))
+        && e > ARM_LIMIT
+    {
+        return Verdict::ArmHung { arm, elapsed: e };
+    }
+    if s.arm_since == 0
+        && s.loop_exited_at == 0
+        && let Some(e) = elapsed(now, s.last_entry)
+        && e > ARM_LIMIT
+    {
+        return Verdict::LoopStalled { elapsed: e };
+    }
     Verdict::Fine
 }
 
@@ -113,17 +221,32 @@ fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
+fn arm_name(arm: Option<LoopArm>) -> String {
+    arm.map_or_else(|| "none".to_string(), |arm| format!("{arm:?}"))
+}
+
 pub(crate) fn fatal_message(v: Verdict, s: Snapshot) -> Option<String> {
     match v {
         Verdict::Fine => None,
         Verdict::SignalDeadline { elapsed } => Some(format!(
-            "process still running {}s after a shutdown signal (event loop exited: {}); exiting with code {EXIT_CODE}",
+            "process still running {}s after a shutdown signal (event loop exited: {}, last arm {}); exiting with code {EXIT_CODE}",
             elapsed.as_secs(),
             yes_no(s.loop_exited_at != 0),
+            arm_name(s.arm),
         )),
         Verdict::ShutdownHung { elapsed } => Some(format!(
-            "shutdown did not finish {}s after the event loop exited; exiting with code {EXIT_CODE}",
+            "shutdown did not finish {}s after the event loop exited (last arm {}); exiting with code {EXIT_CODE}",
             elapsed.as_secs(),
+            arm_name(s.arm),
+        )),
+        Verdict::ArmHung { arm, elapsed } => Some(format!(
+            "event loop hung in arm {arm:?} for {}s; exiting with code {EXIT_CODE}",
+            elapsed.as_secs(),
+        )),
+        Verdict::LoopStalled { elapsed } => Some(format!(
+            "event loop started no arm for {}s (last arm {}); exiting with code {EXIT_CODE}",
+            elapsed.as_secs(),
+            arm_name(s.arm),
         )),
     }
 }
@@ -173,6 +296,24 @@ mod tests {
         Snapshot {
             signal_at,
             loop_exited_at,
+            ..Snapshot::default()
+        }
+    }
+
+    fn running(arm: LoopArm, arm_since: u64, last_entry: u64) -> Snapshot {
+        Snapshot {
+            arm: Some(arm),
+            arm_since,
+            last_entry,
+            ..Snapshot::default()
+        }
+    }
+
+    fn idle(last_arm: LoopArm, last_entry: u64) -> Snapshot {
+        Snapshot {
+            arm: Some(last_arm),
+            last_entry,
+            ..Snapshot::default()
         }
     }
 
@@ -214,6 +355,113 @@ mod tests {
     }
 
     #[test]
+    fn decide_fires_arm_hung_only_after_120_s() {
+        let s = running(LoopArm::CaptureCommand, S, S);
+        assert_eq!(decide(s, 121 * S), Verdict::Fine);
+        assert_eq!(
+            decide(s, 121 * S + 1),
+            Verdict::ArmHung {
+                arm: LoopArm::CaptureCommand,
+                elapsed: Duration::from_nanos(120 * S + 1)
+            }
+        );
+    }
+
+    #[test]
+    fn decide_names_boot_when_boot_hangs() {
+        let beacon = LoopBeacon::new();
+        let _boot = beacon.enter(LoopArm::Boot);
+        let s = beacon.snapshot();
+        let verdict = decide(s, s.arm_since + 120 * S + 1);
+        assert!(matches!(
+            verdict,
+            Verdict::ArmHung {
+                arm: LoopArm::Boot,
+                ..
+            }
+        ));
+        assert_eq!(
+            fatal_message(verdict, s).as_deref(),
+            Some("event loop hung in arm Boot for 120s; exiting with code 5")
+        );
+    }
+
+    #[test]
+    fn decide_fires_loop_stalled_after_120_s_without_an_arm() {
+        let s = idle(LoopArm::StallTick, S);
+        assert_eq!(decide(s, 121 * S), Verdict::Fine);
+        assert_eq!(
+            decide(s, 121 * S + 1),
+            Verdict::LoopStalled {
+                elapsed: Duration::from_nanos(120 * S + 1)
+            }
+        );
+    }
+
+    #[test]
+    fn decide_keeps_an_idle_loop_with_a_recent_entry_fine() {
+        assert_eq!(
+            decide(idle(LoopArm::StallTick, 5 * S), 120 * S),
+            Verdict::Fine
+        );
+    }
+
+    #[test]
+    fn decide_keeps_the_stall_check_off_before_the_first_arm() {
+        assert_eq!(decide(idle(LoopArm::Boot, 0), 3_600 * S), Verdict::Fine);
+    }
+
+    #[test]
+    fn decide_keeps_the_stall_check_off_after_the_loop_exits() {
+        let s = Snapshot {
+            loop_exited_at: 100 * S,
+            ..idle(LoopArm::MonitorStopped, S)
+        };
+        assert_eq!(decide(s, 122 * S), Verdict::Fine);
+    }
+
+    #[test]
+    fn decide_puts_the_signal_deadline_ahead_of_a_hung_arm() {
+        let s = Snapshot {
+            signal_at: S,
+            ..running(LoopArm::StallTick, S, S)
+        };
+        assert!(matches!(decide(s, 200 * S), Verdict::SignalDeadline { .. }));
+    }
+
+    #[test]
+    fn arm_guard_clears_running_and_keeps_the_arm() {
+        let beacon = LoopBeacon::new();
+        {
+            let _arm = beacon.enter(LoopArm::Power);
+            let s = beacon.snapshot();
+            assert_eq!(s.arm, Some(LoopArm::Power));
+            assert_ne!(s.arm_since, 0);
+            assert_eq!(s.last_entry, s.arm_since);
+        }
+        let s = beacon.snapshot();
+        assert_eq!(s.arm, Some(LoopArm::Power));
+        assert_eq!(s.arm_since, 0);
+        assert_ne!(s.last_entry, 0);
+    }
+
+    #[test]
+    fn boot_entry_leaves_last_entry_unset() {
+        let beacon = LoopBeacon::new();
+        let _boot = beacon.enter(LoopArm::Boot);
+        assert_eq!(beacon.snapshot().last_entry, 0);
+    }
+
+    #[test]
+    fn every_arm_survives_the_packing() {
+        let beacon = LoopBeacon::new();
+        for arm in LoopArm::ALL {
+            let _guard = beacon.enter(arm);
+            assert_eq!(beacon.snapshot().arm, Some(arm));
+        }
+    }
+
+    #[test]
     fn mark_signal_keeps_the_first_signal() {
         let beacon = LoopBeacon::new();
         beacon.mark_signal();
@@ -238,18 +486,45 @@ mod tests {
     }
 
     #[test]
-    fn fatal_messages_name_the_verdict() {
+    fn fatal_messages_name_the_verdict_and_the_last_arm() {
+        let s = Snapshot {
+            signal_at: S,
+            loop_exited_at: 2 * S,
+            ..idle(LoopArm::Sigterm, S)
+        };
         assert_eq!(
             fatal_message(
                 Verdict::SignalDeadline {
                     elapsed: Duration::from_secs(28)
                 },
-                snap(S, 2 * S)
+                s
             )
             .as_deref(),
             Some(
-                "process still running 28s after a shutdown signal (event loop exited: yes); exiting with code 5"
+                "process still running 28s after a shutdown signal (event loop exited: yes, last arm Sigterm); exiting with code 5"
             )
+        );
+        assert_eq!(
+            fatal_message(
+                Verdict::ShutdownHung {
+                    elapsed: Duration::from_secs(25)
+                },
+                idle(LoopArm::StreamStop, S)
+            )
+            .as_deref(),
+            Some(
+                "shutdown did not finish 25s after the event loop exited (last arm StreamStop); exiting with code 5"
+            )
+        );
+        assert_eq!(
+            fatal_message(
+                Verdict::LoopStalled {
+                    elapsed: Duration::from_secs(121)
+                },
+                idle(LoopArm::StallTick, S)
+            )
+            .as_deref(),
+            Some("event loop started no arm for 121s (last arm StallTick); exiting with code 5")
         );
         assert_eq!(
             fatal_message(
@@ -259,7 +534,9 @@ mod tests {
                 snap(0, S)
             )
             .as_deref(),
-            Some("shutdown did not finish 25s after the event loop exited; exiting with code 5")
+            Some(
+                "shutdown did not finish 25s after the event loop exited (last arm none); exiting with code 5"
+            )
         );
         assert_eq!(fatal_message(Verdict::Fine, snap(0, 0)), None);
     }

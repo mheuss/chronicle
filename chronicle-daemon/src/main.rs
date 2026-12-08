@@ -30,6 +30,7 @@ use chronicle_storage::{APP_GROUP_ID, Storage, StorageConfig};
 use objc2_foundation::{NSFileManager, NSString};
 
 use crate::capture_supervisor::{CaptureSupervisor, ReconcileOutcome, RetryStep, StartRetry};
+use crate::loop_watchdog::LoopArm;
 use crate::stall_watch::StallCheck;
 
 /// Read the configured retention for the status snapshot.
@@ -147,6 +148,17 @@ fn spawn_exit_watchdog(grace: std::time::Duration, code: u8) {
     if let Err(e) = spawned {
         log::error!("exit watchdog failed to start: {e}");
     }
+}
+
+/// Awaits the boot model load, then ends the `Boot` entry, so the watchdog's
+/// arm limit covers the boot reconcile through `provisioning::boot`.
+async fn finish_boot<T>(
+    boot_entry: loop_watchdog::ArmGuard<'_>,
+    load: impl std::future::Future<Output = T>,
+) -> T {
+    let out = load.await;
+    drop(boot_entry);
+    out
 }
 
 /// The code the post-loop exit watchdog exits with, if one is needed. A
@@ -608,7 +620,7 @@ fn boot_permissions_snapshot(
 /// | 1 | Startup or runtime error |
 /// | 3 | Capture start or stop left streams possibly running, or the permission monitor stopped (`process::exit`) |
 /// | 4 | Restart for fresh permissions, after the full shutdown (design §4) |
-/// | 5 | The loop watchdog ended a shutdown that stopped making progress (`process::exit`, see `loop_watchdog`) |
+/// | 5 | The loop watchdog ended a process that stopped making progress (`process::exit`, see `loop_watchdog`) |
 ///
 /// The `--permission-status` helper has its own codes, 0 to 2, documented on
 /// `permissions::run_status_command`.
@@ -904,9 +916,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     if let Err(e) = loop_watchdog::spawn_signal_listener(Arc::clone(&beacon)) {
         log::error!(
             "shutdown signal listener failed to start: {e}; \
-             a hung event loop will not end the process after a signal"
+             a hung event loop gets up to 120 s, not 28 s, after a signal"
         );
     }
+    let boot_entry = beacon.enter(LoopArm::Boot);
     let mut boot_incident = true;
     let outcome = supervisor.reconcile(&audio_pipeline).await;
     if route_reconcile_outcome(&outcome, &mut boot_incident, &mut start_retry, &retry_tx)
@@ -959,11 +972,14 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // Awaited here, before `audio_store_loop` spawns below, so nothing can be
     // enqueued while the engine slot is still being filled — the no-loss
     // ordering this block has always had.
-    let boot_load_failed = provisioning::boot(
-        storage.base_dir(),
-        whisper_variant,
-        &transcription_status,
-        &engine_handle,
+    let boot_load_failed = finish_boot(
+        boot_entry,
+        provisioning::boot(
+            storage.base_dir(),
+            whisper_variant,
+            &transcription_status,
+            &engine_handle,
+        ),
     )
     .await;
     // Built AFTER boot, over the same cell and handle. boot() must finish
@@ -1171,21 +1187,25 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         tokio::select! {
             biased;
             _ = sigint.recv() => {
+                let _arm = beacon.enter(LoopArm::Sigint);
                 log::info!("SIGINT received, shutting down");
                 break;
             }
             _ = sigterm.recv() => {
+                let _arm = beacon.enter(LoopArm::Sigterm);
                 log::info!("SIGTERM received, shutting down");
                 break;
             }
             // The monitor returns on cancel or once the loop drops its channels, both
             // after this loop. Ending here means it panicked, and gates would stop moving.
             res = &mut monitor_handle => {
+                let _arm = beacon.enter(LoopArm::MonitorStopped);
                 log::error!("permission monitor stopped ({res:?}); shutting down for a fresh process");
                 monitor_stopped = true;
                 break;
             }
             Some(n) = stop_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::StreamStop);
                 let code = n.code();
                 let triage = triage_stop_notice(n.won_cas, n.is_stream_domain(), code);
                 let StopTriage::Act(cause) = triage else {
@@ -1236,6 +1256,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             Some(t) = screen_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::ScreenRead);
                 let g = supervisor.gates();
                 if !permission_gate::accept_screen_read(t.epoch, g) {
                     continue;
@@ -1272,6 +1293,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 held.on_accepted_read();
             }
             Some(t) = mic_rx_perm.recv() => {
+                let _arm = beacon.enter(LoopArm::MicRead);
                 if !permission_gate::accept_mic_read(t.mic_generation, mic_generation) {
                     continue;
                 }
@@ -1296,6 +1318,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 permissions_snapshot.store(Arc::new(next));
             }
             Some(cmd) = mic_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::MicCommand);
                 // Persist the user's intent first. The gate may then clear it
                 // when the grant is missing (design §1.2).
                 settings::write_mic_setting(storage.base_dir(), cmd.enabled);
@@ -1333,6 +1356,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let _ = cmd.reply.send(outcome.reply);
             }
             Some(cmd) = capture_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::CaptureCommand);
                 let paused = matches!(cmd.action, ipc_handler::CaptureAction::Pause);
                 supervisor.mark_user_paused(paused);
                 let disposition = reconcile_after_gate_change(
@@ -1354,6 +1378,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 }
             }
             Some(cmd) = model_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::ModelCommand);
                 // Accept = the provisioner slot was free. try_begin commits
                 // the entering state (Downloading/Loading) synchronously, so
                 // the reply below already carries it (§2.2). Reply
@@ -1385,9 +1410,11 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let _ = cmd.reply.send(accepted);
             }
             Some(evt) = provision_evt_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::ProvisionEvent);
                 handle_provision_event(storage.base_dir(), evt);
             }
             Some(evt) = power_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::Power);
                 log::info!("power event: {evt:?}");
                 match evt {
                     power::PowerEvent::SystemSleep => supervisor.mark_system_asleep(true),
@@ -1412,6 +1439,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             res = next_lock_post(lock_watcher.as_ref()) => {
+                let _arm = beacon.enter(LoopArm::LockPost);
                 if let Err(e) = res {
                     log::error!(
                         "screen lock watcher stopped: {e}; \
@@ -1440,6 +1468,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             Some(generation) = retry_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::StartRetry);
                 if !retry_is_current(generation, &start_retry) {
                     log::debug!("stale start retry dropped");
                     continue;
@@ -1473,6 +1502,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             _ = stall_tick.tick() => {
+                let _arm = beacon.enter(LoopArm::StallTick);
                 let now = Instant::now();
                 match supervisor.check_stall(now) {
                     StallCheck::Quiet => {}
@@ -1517,6 +1547,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 }
             }
             _ = lock_recheck_due(supervisor.gates().screen_locked, &mut lock_recheck) => {
+                let _arm = beacon.enter(LoopArm::LockRecheck);
                 if !recheck_finds_unlock(&mut supervisor) {
                     continue;
                 }
@@ -1538,8 +1569,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 }
                 held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
-            _ = permission_gate::held_resume_due(held.due()) => held.on_deadline(),
+            _ = permission_gate::held_resume_due(held.due()) => {
+                let _arm = beacon.enter(LoopArm::HeldResume);
+                held.on_deadline();
+            }
             _ = ui_refresh.requested() => {
+                let _arm = beacon.enter(LoopArm::UiRefresh);
                 ipc_handler::run_ui_refresh(&ui_refresh, || supervisor.refresh_ui_exclusion())
                     .await;
             }
@@ -1834,6 +1869,29 @@ fn after_drain(loop_exit: Option<u8>, shutdown_failed: bool) -> Result<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn the_boot_entry_lasts_until_the_boot_load_returns() {
+        use crate::loop_watchdog::{LoopArm, LoopBeacon};
+        let beacon = LoopBeacon::new();
+        let entry = beacon.enter(LoopArm::Boot);
+        let seen = super::finish_boot(entry, async { beacon.snapshot() }).await;
+        assert_eq!(seen.arm, Some(LoopArm::Boot));
+        assert_ne!(seen.arm_since, 0, "Boot runs while the load is awaited");
+        assert_eq!(
+            beacon.snapshot().arm_since,
+            0,
+            "Boot ends once the load returns"
+        );
+    }
+
+    #[test]
+    fn the_stall_tick_fires_well_inside_the_arm_limit() {
+        let (_, period) =
+            crate::stall_watch::stall_timing(chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS);
+        assert!(period <= std::time::Duration::from_secs(5));
+        assert!(period < crate::loop_watchdog::ARM_LIMIT);
+    }
+
     #[test]
     fn exit_timeout_matches_the_launch_agent_plist() {
         let plist = include_str!("../../packaging/dev.heuss.chronicle.daemon.plist");
