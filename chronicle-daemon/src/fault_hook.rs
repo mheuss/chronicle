@@ -63,6 +63,17 @@ mod tests {
     }
 
     #[test]
+    fn the_release_guard_checks_every_trigger_name() {
+        let guard = include_str!("../../scripts/check-no-fault-hook.sh");
+        for name in [HANG_STOP_JOIN, HANG_ARM] {
+            assert!(
+                guard.contains(name),
+                "check-no-fault-hook.sh must check {name}"
+            );
+        }
+    }
+
+    #[test]
     fn trigger_dir_needs_an_absolute_home() {
         assert_eq!(
             trigger_dir(OsStr::new("/Users/someone")),
