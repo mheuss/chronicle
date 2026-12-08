@@ -182,8 +182,8 @@ still running. The kernel releases the lock when the process exits.
 
 ### Loop Watchdog
 
-`loop_watchdog` ends the process when the daemon stops making progress, so
-launchd starts a fresh one (CHR-198). The event loop records each `select!`
+`loop_watchdog` ends the process when the daemon stops making progress
+(CHR-198). launchd then starts a fresh one. The event loop records each `select!`
 arm it enters in a `LoopBeacon`. The `run` function also holds a `Boot` entry
 from the boot reconcile through `provisioning::boot`. A std thread reads the
 beacon every second. The thread writes a fatal line with
