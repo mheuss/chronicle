@@ -274,8 +274,11 @@ pub(crate) fn spawn(beacon: Arc<LoopBeacon>) {
         .spawn(move || {
             loop {
                 std::thread::sleep(WATCHDOG_POLL);
+                // Clock first: a stamp written after it reads as no time, while
+                // a stall between the reads can't age a finished arm past 120 s.
+                let now = beacon.now();
                 let snapshot = beacon.snapshot();
-                if let Some(message) = fatal_message(decide(snapshot, beacon.now()), snapshot) {
+                if let Some(message) = fatal_message(decide(snapshot, now), snapshot) {
                     crate::logging::fatal_direct(&message);
                     std::process::exit(i32::from(EXIT_CODE));
                 }
@@ -365,6 +368,24 @@ mod tests {
     #[test]
     fn decide_leaves_a_signalled_shutdown_to_the_signal_deadline() {
         assert_eq!(decide(snap(S, 2 * S), 28 * S), Verdict::Fine);
+    }
+
+    #[test]
+    fn decide_treats_every_stamp_newer_than_now_as_no_time() {
+        let s = Snapshot {
+            arm: Some(LoopArm::StallTick),
+            arm_since: 500 * S,
+            last_entry: 500 * S,
+            signal_at: 0,
+            loop_exited_at: 500 * S,
+        };
+        assert_eq!(decide(s, S), Verdict::Fine);
+        let idle = Snapshot {
+            arm_since: 0,
+            loop_exited_at: 0,
+            ..s
+        };
+        assert_eq!(decide(idle, S), Verdict::Fine);
     }
 
     #[test]
