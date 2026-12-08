@@ -196,9 +196,9 @@ beacon every second. The thread writes a fatal line with
   (`SIGNAL_DEADLINE`). A separate listener task records the signal, so this
   works when the event loop is hung.
 - The process is still running 24 s after the event loop exits with no signal
-  (`SHUTDOWN_LIMIT`). An error return from `run` after the watchdog starts
-  also starts this limit. A signal that arrives later turns this limit off and starts the
-  28 s one.
+  (`SHUTDOWN_LIMIT`). An error return from `run` after the watchdog starts also
+  starts this limit. A signal that arrives later turns this limit off and
+  starts the 28 s one.
 
 The beacon's clock stops while the Mac sleeps, so sleep never trips these
 limits. It keeps running while a debugger holds the process. A debug daemon
