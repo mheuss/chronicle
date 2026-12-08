@@ -47,10 +47,10 @@ fn init_backend(backend: Backend, rust_log: Option<&str>, default_filter: &str) 
                 filter,
                 inner: oslog::OsLogger::new(OSLOG_SUBSYSTEM),
             }));
-            let _ = FATAL_SINK.set(oslog::OsLog::new(OSLOG_SUBSYSTEM, FATAL_TARGET));
             // Not the `log` facade: OsLogger formats under a lock, so a panic in
             // a Display impl would deadlock a hook that logged through it.
-            let handle = oslog::OsLog::new(OSLOG_SUBSYSTEM, FATAL_TARGET);
+            let handle =
+                FATAL_SINK.get_or_init(|| oslog::OsLog::new(OSLOG_SUBSYSTEM, FATAL_TARGET));
             install_panic_hook(move |line| handle.with_level(oslog::Level::Fault, line));
         }
     }
@@ -97,8 +97,9 @@ pub fn fatal(message: &str) {
 
 /// Logs the last message before the process exits, without the `log` facade.
 /// Under unified logging it writes at Fault level through its own handle, so
-/// no filter drops it and no logger lock can block it. Otherwise it goes to
-/// stderr.
+/// no `RUST_LOG` filter drops it and no logger lock can block it. Otherwise it
+/// goes to stderr. Watchdogs use it, since they must exit even when the logger
+/// is stuck.
 pub fn fatal_direct(message: &str) {
     route_fatal(
         message,
@@ -204,6 +205,10 @@ mod tests {
         let _hook = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(chronicle_audio::device_identity_in_logs());
         init_backend(Backend::OsLog, None, "off");
+        assert!(
+            FATAL_SINK.get().is_some(),
+            "the oslog backend sets the direct fatal sink"
+        );
         drop(std::panic::take_hook());
         assert!(!chronicle_audio::device_identity_in_logs());
     }
