@@ -111,6 +111,8 @@ pub fn fatal_direct(message: &str) {
 }
 
 /// How long a watchdog waits for its stderr line before it exits anyway.
+/// Only the stderr backend uses it. Under launchd the line goes to unified
+/// logging, so it does not count against `ExitTimeOut`.
 const STDERR_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Writes straight to fd 2 on a helper thread. A full pipe or a stopped
@@ -129,7 +131,8 @@ fn write_stderr(line: &str) {
 }
 
 /// Runs `write` on its own thread and returns when it finishes or `limit`
-/// passes, whichever comes first.
+/// passes, whichever comes first. If the thread can't start, the write is
+/// skipped.
 fn run_bounded(write: impl FnOnce() + Send + 'static, limit: std::time::Duration) {
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
@@ -187,7 +190,7 @@ mod tests {
     fn run_bounded_returns_at_the_limit_when_the_write_never_finishes() {
         let started = std::time::Instant::now();
         run_bounded(
-            || std::thread::sleep(std::time::Duration::from_secs(3600)),
+            || std::thread::sleep(std::time::Duration::from_secs(20)),
             std::time::Duration::from_millis(100),
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(2));

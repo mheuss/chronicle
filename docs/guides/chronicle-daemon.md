@@ -196,8 +196,8 @@ beacon every second. The thread writes a fatal line with
   (`SIGNAL_DEADLINE`). A separate listener task records the signal, so this
   works when the event loop is hung.
 - The process is still running 24 s after the event loop exits with no signal
-  (`SHUTDOWN_LIMIT`). An error return from `run` before the loop starts this
-  limit too. A signal that arrives later turns this limit off and starts the
+  (`SHUTDOWN_LIMIT`). An error return from `run` after the watchdog starts
+  also starts this limit. A signal that arrives later turns this limit off and starts the
   28 s one.
 
 The beacon's clock stops while the Mac sleeps, so sleep never trips these
@@ -211,8 +211,8 @@ the loop's first pass.
 
 Const assertions in `main.rs` keep both shutdown deadlines above the sum of
 `LAND_GRACE`, `STOP_JOIN_LIMIT`, `DRAIN_GRACE` and `CLEANUP_GRACE`. They also
-keep `SIGNAL_DEADLINE` plus one poll under launchd's 30 s `ExitTimeOut`. A unit test keeps `EXIT_TIMEOUT` equal to the
-plist.
+keep `SIGNAL_DEADLINE` plus one poll under launchd's 30 s `ExitTimeOut`. A unit
+test keeps `EXIT_TIMEOUT` equal to the plist.
 
 Debug builds also compile `fault_hook`. Its trigger files go in
 `~/Library/Caches/dev.heuss.chronicle/`. Create that directory first.
