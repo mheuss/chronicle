@@ -145,7 +145,9 @@ ordered teardown that cascades through the system. After a failed first start
 after a grant, an exit watchdog ends the process with status 4 if the teardown
 takes longer than 15 s:
 
-1. `supervisor.shutdown()` — stops SCStream and joins the store/ocr tasks
+1. `supervisor.shutdown()` — stops SCStream and joins the store/ocr tasks. The join
+   waits up to `STOP_JOIN_LIMIT` (10 s). It then logs an error naming each task
+   still running and detaches that task
 2. `audio_pipeline.stop()` — drops the audio handler and flushes the encoding thread
 3. `bridge_handle.join()` — bridge thread drains and exits, closing `audio_tx`
 4. `await` all async tasks — they exit when their input channels close, except
@@ -155,6 +157,8 @@ takes longer than 15 s:
 
 Of the five steps above, only retention cleanup and the backfill task in step 4
 do not drain on a closing channel. They watch the cancellation token instead.
+The store/ocr tasks in step 1 do drain on a closing channel, but only until
+`STOP_JOIN_LIMIT` runs out.
 The storage status refresher watches the same token. It is spawned detached. No
 step joins it.
 `cancel.cancel()` sets that token. It fires after the provisioning wait and the
