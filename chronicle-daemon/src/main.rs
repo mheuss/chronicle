@@ -100,7 +100,7 @@ fn spawn_exit_watchdog(grace: std::time::Duration, code: u8) {
         .name("exit-watchdog".into())
         .spawn(move || {
             std::thread::sleep(grace);
-            logging::fatal(&format!(
+            logging::fatal_direct(&format!(
                 "shutdown did not finish within {}s; exiting with code {code}",
                 grace.as_secs()
             ));

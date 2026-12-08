@@ -6,6 +6,7 @@ const OSLOG_SUBSYSTEM: &str = "dev.heuss.chronicle";
 const FATAL_TARGET: &str = "chronicle_daemon";
 
 static FATAL_FILTER: std::sync::OnceLock<env_filter::Filter> = std::sync::OnceLock::new();
+static FATAL_SINK: std::sync::OnceLock<oslog::OsLog> = std::sync::OnceLock::new();
 
 #[derive(Debug, PartialEq, Eq)]
 enum Backend {
@@ -46,6 +47,7 @@ fn init_backend(backend: Backend, rust_log: Option<&str>, default_filter: &str) 
                 filter,
                 inner: oslog::OsLogger::new(OSLOG_SUBSYSTEM),
             }));
+            let _ = FATAL_SINK.set(oslog::OsLog::new(OSLOG_SUBSYSTEM, FATAL_TARGET));
             // Not the `log` facade: OsLogger formats under a lock, so a panic in
             // a Display impl would deadlock a hook that logged through it.
             let handle = oslog::OsLog::new(OSLOG_SUBSYSTEM, FATAL_TARGET);
@@ -93,6 +95,27 @@ pub fn fatal(message: &str) {
     }
 }
 
+/// Logs the last message before the process exits, without the `log` facade.
+/// Under unified logging it writes at Fault level through its own handle, so
+/// no filter drops it and no logger lock can block it. Otherwise it goes to
+/// stderr.
+pub fn fatal_direct(message: &str) {
+    route_fatal(
+        message,
+        FATAL_SINK
+            .get()
+            .map(|handle| move |line: &str| handle.with_level(oslog::Level::Fault, line)),
+        |line| eprintln!("{line}"),
+    );
+}
+
+fn route_fatal(message: &str, oslog: Option<impl FnOnce(&str)>, stderr: impl FnOnce(&str)) {
+    match oslog {
+        Some(sink) => sink(message),
+        None => stderr(message),
+    }
+}
+
 fn build_filter(rust_log: Option<&str>, default_filter: &str) -> env_filter::Filter {
     env_filter::Builder::new()
         .parse(rust_log.unwrap_or(default_filter))
@@ -125,6 +148,22 @@ impl<L: log::Log> log::Log for Filtered<L> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn route_fatal_prefers_the_direct_oslog_sink_and_falls_back_to_stderr() {
+        let oslog = Mutex::new(Vec::<String>::new());
+        let stderr = Mutex::new(Vec::<String>::new());
+        route_fatal(
+            "one",
+            Some(|line: &str| oslog.lock().unwrap().push(line.to_string())),
+            |line| stderr.lock().unwrap().push(line.to_string()),
+        );
+        route_fatal("two", None::<fn(&str)>, |line| {
+            stderr.lock().unwrap().push(line.to_string())
+        });
+        assert_eq!(*oslog.lock().unwrap(), vec!["one".to_string()]);
+        assert_eq!(*stderr.lock().unwrap(), vec!["two".to_string()]);
+    }
 
     #[derive(Default)]
     struct Recording(Mutex<Vec<String>>);
