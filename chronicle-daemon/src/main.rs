@@ -1804,12 +1804,14 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         // the same delay precedes the `exit(3)` poison handoff. Kept short to leave
         // headroom inside the launch agent's 30s ExitTimeOut — which this was
         // never the sole consumer of, and is less so now that the provision
-        // wait above can add up to 5s. The unbounded steps between them
-        // (`ipc_server.shutdown`, `supervisor.shutdown`, the bridge join, the
-        // audio-store await, the backfill join) have no ceiling of their own.
-        // The loop watchdog ends the process if the whole shutdown outruns
-        // `SIGNAL_DEADLINE` or `SHUTDOWN_LIMIT`.
-        // The three graces differ in what expiry does. The provision wait
+        // wait above can add up to 5s. The other steps between them
+        // (`ipc_server.shutdown`, the engine stop in `supervisor.shutdown`, the
+        // bridge join, the audio-store await, the backfill join) have no
+        // ceiling of their own. The store/ocr join in `supervisor.shutdown`
+        // stops at `STOP_JOIN_LIMIT`. The loop watchdog ends the process if the
+        // whole shutdown outruns `SIGNAL_DEADLINE` or `SHUTDOWN_LIMIT`.
+        // The three graces (provision, drain, cleanup) differ in what expiry
+        // does. The provision wait
         // aborts its task, though not a `spawn_blocking` load already running.
         // This one raises `stop_transcription`, so the loop abandons whatever
         // is still queued. CLEANUP_GRACE raises nothing at all — its signal
@@ -1843,7 +1845,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // every unbounded teardown step, so the in-flight batch has been winding
     // down through all of them and this wait is normally already satisfied.
     // Not through the provision wait, which runs *before* the cancel and is
-    // tied with DRAIN_GRACE for the longest at 5s — moving the cancel above it
+    // tied with DRAIN_GRACE for the longest grace at 5s (only the 10s
+    // `STOP_JOIN_LIMIT` runs longer) — moving the cancel above it
     // would buy that time too, at the cost of stopping IPC and the storage
     // refresher earlier.
     if join_cleanup_task(cleanup_handle, CLEANUP_GRACE).await {
