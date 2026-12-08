@@ -101,7 +101,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// to the loaded figure, because a machine shutting down is often a busy
 /// one.
 ///
-/// Do not raise this to silence the "cleanup running long" warning. No
+/// Do not raise this to silence the "cleanup still running" warning. No
 /// value here bounds anything: `busy_timeout` is 5000 ms
 /// (`crates/storage/src/schema.rs`), so a contended commit can outlast any
 /// grace, and the timeout arm re-awaits to completion either way.
