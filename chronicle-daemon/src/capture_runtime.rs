@@ -4,15 +4,17 @@
 //! pauses orphans `capture_store_loop` — the old engine's `frame_rx`
 //! channel closes when the engine drops, the loop exits, and the next
 //! engine's frames have no consumer. `CaptureRuntime` keeps the engine,
-//! the store loop's JoinHandle, and the OCR loop's JoinHandle as one
-//! atomic unit. Pause stops them together; resume constructs a fresh
-//! set.
+//! the store loop's JoinHandle, and the OCR loop's JoinHandle together.
+//! Pause stops them together. If a loop is still running when
+//! `STOP_JOIN_LIMIT` runs out, `stop` detaches that loop instead. Resume
+//! constructs a fresh set either way.
 //!
 //! Shutdown semantics:
 //! - `stop().await`: explicit, deterministic. Stops the engine
 //!   synchronously, then DROPS the engine (which closes its `_sender`
 //!   field and lets the frame channel close), then awaits both downstream
-//!   joins. The store loop exits when its receiver sees the closed
+//!   joins for up to `STOP_JOIN_LIMIT` and detaches either loop still
+//!   running. The store loop exits when its receiver sees the closed
 //!   channel; the OCR loop exits when the store loop drops its sender.
 //!   Dropping the engine before awaiting is load-bearing: `engine.stop()`
 //!   alone does NOT close the frame channel, because the engine keeps a
@@ -132,8 +134,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureRuntime<'a, M> {
     /// Once the engine is dropped and the channel closes,
     /// `capture_store_loop` sees `recv()` return None and exits. When
     /// the store loop returns, its `ocr_sink` (holding the OCR sender)
-    /// drops, which signals `ocr_loop` to exit. We `await` both joins
-    /// to confirm clean teardown.
+    /// drops, which signals `ocr_loop` to exit. We await both joins for
+    /// up to `STOP_JOIN_LIMIT`, then detach a loop that is still running.
     ///
     /// After a poisoned stop (`engine_poisoned`) the joins are aborted
     /// instead: a surviving stream can keep its handler's frame sender alive,
@@ -159,11 +161,16 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureRuntime<'a, M> {
                 ("ocr_loop", ocr_handle),
             ],
             poisoned.then_some(on_poisoned),
+            STOP_JOIN_LIMIT,
         )
         .await;
         stop_result.map_err(CaptureRuntimeError::Engine)
     }
 }
+
+/// How long a non-poisoned stop waits for `capture_store_loop` and `ocr_loop`
+/// before it detaches whichever is still running.
+pub(crate) const STOP_JOIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// True for a stop error that may leave a stream running.
 pub(crate) fn engine_poisoned(e: &CaptureError) -> bool {
@@ -176,21 +183,35 @@ pub(crate) fn engine_poisoned(e: &CaptureError) -> bool {
 async fn join_downstream(
     handles: [(&str, Option<JoinHandle<()>>); 2],
     on_poisoned: Option<impl FnOnce()>,
+    limit: std::time::Duration,
 ) {
     let poisoned = on_poisoned.is_some();
     if let Some(hook) = on_poisoned {
         hook();
     }
+    let deadline = tokio::time::Instant::now() + limit;
     for (name, handle) in handles {
-        let Some(h) = handle else { continue };
+        let Some(mut handle) = handle else { continue };
         if poisoned {
-            h.abort();
+            handle.abort();
+            report_join(name, handle.await);
+            continue;
         }
-        if let Err(e) = h.await
-            && !e.is_cancelled()
-        {
-            log::error!("{name} join failed: {e}");
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(res) => report_join(name, res),
+            Err(_) => log::error!(
+                "{name} still running {}s after the capture stop began its join; detaching it",
+                limit.as_secs()
+            ),
         }
+    }
+}
+
+fn report_join(name: &str, res: std::result::Result<(), tokio::task::JoinError>) {
+    if let Err(e) = res
+        && !e.is_cancelled()
+    {
+        log::error!("{name} join failed: {e}");
     }
 }
 
@@ -240,7 +261,11 @@ mod tests {
 
         let joined = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            join_downstream([("hung", Some(hung)), ("absent", None)], Some(|| {})),
+            join_downstream(
+                [("hung", Some(hung)), ("absent", None)],
+                Some(|| {}),
+                STOP_JOIN_LIMIT,
+            ),
         )
         .await;
 
@@ -266,6 +291,7 @@ mod tests {
         let join = tokio::spawn(join_downstream(
             [("stuck", Some(stuck)), ("absent", None)],
             Some(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)),
+            STOP_JOIN_LIMIT,
         ));
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -293,11 +319,93 @@ mod tests {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
 
-        join_downstream([("task", Some(task)), ("absent", None)], None::<fn()>).await;
+        join_downstream(
+            [("task", Some(task)), ("absent", None)],
+            None::<fn()>,
+            STOP_JOIN_LIMIT,
+        )
+        .await;
 
         assert!(
             finished.load(std::sync::atomic::Ordering::SeqCst),
             "a clean stop must let the task run to completion"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn join_downstream_detaches_a_task_still_running_at_the_limit() {
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let watch = stuck.abort_handle();
+        let started = tokio::time::Instant::now();
+
+        join_downstream(
+            [("capture_store_loop", Some(stuck)), ("absent", None)],
+            None::<fn()>,
+            STOP_JOIN_LIMIT,
+        )
+        .await;
+
+        assert!(started.elapsed() >= STOP_JOIN_LIMIT);
+        assert!(started.elapsed() < STOP_JOIN_LIMIT + std::time::Duration::from_secs(1));
+        tokio::task::yield_now().await;
+        assert!(
+            !watch.is_finished(),
+            "a stuck task is detached, not aborted"
+        );
+        watch.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn join_downstream_shares_one_limit_across_both_handles() {
+        let quick = tokio::spawn(tokio::time::sleep(std::time::Duration::from_secs(6)));
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let watch = stuck.abort_handle();
+        let started = tokio::time::Instant::now();
+
+        join_downstream(
+            [
+                ("capture_store_loop", Some(quick)),
+                ("ocr_loop", Some(stuck)),
+            ],
+            None::<fn()>,
+            STOP_JOIN_LIMIT,
+        )
+        .await;
+
+        assert!(started.elapsed() >= STOP_JOIN_LIMIT);
+        assert!(
+            started.elapsed() < STOP_JOIN_LIMIT + std::time::Duration::from_secs(1),
+            "both handles share one budget"
+        );
+        tokio::task::yield_now().await;
+        assert!(
+            !watch.is_finished(),
+            "a stuck task is detached, not aborted"
+        );
+        watch.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn join_downstream_lets_a_slow_task_finish_after_the_limit() {
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&finished);
+        let slow = tokio::spawn(async move {
+            tokio::time::sleep(STOP_JOIN_LIMIT * 2).await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        join_downstream(
+            [("ocr_loop", Some(slow)), ("absent", None)],
+            None::<fn()>,
+            STOP_JOIN_LIMIT,
+        )
+        .await;
+        assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+
+        tokio::time::sleep(STOP_JOIN_LIMIT * 2).await;
+        assert!(
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+            "a detached task that is still draining runs to completion"
         );
     }
 

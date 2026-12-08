@@ -6,6 +6,7 @@ const OSLOG_SUBSYSTEM: &str = "dev.heuss.chronicle";
 const FATAL_TARGET: &str = "chronicle_daemon";
 
 static FATAL_FILTER: std::sync::OnceLock<env_filter::Filter> = std::sync::OnceLock::new();
+static FATAL_SINK: std::sync::OnceLock<oslog::OsLog> = std::sync::OnceLock::new();
 
 #[derive(Debug, PartialEq, Eq)]
 enum Backend {
@@ -48,7 +49,8 @@ fn init_backend(backend: Backend, rust_log: Option<&str>, default_filter: &str) 
             }));
             // Not the `log` facade: OsLogger formats under a lock, so a panic in
             // a Display impl would deadlock a hook that logged through it.
-            let handle = oslog::OsLog::new(OSLOG_SUBSYSTEM, FATAL_TARGET);
+            let handle =
+                FATAL_SINK.get_or_init(|| oslog::OsLog::new(OSLOG_SUBSYSTEM, FATAL_TARGET));
             install_panic_hook(move |line| handle.with_level(oslog::Level::Fault, line));
         }
     }
@@ -93,6 +95,64 @@ pub fn fatal(message: &str) {
     }
 }
 
+/// Logs the last message before the process exits, without the `log` facade.
+/// Under unified logging it writes at Fault level through its own handle, so
+/// no `RUST_LOG` filter drops it and no logger lock can block it. Otherwise it
+/// goes to stderr. Watchdogs use it, since they must exit even when the logger
+/// is stuck.
+pub fn fatal_direct(message: &str) {
+    route_fatal(
+        message,
+        FATAL_SINK
+            .get()
+            .map(|handle| move |line: &str| handle.with_level(oslog::Level::Fault, line)),
+        write_stderr,
+    );
+}
+
+/// How long a watchdog waits for its stderr line before it exits anyway.
+/// Only the stderr backend uses it. Under launchd the line goes to unified
+/// logging, so it does not count against `ExitTimeOut`.
+const STDERR_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Writes straight to fd 2 on a helper thread. A full pipe or a stopped
+/// terminal can block that write, so the caller waits at most
+/// `STDERR_WRITE_LIMIT`. No stderr lock and no write error can stop a
+/// watchdog from reaching its exit.
+fn write_stderr(line: &str) {
+    let bytes = format!("{line}\n").into_bytes();
+    run_bounded(
+        move || {
+            // SAFETY: the pointer and length come from a Vec the closure owns.
+            let _ = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+        },
+        STDERR_WRITE_LIMIT,
+    );
+}
+
+/// Runs `write` on its own thread and returns when it finishes or `limit`
+/// passes, whichever comes first. If the thread can't start, the write is
+/// skipped.
+fn run_bounded(write: impl FnOnce() + Send + 'static, limit: std::time::Duration) {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("fatal-stderr".into())
+        .spawn(move || {
+            write();
+            let _ = done_tx.send(());
+        });
+    if spawned.is_ok() {
+        let _ = done_rx.recv_timeout(limit);
+    }
+}
+
+fn route_fatal(message: &str, oslog: Option<impl FnOnce(&str)>, stderr: impl FnOnce(&str)) {
+    match oslog {
+        Some(sink) => sink(message),
+        None => stderr(message),
+    }
+}
+
 fn build_filter(rust_log: Option<&str>, default_filter: &str) -> env_filter::Filter {
     env_filter::Builder::new()
         .parse(rust_log.unwrap_or(default_filter))
@@ -125,6 +185,42 @@ impl<L: log::Log> log::Log for Filtered<L> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn run_bounded_returns_at_the_limit_when_the_write_never_finishes() {
+        let started = std::time::Instant::now();
+        run_bounded(
+            || std::thread::sleep(std::time::Duration::from_secs(20)),
+            std::time::Duration::from_millis(100),
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn run_bounded_runs_a_quick_write_to_completion() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_bounded(
+            move || tx.send(()).unwrap(),
+            std::time::Duration::from_secs(5),
+        );
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn route_fatal_prefers_the_direct_oslog_sink_and_falls_back_to_stderr() {
+        let oslog = Mutex::new(Vec::<String>::new());
+        let stderr = Mutex::new(Vec::<String>::new());
+        route_fatal(
+            "one",
+            Some(|line: &str| oslog.lock().unwrap().push(line.to_string())),
+            |line| stderr.lock().unwrap().push(line.to_string()),
+        );
+        route_fatal("two", None::<fn(&str)>, |line| {
+            stderr.lock().unwrap().push(line.to_string())
+        });
+        assert_eq!(*oslog.lock().unwrap(), vec!["one".to_string()]);
+        assert_eq!(*stderr.lock().unwrap(), vec!["two".to_string()]);
+    }
 
     #[derive(Default)]
     struct Recording(Mutex<Vec<String>>);
@@ -165,6 +261,10 @@ mod tests {
         let _hook = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(chronicle_audio::device_identity_in_logs());
         init_backend(Backend::OsLog, None, "off");
+        assert!(
+            FATAL_SINK.get().is_some(),
+            "the oslog backend sets the direct fatal sink"
+        );
         drop(std::panic::take_hook());
         assert!(!chronicle_audio::device_identity_in_logs());
     }

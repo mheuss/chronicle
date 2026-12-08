@@ -1,9 +1,12 @@
 mod capture_runtime;
 mod capture_supervisor;
 mod drop_reporter;
+#[cfg(debug_assertions)]
+mod fault_hook;
 mod instance_lock;
 mod ipc_handler;
 mod logging;
+mod loop_watchdog;
 mod media_presence;
 mod mic_gate;
 mod permission_gate;
@@ -29,6 +32,7 @@ use chronicle_storage::{APP_GROUP_ID, Storage, StorageConfig};
 use objc2_foundation::{NSFileManager, NSString};
 
 use crate::capture_supervisor::{CaptureSupervisor, ReconcileOutcome, RetryStep, StartRetry};
+use crate::loop_watchdog::LoopArm;
 use crate::stall_watch::StallCheck;
 
 /// Read the configured retention for the status snapshot.
@@ -88,6 +92,46 @@ fn retry_is_current(generation: u64, start_retry: &StartRetry) -> bool {
 
 const POISON_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Shutdown wait for an in-flight provision in any phase but downloading.
+const LAND_GRACE: Duration = Duration::from_secs(5);
+
+/// Shutdown wait for the transcription queue to drain before
+/// `stop_transcription` is raised.
+const DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// How long shutdown waits on the retention cleanup task before it logs a
+/// warning. Expiry stops nothing.
+///
+/// Four times a measured batch (NFR-3), rounded up to a whole hundred: eight
+/// runs per table of 500 rows (`CLEANUP_BATCH_SIZE`) spanned 29-49 ms idle
+/// and 131 ms under load, so 4 x 131.2 = 524.8, rounded up to 600 ms. Sized
+/// to the loaded figure, because a machine shutting down is often a busy
+/// one.
+///
+/// Do not raise this to silence the "cleanup still running" warning. No
+/// value here bounds anything: `busy_timeout` is 5000 ms
+/// (`crates/storage/src/schema.rs`), so a contended commit can outlast any
+/// grace, and the timeout arm re-awaits to completion either way.
+const CLEANUP_GRACE: Duration = Duration::from_millis(600);
+
+/// launchd's `ExitTimeOut` for the daemon's agent: SIGKILL follows SIGTERM by
+/// this much. `exit_timeout_matches_the_launch_agent_plist` keeps it equal to
+/// the plist.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The shutdown waits that have a grace period. Each shutdown deadline must
+/// exceed their sum (CHR-198).
+const GRACE_FLOOR_MS: u128 = LAND_GRACE.as_millis()
+    + capture_runtime::STOP_JOIN_LIMIT.as_millis()
+    + DRAIN_GRACE.as_millis()
+    + CLEANUP_GRACE.as_millis();
+const _: () = assert!(loop_watchdog::SHUTDOWN_LIMIT.as_millis() > GRACE_FLOOR_MS);
+const _: () = assert!(loop_watchdog::SIGNAL_DEADLINE.as_millis() > GRACE_FLOOR_MS);
+const _: () = assert!(
+    loop_watchdog::SIGNAL_DEADLINE.as_millis() + loop_watchdog::WATCHDOG_POLL.as_millis()
+        < EXIT_TIMEOUT.as_millis()
+);
+
 /// Exit with code 3 after `grace` if the poisoned shutdown has not finished.
 /// A survivor stream can hold an audio sender and block `audio_pipeline.stop()`.
 fn spawn_poison_exit_watchdog(grace: std::time::Duration) {
@@ -100,7 +144,7 @@ fn spawn_exit_watchdog(grace: std::time::Duration, code: u8) {
         .name("exit-watchdog".into())
         .spawn(move || {
             std::thread::sleep(grace);
-            logging::fatal(&format!(
+            logging::fatal_direct(&format!(
                 "shutdown did not finish within {}s; exiting with code {code}",
                 grace.as_secs()
             ));
@@ -109,6 +153,20 @@ fn spawn_exit_watchdog(grace: std::time::Duration, code: u8) {
     if let Err(e) = spawned {
         log::error!("exit watchdog failed to start: {e}");
     }
+}
+
+/// Awaits the boot model load, then ends the `Boot` entry and starts the
+/// stall check, so the watchdog covers the boot reconcile through
+/// `provisioning::boot` and the setup before the event loop's first arm.
+async fn finish_boot<T>(
+    beacon: &loop_watchdog::LoopBeacon,
+    boot_entry: loop_watchdog::ArmGuard<'_>,
+    load: impl std::future::Future<Output = T>,
+) -> T {
+    let out = load.await;
+    drop(boot_entry);
+    beacon.boot_done();
+    out
 }
 
 /// The code the post-loop exit watchdog exits with, if one is needed. A
@@ -570,6 +628,7 @@ fn boot_permissions_snapshot(
 /// | 1 | Startup or runtime error |
 /// | 3 | Capture start or stop left streams possibly running, or the permission monitor stopped (`process::exit`) |
 /// | 4 | Restart for fresh permissions, after the full shutdown (design §4) |
+/// | 5 | The loop watchdog ended a process that stopped making progress (`process::exit`, see `loop_watchdog`) |
 ///
 /// The `--permission-status` helper has its own codes, 0 to 2, documented on
 /// `permissions::run_status_command`.
@@ -856,6 +915,22 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         log::info!("Capture is paused (persisted setting); skipping runtime start");
     }
 
+    // Created before boot, so a signal during boot is held for the event
+    // loop's first pass instead of being lost.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let beacon = Arc::new(loop_watchdog::LoopBeacon::new());
+    // Stamps the loop exit on an early return from `run`, so the shutdown limit
+    // covers that teardown too. The guard dropped after the loop stamps first otherwise.
+    let _run_exit = beacon.exit_guard();
+    loop_watchdog::spawn(Arc::clone(&beacon));
+    if let Err(e) = loop_watchdog::spawn_signal_listener(Arc::clone(&beacon)) {
+        log::error!(
+            "shutdown signal listener failed to start: {e}; \
+             a hung event loop gets up to 120 s, not 28 s, after a signal"
+        );
+    }
+    let boot_entry = beacon.enter(LoopArm::Boot);
     let mut boot_incident = true;
     let outcome = supervisor.reconcile(&audio_pipeline).await;
     if route_reconcile_outcome(&outcome, &mut boot_incident, &mut start_retry, &retry_tx)
@@ -908,11 +983,15 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // Awaited here, before `audio_store_loop` spawns below, so nothing can be
     // enqueued while the engine slot is still being filled — the no-loss
     // ordering this block has always had.
-    let boot_load_failed = provisioning::boot(
-        storage.base_dir(),
-        whisper_variant,
-        &transcription_status,
-        &engine_handle,
+    let boot_load_failed = finish_boot(
+        &beacon,
+        boot_entry,
+        provisioning::boot(
+            storage.base_dir(),
+            whisper_variant,
+            &transcription_status,
+            &engine_handle,
+        ),
     )
     .await;
     // Built AFTER boot, over the same cell and handle. boot() must finish
@@ -1072,7 +1151,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // The two permission arms (`screen_rx`, `mic_rx_perm`) follow the same
     // rule. They are the only callers of `set_sr_denied` and the only
     // permission-driven callers of `reapply_mic_gate` (design N5).
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     // Open the readiness gates: from here the loop drains `mic_rx`,
     // `capture_rx` and `model_rx`, so the IPC handler can forward toggles
     // instead of rejecting them. All gates open together, which is why the
@@ -1116,26 +1194,30 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let mut stall_tick = stall_watch::stall_heartbeat(supervisor.stall_heartbeat_period());
     let mut lock_recheck = lock_recheck_interval();
     let mut held = permission_gate::HeldSlot::default();
+    let exit_guard = beacon.exit_guard();
     loop {
         tokio::select! {
             biased;
-            res = tokio::signal::ctrl_c() => {
-                res?;
+            _ = sigint.recv() => {
+                let _arm = beacon.enter(LoopArm::Sigint);
                 log::info!("SIGINT received, shutting down");
                 break;
             }
             _ = sigterm.recv() => {
+                let _arm = beacon.enter(LoopArm::Sigterm);
                 log::info!("SIGTERM received, shutting down");
                 break;
             }
             // The monitor returns on cancel or once the loop drops its channels, both
             // after this loop. Ending here means it panicked, and gates would stop moving.
             res = &mut monitor_handle => {
+                let _arm = beacon.enter(LoopArm::MonitorStopped);
                 log::error!("permission monitor stopped ({res:?}); shutting down for a fresh process");
                 monitor_stopped = true;
                 break;
             }
             Some(n) = stop_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::StreamStop);
                 let code = n.code();
                 let triage = triage_stop_notice(n.won_cas, n.is_stream_domain(), code);
                 let StopTriage::Act(cause) = triage else {
@@ -1186,6 +1268,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             Some(t) = screen_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::ScreenRead);
                 let g = supervisor.gates();
                 if !permission_gate::accept_screen_read(t.epoch, g) {
                     continue;
@@ -1222,6 +1305,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 held.on_accepted_read();
             }
             Some(t) = mic_rx_perm.recv() => {
+                let _arm = beacon.enter(LoopArm::MicRead);
                 if !permission_gate::accept_mic_read(t.mic_generation, mic_generation) {
                     continue;
                 }
@@ -1246,6 +1330,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 permissions_snapshot.store(Arc::new(next));
             }
             Some(cmd) = mic_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::MicCommand);
                 // Persist the user's intent first. The gate may then clear it
                 // when the grant is missing (design §1.2).
                 settings::write_mic_setting(storage.base_dir(), cmd.enabled);
@@ -1283,6 +1368,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let _ = cmd.reply.send(outcome.reply);
             }
             Some(cmd) = capture_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::CaptureCommand);
                 let paused = matches!(cmd.action, ipc_handler::CaptureAction::Pause);
                 supervisor.mark_user_paused(paused);
                 let disposition = reconcile_after_gate_change(
@@ -1304,6 +1390,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 }
             }
             Some(cmd) = model_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::ModelCommand);
                 // Accept = the provisioner slot was free. try_begin commits
                 // the entering state (Downloading/Loading) synchronously, so
                 // the reply below already carries it (§2.2). Reply
@@ -1335,9 +1422,11 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let _ = cmd.reply.send(accepted);
             }
             Some(evt) = provision_evt_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::ProvisionEvent);
                 handle_provision_event(storage.base_dir(), evt);
             }
             Some(evt) = power_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::Power);
                 log::info!("power event: {evt:?}");
                 match evt {
                     power::PowerEvent::SystemSleep => supervisor.mark_system_asleep(true),
@@ -1362,6 +1451,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             res = next_lock_post(lock_watcher.as_ref()) => {
+                let _arm = beacon.enter(LoopArm::LockPost);
                 if let Err(e) = res {
                     log::error!(
                         "screen lock watcher stopped: {e}; \
@@ -1390,6 +1480,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             Some(generation) = retry_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::StartRetry);
                 if !retry_is_current(generation, &start_retry) {
                     log::debug!("stale start retry dropped");
                     continue;
@@ -1423,6 +1514,11 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
             _ = stall_tick.tick() => {
+                let _arm = beacon.enter(LoopArm::StallTick);
+                #[cfg(debug_assertions)]
+                if fault_hook::take(fault_hook::HANG_ARM) {
+                    std::future::pending::<()>().await;
+                }
                 let now = Instant::now();
                 match supervisor.check_stall(now) {
                     StallCheck::Quiet => {}
@@ -1467,6 +1563,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 }
             }
             _ = lock_recheck_due(supervisor.gates().screen_locked, &mut lock_recheck) => {
+                let _arm = beacon.enter(LoopArm::LockRecheck);
                 if !recheck_finds_unlock(&mut supervisor) {
                     continue;
                 }
@@ -1488,13 +1585,18 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 }
                 held.after_reconcile(supervisor.gates(), supervisor.is_running());
             }
-            _ = permission_gate::held_resume_due(held.due()) => held.on_deadline(),
+            _ = permission_gate::held_resume_due(held.due()) => {
+                let _arm = beacon.enter(LoopArm::HeldResume);
+                held.on_deadline();
+            }
             _ = ui_refresh.requested() => {
+                let _arm = beacon.enter(LoopArm::UiRefresh);
                 ipc_handler::run_ui_refresh(&ui_refresh, || supervisor.refresh_ui_exclusion())
                     .await;
             }
         }
     }
+    drop(exit_guard);
     monitor_handle.abort();
     if let Some(code) = exit_watchdog_code(loop_poisoned, loop_exit) {
         spawn_exit_watchdog(POISON_EXIT_GRACE, code);
@@ -1568,7 +1670,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // awaiting, and it is why the longer grace below costs little in practice.
     if let Some(mut task) = provision_task {
         const DOWNLOAD_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-        const LAND_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
         let grace = match transcription_status.stats(storage.base_dir()).state {
             chronicle_ipc::TranscriptionState::Downloading => DOWNLOAD_GRACE,
             _ => LAND_GRACE,
@@ -1624,8 +1725,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     ipc_server.shutdown().await;
 
     // Stop the capture runtime FIRST (if active) — stops SCStream and joins
-    // the downstream store/ocr tasks (aborts them if the stop poisoned the
-    // engine). Must run before `audio_pipeline.stop()`
+    // the downstream store/ocr tasks for up to `STOP_JOIN_LIMIT`, detaching
+    // any still running (aborts them if the stop poisoned the engine). Must
+    // run before `audio_pipeline.stop()`
     // so the handler Retained ref is released and the audio buffer channel
     // can close. If no runtime is active (paused at shutdown), this is a
     // no-op.
@@ -1677,8 +1779,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         log::error!("audio bridge thread panicked; continuing shutdown");
     }
 
-    // Wait for the audio store task (the capture/OCR tasks are owned and
-    // joined by `CaptureRuntime::stop()` above).
+    // Wait for the audio store task (the capture/OCR tasks are owned by
+    // `CaptureRuntime::stop()` above, which joins or detaches them).
     if let Err(e) = audio_store_handle.await {
         shutdown_failed = true;
         log::error!("Audio store task failed: {e}");
@@ -1708,18 +1810,19 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         // the same delay precedes the `exit(3)` poison handoff. Kept short to leave
         // headroom inside the launch agent's 30s ExitTimeOut — which this was
         // never the sole consumer of, and is less so now that the provision
-        // wait above can add up to 5s. The unbounded steps between them
-        // (`ipc_server.shutdown`, `supervisor.shutdown`, the bridge join, the
-        // audio-store await, the backfill join) are the ones with no ceiling
-        // on a clean shutdown; a poisoned or exit-4 one is cut off by the exit
-        // watchdog. Neither is this one.
-        // The three graces differ in what expiry does. The provision wait
+        // wait above can add up to 5s. The other steps between them
+        // (`ipc_server.shutdown`, the engine stop in `supervisor.shutdown`, the
+        // bridge join, the audio-store await, the backfill join) have no
+        // ceiling of their own. The store/ocr join in `supervisor.shutdown`
+        // stops at `STOP_JOIN_LIMIT`. The loop watchdog ends the process if the
+        // whole shutdown outruns `SIGNAL_DEADLINE` or `SHUTDOWN_LIMIT`.
+        // The three graces (provision, drain, cleanup) differ in what expiry
+        // does. The provision wait
         // aborts its task, though not a `spawn_blocking` load already running.
         // This one raises `stop_transcription`, so the loop abandons whatever
         // is still queued. CLEANUP_GRACE raises nothing at all — its signal
         // went up at `cancel.cancel()` long before — which makes it the only
         // one of the three that is purely a reporting threshold.
-        const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
         // Borrow the handle — do NOT let `timeout` consume it. Dropping a JoinHandle
         // detaches the task, and runtime drop then destroys its future *without
         // polling it*, while the blocking pool separately waits out the whisper call
@@ -1748,21 +1851,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // every unbounded teardown step, so the in-flight batch has been winding
     // down through all of them and this wait is normally already satisfied.
     // Not through the provision wait, which runs *before* the cancel and is
-    // tied with DRAIN_GRACE for the longest at 5s — moving the cancel above it
+    // tied with DRAIN_GRACE for the longest grace at 5s (only the 10s
+    // `STOP_JOIN_LIMIT` runs longer) — moving the cancel above it
     // would buy that time too, at the cost of stopping IPC and the storage
     // refresher earlier.
-    //
-    // Four times a measured batch (NFR-3), rounded up to a whole hundred: eight
-    // runs per table of 500 rows (`CLEANUP_BATCH_SIZE`) spanned 29-49 ms idle
-    // and 131 ms under load, so 4 x 131.2 = 524.8, rounded up to 600 ms. Sized
-    // to the loaded figure, because a machine shutting down is often a busy
-    // one.
-    //
-    // Do not raise this to silence the "cleanup running long" warning. No
-    // value here bounds anything: `busy_timeout` is 5000 ms
-    // (`crates/storage/src/schema.rs`), so a contended commit can outlast any
-    // grace, and the timeout arm re-awaits to completion either way.
-    const CLEANUP_GRACE: std::time::Duration = std::time::Duration::from_millis(600);
     if join_cleanup_task(cleanup_handle, CLEANUP_GRACE).await {
         shutdown_failed = true;
     }
@@ -1796,6 +1888,38 @@ fn after_drain(loop_exit: Option<u8>, shutdown_failed: bool) -> Result<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn the_boot_entry_lasts_until_the_boot_load_returns() {
+        use crate::loop_watchdog::{LoopArm, LoopBeacon};
+        let beacon = LoopBeacon::new();
+        let entry = beacon.enter(LoopArm::Boot);
+        let seen = super::finish_boot(&beacon, entry, async { beacon.snapshot() }).await;
+        assert_eq!(seen.arm, Some(LoopArm::Boot));
+        assert_ne!(seen.arm_since, 0, "Boot runs while the load is awaited");
+        assert_eq!(seen.last_entry, 0, "the stall check is off during boot");
+        let after = beacon.snapshot();
+        assert_eq!(after.arm_since, 0, "Boot ends once the load returns");
+        assert_ne!(after.last_entry, 0, "the stall check starts once boot ends");
+    }
+
+    #[test]
+    fn exit_timeout_matches_the_launch_agent_plist() {
+        let plist = include_str!("../../packaging/dev.heuss.chronicle.daemon.plist");
+        let after_key = plist
+            .split("<key>ExitTimeOut</key>")
+            .nth(1)
+            .expect("the plist sets ExitTimeOut");
+        let secs: u64 = after_key
+            .split("<integer>")
+            .nth(1)
+            .and_then(|rest| rest.split("</integer>").next())
+            .expect("ExitTimeOut is an integer")
+            .trim()
+            .parse()
+            .expect("ExitTimeOut parses as seconds");
+        assert_eq!(std::time::Duration::from_secs(secs), super::EXIT_TIMEOUT);
+    }
+
     fn base_for_socket_len(total: usize) -> std::path::PathBuf {
         let name_len = 1 + SOCKET_NAME.len();
         let base = std::path::PathBuf::from(format!("/{}", "a".repeat(total - 1 - name_len)));

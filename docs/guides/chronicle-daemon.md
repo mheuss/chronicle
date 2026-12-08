@@ -145,7 +145,9 @@ ordered teardown that cascades through the system. After a failed first start
 after a grant, an exit watchdog ends the process with status 4 if the teardown
 takes longer than 15 s:
 
-1. `supervisor.shutdown()` — stops SCStream and joins the store/ocr tasks
+1. `supervisor.shutdown()` — stops SCStream and joins the store/ocr tasks. The join
+   waits up to `STOP_JOIN_LIMIT` (10 s). It then logs an error naming each task
+   still running and detaches that task
 2. `audio_pipeline.stop()` — drops the audio handler and flushes the encoding thread
 3. `bridge_handle.join()` — bridge thread drains and exits, closing `audio_tx`
 4. `await` all async tasks — they exit when their input channels close, except
@@ -155,6 +157,8 @@ takes longer than 15 s:
 
 Of the five steps above, only retention cleanup and the backfill task in step 4
 do not drain on a closing channel. They watch the cancellation token instead.
+The store/ocr tasks in step 1 do drain on a closing channel, but only until
+`STOP_JOIN_LIMIT` runs out.
 The storage status refresher watches the same token. It is spawned detached. No
 step joins it.
 `cancel.cancel()` sets that token. It fires after the provisioning wait and the
@@ -175,6 +179,54 @@ running `spawn_blocking` task. Storage work still in flight finishes while the
 lock is held. A new daemon cannot start until that work is done. The two
 `exit(3)` paths in `run` skip this. The process ends with its blocking work
 still running. The kernel releases the lock when the process exits.
+
+### Loop Watchdog
+
+`loop_watchdog` ends the process when the daemon stops making progress
+(CHR-198). launchd then starts a fresh one. The event loop records each `select!`
+arm it enters in a `LoopBeacon`. The `run` function also holds a `Boot` entry
+from the boot reconcile through `provisioning::boot`. A std thread reads the
+beacon every second. The thread writes a fatal line with
+`logging::fatal_direct` and exits with code 5 in four cases:
+
+- One arm, or `Boot`, has run longer than 120 s (`ARM_LIMIT`).
+- No arm has started for 120 s since boot ended or since the last arm started.
+  `StallTick` enters an arm every 5 s, so an idle event loop never trips this.
+- The process is still running 28 s after `SIGTERM` or `SIGINT`
+  (`SIGNAL_DEADLINE`). A separate listener task records the signal, so this
+  works when the event loop is hung.
+- The process is still running 24 s after the event loop exits with no signal
+  (`SHUTDOWN_LIMIT`). An error return from `run` after the watchdog starts also
+  starts this limit. A signal that arrives later turns this limit off and
+  starts the 28 s one.
+
+The beacon's clock stops while the Mac sleeps, so sleep never trips these
+limits. It keeps running while a debugger holds the process. A debug daemon
+paused at a breakpoint for more than 120 s can exit with code 5 when it
+resumes.
+
+The event loop's own `SIGTERM` and `SIGINT` streams are created before boot.
+A signal that arrives during boot is held and starts the normal shutdown on
+the loop's first pass.
+
+Const assertions in `main.rs` keep both shutdown deadlines above the sum of
+`LAND_GRACE`, `STOP_JOIN_LIMIT`, `DRAIN_GRACE` and `CLEANUP_GRACE`. They also
+keep `SIGNAL_DEADLINE` plus one poll under launchd's 30 s `ExitTimeOut`. A unit
+test keeps `EXIT_TIMEOUT` equal to the plist.
+
+Debug builds also compile `fault_hook`. Its trigger files go in
+`~/Library/Caches/dev.heuss.chronicle/`. Create that directory first.
+Creating `hang-arm` there hangs the `StallTick` arm once. That ends in a
+code-5 exit after 120 s. Creating `hang-stop-join` makes `capture_store_loop`
+hang once, at the next capture stop that closes its frame channel. That loop
+holds the OCR sender, so `ocr_loop` stays parked too. The stop join logs both
+loops and detaches them after `STOP_JOIN_LIMIT`. It causes no code-5 exit. A
+poisoned stop aborts them instead. Each file is deleted before its hang
+starts. Every debug daemon on the Mac reads the same directory. So do
+`cargo test -- --ignored` runs that start a real capture runtime. Remove a
+trigger you no longer want. A test that takes it hangs.
+`scripts/make-app.sh` fails a release build whose daemon binary contains
+either name.
 
 ## Key Concepts
 

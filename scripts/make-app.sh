@@ -186,6 +186,10 @@ while read -r rlib; do
     fi
 done <<<"$NATIVE_RLIBS"
 
+if [ "$BUILD_CONFIG" = "release" ]; then
+    scripts/check-no-fault-hook.sh "$DAEMON_BIN"
+fi
+
 echo "Building ChronicleUI ($BUILD_CONFIG)..."
 UI_BIN="$(cd chronicle-ui && swift build "${SWIFT_ARGS[@]}" --show-bin-path)/ChronicleUI"
 # SwiftPM doesn't always relink when only the -sectcreate Info.plist changes.

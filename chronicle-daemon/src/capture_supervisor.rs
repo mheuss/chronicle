@@ -924,6 +924,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_stall_heartbeat_fires_well_inside_the_loop_watchdog_arm_limit() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let supervisor = CaptureSupervisor::new(
+            true,
+            storage,
+            metadata,
+            counters,
+            1024,
+            probe_holder,
+            capture_paused,
+            mic_atom,
+            dir.path().to_path_buf(),
+            Arc::new(chronicle_capture::CaptureDropCounters::default()),
+        );
+        let period = supervisor.stall_heartbeat_period();
+        assert!(period <= Duration::from_secs(5));
+        assert!(period < crate::loop_watchdog::ARM_LIMIT);
+    }
+
+    #[tokio::test]
     async fn supervisor_config_carries_its_own_counters() {
         let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;

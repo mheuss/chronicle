@@ -50,6 +50,10 @@ pub async fn capture_store_loop<M>(
             );
         }
     }
+    #[cfg(debug_assertions)]
+    if crate::fault_hook::take(crate::fault_hook::HANG_STOP_JOIN) {
+        std::future::pending::<()>().await;
+    }
     log::info!("Capture→store loop exiting (frame channel closed)");
 }
 
