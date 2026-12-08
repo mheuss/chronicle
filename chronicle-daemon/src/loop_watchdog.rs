@@ -106,7 +106,7 @@ impl LoopBeacon {
     }
 
     /// Records `arm` as running until the guard drops. `Boot` leaves
-    /// `last_entry` unset, so the stall check starts with the first real arm.
+    /// `last_entry` unset; `boot_done` starts the stall check.
     pub(crate) fn enter(&self, arm: LoopArm) -> ArmGuard<'_> {
         let now = self.now();
         self.arm_state.store(
@@ -117,6 +117,12 @@ impl LoopBeacon {
             self.last_entry.store(now, Ordering::Release);
         }
         ArmGuard(self)
+    }
+
+    /// Starts the stall check once boot ends, so the setup before the event
+    /// loop's first arm is watched too.
+    pub(crate) fn boot_done(&self) {
+        self.last_entry.store(self.now(), Ordering::Release);
     }
 
     /// Records the first shutdown signal. A later one keeps the first time.
@@ -273,13 +279,15 @@ pub(crate) fn spawn(beacon: Arc<LoopBeacon>) {
 }
 
 /// Stamps the first SIGTERM or SIGINT from a task on a tokio worker, so it
-/// lands while the event loop is hung. SIGTERM registers before this returns.
+/// lands while the event loop is hung. Both signals register before this
+/// returns.
 pub(crate) fn spawn_signal_listener(beacon: Arc<LoopBeacon>) -> std::io::Result<()> {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     tokio::spawn(async move {
         tokio::select! {
             _ = sigterm.recv() => {}
-            Ok(()) = tokio::signal::ctrl_c() => {}
+            _ = sigint.recv() => {}
         }
         beacon.mark_signal();
     });
@@ -407,8 +415,24 @@ mod tests {
     }
 
     #[test]
-    fn decide_keeps_the_stall_check_off_before_the_first_arm() {
+    fn decide_keeps_the_stall_check_off_until_boot_is_done() {
         assert_eq!(decide(idle(LoopArm::Boot, 0), 3_600 * S), Verdict::Fine);
+    }
+
+    #[test]
+    fn a_finished_boot_with_no_arm_trips_loop_stalled_after_120_s() {
+        let beacon = LoopBeacon::new();
+        drop(beacon.enter(LoopArm::Boot));
+        beacon.boot_done();
+        let s = beacon.snapshot();
+        assert_ne!(s.last_entry, 0);
+        assert_eq!(decide(s, s.last_entry + 120 * S), Verdict::Fine);
+        assert_eq!(
+            decide(s, s.last_entry + 120 * S + 1),
+            Verdict::LoopStalled {
+                elapsed: Duration::from_nanos(120 * S + 1)
+            }
+        );
     }
 
     #[test]

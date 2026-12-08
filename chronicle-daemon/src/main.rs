@@ -150,14 +150,17 @@ fn spawn_exit_watchdog(grace: std::time::Duration, code: u8) {
     }
 }
 
-/// Awaits the boot model load, then ends the `Boot` entry, so the watchdog's
-/// arm limit covers the boot reconcile through `provisioning::boot`.
+/// Awaits the boot model load, then ends the `Boot` entry and starts the
+/// stall check, so the watchdog covers the boot reconcile through
+/// `provisioning::boot` and everything after it.
 async fn finish_boot<T>(
+    beacon: &loop_watchdog::LoopBeacon,
     boot_entry: loop_watchdog::ArmGuard<'_>,
     load: impl std::future::Future<Output = T>,
 ) -> T {
     let out = load.await;
     drop(boot_entry);
+    beacon.boot_done();
     out
 }
 
@@ -973,6 +976,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // enqueued while the engine slot is still being filled — the no-loss
     // ordering this block has always had.
     let boot_load_failed = finish_boot(
+        &beacon,
         boot_entry,
         provisioning::boot(
             storage.base_dir(),
@@ -1874,14 +1878,13 @@ mod tests {
         use crate::loop_watchdog::{LoopArm, LoopBeacon};
         let beacon = LoopBeacon::new();
         let entry = beacon.enter(LoopArm::Boot);
-        let seen = super::finish_boot(entry, async { beacon.snapshot() }).await;
+        let seen = super::finish_boot(&beacon, entry, async { beacon.snapshot() }).await;
         assert_eq!(seen.arm, Some(LoopArm::Boot));
         assert_ne!(seen.arm_since, 0, "Boot runs while the load is awaited");
-        assert_eq!(
-            beacon.snapshot().arm_since,
-            0,
-            "Boot ends once the load returns"
-        );
+        assert_eq!(seen.last_entry, 0, "the stall check is off during boot");
+        let after = beacon.snapshot();
+        assert_eq!(after.arm_since, 0, "Boot ends once the load returns");
+        assert_ne!(after.last_entry, 0, "the stall check starts once boot ends");
     }
 
     #[test]
