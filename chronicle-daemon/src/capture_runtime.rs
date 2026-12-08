@@ -4,9 +4,10 @@
 //! pauses orphans `capture_store_loop` — the old engine's `frame_rx`
 //! channel closes when the engine drops, the loop exits, and the next
 //! engine's frames have no consumer. `CaptureRuntime` keeps the engine,
-//! the store loop's JoinHandle, and the OCR loop's JoinHandle as one
-//! atomic unit. Pause stops them together; resume constructs a fresh
-//! set.
+//! the store loop's JoinHandle, and the OCR loop's JoinHandle together.
+//! Pause stops them together, unless a loop is still running when
+//! `STOP_JOIN_LIMIT` runs out, which `stop` then detaches. Resume
+//! constructs a fresh set either way.
 //!
 //! Shutdown semantics:
 //! - `stop().await`: explicit, deterministic. Stops the engine
@@ -346,6 +347,7 @@ mod tests {
 
         assert!(started.elapsed() >= STOP_JOIN_LIMIT);
         assert!(started.elapsed() < STOP_JOIN_LIMIT + std::time::Duration::from_secs(1));
+        tokio::task::yield_now().await;
         assert!(
             !watch.is_finished(),
             "a stuck task is detached, not aborted"
@@ -375,7 +377,11 @@ mod tests {
             started.elapsed() < STOP_JOIN_LIMIT + std::time::Duration::from_secs(1),
             "both handles share one budget"
         );
-        assert!(!watch.is_finished());
+        tokio::task::yield_now().await;
+        assert!(
+            !watch.is_finished(),
+            "a stuck task is detached, not aborted"
+        );
         watch.abort();
     }
 
