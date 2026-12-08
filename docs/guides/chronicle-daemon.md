@@ -211,8 +211,9 @@ Debug builds also compile `fault_hook`. Its trigger files go in
 `~/Library/Caches/dev.heuss.chronicle/`, which you create first. Creating
 `hang-arm` there hangs the `StallTick` arm once. Creating `hang-stop-join`
 makes `capture_store_loop` hang once, at the next capture stop of any kind.
-That loop holds the OCR sender, so `ocr_loop` stays parked too, and the stop
-join detaches both. Each file is deleted before its hang starts.
+That loop holds the OCR sender, so `ocr_loop` stays parked too. The stop join
+detaches both after `STOP_JOIN_LIMIT`. A poisoned stop aborts them instead.
+Each file is deleted before its hang starts.
 `scripts/make-app.sh` fails a release build whose daemon binary contains
 either name.
 
