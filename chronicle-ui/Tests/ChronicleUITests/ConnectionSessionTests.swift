@@ -309,6 +309,33 @@ struct ConnectionSessionRoutingTests {
         }
     }
 
+    @Test("a session awaits a reply until it is delivered or the session fails")
+    func isAwaitingReplyFollowsTheWaiter() async throws {
+        try await withStartedSession { session, serverFD in
+            #expect(setNoSigPipe(session.fd))
+            #expect(!session.isAwaitingReply)
+
+            let answered = Task { try await session.send("{}\n") }
+            await waitUntil { session.isAwaitingReply }
+            #expect(session.isAwaitingReply)
+            writeAll("{}\n", to: serverFD)
+            _ = try await answered.value
+            #expect(!session.isAwaitingReply)
+
+            let failed = Task { try await session.send("{}\n") }
+            await waitUntil { session.isAwaitingReply }
+            #expect(session.isAwaitingReply)
+            session.fail(IPCError.replyTimedOut)
+            #expect(!session.isAwaitingReply)
+            do {
+                _ = try await failed.value
+                Issue.record("expected a throw")
+            } catch {
+                #expect(error as? IPCError == IPCError.replyTimedOut)
+            }
+        }
+    }
+
     @Test("the reader exiting finishes the session")
     func readerExitFinishesSession() async throws {
         let pair = try SocketPairHelper.make()

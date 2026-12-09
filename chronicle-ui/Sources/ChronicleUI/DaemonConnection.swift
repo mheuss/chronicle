@@ -985,6 +985,8 @@ enum IPCError: Error, LocalizedError, Equatable {
     case writeFailed(errno: Int32)
     case readFailed(errno: Int32)
     case connectionClosed
+    /// The daemon accepted the request but sent no reply in time.
+    case replyTimedOut
     case encodingFailed
     case responseTooLarge
     /// The daemon refused the request. `code` is the stable, machine-readable
@@ -1004,6 +1006,7 @@ enum IPCError: Error, LocalizedError, Equatable {
         case .writeFailed(let e): "Write failed: \(String(cString: strerror(e)))"
         case .readFailed(let e): "Read failed: \(String(cString: strerror(e)))"
         case .connectionClosed: "Connection closed by daemon"
+        case .replyTimedOut: "Chronicle stopped answering."
         case .encodingFailed: "Failed to encode request"
         case .responseTooLarge: "Response exceeded maximum size"
         case .daemonError(let msg, _): "Daemon error: \(msg)"
@@ -1017,7 +1020,7 @@ enum IPCError: Error, LocalizedError, Equatable {
     /// ends the session but is not one of these.
     var isConnectionLoss: Bool {
         switch self {
-        case .notConnected, .writeFailed, .readFailed, .connectionClosed:
+        case .notConnected, .writeFailed, .readFailed, .connectionClosed, .replyTimedOut:
             true
         case .socketCreationFailed, .pathTooLong, .connectionFailed, .encodingFailed,
              .responseTooLarge, .daemonError, .invalidUTF8, .malformedResponse:
