@@ -1,8 +1,8 @@
 # Domain: pipeline
 
-**Status:** Decided 2026-09-17, revised 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-06, revised 2026-12-08
+**Status:** Decided 2026-09-17, revised 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-06, revised 2026-12-08, revised 2026-12-09
 **Owns:** The daemon binary itself — the stage loops that move a captured item to storage, the contracts they run on, the counters they report through, and the process that wires them together.
-**Code:** `chronicle-daemon/src/pipeline.rs`, `chronicle-daemon/src/pipeline/`, `chronicle-daemon/src/main.rs`, `chronicle-daemon/src/instance_lock.rs`, `chronicle-daemon/src/logging.rs`, `chronicle-daemon/src/loop_watchdog.rs`, `chronicle-daemon/src/settings.rs`, `chronicle-daemon/src/drop_reporter.rs`, `chronicle-daemon/src/fault_hook.rs`, `chronicle-daemon/build.rs`
+**Code:** `chronicle-daemon/src/pipeline.rs`, `chronicle-daemon/src/pipeline/`, `chronicle-daemon/src/main.rs`, `chronicle-daemon/src/instance_lock.rs`, `chronicle-daemon/src/logging.rs`, `chronicle-daemon/src/loop_watchdog.rs`, `chronicle-daemon/src/settings.rs`, `chronicle-daemon/src/drop_reporter.rs`, `chronicle-daemon/src/fault_hook.rs`, `chronicle-daemon/src/child_process.rs`, `chronicle-daemon/build.rs`
 
 ## Boundary
 
@@ -17,6 +17,7 @@
 - inside: choosing where the process logs, stderr or unified logging, and making sure a fatal error is never filtered out before exit — `chronicle-daemon/src/logging.rs` — `fatal`
 - inside: ending the process when it stops making progress, so launchd starts a fresh one — `chronicle-daemon/src/loop_watchdog.rs` — `LoopBeacon`
 - inside: debug-only hangs a VM run triggers once on purpose, to exercise the loop watchdog — `chronicle-daemon/src/fault_hook.rs` — `take`
+- inside: launching every child process under one lock, so no child inherits another's pipe — `chronicle-daemon/src/child_process.rs` — `spawn`
 - inside: persisting the daemon's process-level settings, whichever domain each key belongs to — `chronicle-daemon/src/settings.rs` — `read_capture_paused`
 - outside: producing the frames and segments these loops consume — `chronicle-daemon/src/capture_runtime.rs` — `CaptureRuntime`
 - outside: the work a stage performs once scheduled — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text`
@@ -29,6 +30,7 @@
 ## Owned Files
 
 - chronicle-daemon/build.rs
+- chronicle-daemon/src/child_process.rs
 - chronicle-daemon/src/drop_reporter.rs
 - chronicle-daemon/src/fault_hook.rs
 - chronicle-daemon/src/instance_lock.rs
@@ -59,6 +61,7 @@
 - capture — `chronicle-daemon/src/capture_runtime.rs` — `OcrSink`
 - capture — `chronicle-daemon/src/capture_supervisor.rs` — `AppMetadataProvider`
 - IPC — `chronicle-daemon/src/ipc_handler.rs` — `PipelineCounters`
+- permissions — `chronicle-daemon/src/permissions.rs` — `child_process`
 
 ## Seams
 

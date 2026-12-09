@@ -48,6 +48,7 @@ flowchart TD
 | `src/instance_lock.rs` | Single-instance lock on `chronicle.lock`, held until the runtime is dropped |
 | `src/permissions.rs` | macOS TCC permission checks (Screen Recording, Microphone) |
 | `src/pipeline.rs` | Async tasks: capture-to-store, OCR, audio-to-store, bridge thread |
+| `src/child_process.rs` | Launches every child process, under one lock |
 
 ### Startup Sequence
 
@@ -229,6 +230,10 @@ trigger you no longer want. A test that takes it hangs.
 either name.
 
 ## Key Concepts
+
+**Launching a process:** Launch a child process only through `child_process`
+(ADR-023). Its lock keeps one child from inheriting another's pipe. Clippy
+fails a launch that skips it.
 
 **Two-process architecture:** The daemon and UI are separate
 processes. If the UI crashes, capture continues. The app registers the

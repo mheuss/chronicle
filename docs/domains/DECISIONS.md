@@ -1184,3 +1184,9 @@ what was true during the walk, not of the tree today.
   that something changed, and pipeline decides what to do. Its contract term
   differs. A post carries no state, so the supervisor reads the state itself.
   A 60 s re-read while locked covers a missed unlock post.
+
+- **[2026-12-09] `child_process.rs` placed in pipeline.** CHR-212 adds it. It
+  launches every process the daemon starts, under one lock (ADR-023).
+  Pipeline starts and stops the daemon's own process. That makes permissions,
+  which launches its helper through it, depend on pipeline. Pipeline already
+  depended on permissions, so the two now depend on each other.

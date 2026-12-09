@@ -1041,6 +1041,7 @@ mod tests {
     /// `say` the phrase, encode with the production encoder, decode back to
     /// 16 kHz mono PCM — the same path the pipeline takes. Test-only.
     #[track_caller]
+    #[allow(clippy::disallowed_methods, reason = "launches from a test process")]
     fn synthesize_test_phrase(phrase: &str) -> Vec<f32> {
         use chronicle_audio::OggOpusEncoder;
 

@@ -1,0 +1,12 @@
+# A launch outside child_process can leak a pipe into another child (ADR-023).
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "use child_process::spawn (ADR-023)" },
+    { path = "std::process::Command::output", reason = "use child_process::spawn (ADR-023)" },
+    { path = "std::process::Command::status", reason = "use child_process::spawn (ADR-023)" },
+    { path = "tokio::process::Command::spawn", reason = "use child_process::spawn_tokio (ADR-023)" },
+    { path = "tokio::process::Command::output", reason = "use child_process::spawn_tokio (ADR-023)" },
+    { path = "tokio::process::Command::status", reason = "use child_process::spawn_tokio (ADR-023)" },
+    { path = "libc::posix_spawn", reason = "use child_process (ADR-023)" },
+    { path = "libc::posix_spawnp", reason = "use child_process (ADR-023)" },
+    { path = "libc::fork", reason = "use child_process (ADR-023)" },
+]

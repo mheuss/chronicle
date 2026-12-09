@@ -241,13 +241,14 @@ pub(crate) fn run_helper(
     use std::io::Read;
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new(exe)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = crate::child_process::spawn(
+        Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
