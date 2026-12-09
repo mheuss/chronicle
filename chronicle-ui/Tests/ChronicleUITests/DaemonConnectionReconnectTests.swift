@@ -143,99 +143,18 @@ struct DaemonConnectionReconnectTests {
         await log.awaitServers()
     }
 
-    @Test("a slow command reply under the bound keeps the replies from going overdue")
-    func aSlowCommandReplyUnderTheBoundIsNotOverdue() async throws {
-        let pair = try SocketPairHelper.make()
-        let conn = DaemonConnection(testingSocketFD: pair.clientFD, staleAfter: .seconds(2))
-        let serverFD = pair.serverFD
-        // The reply takes 1.4 s, like a command the daemon holds until its
-        // recv_timeout. It lands inside the 2 s bound.
-        let daemon = blockingServer {
-            guard readLineSync(from: serverFD) != nil else { return }
-            Thread.sleep(forTimeInterval: 1.4)
-            writeAll(#"{"type":"set_mic_enabled","ok":false,"state":"off","pending":true}"# + "\n", to: serverFD)
-        }
-        _ = try await conn.setMicEnabled(true)
-        _ = await daemon.value
-        // 2.6 s after connect: past the first bound, inside the one the reply restarted.
-        try await Task.sleep(for: .milliseconds(1_200))
-        #expect(!conn.replyOverdue, "a reply of any kind restarts the bound")
-        conn.disconnect()
-        Darwin.close(serverFD)
-    }
-
-    @Test("no reply for the bound marks the replies overdue and the status stale")
-    func noReplyForTheBoundIsOverdue() async throws {
-        let pair = try SocketPairHelper.make()
-        let conn = DaemonConnection(testingSocketFD: pair.clientFD, staleAfter: .milliseconds(300))
-        let serverFD = pair.serverFD
-        let daemon = blockingServer {
-            respondToOneRequest(on: serverFD, with: #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"v"}}"#)
-        }
-        _ = try await conn.requestStatus()
-        _ = await daemon.value
-        #expect(conn.currentStatus != nil)
-        #expect(!conn.replyOverdue)
-        await waitUntil(ticks: 100) { conn.replyOverdue }
-        #expect(conn.replyOverdue)
-        #expect(conn.currentStatus == nil, "an overdue connection's status is not current")
-        #expect(conn.state == .connected, "overdue is not a disconnect")
-        conn.disconnect()
-        #expect(!conn.replyOverdue, "a closed connection is not overdue")
-        Darwin.close(serverFD)
-    }
-
     @Test("onboarding treats an overdue connection as down")
     func onboardingIsConnectedIsFalseWhileOverdue() async throws {
         let pair = try SocketPairHelper.make()
-        let conn = DaemonConnection(testingSocketFD: pair.clientFD, staleAfter: .milliseconds(300))
-        let serverFD = pair.serverFD
-        let daemon = blockingServer {
-            respondToOneRequest(on: serverFD, with: #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"v"}}"#)
-        }
-        _ = try await conn.requestStatus()
-        _ = await daemon.value
+        let server = scriptedServer(on: pair.serverFD) { _ in nil }
+        let conn = DaemonConnection(
+            testingSocketFD: pair.clientFD, replyTimeout: .milliseconds(300))
         #expect(conn.isConnected)
-        await waitUntil(ticks: 100) { conn.replyOverdue }
+        _ = try? await conn.requestStatus()
         #expect(conn.state == .connected)
         #expect(!conn.isConnected)
         conn.disconnect()
-        Darwin.close(serverFD)
-    }
-
-    @Test("a reply after the bound clears overdue, and a Status makes it current again")
-    func aReplyAfterTheBoundRecovers() async throws {
-        let pair = try SocketPairHelper.make()
-        let conn = DaemonConnection(testingSocketFD: pair.clientFD, staleAfter: .milliseconds(300))
-        let serverFD = pair.serverFD
-        // A Status first, so a stale snapshot exists for a command reply to
-        // wrongly bring back.
-        let first = blockingServer {
-            respondToOneRequest(on: serverFD, with: #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"v"}}"#)
-        }
-        _ = try await conn.requestStatus()
-        _ = await first.value
-        #expect(conn.currentStatus != nil)
-        await waitUntil(ticks: 100) { conn.replyOverdue }
-        #expect(conn.replyOverdue)
-        #expect(conn.currentStatus == nil)
-        // A command reply next: any reply clears overdue.
-        let mic = blockingServer {
-            respondToOneRequest(on: serverFD, with: #"{"type":"set_mic_enabled","ok":true,"state":"on"}"#)
-        }
-        _ = try await conn.setMicEnabled(true)
-        _ = await mic.value
-        #expect(!conn.replyOverdue, "a command reply clears overdue")
-        #expect(conn.currentStatus == nil, "only a Status makes the status current")
-        let status = blockingServer {
-            respondToOneRequest(on: serverFD, with: #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"v"}}"#)
-        }
-        _ = try await conn.requestStatus()
-        _ = await status.value
-        #expect(!conn.replyOverdue)
-        #expect(conn.currentStatus != nil)
-        conn.disconnect()
-        Darwin.close(serverFD)
+        await server.value
     }
 
     @Test("status is not current until this connection's first reply")

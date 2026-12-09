@@ -108,3 +108,18 @@ func waitUntil(ticks: Int = 200, _ condition: @MainActor () -> Bool) async -> Bo
     }
     return condition()
 }
+
+/// Answers requests on `fd` until the client goes, then closes it. `reply`
+/// returns nil to leave a request unanswered.
+func scriptedServer(
+    on fd: Int32, reply: @escaping @Sendable (String) -> String?
+) -> Task<Void, Never> {
+    setReceiveTimeout(fd, seconds: 30)
+    return blockingServer {
+        defer { Darwin.close(fd) }
+        while let bytes = readLineSync(from: fd) {
+            guard let answer = reply(String(decoding: bytes, as: UTF8.self)) else { continue }
+            guard writeAll(answer + "\n", to: fd) else { return }
+        }
+    }
+}
