@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Kills the worker when a test ends, so a failed test leaves none behind.
 struct Worker {
@@ -62,10 +62,11 @@ impl Worker {
 }
 
 /// Polls `done` for up to 30 s.
+#[cfg(debug_assertions)]
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let start = std::time::Instant::now();
     while !done() {
-        assert!(Instant::now() < deadline, "{what}");
+        assert!(start.elapsed() < Duration::from_secs(30), "{what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -95,7 +96,7 @@ fn a_hung_worker_exits_when_its_stdin_closes() {
     wait_for("the worker never took the trigger", || !trigger.exists());
     assert!(
         worker.child.try_wait().unwrap().is_none(),
-        "the worker must be hung, not gone"
+        "the worker must still be running"
     );
 
     drop(worker.stdin.take());
@@ -103,6 +104,8 @@ fn a_hung_worker_exits_when_its_stdin_closes() {
         worker.child.try_wait().unwrap().is_some()
     });
     assert!(worker.child.wait().unwrap().success());
+    let reply = worker.replies.recv_timeout(Duration::from_secs(30));
+    assert!(reply.is_err(), "the worker never hung: {reply:?}");
 }
 
 #[test]

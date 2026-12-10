@@ -75,7 +75,7 @@ mod tests {
     /// The worker that `stray_output_never_reaches_a_reply` launches. It does
     /// nothing in a normal run.
     #[test]
-    fn stray_output_child() {
+    fn noisy_worker_child() {
         if std::env::var_os(STRAY_CHILD).is_none() {
             return;
         }
@@ -91,7 +91,7 @@ mod tests {
     fn stray_output_never_reaches_a_reply() {
         let mut child = child_process::spawn(
             std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "ocr_worker::tests::stray_output_child"])
+                .args(["--exact", "ocr_worker::tests::noisy_worker_child"])
                 .arg("--nocapture")
                 .env(STRAY_CHILD, "1")
                 .stdin(Stdio::piped())
