@@ -1741,10 +1741,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // Stop the capture runtime FIRST (if active) — stops SCStream and joins
     // the store loop for up to `STOP_JOIN_LIMIT`, detaching it if it is still
     // running (aborts it if the stop poisoned the engine). Must run before
-    // `audio_pipeline.stop()`
-    // so the handler Retained ref is released and the audio buffer channel
-    // can close. If no runtime is active (paused at shutdown), this is a
-    // no-op.
+    // `audio_pipeline.stop()` so the handler Retained ref is released and the
+    // audio buffer channel can close. If no runtime is active (paused at
+    // shutdown), this is a no-op.
     //
     // shutdown() returns true only when the engine is poisoned
     // (`engine_poisoned`) — escalates to exit(3) below. The poison-exit
@@ -1829,9 +1828,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         // headroom inside the launch agent's 30s ExitTimeOut — which this was
         // never the sole consumer of, and is less so now that the provision
         // wait above can add up to 5s. The other steps between them
-        // (`ipc_server.shutdown`, the engine stop in `supervisor.shutdown`, the
-        // bridge join, the audio-store await, the backfill join) have no
-        // ceiling of their own. The store loop join in `supervisor.shutdown`
+        // (`ipc_server.shutdown`, the engine stop in `supervisor.shutdown`,
+        // `stop_ocr`, the bridge join, the audio-store await, the backfill
+        // join) have no ceiling of their own. The store loop join in `supervisor.shutdown`
         // stops at `STOP_JOIN_LIMIT`. The loop watchdog ends the process if the
         // whole shutdown outruns `SIGNAL_DEADLINE` or `SHUTDOWN_LIMIT`.
         // The three graces (provision, drain, cleanup) differ in what expiry

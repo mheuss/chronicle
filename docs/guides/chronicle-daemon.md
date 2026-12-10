@@ -180,9 +180,9 @@ takes longer than 15 s:
 6. `join_cleanup_task(cleanup_handle, CLEANUP_GRACE)` — the retention cleanup
    loop, joined last so it keeps winding down while steps 1-5 drain
 
-Three tasks do not drain on a closing channel. `ocr_loop` (step 2) is aborted.
-The backfill task (step 5) and retention cleanup (step 6) watch the cancellation
-token.
+Three of the tasks these steps end do not drain on a closing channel. `ocr_loop`
+(step 2) is aborted. The backfill task (step 5) and retention cleanup (step 6)
+watch the cancellation token.
 `capture_store_loop` in step 1 does drain on a closing channel, but only until
 `STOP_JOIN_LIMIT` runs out.
 The storage status refresher watches the same token. It is spawned detached. No
@@ -249,9 +249,9 @@ join logs that loop and detaches it after `STOP_JOIN_LIMIT`. It causes no
 code-5 exit. A poisoned stop aborts it instead. Creating `hang-ocr` makes the
 OCR worker hang once, at its next image. The worker has no log, so nothing
 records that hang when it starts. Each file is deleted before its hang
-starts. Every debug daemon on the Mac reads the same directory. So do
-`cargo test -- --ignored` runs that start a real capture runtime. Remove a
-trigger you no longer want. A test that takes it hangs.
+starts. Every debug daemon on the Mac reads the same directory. So does
+`cargo test`, where a test that takes `hang-stop-join` fails or hangs. Remove a
+trigger you no longer want.
 `scripts/make-app.sh` fails a release build whose daemon binary contains
 any of the names.
 
