@@ -490,7 +490,9 @@ impl Transcriber for TranscriptionEngine {
                 // is detect-ONLY — it returns 0 segments and no text. CHR-74 T11.)
                 params.set_language(None);
                 params.set_suppress_blank(true);
-                params.set_n_threads(4); // Metal does the work; keep CPU threads modest
+                // One. Any more threads would run at normal QoS, and spin
+                // while this one waits for a CPU at utility (CHR-212).
+                params.set_n_threads(1);
                 // Pinned, not inherited: the state is shared across segments,
                 // so this stops one segment's prompt history priming the next.
                 // It is already the whisper.cpp default, but whisper-rs
@@ -549,6 +551,16 @@ mod tests {
     /// Construct a `ModelVariant` for tests via the real allow-list parser.
     fn variant(name: &str) -> ModelVariant {
         parse_variant(name).expect("test variant must be allow-listed")
+    }
+
+    #[test]
+    fn whisper_runs_on_one_thread() {
+        let calls: Vec<_> = include_str!("lib.rs")
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("params.set_n_threads("))
+            .collect();
+        assert_eq!(calls, ["params.set_n_threads(1);"]);
     }
 
     #[test]

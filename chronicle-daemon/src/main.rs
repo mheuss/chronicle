@@ -17,6 +17,7 @@ mod permissions;
 mod pipeline;
 mod power;
 mod provisioning;
+mod qos;
 mod retention_task;
 mod session_lock;
 mod settings;

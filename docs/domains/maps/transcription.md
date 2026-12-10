@@ -29,6 +29,7 @@
 ## Depends On
 
 - IPC — `chronicle-daemon/src/provisioning.rs` — `TranscriptionStats`
+- pipeline — `chronicle-daemon/src/provisioning.rs` — `at_utility`
 
 ## Depended On By
 

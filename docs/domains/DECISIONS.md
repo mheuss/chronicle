@@ -1195,3 +1195,9 @@ what was true during the walk, not of the tree today.
   runs the daemon binary as the OCR worker, with `--ocr-worker` (ADR-023).
   Starting and running a process is pipeline's placement test. The text comes
   from OCR's `extract_text`, so `SEAM-ocr-extraction` keeps its owner.
+
+- **[2026-12-10] `qos.rs` placed in pipeline.** CHR-212 adds it. It lowers a
+  thread to utility QoS for one call. Pipeline calls it around HEIF encoding
+  and transcription. The transcription domain calls it around model loads and
+  checks. It sets how the daemon's own work is scheduled. It belongs with
+  the process and not with any one kind of work.

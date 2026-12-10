@@ -60,6 +60,7 @@ chronicle-daemon/src/pipeline/metadata.rs
 chronicle-daemon/src/pipeline/sinks.rs
 chronicle-daemon/src/power.rs
 chronicle-daemon/src/provisioning.rs
+chronicle-daemon/src/qos.rs
 chronicle-daemon/src/retention_task.rs
 chronicle-daemon/src/session_lock.rs
 chronicle-daemon/src/settings.rs

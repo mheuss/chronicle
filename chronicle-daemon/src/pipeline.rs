@@ -79,7 +79,7 @@ where
     // encode_heif takes references that aren't Send, so we call it directly.
     // The capture loop is the only consumer and frames arrive at ~0.5 fps,
     // so briefly blocking the task is acceptable.
-    encode_heif(frame.sample_buffer.inner(), &image_path, HEIF_QUALITY)?;
+    crate::qos::at_utility(|| encode_heif(frame.sample_buffer.inner(), &image_path, HEIF_QUALITY))?;
 
     // Harden file permissions (encode_heif writes directly, bypassing MediaManager)
     if let Err(e) = storage.media_manager().harden_file(&image_path) {
@@ -225,8 +225,10 @@ async fn process_job(
     let engine_for_blocking = Arc::clone(&engine);
     let path = audio_path.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let pcm = chronicle_transcription::decode_opus_16k_mono(&path)?;
-        engine_for_blocking.transcribe(&pcm)
+        crate::qos::at_utility(|| {
+            let pcm = chronicle_transcription::decode_opus_16k_mono(&path)?;
+            engine_for_blocking.transcribe(&pcm)
+        })
     })
     .await;
 

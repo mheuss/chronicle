@@ -51,6 +51,7 @@ flowchart TD
 | `src/pipeline.rs` | Async tasks: capture-to-store, OCR, audio-to-store, bridge thread |
 | `src/ocr_worker.rs` | Both ends of the OCR worker process |
 | `src/child_process.rs` | Launches every child process, under one lock |
+| `src/qos.rs` | Holds a thread at utility QoS for one call |
 
 ### Startup Sequence
 
@@ -260,6 +261,15 @@ any of the names.
 **Launching a process:** Launch a child process only through `child_process`
 (ADR-023). Its lock keeps one child from inheriting another's pipe. Clippy
 fails a launch that skips it.
+
+**Priorities:** launchd runs the daemon as `Interactive`, so it and its
+children run at normal priority. A throttled permission helper misses its 1 s
+limit on a busy Mac. Three misses in a row stop capture. Run heavy work
+through `qos::at_utility`, which lowers the calling thread for that call. GCD
+work that the call starts is lowered too. Plain threads are not. That is why
+whisper runs on one thread. `taskpolicy` lowers the whole OCR worker. If the
+worker can't start that way, workers run at normal priority until the daemon
+restarts. The daemon logs one warning.
 
 **Two-process architecture:** The daemon and UI are separate
 processes. If the UI crashes, capture continues. The app registers the

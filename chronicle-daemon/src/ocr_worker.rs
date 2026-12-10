@@ -177,12 +177,17 @@ impl Worker {
     }
 }
 
-type Program = Box<dyn Fn() -> std::io::Result<Command> + Send>;
+/// Makes the worker's command. True asks for one held to utility QoS.
+type Program = Box<dyn Fn(bool) -> std::io::Result<Command> + Send>;
 
 /// Owns the OCR worker. Launches one for the first job, and another for the
 /// next job after one ends.
 pub(crate) struct OcrClient {
     program: Program,
+    /// False once the first worker held to utility QoS has failed to start.
+    hold_down: bool,
+    /// True once a worker held to utility QoS has sent any reply.
+    hold_down_works: bool,
     first_limit: Duration,
     later_limit: Duration,
     worker: Option<Worker>,
@@ -193,8 +198,16 @@ pub(crate) struct OcrClient {
 
 impl OcrClient {
     pub(crate) fn new() -> Self {
-        Self::with_program(Box::new(|| {
-            let mut command = Command::new(std::env::current_exe()?);
+        Self::with_program(Box::new(|hold_down| {
+            let exe = std::env::current_exe()?;
+            let mut command = if hold_down {
+                // taskpolicy becomes the worker, so it keeps the pid and pipes.
+                let mut command = Command::new("/usr/sbin/taskpolicy");
+                command.args(["-c", "utility"]).arg(exe);
+                command
+            } else {
+                Command::new(exe)
+            };
             command.arg(WORKER_FLAG);
             Ok(command)
         }))
@@ -203,6 +216,8 @@ impl OcrClient {
     fn with_program(program: Program) -> Self {
         Self {
             program,
+            hold_down: true,
+            hold_down_works: false,
             first_limit: FIRST_LIMIT,
             later_limit: LATER_LIMIT,
             worker: None,
@@ -226,7 +241,7 @@ impl OcrClient {
             .ok_or(OcrFailure::BadPath)?;
         let mut worker = match self.worker.take() {
             Some(worker) => worker,
-            None => match (self.program)().and_then(Worker::launch) {
+            None => match self.launch() {
                 Ok(worker) => worker,
                 Err(e) => {
                     self.note_barren();
@@ -241,6 +256,7 @@ impl OcrClient {
         };
         match worker.ask(path, limit).await {
             Ok(reply) => {
+                self.hold_down_works |= self.hold_down;
                 if matches!(reply, Reply::Text(_)) {
                     worker.has_succeeded = true;
                     self.barren = 0;
@@ -252,9 +268,32 @@ impl OcrClient {
                 if !worker.has_succeeded {
                     self.note_barren();
                 }
+                let ended = matches!(e, OcrFailure::Exited | OcrFailure::Pipe(_));
+                if ended {
+                    self.doubt_hold_down(&e);
+                }
                 worker.end().await;
                 Err(e)
             }
+        }
+    }
+
+    fn launch(&mut self) -> std::io::Result<Worker> {
+        if self.hold_down {
+            match (self.program)(true).and_then(Worker::launch) {
+                Ok(worker) => return Ok(worker),
+                Err(e) if self.hold_down_works => return Err(e),
+                Err(e) => self.doubt_hold_down(&e),
+            }
+        }
+        (self.program)(false).and_then(Worker::launch)
+    }
+
+    /// Stops holding workers down, unless that has worked before.
+    fn doubt_hold_down(&mut self, why: &dyn std::error::Error) {
+        if self.hold_down && !self.hold_down_works {
+            log::warn!("OCR workers run at normal priority from now on: {why}");
+            self.hold_down = false;
         }
     }
 
@@ -273,7 +312,7 @@ pub(crate) fn scripted(script: &str, first_limit: Duration, later_limit: Duratio
     OcrClient {
         first_limit,
         later_limit,
-        ..OcrClient::with_program(Box::new(move || {
+        ..OcrClient::with_program(Box::new(move |_| {
             let mut command = Command::new("/bin/sh");
             command.arg("-c").arg(&script);
             Ok(command)
@@ -284,7 +323,7 @@ pub(crate) fn scripted(script: &str, first_limit: Duration, later_limit: Duratio
 /// A client whose worker never launches.
 #[cfg(test)]
 pub(crate) fn unlaunchable() -> OcrClient {
-    OcrClient::with_program(Box::new(|| Err(std::io::Error::other("gone"))))
+    OcrClient::with_program(Box::new(|_| Err(std::io::Error::other("gone"))))
 }
 
 /// A worker script that answers each path with `saw <path>`, and hangs on any
@@ -462,6 +501,68 @@ read -r path"#;
             assert_eq!(client.barren, 1, "{script}");
             assert!(client.next_launch.is_some(), "{script}");
         }
+    }
+
+    fn held_down_as(program: &'static str) -> OcrClient {
+        OcrClient::with_program(Box::new(move |hold_down| {
+            let mut command = Command::new(if hold_down { program } else { "/bin/sh" });
+            command.arg("-c").arg(HANGS_ON_HANG);
+            Ok(command)
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_worker_starts_when_it_cannot_be_held_down() {
+        let mut client = held_down_as("/no/such/taskpolicy");
+        assert_eq!(text(client.extract(Path::new("/a")).await), "saw /a");
+        assert!(!client.hold_down);
+        assert_eq!(client.barren, 0);
+    }
+
+    #[tokio::test]
+    async fn a_held_down_worker_that_ends_at_once_is_replaced_by_a_plain_one() {
+        let mut client = held_down_as("/usr/bin/false");
+        client.extract(Path::new("/a")).await.unwrap_err();
+        assert!(!client.hold_down);
+        assert_eq!(text(client.extract(Path::new("/b")).await), "saw /b");
+    }
+
+    #[tokio::test]
+    async fn a_crash_keeps_workers_held_down_once_one_has_replied() {
+        for program in ["/usr/bin/false", "/no/such/taskpolicy"] {
+            let mut client = held_down_as(program);
+            client.hold_down_works = true;
+            client.extract(Path::new("/a")).await.unwrap_err();
+            assert!(client.hold_down, "{program}");
+            assert_eq!(client.barren, 1, "{program}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_shows_that_holding_down_works() {
+        let mut client = held_down_as("/bin/sh");
+        assert!(!client.hold_down_works);
+        text(client.extract(Path::new("/a")).await);
+        assert!(client.hold_down_works);
+    }
+
+    #[test]
+    fn the_worker_launches_through_taskpolicy() {
+        let command = (OcrClient::new().program)(true).unwrap();
+        let command = command.as_std();
+        assert_eq!(command.get_program(), "/usr/sbin/taskpolicy");
+        let exe = std::env::current_exe().unwrap();
+        let args: Vec<_> = command.get_args().collect();
+        let utility = std::ffi::OsStr::new("utility");
+        assert_eq!(
+            args,
+            [
+                "-c".as_ref(),
+                utility,
+                exe.as_os_str(),
+                WORKER_FLAG.as_ref()
+            ]
+        );
     }
 
     #[tokio::test]

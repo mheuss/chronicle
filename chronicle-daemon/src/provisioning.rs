@@ -533,7 +533,7 @@ pub async fn finalize_model(tmp: &Path, dest: &Path, expected_sha1: &str) -> any
         let tmp_owned = tmp.to_path_buf();
         let expected = expected_sha1.to_string();
         let matches = tokio::task::spawn_blocking(move || {
-            chronicle_transcription::verify_sha1(&tmp_owned, &expected)
+            crate::qos::at_utility(|| chronicle_transcription::verify_sha1(&tmp_owned, &expected))
         })
         .await
         // JoinError::Display forwards arbitrary panic payloads, and this
@@ -768,7 +768,9 @@ impl ProvisionerContext {
         // Off the runtime: loading a ggml model is seconds of blocking work
         // for a large variant and must not stall tokio workers (CHR-66).
         let load = tokio::task::spawn_blocking(move || {
-            chronicle_transcription::TranscriptionEngine::load(&base_dir, variant)
+            crate::qos::at_utility(|| {
+                chronicle_transcription::TranscriptionEngine::load(&base_dir, variant)
+            })
         })
         .await;
 
@@ -887,7 +889,9 @@ pub async fn boot(
     cell.set_loading(variant);
     let owned = base_dir.to_path_buf();
     let load = tokio::task::spawn_blocking(move || {
-        chronicle_transcription::TranscriptionEngine::load(&owned, variant)
+        crate::qos::at_utility(|| {
+            chronicle_transcription::TranscriptionEngine::load(&owned, variant)
+        })
     })
     .await;
 
