@@ -1907,7 +1907,7 @@ const OCR_STOPPED: &str = "OCR loop stopped";
 /// Waits for `ocr_loop` to end. The supervisor holds the queue's sender until
 /// shutdown, so ending while the event loop runs means it panicked.
 async fn ocr_loop_stopped(handle: &mut tokio::task::JoinHandle<()>) -> &'static str {
-    // A panic message can quote screenshot text, so the log leaves it out.
+    // The panic hook has already logged the message.
     let panicked = handle.await.is_err_and(|e| e.is_panic());
     log::error!("{OCR_STOPPED} (panicked: {panicked}); shutting down for a fresh process");
     OCR_STOPPED
@@ -2008,7 +2008,7 @@ mod tests {
         let (ocr_tx, ocr_rx) = tokio::sync::mpsc::channel(1);
         drop(ocr_tx);
         let ended = super::pipeline::ocr_loop(storage, ocr_rx, super::ocr_worker::unlaunchable());
-        let panicked = async { panic!("secret text") };
+        let panicked = async { panic!("on purpose") };
         for mut handle in [tokio::spawn(ended), tokio::spawn(panicked)] {
             let stopped = super::ocr_loop_stopped(&mut handle).await;
             assert_eq!(stopped, super::OCR_STOPPED);
