@@ -151,8 +151,9 @@ later one in its process. A child can be killed.
   60 s. The first Vision call after an install takes about 27 s. A worker that
   misses its limit is killed, and that screenshot stays without text.
 - **Back-off:** after a worker that ends without one text reply, the next
-  launch waits 30 s. The wait doubles each time, up to 10 minutes. Jobs wait in
-  the queue meanwhile.
+  launch waits 30 s. So does one after a failed launch. The wait doubles each
+  time, up to 10 minutes. One text reply resets it. Jobs wait in the queue
+  meanwhile.
 - **Lifetime:** the worker starts with the first screenshot. It exits when its
   stdin closes, so it can't outlive the daemon.
 - **Finding it:** it shows up as a second `chronicle-daemon` process. Find it

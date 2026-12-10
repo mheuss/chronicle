@@ -17,7 +17,7 @@
 - inside: choosing where the process logs, stderr or unified logging, and making sure a fatal error is never filtered out before exit — `chronicle-daemon/src/logging.rs` — `fatal`
 - inside: ending the process when it stops making progress, so launchd starts a fresh one — `chronicle-daemon/src/loop_watchdog.rs` — `LoopBeacon`
 - inside: debug-only hangs a VM run triggers once on purpose, to exercise the loop watchdog and the OCR worker — `chronicle-daemon/src/fault_hook.rs` — `take`
-- inside: running OCR in a child process, and killing one that hangs — `chronicle-daemon/src/ocr_worker.rs` — `run_worker`
+- inside: running OCR in a child process, and killing one that hangs — `chronicle-daemon/src/ocr_worker.rs` — `OcrClient`
 - inside: launching every child process under one lock, so no child inherits another's pipe — `chronicle-daemon/src/child_process.rs` — `spawn`
 - inside: persisting the daemon's process-level settings, whichever domain each key belongs to — `chronicle-daemon/src/settings.rs` — `read_capture_paused`
 - outside: producing the frames and segments these loops consume — `chronicle-daemon/src/capture_runtime.rs` — `CaptureRuntime`

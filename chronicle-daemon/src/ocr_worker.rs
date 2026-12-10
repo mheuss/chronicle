@@ -93,20 +93,20 @@ pub(crate) enum Reply {
     Error(String),
 }
 
-/// Why a screenshot got no reply. Every cause but `BadPath` ends the worker.
+/// Why a screenshot got no reply. All but `BadPath` and `Launch` end a worker.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OcrFailure {
     #[error("its path can't be sent to the OCR worker")]
     BadPath,
     #[error("the OCR worker didn't launch: {0}")]
     Launch(std::io::Error),
-    #[error("the OCR worker gave no reply in {0:?}, so it was replaced")]
+    #[error("the OCR worker gave no reply in {0:?}, so it was killed")]
     Timeout(Duration),
-    #[error("the OCR worker's pipe failed, so it was replaced: {0}")]
+    #[error("the OCR worker's pipe failed, so it was killed: {0}")]
     Pipe(std::io::Error),
-    #[error("the OCR worker exited, so it was replaced")]
+    #[error("the OCR worker exited")]
     Exited,
-    #[error("the OCR worker sent a malformed reply, so it was replaced")]
+    #[error("the OCR worker sent a malformed reply, so it was killed")]
     Malformed,
 }
 
@@ -167,11 +167,12 @@ impl Worker {
         if let Err(e) = self.child.start_kill() {
             log::error!("the OCR worker could not be killed: {e}");
         }
-        if tokio::time::timeout(REAP_LIMIT, self.child.wait())
-            .await
-            .is_err()
-        {
-            log::error!("the OCR worker was still running {REAP_LIMIT:?} after it was killed");
+        match tokio::time::timeout(REAP_LIMIT, self.child.wait()).await {
+            Ok(Ok(status)) => log::warn!("the OCR worker ended: {status}"),
+            Ok(Err(e)) => log::error!("the OCR worker could not be reaped: {e}"),
+            Err(_) => {
+                log::error!("the OCR worker was still running {REAP_LIMIT:?} after it was killed");
+            }
         }
     }
 }
@@ -212,8 +213,9 @@ impl OcrClient {
 
     /// Waits out the back-off. Call before taking each job.
     pub(crate) async fn ready(&mut self) {
-        if let Some(at) = self.next_launch.take() {
+        if let Some(at) = self.next_launch {
             tokio::time::sleep_until(at).await;
+            self.next_launch = None;
         }
     }
 
@@ -258,7 +260,9 @@ impl OcrClient {
 
     fn note_barren(&mut self) {
         self.barren = self.barren.saturating_add(1);
-        self.next_launch = Some(Instant::now() + backoff(self.barren));
+        let wait = backoff(self.barren);
+        log::warn!("OCR is paused for {wait:?} before the next worker launches");
+        self.next_launch = Some(Instant::now() + wait);
     }
 }
 
@@ -489,11 +493,28 @@ read -r path"#;
     }
 
     #[tokio::test]
-    async fn a_path_with_a_newline_is_refused() {
+    async fn a_path_that_cannot_be_sent_is_refused_and_keeps_the_worker() {
+        use std::os::unix::ffi::OsStrExt;
         let mut client = scripted(HANGS_ON_HANG, LONG, LONG);
-        let failure = client.extract(Path::new("/a\nb")).await.unwrap_err();
-        assert!(matches!(failure, OcrFailure::BadPath), "{failure:?}");
+        text(client.extract(Path::new("/a")).await);
+        for path in [&b"/a\nb"[..], b"/\xff"] {
+            let path = Path::new(std::ffi::OsStr::from_bytes(path));
+            let failure = client.extract(path).await.unwrap_err();
+            assert!(matches!(failure, OcrFailure::BadPath), "{failure:?}");
+            assert!(client.worker.is_some(), "{path:?}");
+        }
         assert_eq!(client.barren, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_wait_keeps_the_back_off() {
+        let mut client = unlaunchable();
+        client.extract(Path::new("/a")).await.unwrap_err();
+        let cut_short = tokio::time::timeout(Duration::from_secs(10), client.ready()).await;
+        assert!(cut_short.is_err());
+        let start = Instant::now();
+        client.ready().await;
+        assert_eq!(start.elapsed().as_secs(), 20);
     }
 
     #[test]
@@ -504,7 +525,7 @@ read -r path"#;
             (OcrFailure::Timeout(LATER_LIMIT), "no reply in 60s"),
             (
                 OcrFailure::Pipe(io()),
-                "pipe failed, so it was replaced: cause",
+                "pipe failed, so it was killed: cause",
             ),
             (OcrFailure::Exited, "exited"),
             (OcrFailure::Malformed, "malformed reply"),
