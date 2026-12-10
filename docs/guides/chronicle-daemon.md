@@ -116,10 +116,10 @@ flowchart TD
     It also stops when the first capture start after a Screen Recording grant
     fails. The daemon then runs the full teardown and exits with status 4.
     Under launchd, a fresh process starts and reads the grant at boot
-    (CHR-96). It also stops if the permission monitor task ends. The daemon
-    then exits with status 3, and launchd starts a fresh process. A daemon
-    started from Terminal does not restart after either exit. Start it again
-    by hand.
+    (CHR-96). It also stops if the permission monitor task or `ocr_loop` ends.
+    The daemon then runs the full teardown and exits with status 3, and launchd
+    starts a fresh process. A daemon started from Terminal does not restart
+    after any of these exits. Start it again by hand.
 
 ### Channel Topology
 
@@ -163,10 +163,10 @@ later one in its process. A child can be killed.
 ### Shutdown
 
 Triggered by `SIGINT` (Ctrl-C) or `SIGTERM`, by a failed first start after a
-grant, or by the permission monitor stopping (item 16). Each enters the same
-ordered teardown that cascades through the system. After a failed first start
-after a grant, an exit watchdog ends the process with status 4 if the teardown
-takes longer than 15 s:
+grant, or by the permission monitor or `ocr_loop` stopping (item 16). Each
+enters the same ordered teardown that cascades through the system. After a
+failed first start after a grant, an exit watchdog ends the process with status
+4 if the teardown takes longer than 15 s:
 
 1. `supervisor.shutdown()` — stops SCStream and joins `capture_store_loop`. The
    join waits up to `STOP_JOIN_LIMIT` (10 s). It then logs an error and detaches

@@ -44,6 +44,7 @@ pub(crate) enum LoopArm {
     Sigint,
     Sigterm,
     MonitorStopped,
+    OcrStopped,
     StreamStop,
     ScreenRead,
     MicRead,
@@ -61,11 +62,12 @@ pub(crate) enum LoopArm {
 }
 
 impl LoopArm {
-    const ALL: [LoopArm; 18] = [
+    const ALL: [LoopArm; 19] = [
         LoopArm::Boot,
         LoopArm::Sigint,
         LoopArm::Sigterm,
         LoopArm::MonitorStopped,
+        LoopArm::OcrStopped,
         LoopArm::StreamStop,
         LoopArm::ScreenRead,
         LoopArm::MicRead,
