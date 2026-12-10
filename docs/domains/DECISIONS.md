@@ -1190,3 +1190,8 @@ what was true during the walk, not of the tree today.
   Pipeline starts and stops the daemon's own process. That makes permissions,
   which launches its helper through it, depend on pipeline. Pipeline already
   depended on permissions, so the two now depend on each other.
+
+- **[2026-12-09] `ocr_worker.rs` placed in pipeline.** CHR-212 adds it. It
+  runs the daemon binary as the OCR worker, with `--ocr-worker` (ADR-023).
+  Starting and running a process is pipeline's placement test. The text comes
+  from OCR's `extract_text`, so `SEAM-ocr-extraction` keeps its owner.

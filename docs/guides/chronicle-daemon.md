@@ -48,6 +48,7 @@ flowchart TD
 | `src/instance_lock.rs` | Single-instance lock on `chronicle.lock`, held until the runtime is dropped |
 | `src/permissions.rs` | macOS TCC permission checks (Screen Recording, Microphone) |
 | `src/pipeline.rs` | Async tasks: capture-to-store, OCR, audio-to-store, bridge thread |
+| `src/ocr_worker.rs` | The OCR worker process |
 | `src/child_process.rs` | Launches every child process, under one lock |
 
 ### Startup Sequence
@@ -222,12 +223,13 @@ code-5 exit after 120 s. Creating `hang-stop-join` makes `capture_store_loop`
 hang once, at the next capture stop that closes its frame channel. That loop
 holds the OCR sender, so `ocr_loop` stays parked too. The stop join logs both
 loops and detaches them after `STOP_JOIN_LIMIT`. It causes no code-5 exit. A
-poisoned stop aborts them instead. Each file is deleted before its hang
+poisoned stop aborts them instead. Creating `hang-ocr` makes the OCR worker
+hang once, at its next image. Each file is deleted before its hang
 starts. Every debug daemon on the Mac reads the same directory. So do
 `cargo test -- --ignored` runs that start a real capture runtime. Remove a
 trigger you no longer want. A test that takes it hangs.
 `scripts/make-app.sh` fails a release build whose daemon binary contains
-either name.
+any of the names.
 
 ## Key Concepts
 

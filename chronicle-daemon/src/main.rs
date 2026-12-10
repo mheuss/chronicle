@@ -10,6 +10,7 @@ mod logging;
 mod loop_watchdog;
 mod media_presence;
 mod mic_gate;
+mod ocr_worker;
 mod permission_gate;
 mod permission_monitor;
 mod permissions;
@@ -603,6 +604,9 @@ fn main() -> std::process::ExitCode {
     ) {
         return std::process::ExitCode::from(code);
     }
+    if std::env::args_os().skip(1).eq([ocr_worker::WORKER_FLAG]) {
+        return std::process::ExitCode::from(ocr_worker::run_worker(ocr_worker::recognize));
+    }
     logging::init(DEFAULT_LOG_FILTER);
     log::info!("chronicle-daemon starting");
     std::process::ExitCode::from(exit_code_for(run_main()))
@@ -632,7 +636,8 @@ fn boot_permissions_snapshot(
 /// | 5 | The loop watchdog ended a process that stopped making progress (`process::exit`, see `loop_watchdog`) |
 ///
 /// The `--permission-status` helper has its own codes, 0 to 2, documented on
-/// `permissions::run_status_command`.
+/// `permissions::run_status_command`. The OCR worker's are on
+/// `ocr_worker::run_worker`.
 fn exit_code_for(result: Result<u8>) -> u8 {
     match result {
         Ok(code) => code,

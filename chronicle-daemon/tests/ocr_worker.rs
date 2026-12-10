@@ -1,0 +1,118 @@
+//! The `--ocr-worker` contract, checked against the built binary (ADR-023).
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+/// Kills the worker when a test ends, so a failed test leaves none behind.
+struct Worker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    replies: Receiver<String>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[allow(clippy::disallowed_methods, reason = "launches from a test process")]
+fn worker(home: &Path) -> Worker {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chronicle-daemon"))
+        .arg("--ocr-worker")
+        .current_dir(home)
+        .env("HOME", home)
+        // Stops the binary at once if it ever starts as the daemon.
+        .env("CHRONICLE_DATA_DIR", "not-absolute")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let (tx, replies) = channel();
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    Worker {
+        child,
+        stdin,
+        replies,
+    }
+}
+
+impl Worker {
+    fn send(&mut self, path: &str) {
+        writeln!(self.stdin.as_mut().unwrap(), "{path}").unwrap();
+    }
+
+    /// Waits up to 2 minutes, because a new build's first Vision call is slow.
+    fn reply(&mut self) -> String {
+        self.replies
+            .recv_timeout(Duration::from_secs(120))
+            .expect("the worker sent no reply")
+    }
+}
+
+/// Polls `done` for up to 30 s.
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_missing_image_gets_an_error_reply() {
+    let home = tempfile::tempdir().unwrap();
+    let mut worker = worker(home.path());
+    worker.send("/no/such/image.heif");
+    assert_eq!(
+        worker.reply(),
+        r#"{"error":"image not found: /no/such/image.heif"}"#
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_hung_worker_exits_when_its_stdin_closes() {
+    let home = tempfile::tempdir().unwrap();
+    let triggers = home.path().join("Library/Caches/dev.heuss.chronicle");
+    std::fs::create_dir_all(&triggers).unwrap();
+    let trigger = triggers.join("hang-ocr");
+    std::fs::write(&trigger, b"").unwrap();
+
+    let mut worker = worker(home.path());
+    worker.send("/no/such/image.heif");
+    wait_for("the worker never took the trigger", || !trigger.exists());
+    assert!(
+        worker.child.try_wait().unwrap().is_none(),
+        "the worker must be hung, not gone"
+    );
+
+    drop(worker.stdin.take());
+    wait_for("the hung worker outlived its stdin", || {
+        worker.child.try_wait().unwrap().is_some()
+    });
+    assert!(worker.child.wait().unwrap().success());
+}
+
+#[test]
+#[ignore = "needs Vision text recognition, which fails on hosted runners and in the test VM; run manually"]
+fn an_image_gets_its_text() {
+    let home = tempfile::tempdir().unwrap();
+    let image =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/ocr/tests/fixtures/sample-text.png");
+    let mut worker = worker(home.path());
+    worker.send(image.to_str().unwrap());
+    let reply = worker.reply();
+    assert!(reply.contains("Chronicle"), "{reply}");
+}
