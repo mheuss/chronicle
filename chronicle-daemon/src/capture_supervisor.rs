@@ -345,7 +345,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     }
 
     /// Run `hook` as soon as a runtime stop is known to be poisoned, before
-    /// the stop waits on its downstream tasks.
+    /// the stop waits on the store loop.
     pub fn with_on_stop_poisoned(mut self, hook: fn()) -> Self {
         self.on_stop_poisoned = hook;
         self

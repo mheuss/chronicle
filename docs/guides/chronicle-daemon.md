@@ -180,9 +180,9 @@ takes longer than 15 s:
 6. `join_cleanup_task(cleanup_handle, CLEANUP_GRACE)` — the retention cleanup
    loop, joined last so it keeps winding down while steps 1-5 drain
 
-Of the six steps above, `ocr_loop`, retention cleanup and the backfill task in
-step 5 do not drain on a closing channel. `ocr_loop` is aborted. The other two
-watch the cancellation token.
+Three tasks do not drain on a closing channel. `ocr_loop` (step 2) is aborted.
+The backfill task (step 5) and retention cleanup (step 6) watch the cancellation
+token.
 `capture_store_loop` in step 1 does drain on a closing channel, but only until
 `STOP_JOIN_LIMIT` runs out.
 The storage status refresher watches the same token. It is spawned detached. No
