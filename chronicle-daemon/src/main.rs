@@ -2052,10 +2052,24 @@ mod tests {
         assert_ne!(after.last_entry, 0, "the stall check starts once boot ends");
     }
 
+    const AGENT_PLIST: &str = include_str!("../../packaging/dev.heuss.chronicle.daemon.plist");
+
+    #[test]
+    fn the_launch_agent_runs_at_normal_priority() {
+        let value = AGENT_PLIST
+            .split("<key>ProcessType</key>")
+            .nth(1)
+            .expect("the plist sets ProcessType");
+        assert!(
+            value
+                .trim_start()
+                .starts_with("<string>Interactive</string>")
+        );
+    }
+
     #[test]
     fn exit_timeout_matches_the_launch_agent_plist() {
-        let plist = include_str!("../../packaging/dev.heuss.chronicle.daemon.plist");
-        let after_key = plist
+        let after_key = AGENT_PLIST
             .split("<key>ExitTimeOut</key>")
             .nth(1)
             .expect("the plist sets ExitTimeOut");
