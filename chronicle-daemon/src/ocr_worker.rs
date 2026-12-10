@@ -283,7 +283,11 @@ impl OcrClient {
             match (self.program)(true).and_then(Worker::launch) {
                 Ok(worker) => return Ok(worker),
                 Err(e) if self.hold_down_works => return Err(e),
-                Err(e) => self.doubt_hold_down(&e),
+                Err(e) => {
+                    let worker = (self.program)(false).and_then(Worker::launch)?;
+                    self.doubt_hold_down(&e);
+                    return Ok(worker);
+                }
             }
         }
         (self.program)(false).and_then(Worker::launch)
@@ -539,19 +543,42 @@ read -r path"#;
     }
 
     #[tokio::test]
-    async fn a_reply_shows_that_holding_down_works() {
-        let mut client = held_down_as("/bin/sh");
-        assert!(!client.hold_down_works);
-        text(client.extract(Path::new("/a")).await);
-        assert!(client.hold_down_works);
+    async fn any_reply_shows_that_holding_down_works() {
+        for reply in [r#"{"text":"x"}"#, r#"{"error":"x"}"#] {
+            let script = format!("read -r path; printf '%s\\n' '{reply}'; read -r path");
+            let mut client = scripted(&script, LONG, LONG);
+            assert!(!client.hold_down_works);
+            client.extract(Path::new("/a")).await.unwrap();
+            assert!(client.hold_down_works, "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timeout_keeps_workers_held_down() {
+        let mut client = scripted(HANGS_ON_HANG, SHORT, LONG);
+        let hung = client.extract(Path::new("/hang")).await.unwrap_err();
+        assert!(matches!(hung, OcrFailure::Timeout(SHORT)), "{hung:?}");
+        assert!(client.hold_down);
+    }
+
+    #[tokio::test]
+    async fn workers_stay_held_down_when_a_plain_one_cannot_launch_either() {
+        let mut client = unlaunchable();
+        client.extract(Path::new("/a")).await.unwrap_err();
+        assert!(client.hold_down);
     }
 
     #[test]
     fn the_worker_launches_through_taskpolicy() {
-        let command = (OcrClient::new().program)(true).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let client = OcrClient::new();
+        let plain = (client.program)(false).unwrap();
+        assert_eq!(plain.as_std().get_program(), exe);
+        assert!(plain.as_std().get_args().eq([WORKER_FLAG]));
+
+        let command = (client.program)(true).unwrap();
         let command = command.as_std();
         assert_eq!(command.get_program(), "/usr/sbin/taskpolicy");
-        let exe = std::env::current_exe().unwrap();
         let args: Vec<_> = command.get_args().collect();
         let utility = std::ffi::OsStr::new("utility");
         assert_eq!(

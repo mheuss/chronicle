@@ -78,7 +78,7 @@ where
 
     // encode_heif takes references that aren't Send, so we call it directly.
     // The capture loop is the only consumer and frames arrive at ~0.5 fps,
-    // so briefly blocking the task is acceptable.
+    // so blocking the task is acceptable.
     crate::qos::at_utility(|| encode_heif(frame.sample_buffer.inner(), &image_path, HEIF_QUALITY))?;
 
     // Harden file permissions (encode_heif writes directly, bypassing MediaManager)
@@ -1931,6 +1931,35 @@ read -r path"#;
             1,
             "a live job on a missing file fails decode and counts"
         );
+    }
+
+    #[tokio::test]
+    async fn transcription_runs_at_utility() {
+        struct SaysItsQos;
+        impl chronicle_transcription::Transcriber for SaysItsQos {
+            fn transcribe(
+                &self,
+                _: &[f32],
+            ) -> Result<
+                chronicle_transcription::Transcript,
+                chronicle_transcription::TranscriptionError,
+            > {
+                Ok(chronicle_transcription::Transcript {
+                    text: (crate::qos::current() as u32).to_string(),
+                    language: None,
+                })
+            }
+            fn variant(&self) -> &str {
+                "base"
+            }
+        }
+
+        let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
+        process_job(Arc::new(SaysItsQos), &storage, row_id, opus_path, None).await;
+
+        let seg = storage.get_audio_segment(row_id).await.unwrap();
+        let utility = libc::qos_class_t::QOS_CLASS_UTILITY as u32;
+        assert_eq!(seg.transcript, Some(utility.to_string()));
     }
 
     #[tokio::test]

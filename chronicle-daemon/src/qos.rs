@@ -19,7 +19,7 @@ impl Drop for Restore {
     }
 }
 
-fn current() -> qos_class_t {
+pub(crate) fn current() -> qos_class_t {
     let mut class = qos_class_t::QOS_CLASS_UNSPECIFIED;
     let mut priority = 0;
     // SAFETY: both pointers are valid for the call.

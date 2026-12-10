@@ -1,6 +1,6 @@
 # Domain: transcription
 
-**Status:** Decided 2026-09-17, revised 2026-09-21, revised 2026-10-05
+**Status:** Decided 2026-09-17, revised 2026-09-21, revised 2026-10-05, revised 2026-12-10
 **Owns:** Turning a stored audio segment into text, and having a working model to do it with.
 **Code:** `chronicle-daemon/crates/transcription/src/lib.rs` and `chronicle-daemon/src/provisioning.rs`
 

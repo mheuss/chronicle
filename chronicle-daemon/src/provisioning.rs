@@ -888,10 +888,9 @@ pub async fn boot(
     // "transcription engine loaded" line below is what settles it.
     cell.set_loading(variant);
     let owned = base_dir.to_path_buf();
+    // Not at utility: the permission monitor waits for this load.
     let load = tokio::task::spawn_blocking(move || {
-        crate::qos::at_utility(|| {
-            chronicle_transcription::TranscriptionEngine::load(&owned, variant)
-        })
+        chronicle_transcription::TranscriptionEngine::load(&owned, variant)
     })
     .await;
 
