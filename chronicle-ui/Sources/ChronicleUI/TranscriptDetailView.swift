@@ -20,7 +20,7 @@ struct TranscriptDetailView: View {
             switch state {
             case .loading:
                 Group {
-                    if connection.state == .connected {
+                    if connection.isConnected {
                         ProgressView("Loading…")
                     } else {
                         ProgressView("Waiting for Chronicle…")
@@ -52,8 +52,8 @@ struct TranscriptDetailView: View {
                 )
             }
         }
-        .task(id: LoadKey(ref: ref, connected: connection.state == .connected)) {
-            await load(connected: connection.state == .connected)
+        .task(id: LoadKey(ref: ref, connected: connection.isConnected)) {
+            await load(connected: connection.isConnected)
         }
         .onChange(of: state) { old, new in
             TranscriptLoadState.pauseOnLeavingLoaded(from: old, to: new, playback)
