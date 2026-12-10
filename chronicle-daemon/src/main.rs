@@ -1201,8 +1201,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // technically still unfinished. Harmless: by then the superseded task has
     // already sent its event and has nothing left but to return.)
     let mut loop_poisoned = false;
-    // Set when a task that must outlive the loop ends. The daemon then shuts
-    // down in full and exits with code 3.
+    // Set when the permission monitor or `ocr_loop` ends early. The daemon then
+    // shuts down in full and exits with code 3.
     let mut stopped: Option<&'static str> = None;
     // Set when the first start after a grant fails (design §4). The daemon
     // then shuts down in full and exits with this code.
@@ -1760,7 +1760,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // audio_pipeline.stop() (which needs &mut self) can run next.
     let poisoned = supervisor.shutdown().await;
 
-    // A handle that already finished must not be awaited again.
+    // The OCR arm already took this handle's result, and a second await panics.
     if stopped != Some(OCR_STOPPED) && stop_ocr(ocr_handle).await {
         shutdown_failed = true;
     }
@@ -1919,7 +1919,7 @@ async fn stop_ocr(handle: tokio::task::JoinHandle<()>) -> bool {
     handle.abort();
     match handle.await {
         Err(e) if e.is_panic() => {
-            log::error!("OCR loop panicked before shutdown");
+            log::error!("OCR loop failed: {e}");
             true
         }
         _ => false,
