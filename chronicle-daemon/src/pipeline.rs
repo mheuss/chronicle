@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use chronicle_audio::CompletedSegment;
 use chronicle_capture::{CapturedFrame, encode_heif};
-use chronicle_ocr::extract_text;
 use chronicle_storage::{AudioSegmentMetadata, ScreenshotMetadata, Storage};
 use tokio::sync::mpsc;
+
+use crate::ocr_worker::{OcrClient, Reply};
 
 const HEIF_QUALITY: f64 = 0.65;
 
@@ -156,26 +157,28 @@ where
 
 /// Run OCR on stored screenshots and index the extracted text.
 ///
-/// Runs until the OCR channel closes (capture→store loop exited).
-pub async fn ocr_loop(storage: Arc<Storage>, mut ocr_rx: mpsc::Receiver<(i64, PathBuf)>) {
-    while let Some((row_id, image_path)) = ocr_rx.recv().await {
-        let path = image_path.clone();
-        let result = tokio::task::spawn_blocking(move || extract_text(&path)).await;
-
-        match result {
-            Ok(Ok(text)) => {
+/// Runs until the OCR channel closes. A screenshot whose OCR fails stays
+/// without text.
+pub async fn ocr_loop(
+    storage: Arc<Storage>,
+    mut ocr_rx: mpsc::Receiver<(i64, PathBuf)>,
+    mut ocr: OcrClient,
+) {
+    loop {
+        ocr.ready().await;
+        let Some((row_id, image_path)) = ocr_rx.recv().await else {
+            break;
+        };
+        match ocr.extract(&image_path).await {
+            Ok(Reply::Text(text)) => {
                 if !text.is_empty()
                     && let Err(e) = storage.update_ocr_text(row_id, text).await
                 {
                     log::error!("Failed to store OCR text for screenshot {row_id}: {e}");
                 }
             }
-            Ok(Err(e)) => {
-                log::warn!("OCR failed for screenshot {row_id}: {e}");
-            }
-            Err(e) => {
-                log::error!("OCR task panicked for screenshot {row_id}: {e}");
-            }
+            Ok(Reply::Error(e)) => log::warn!("OCR failed for screenshot {row_id}: {e}"),
+            Err(e) => log::warn!("OCR failed for screenshot {row_id}: {e}"),
         }
     }
     log::info!("OCR loop exiting (channel closed)");
@@ -653,8 +656,9 @@ async fn process_audio_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ocr_worker;
     use chronicle_storage::StorageConfig;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
     /// A transcription sink that reports `Disabled` for every job, which is
@@ -724,91 +728,79 @@ mod tests {
             .unwrap()
     }
 
-    /// Path to the OCR test fixture with known text.
-    fn sample_text_image() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crates/ocr/tests/fixtures/sample-text.png")
-    }
-
-    /// Path to the OCR test fixture with no text (blank).
-    fn blank_image() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crates/ocr/tests/fixtures/blank.png")
-    }
-
-    #[tokio::test]
-    #[ignore = "needs Vision text recognition, which fails on hosted runners with VisionError(__objc2.missingError error 0); run manually"]
-    async fn ocr_loop_stores_extracted_text() {
+    /// Runs `ocr_loop` over one screenshot per path, with a worker that runs
+    /// `script`. Returns each screenshot's stored text.
+    async fn ocr_texts(script: &str, paths: &[&str]) -> Vec<Option<String>> {
         let (storage, _dir) = temp_storage().await;
-        let image_path = sample_text_image();
-        let row_id =
-            insert_test_screenshot(&storage, image_path.to_str().unwrap(), 1_700_000_000_000).await;
-
         let (ocr_tx, ocr_rx) = mpsc::channel(32);
-        ocr_tx.try_send((row_id, image_path)).unwrap();
+        let mut rows = Vec::new();
+        for (i, path) in paths.iter().enumerate() {
+            let row_id = insert_test_screenshot(&storage, path, 1_700_000_000_000 + i as i64).await;
+            ocr_tx.try_send((row_id, PathBuf::from(path))).unwrap();
+            rows.push(row_id);
+        }
         drop(ocr_tx); // close channel so loop exits after processing
 
-        ocr_loop(storage.clone(), ocr_rx).await;
+        let ocr = ocr_worker::scripted(script, Duration::from_secs(30), Duration::from_millis(500));
+        ocr_loop(storage.clone(), ocr_rx, ocr).await;
 
-        let screenshot = storage.get_screenshot(row_id).await.unwrap();
-        assert!(
-            screenshot.ocr_text.is_some(),
-            "expected OCR text to be stored for screenshot with known text"
-        );
-        let text = screenshot.ocr_text.unwrap();
-        assert!(!text.is_empty(), "expected non-empty OCR text");
+        let mut texts = Vec::new();
+        for row_id in rows {
+            texts.push(storage.get_screenshot(row_id).await.unwrap().ocr_text);
+        }
+        texts
     }
 
     #[tokio::test]
-    #[ignore = "needs Vision text recognition; passes vacuously on hosted runners, where Vision returns VisionError(__objc2.missingError error 0); run manually"]
+    async fn ocr_loop_stores_extracted_text() {
+        let texts = ocr_texts(ocr_worker::HANGS_ON_HANG, &["/a.heif"]).await;
+        assert_eq!(texts, [Some("saw /a.heif".into())]);
+    }
+
+    #[tokio::test]
     async fn ocr_loop_skips_empty_text() {
-        let (storage, _dir) = temp_storage().await;
-        let image_path = blank_image();
-        let row_id =
-            insert_test_screenshot(&storage, image_path.to_str().unwrap(), 1_700_000_001_000).await;
-
-        let (ocr_tx, ocr_rx) = mpsc::channel(32);
-        ocr_tx.try_send((row_id, image_path)).unwrap();
-        drop(ocr_tx);
-
-        ocr_loop(storage.clone(), ocr_rx).await;
-
-        let screenshot = storage.get_screenshot(row_id).await.unwrap();
-        assert!(
-            screenshot.ocr_text.is_none(),
-            "expected no OCR text stored for blank image, got: {:?}",
-            screenshot.ocr_text
-        );
+        let script = r#"while read -r path; do printf '{"text":""}\n'; done"#;
+        assert_eq!(ocr_texts(script, &["/a.heif"]).await, [None]);
     }
 
     #[tokio::test]
-    #[ignore = "needs Vision text recognition, which fails on hosted runners with VisionError(__objc2.missingError error 0); run manually"]
-    async fn ocr_loop_continues_on_missing_image() {
-        let (storage, _dir) = temp_storage().await;
-        let missing_path = PathBuf::from("/nonexistent/image.png");
-        let row_id_bad =
-            insert_test_screenshot(&storage, "/nonexistent/image.png", 1_700_000_002_000).await;
+    async fn ocr_loop_continues_after_an_error_reply() {
+        let script = r#"
+read -r path; printf '{"error":"image not found"}\n'
+read -r path; printf '{"text":"found"}\n'
+read -r path"#;
+        let texts = ocr_texts(script, &["/missing.heif", "/b.heif"]).await;
+        assert_eq!(texts, [None, Some("found".into())]);
+    }
 
-        let image_path = sample_text_image();
-        let row_id_good =
-            insert_test_screenshot(&storage, image_path.to_str().unwrap(), 1_700_000_003_000).await;
-
-        let (ocr_tx, ocr_rx) = mpsc::channel(32);
-        // Send bad path first, then good path
-        ocr_tx.try_send((row_id_bad, missing_path)).unwrap();
-        ocr_tx.try_send((row_id_good, image_path)).unwrap();
-        drop(ocr_tx);
-
-        ocr_loop(storage.clone(), ocr_rx).await;
-
-        // Bad one should have no OCR text
-        let bad = storage.get_screenshot(row_id_bad).await.unwrap();
-        assert!(bad.ocr_text.is_none(), "no OCR text for missing image");
-
-        // Good one should still be processed
-        let good = storage.get_screenshot(row_id_good).await.unwrap();
-        assert!(
-            good.ocr_text.is_some(),
-            "OCR text should be stored even after a previous failure"
+    #[tokio::test]
+    async fn ocr_loop_stores_text_after_a_hung_call() {
+        let paths = ["/a.heif", "/hang.heif", "/b.heif"];
+        let texts = ocr_texts(ocr_worker::HANGS_ON_HANG, &paths).await;
+        assert_eq!(
+            texts,
+            [Some("saw /a.heif".into()), None, Some("saw /b.heif".into())]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ocr_loop_takes_no_jobs_during_the_back_off() {
+        let (storage, _dir) = temp_storage().await;
+        let (ocr_tx, ocr_rx) = mpsc::channel(2);
+        for row_id in 1..=2 {
+            ocr_tx.try_send((row_id, PathBuf::from("/a.heif"))).unwrap();
+        }
+        let looping = tokio::spawn(ocr_loop(storage, ocr_rx, ocr_worker::unlaunchable()));
+
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert_eq!(
+            ocr_tx.capacity(),
+            1,
+            "the second job must wait in the queue"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(ocr_tx.capacity(), 2, "the back-off must end");
+        looping.abort();
     }
 
     #[tokio::test]
@@ -818,7 +810,7 @@ mod tests {
         drop(_ocr_tx); // close immediately
 
         // Should return promptly without hanging
-        ocr_loop(storage, ocr_rx).await;
+        ocr_loop(storage, ocr_rx, OcrClient::new()).await;
     }
 
     #[tokio::test]

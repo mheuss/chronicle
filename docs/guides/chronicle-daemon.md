@@ -31,6 +31,7 @@ flowchart TD
     subgraph Pipelines
         CE -->|frame_rx| CSL[capture_store_loop]
         CSL -->|ocr_tx| OCR[ocr_loop]
+        OCR <-->|image path, text| W[OCR worker process]
         AP -->|segment_rx| BT[Bridge Thread]
         BT -->|audio_tx| ASL[audio_store_loop]
     end
@@ -48,7 +49,7 @@ flowchart TD
 | `src/instance_lock.rs` | Single-instance lock on `chronicle.lock`, held until the runtime is dropped |
 | `src/permissions.rs` | macOS TCC permission checks (Screen Recording, Microphone) |
 | `src/pipeline.rs` | Async tasks: capture-to-store, OCR, audio-to-store, bridge thread |
-| `src/ocr_worker.rs` | The OCR worker process |
+| `src/ocr_worker.rs` | Both ends of the OCR worker process |
 | `src/child_process.rs` | Launches every child process, under one lock |
 
 ### Startup Sequence
@@ -126,7 +127,7 @@ CaptureEngine → [frame_rx: mpsc] → Task A (capture_store_loop)
                                         ↓ encode HEIF, insert DB
                                         ↓ try_send (lossy, best-effort)
                                    [ocr_tx: tokio::mpsc(1024)] → Task B (ocr_loop)
-                                                                      ↓ Vision OCR
+                                                                      ↓ OCR worker process
                                                                       ↓ update DB
 
 AudioPipeline → [segment_rx: std::sync::mpsc] → Bridge Thread
@@ -138,6 +139,24 @@ AudioPipeline → [segment_rx: std::sync::mpsc] → Bridge Thread
 Capture-to-OCR is lossy (`try_send`) because OCR is slow and screenshots are
 supplementary. Audio is lossless (`blocking_send`) because dropping a 30-second
 segment means data loss.
+
+### OCR Worker
+
+`ocr_loop` sends each image path to a child process and gets one line of JSON
+back (ADR-023). The child is the daemon binary, run with `--ocr-worker`.
+Apple's Vision framework sometimes hangs forever, and a hung call blocks every
+later one in its process. A child can be killed.
+
+- **Limits:** a worker gets 5 minutes per image until its first text reply, then
+  60 s. The first Vision call after an install takes about 27 s. A worker that
+  misses its limit is killed, and that screenshot stays without text.
+- **Back-off:** after a worker that ends without one text reply, the next
+  launch waits 30 s. The wait doubles each time, up to 10 minutes. Jobs wait in
+  the queue meanwhile.
+- **Lifetime:** the worker starts with the first screenshot. It exits when its
+  stdin closes, so it can't outlive the daemon.
+- **Finding it:** it shows up as a second `chronicle-daemon` process. Find it
+  with `pgrep -f -- --ocr-worker`.
 
 ### Shutdown
 
@@ -239,7 +258,8 @@ fails a launch that skips it.
 
 **Two-process architecture:** The daemon and UI are separate
 processes. If the UI crashes, capture continues. The app registers the
-daemon as a login agent; see Installing in the README.
+daemon as a login agent; see Installing in the README. The daemon also runs a
+child process for OCR; see OCR Worker.
 
 **Async OCR (and future transcription):** Capture and storage are the
 critical path. OCR already runs behind the main ingestion loop, and any future
@@ -486,10 +506,12 @@ The real-model transcription tests also need `CHRONICLE_DATA_DIR` set to an
 absolute path. Its `models/` directory must hold `ggml-base.bin`. macOS refuses a terminal
 process inside the App Group container, so the default root does not work here.
 
-Most of the Vision OCR tests in `chronicle-ocr` and `pipeline.rs` are
-`#[ignore]`d too. They need no permissions, but Vision fails on GitHub's hosted
-runners, so they only run with `--ignored`. `extract_text_never_panics` still
-runs in CI. There it only covers Vision's error path.
+The tests that need text from Vision, in `chronicle-ocr` and
+`tests/ocr_worker.rs`, are `#[ignore]`d too. They need no permissions, but
+Vision fails on GitHub's hosted runners and in a macOS VM, so they only run
+with `--ignored`. `extract_text_never_panics` still runs in CI. There it only
+covers Vision's error path. The `ocr_loop` tests use a shell script as the
+worker, so they need no Vision.
 
 ### Continuous integration
 

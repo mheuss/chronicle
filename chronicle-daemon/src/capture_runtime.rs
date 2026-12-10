@@ -33,6 +33,7 @@ use chronicle_storage::Storage;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::ocr_worker::OcrClient;
 use crate::pipeline;
 use crate::pipeline::counters::PipelineCounters;
 use crate::pipeline::sinks::{AppMetadataProvider, OcrSink};
@@ -88,7 +89,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureRuntime<'a, M> {
         ));
 
         let ocr_storage = Arc::clone(&storage);
-        let ocr_handle = tokio::spawn(pipeline::ocr_loop(ocr_storage, ocr_rx));
+        let ocr_handle = tokio::spawn(pipeline::ocr_loop(ocr_storage, ocr_rx, OcrClient::new()));
 
         Ok(Self {
             engine: Some(engine),
