@@ -17,6 +17,9 @@ struct CaptureAvailabilityTests {
         #expect(classify(.disconnected, nil, background: false) == .backgroundOff)
         #expect(classify(.connecting, nil, windowOpen: true) == .starting)
         #expect(classify(.disconnected, nil, windowOpen: false) == .notRunning)
+        #expect(classify(.disconnected, nil, windowOpen: true, overdue: true) == .notRunning)
+        #expect(classify(.connecting, nil, windowOpen: true, overdue: true) == .notRunning)
+        #expect(classify(.disconnected, nil, background: false, overdue: true) == .backgroundOff)
     }
 
     @Test func connectedWithNoCurrentStatusIsStartingUntilRepliesGoOverdue() {

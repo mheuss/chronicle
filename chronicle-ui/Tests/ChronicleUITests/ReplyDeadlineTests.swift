@@ -286,4 +286,108 @@ struct ReplyDeadlineTests {
         conn.disconnect()
         await log.awaitServers()
     }
+
+    @MainActor private final class Seen {
+        weak var conn: DaemonConnection?
+        var overdueAtRetry = false
+        var attempts = 0
+    }
+
+    /// Background capture on, inside its starting window.
+    private func backgroundOn() -> BackgroundService {
+        let name = "dev.heuss.chronicle.tests.ReplyDeadline"
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+        return BackgroundService(
+            agent: FakeLoginService("agent", log: CallLog()),
+            mainApp: FakeLoginService("app", log: CallLog()),
+            defaults: defaults, fingerprint: "fp", isInApplicationsFolder: true)
+    }
+
+    @Test("the UI says not running across reconnects until the daemon answers")
+    func overdueHoldsUntilAReply() async throws {
+        let log = FactoryLog()
+        let answering = TestSwitch()
+        let background = backgroundOn()
+        let conn = connection(log: log, replyTimeout: .seconds(1)) { _ in
+            answering.isOn ? Self.statusReply : nil
+        }
+        #expect(conn.availability(background: background) == .starting)
+        defer { conn.disconnect() }
+        conn.connect()
+        await waitUntil(ticks: 1_000) { log.count >= 2 && conn.state == .connected }
+        #expect(log.count >= 2, "no second connection: \(log.count)")
+        #expect(conn.replyOverdue)
+        #expect(conn.availability(background: background) == .notRunning)
+        answering.turnOn()
+        await waitUntil(ticks: 2_000) { !conn.replyOverdue && conn.currentStatus != nil }
+        #expect(!conn.replyOverdue)
+        #expect(conn.currentStatus != nil)
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
+    @Test("a connection attempt that fails clears overdue")
+    func aFailedAttemptClearsOverdue() async throws {
+        let log = FactoryLog()
+        let seen = Seen()
+        let conn = DaemonConnection(connectionFactory: {
+            guard log.count == 0 else {
+                if let conn = seen.conn, conn.replyOverdue { seen.overdueAtRetry = true }
+                throw IPCError.connectionFailed(errno: ECONNREFUSED)
+            }
+            return try serve(log) { _ in nil }
+        }, replyTimeout: .milliseconds(300))
+        seen.conn = conn
+        defer { conn.disconnect() }
+        conn.connect()
+        await waitUntil(ticks: 1_000) { seen.overdueAtRetry && !conn.replyOverdue }
+        #expect(seen.overdueAtRetry, "overdue did not reach the retry")
+        #expect(!conn.replyOverdue)
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
+    @Test("a cancelled attempt that fails leaves overdue alone")
+    func aCancelledAttemptLeavesOverdue() async throws {
+        let log = FactoryLog()
+        let gate = AsyncGate()
+        defer { Task { await gate.open() } }
+        let seen = Seen()
+        let conn = DaemonConnection(connectionFactory: {
+            seen.attempts += 1
+            if seen.attempts == 2 {
+                await gate.wait()
+                throw IPCError.connectionFailed(errno: ECONNREFUSED)
+            }
+            return try serve(log) { _ in nil }
+        }, replyTimeout: .seconds(3))
+        defer { conn.disconnect() }
+        conn.connect()
+        await waitUntil(ticks: 1_500) { seen.attempts == 2 }
+        #expect(conn.replyOverdue)
+        conn.reconnectNow()
+        await waitUntil { log.count == 2 }
+        #expect(log.count == 2)
+        await gate.open()
+        // Well inside the new connection's 3 s timeout, which would set
+        // overdue again.
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(conn.replyOverdue)
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
+    @Test("disconnect clears overdue")
+    func disconnectClearsOverdue() async throws {
+        let pair = try SocketPairHelper.make()
+        let server = scriptedServer(on: pair.serverFD) { _ in nil }
+        let conn = DaemonConnection(
+            testingSocketFD: pair.clientFD, replyTimeout: .milliseconds(300))
+        _ = try? await conn.requestStatus()
+        #expect(conn.replyOverdue)
+        conn.disconnect()
+        #expect(!conn.replyOverdue)
+        await server.value
+    }
 }

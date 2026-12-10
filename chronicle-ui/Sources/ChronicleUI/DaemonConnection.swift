@@ -34,8 +34,9 @@ final class DaemonConnection {
     static let defaultReplyTimeout: Duration = .seconds(30)
     let replyTimeout: Duration
 
-    /// True from a reply timeout until the connection closes. It also makes
-    /// `currentStatus` nil.
+    /// True from a reply timeout until a reply arrives, a connection attempt
+    /// fails, or `disconnect()` runs. It outlives the connection, so a retry
+    /// doesn't read as starting. It also makes `currentStatus` nil.
     private(set) var replyOverdue = false
 
     // MARK: - Socket Path
@@ -166,7 +167,9 @@ final class DaemonConnection {
                     break
                 } catch {
                     // Establishment failed. The backoff below is shared with
-                    // the race returning, which does not throw.
+                    // the race returning, which does not throw. A cancelled
+                    // attempt says nothing about the daemon.
+                    if !Task.isCancelled { replyOverdue = false }
                 }
                 // Only this task's own session is ours to close. A cancelled
                 // task is one `disconnect()` already cleaned up after, and by
@@ -186,6 +189,7 @@ final class DaemonConnection {
         reconnectTask?.cancel()
         reconnectTask = nil
         closeSocket()
+        replyOverdue = false
         state = .disconnected
     }
 
@@ -458,6 +462,7 @@ final class DaemonConnection {
             let deadline = self.replyDeadline(for: mySession)
             defer { deadline.cancel() }
             let responseLine = try await mySession.send(line)
+            if self.session === mySession { self.replyOverdue = false }
             let responseData = Data(responseLine.utf8)
             // Before `Res`: a `Res` whose payload is optional decodes an error
             // reply as a success with no payload.
@@ -586,7 +591,6 @@ final class DaemonConnection {
         session?.close()
         session = nil
         statusIsCurrent = false
-        replyOverdue = false
         requestQueue = nil
     }
 
