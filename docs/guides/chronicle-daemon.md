@@ -146,14 +146,14 @@ segment means data loss.
 
 `ocr_loop` sends each image path to a child process and gets one line of JSON
 back (ADR-023). The child is the daemon binary, run with `--ocr-worker`.
-Apple's Vision framework sometimes hangs forever, and a hung call blocks every
+Apple's Vision framework sometimes hangs forever. A hung call blocks every
 later one in its process. A child can be killed.
 
 - **Limits:** a worker gets 5 minutes per image until its first text reply, then
   60 s. The first Vision call after an install takes about 27 s. A worker that
-  misses its limit is killed, and that screenshot stays without text.
-- **Back-off:** after a worker that ends without one text reply, the next
-  launch waits 30 s. So does one after a failed launch. The wait doubles each
+  misses its limit is killed. That screenshot stays without text.
+- **Back-off:** if a worker ends without sending one text reply, the next
+  launch waits 30 s. A failed launch gets the same wait. The wait doubles each
   time, up to 10 minutes. One text reply resets it. Jobs wait in the queue
   meanwhile.
 - **Lifetime:** the worker starts with the first screenshot. It exits when its
@@ -521,10 +521,10 @@ The real-model transcription tests also need `CHRONICLE_DATA_DIR` set to an
 absolute path. Its `models/` directory must hold `ggml-base.bin`. macOS refuses a terminal
 process inside the App Group container, so the default root does not work here.
 
-The tests that need text from Vision, in `chronicle-ocr` and
-`tests/ocr_worker.rs`, are `#[ignore]`d too. They need no permissions, but
-Vision fails on GitHub's hosted runners and in a macOS VM, so they only run
-with `--ignored`. `extract_text_never_panics` still runs in CI. There it only
+Some tests need text from Vision. They are in `chronicle-ocr` and
+`tests/ocr_worker.rs`, and they are `#[ignore]`d too. They need no
+permissions. Vision fails on GitHub's hosted runners and in a macOS VM, so
+they only run with `--ignored`. `extract_text_never_panics` still runs in CI. There it only
 covers Vision's error path. The `ocr_loop` tests use a shell script as the
 worker, so they need no Vision.
 

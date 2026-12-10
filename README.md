@@ -12,9 +12,9 @@ the original Rewind app.
 Chronicle uses a two-process design:
 
 - **chronicle-daemon** (Rust): Background service that handles screen capture,
-  OCR, audio capture, storage, and IPC. It runs OCR in a child process that it
-  can kill if OCR hangs. Listens on a Unix domain socket. It
-  runs as a per-user login agent that the app registers. During development
+  OCR, audio capture, storage, and IPC. It listens on a Unix domain socket. It
+  runs OCR in a child process that it can kill if OCR hangs. It runs as a
+  per-user login agent that the app registers. During development
   you can run it by hand. See Installing.
 
 - **chronicle-ui** (Swift/SwiftUI): Menu bar app that connects to the daemon

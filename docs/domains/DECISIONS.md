@@ -1187,9 +1187,10 @@ what was true during the walk, not of the tree today.
 
 - **[2026-12-09] `child_process.rs` placed in pipeline.** CHR-212 adds it. It
   launches every process the daemon starts, under one lock (ADR-023).
-  Pipeline starts and stops the daemon's own process. That makes permissions,
-  which launches its helper through it, depend on pipeline. Pipeline already
-  depended on permissions, so the two now depend on each other.
+  Pipeline starts and stops the daemon's own process. That makes permissions
+  depend on pipeline, because permissions launches its helper through it.
+  Pipeline already depended on permissions, so the two now depend on each
+  other.
 
 - **[2026-12-09] `ocr_worker.rs` placed in pipeline.** CHR-212 adds it. It
   runs the daemon binary as the OCR worker, with `--ocr-worker` (ADR-023).
