@@ -326,19 +326,38 @@ final class DaemonConnection {
         return response.hit
     }
 
+    /// Transcript fetches that timed out, across every window, since a first
+    /// fetch last got a reply.
+    private(set) var segmentFetchTimeouts = 0
+
     /// Fetch one audio segment by id. Returns `nil` when the id is unknown,
     /// such as after retention cleanup. Throws `daemonError` when the daemon
-    /// reports a failure or doesn't know the request.
-    func getAudioSegment(id: Int64) async throws -> AudioSegmentDetail? {
+    /// reports a failure or doesn't know the request. `isResend` marks a
+    /// window's automatic reload, whose reply leaves `segmentFetchTimeouts`
+    /// alone.
+    func getAudioSegment(id: Int64, isResend: Bool = false) async throws -> AudioSegmentDetail? {
         struct Req: Codable, Sendable {
             let type: String
             let id: Int64
         }
-        let response = try await sendRequest(
-            Req(type: "get_audio_segment", id: id),
-            expecting: GetAudioSegmentResponse.self
-        )
-        return response.segment
+        do {
+            let response = try await sendRequest(
+                Req(type: "get_audio_segment", id: id),
+                expecting: GetAudioSegmentResponse.self
+            )
+            if !isResend { segmentFetchTimeouts = 0 }
+            return response.segment
+        } catch let error as IPCError {
+            switch error {
+            case .replyTimedOut:
+                segmentFetchTimeouts += 1
+            case .daemonError, .malformedResponse:
+                if !isResend { segmentFetchTimeouts = 0 }
+            default:
+                break
+            }
+            throw error
+        }
     }
 
     /// Ask the daemon for a playable file for one audio segment. Returns `nil`

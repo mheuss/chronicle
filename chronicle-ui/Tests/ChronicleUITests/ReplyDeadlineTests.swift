@@ -11,6 +11,8 @@ struct ReplyDeadlineTests {
     nonisolated static func segmentReply(id: Int) -> String {
         #"{"type":"get_audio_segment","ok":true,"segment":{"id":\#(id),"start_timestamp_ms":1700000000000,"end_timestamp_ms":1700000030000,"source":"mic","transcript":null,"transcribed":true}}"#
     }
+    nonisolated static let errorReply =
+        #"{"type":"error","ok":false,"code":"invalid_request","message":"no"}"#
 
     /// Makes a socket pair with a scripted server on it. Returns the client end.
     private func serve(
@@ -207,5 +209,53 @@ struct ReplyDeadlineTests {
         #expect(!conn.replyOverdue)
         conn.disconnect()
         await server.value
+    }
+
+    @Test("each unanswered transcript fetch counts, and heartbeats don't reset the count")
+    func unansweredFetchesCount() async throws {
+        let log = FactoryLog()
+        let conn = connection(log: log, replyTimeout: .seconds(3)) {
+            $0.contains("get_audio_segment") ? nil : Self.statusReply
+        }
+        defer { conn.disconnect() }
+        conn.connect()
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
+        #expect(await ipcError { _ = try await conn.getAudioSegment(id: 3) } == .replyTimedOut)
+        #expect(conn.segmentFetchTimeouts == 1)
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil },
+                     "no heartbeat answered after the reconnect")
+        #expect(conn.segmentFetchTimeouts == 1)
+        #expect(await ipcError {
+            _ = try await conn.getAudioSegment(id: 3, isResend: true)
+        } == .replyTimedOut)
+        #expect(conn.segmentFetchTimeouts == 2)
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
+        #expect(conn.segmentFetchTimeouts == 2)
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
+    @Test("only a first fetch's reply resets the count",
+          arguments: [ReplyDeadlineTests.segmentReply(id: 3), ReplyDeadlineTests.errorReply])
+    func onlyAFirstFetchResetsTheCount(reply: String) async throws {
+        let log = FactoryLog()
+        let answering = TestSwitch()
+        let conn = connection(log: log, replyTimeout: .seconds(3)) { request in
+            guard request.contains("get_audio_segment") else { return Self.statusReply }
+            return answering.isOn ? reply : nil
+        }
+        defer { conn.disconnect() }
+        conn.connect()
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
+        _ = try? await conn.getAudioSegment(id: 3)
+        #expect(conn.segmentFetchTimeouts == 1)
+        answering.turnOn()
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
+        _ = try? await conn.getAudioSegment(id: 3, isResend: true)
+        #expect(conn.segmentFetchTimeouts == 1, "a resend's reply must not reset the count")
+        _ = try? await conn.getAudioSegment(id: 3)
+        #expect(conn.segmentFetchTimeouts == 0)
+        conn.disconnect()
+        await log.awaitServers()
     }
 }

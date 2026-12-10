@@ -7,6 +7,8 @@ struct TranscriptDetailView: View {
     @State private var state: TranscriptLoadState = .loading
     @State private var playback: PlaybackController?
     @State private var autoplayWanted = false
+    /// The ref this window last sent a fetch for.
+    @State private var fetchedRef: TranscriptRef?
 
     private struct LoadKey: Hashable {
         let ref: TranscriptRef
@@ -129,9 +131,18 @@ struct TranscriptDetailView: View {
     private func load(connected: Bool) async {
         state = .loading
         guard connected else { return }
+        let isFirst = fetchedRef != ref
+        guard TranscriptLoadState.shouldFetch(
+            isFirst: isFirst, timeouts: connection.segmentFetchTimeouts
+        ) else {
+            state = .error(IPCError.replyTimedOut.localizedDescription)
+            autoplayWanted = false
+            return
+        }
+        fetchedRef = ref
         let result: Result<AudioSegmentDetail?, any Error>
         do {
-            result = .success(try await connection.getAudioSegment(id: ref.id))
+            result = .success(try await connection.getAudioSegment(id: ref.id, isResend: !isFirst))
         } catch {
             result = .failure(error)
         }
