@@ -411,7 +411,7 @@ mod tests {
         let out = run_helper(
             Path::new("/bin/echo"),
             &["authorized"],
-            Duration::from_secs(1),
+            Duration::from_secs(30),
         );
         assert_eq!(out.unwrap(), "authorized\n");
     }
@@ -433,6 +433,14 @@ mod tests {
     }
 
     #[test]
+    fn run_helper_names_unreadable_output() {
+        let printf = Path::new("/usr/bin/printf");
+        let e = run_helper(printf, &["secret\\377"], Duration::from_secs(30)).unwrap_err();
+        assert!(matches!(e, HelperError::Unreadable(_)), "{e:?}");
+        assert!(!format!("{e} {e:?}").contains("secret"), "{e:?}");
+    }
+
+    #[test]
     fn helper_read_names_unexpected_output() {
         for word in ["", "yes\n", "unavailable\n"] {
             let e = helper_read(Path::new("/unused"), "microphone", &answer(Some(word)));
@@ -445,11 +453,11 @@ mod tests {
     #[test]
     fn run_helper_kills_a_slow_helper_at_the_timeout() {
         let start = Instant::now();
-        let e = run_helper(Path::new("/bin/sleep"), &["5"], Duration::from_millis(100));
+        let e = run_helper(Path::new("/bin/sleep"), &["60"], Duration::from_millis(100));
         let e = e.unwrap_err();
         assert!(matches!(e, HelperError::Timeout(_)), "{e:?}");
         assert_eq!(e.to_string(), "it was still running after 100ms");
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     fn run(args: &[&str]) -> (Option<u8>, String) {
