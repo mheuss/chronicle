@@ -36,7 +36,7 @@
 
 | Document | Said | Verdict |
 |---|---|---|
-| `docs/use-cases/pipeline.md` | Names `ocr_loop` among the downstream async tasks a `CaptureRuntime` bundles, under "Drop Engine Before Joining Tasks" | stale since CHR-212; the daemon runs one `ocr_loop` for its whole life. The loop is outside this domain |
+| `docs/use-cases/pipeline.md` | Named `ocr_loop` among the downstream async tasks a `CaptureRuntime` bundles, under "Drop Engine Before Joining Tasks" | went stale when CHR-212 changed it; the daemon now runs one `ocr_loop` for its whole life. The loop is outside this domain |
 | `docs/use-cases/INDEX.md` | Does not name OCR; it is not one of the six candidates assigned a code location | stale by omission |
 | `docs/project-description.md` | Names OCR among the daemon's components | accurate |
 | `docs/guides/storage-engine.md` | Mentions OCR in the context of stored text | accurate, and describes the consumer rather than this domain |
