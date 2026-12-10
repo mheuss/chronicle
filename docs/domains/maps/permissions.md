@@ -1,6 +1,6 @@
 # Domain: permissions
 
-**Status:** Decided 2026-09-16, revised 2026-09-21, revised 2026-11-21
+**Status:** Decided 2026-09-16, revised 2026-09-21, revised 2026-11-21, revised 2026-12-09
 **Owns:** Asking macOS what this process is allowed to record, and saying so in terms the rest of the daemon can act on.
 **Code:** `chronicle-daemon/src/permissions.rs`
 
@@ -27,7 +27,7 @@
 
 ## Depends On
 
-- None
+- pipeline — `chronicle-daemon/src/permissions.rs` — `child_process`
 
 ## Depended On By
 

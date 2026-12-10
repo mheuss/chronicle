@@ -31,6 +31,7 @@ flowchart TD
     subgraph Pipelines
         CE -->|frame_rx| CSL[capture_store_loop]
         CSL -->|ocr_tx| OCR[ocr_loop]
+        OCR <-->|image path, text| W[OCR worker process]
         AP -->|segment_rx| BT[Bridge Thread]
         BT -->|audio_tx| ASL[audio_store_loop]
     end
@@ -48,6 +49,9 @@ flowchart TD
 | `src/instance_lock.rs` | Single-instance lock on `chronicle.lock`, held until the runtime is dropped |
 | `src/permissions.rs` | macOS TCC permission checks (Screen Recording, Microphone) |
 | `src/pipeline.rs` | Async tasks: capture-to-store, OCR, audio-to-store, bridge thread |
+| `src/ocr_worker.rs` | Both ends of the OCR worker process |
+| `src/child_process.rs` | Launches every child process, under one lock |
+| `src/qos.rs` | Holds a thread at utility QoS for one call |
 
 ### Startup Sequence
 
@@ -92,8 +96,9 @@ flowchart TD
 12. `CaptureSupervisor::reconcile()` — starts the capture runtime, unless
    capture is paused in settings or the screen is locked. A locked boot waits
    for the unlock. The runtime is `CaptureEngine` plus
-   `capture_store_loop` (Task A) and `ocr_loop` (Task B), started and stopped
-   as one unit. A failed start is retried five times
+   `capture_store_loop` (Task A), started and stopped as one unit. `ocr_loop`
+   (Task B) is spawned just before this step and runs until shutdown. A failed
+   start is retried five times
    (`StartRetry::MAX_ATTEMPTS`) on a 5 to 30 second schedule. After that it is
    retried every 30 seconds until a start succeeds or a stop reason holds.
    Before the first successful start, a failed start that may have left
@@ -112,10 +117,10 @@ flowchart TD
     It also stops when the first capture start after a Screen Recording grant
     fails. The daemon then runs the full teardown and exits with status 4.
     Under launchd, a fresh process starts and reads the grant at boot
-    (CHR-96). It also stops if the permission monitor task ends. The daemon
-    then exits with status 3, and launchd starts a fresh process. A daemon
-    started from Terminal does not restart after either exit. Start it again
-    by hand.
+    (CHR-96). It also stops if the permission monitor task or `ocr_loop` ends.
+    The daemon then runs the full teardown and exits with status 3, and launchd
+    starts a fresh process. A daemon started from Terminal does not restart
+    after any of these exits. Start it again by hand.
 
 ### Channel Topology
 
@@ -124,7 +129,7 @@ CaptureEngine → [frame_rx: mpsc] → Task A (capture_store_loop)
                                         ↓ encode HEIF, insert DB
                                         ↓ try_send (lossy, best-effort)
                                    [ocr_tx: tokio::mpsc(1024)] → Task B (ocr_loop)
-                                                                      ↓ Vision OCR
+                                                                      ↓ OCR worker process
                                                                       ↓ update DB
 
 AudioPipeline → [segment_rx: std::sync::mpsc] → Bridge Thread
@@ -137,27 +142,49 @@ Capture-to-OCR is lossy (`try_send`) because OCR is slow and screenshots are
 supplementary. Audio is lossless (`blocking_send`) because dropping a 30-second
 segment means data loss.
 
+### OCR Worker
+
+`ocr_loop` sends each image path to a child process and gets one line of JSON
+back (ADR-023). The child is the daemon binary, run with `--ocr-worker`.
+Apple's Vision framework sometimes hangs forever. A hung call blocks every
+later one in its process. A child can be killed.
+
+- **Limits:** a worker gets 5 minutes per image until its first text reply, then
+  60 s. The first Vision call after an install takes about 27 s. A worker that
+  misses its limit is killed. That screenshot stays without text.
+- **Back-off:** if a worker ends without sending one text reply, the next
+  launch waits 30 s. A failed launch gets the same wait. The wait doubles each
+  time, up to 10 minutes. One text reply resets it. Jobs wait in the queue
+  meanwhile.
+- **Lifetime:** the worker starts with the first screenshot. It exits when its
+  stdin closes, so it can't outlive the daemon.
+- **Finding it:** it shows up as a second `chronicle-daemon` process. Find it
+  with `pgrep -f -- --ocr-worker`.
+
 ### Shutdown
 
 Triggered by `SIGINT` (Ctrl-C) or `SIGTERM`, by a failed first start after a
-grant, or by the permission monitor stopping (item 16). Each enters the same
-ordered teardown that cascades through the system. After a failed first start
-after a grant, an exit watchdog ends the process with status 4 if the teardown
-takes longer than 15 s:
+grant, or by the permission monitor or `ocr_loop` stopping (item 16). Each
+enters the same ordered teardown that cascades through the system. After a
+failed first start after a grant, an exit watchdog ends the process with status
+4 if the teardown takes longer than 15 s:
 
-1. `supervisor.shutdown()` — stops SCStream and joins the store/ocr tasks. The join
-   waits up to `STOP_JOIN_LIMIT` (10 s). It then logs an error naming each task
-   still running and detaches that task
-2. `audio_pipeline.stop()` — drops the audio handler and flushes the encoding thread
-3. `bridge_handle.join()` — bridge thread drains and exits, closing `audio_tx`
-4. `await` all async tasks — they exit when their input channels close, except
-   the backfill task, which stops on the cancellation token
-5. `join_cleanup_task(cleanup_handle, CLEANUP_GRACE)` — the retention cleanup
-   loop, joined last so it keeps winding down while steps 1-4 drain
+1. `supervisor.shutdown()` — stops SCStream and joins `capture_store_loop`. The
+   join waits up to `STOP_JOIN_LIMIT` (10 s). It then logs an error and detaches
+   the task
+2. `stop_ocr()` — aborts `ocr_loop`, which kills the OCR worker. Queued
+   screenshots stay without text
+3. `audio_pipeline.stop()` — drops the audio handler and flushes the encoding thread
+4. `bridge_handle.join()` — bridge thread drains and exits, closing `audio_tx`
+5. `await` all other async tasks — they exit when their input channels close,
+   except the backfill task, which stops on the cancellation token
+6. `join_cleanup_task(cleanup_handle, CLEANUP_GRACE)` — the retention cleanup
+   loop, joined last so it keeps winding down while steps 1-5 drain
 
-Of the five steps above, only retention cleanup and the backfill task in step 4
-do not drain on a closing channel. They watch the cancellation token instead.
-The store/ocr tasks in step 1 do drain on a closing channel, but only until
+Three of the tasks these steps end do not drain on a closing channel. `ocr_loop`
+(step 2) is aborted. The backfill task (step 5) and retention cleanup (step 6)
+watch the cancellation token.
+`capture_store_loop` in step 1 does drain on a closing channel, but only until
 `STOP_JOIN_LIMIT` runs out.
 The storage status refresher watches the same token. It is spawned detached. No
 step joins it.
@@ -169,7 +196,7 @@ ends at the next batch boundary instead of running to completion.
 `CLEANUP_GRACE` is not a deadline. When it expires the join logs that cleanup
 is running long, then keeps waiting. Two other waits do force work to stop.
 The provisioning wait, earlier in teardown, aborts its task. `DRAIN_GRACE` in
-step 4 raises `stop_transcription`, and the transcribe loop then abandons what
+step 5 raises `stop_transcription`, and the transcribe loop then abandons what
 is still queued. `CLEANUP_GRACE` is the only one whose expiry raises nothing,
 because `cancel.cancel()` already raised its signal.
 
@@ -218,21 +245,36 @@ Debug builds also compile `fault_hook`. Its trigger files go in
 `~/Library/Caches/dev.heuss.chronicle/`. Create that directory first.
 Creating `hang-arm` there hangs the `StallTick` arm once. That ends in a
 code-5 exit after 120 s. Creating `hang-stop-join` makes `capture_store_loop`
-hang once, at the next capture stop that closes its frame channel. That loop
-holds the OCR sender, so `ocr_loop` stays parked too. The stop join logs both
-loops and detaches them after `STOP_JOIN_LIMIT`. It causes no code-5 exit. A
-poisoned stop aborts them instead. Each file is deleted before its hang
-starts. Every debug daemon on the Mac reads the same directory. So do
-`cargo test -- --ignored` runs that start a real capture runtime. Remove a
-trigger you no longer want. A test that takes it hangs.
+hang once, at the next capture stop that closes its frame channel. The stop
+join logs that loop and detaches it after `STOP_JOIN_LIMIT`. It causes no
+code-5 exit. A poisoned stop aborts it instead. Creating `hang-ocr` makes the
+OCR worker hang once, at its next image. The worker has no log, so nothing
+records that hang when it starts. Each file is deleted before its hang
+starts. Every debug daemon on the Mac reads the same directory. So does
+`cargo test`, where a test that takes `hang-stop-join` fails or hangs. Remove a
+trigger you no longer want.
 `scripts/make-app.sh` fails a release build whose daemon binary contains
-either name.
+any of the names.
 
 ## Key Concepts
 
+**Launching a process:** Launch a child process only through `child_process`
+(ADR-023). Its lock keeps one child from inheriting another's pipe. Clippy
+fails a launch that skips it.
+
+**Priorities:** launchd runs the daemon as `Interactive`, so it and its
+children run at normal priority. A throttled permission helper misses its 1 s
+limit on a busy Mac. Three misses in a row stop capture. Run heavy work
+through `qos::at_utility`, which lowers the calling thread for that call. GCD
+work that the call starts is lowered too. Plain threads are not. That is why
+whisper runs on one thread. `taskpolicy` lowers the whole OCR worker. If that
+fails before any lowered worker has replied, workers run at normal priority
+until the daemon restarts. The daemon logs one warning.
+
 **Two-process architecture:** The daemon and UI are separate
 processes. If the UI crashes, capture continues. The app registers the
-daemon as a login agent; see Installing in the README.
+daemon as a login agent; see Installing in the README. The daemon also runs a
+child process for OCR; see OCR Worker.
 
 **Async OCR (and future transcription):** Capture and storage are the
 critical path. OCR already runs behind the main ingestion loop, and any future
@@ -479,10 +521,12 @@ The real-model transcription tests also need `CHRONICLE_DATA_DIR` set to an
 absolute path. Its `models/` directory must hold `ggml-base.bin`. macOS refuses a terminal
 process inside the App Group container, so the default root does not work here.
 
-Most of the Vision OCR tests in `chronicle-ocr` and `pipeline.rs` are
-`#[ignore]`d too. They need no permissions, but Vision fails on GitHub's hosted
-runners, so they only run with `--ignored`. `extract_text_never_panics` still
-runs in CI. There it only covers Vision's error path.
+Some tests need text from Vision. They are in `chronicle-ocr` and
+`tests/ocr_worker.rs`, and they are `#[ignore]`d too. They need no
+permissions. Vision fails on GitHub's hosted runners and in a macOS VM, so
+they only run with `--ignored`. `extract_text_never_panics` still runs in CI. There it only
+covers Vision's error path. The `ocr_loop` tests use a shell script as the
+worker, so they need no Vision.
 
 ### Continuous integration
 

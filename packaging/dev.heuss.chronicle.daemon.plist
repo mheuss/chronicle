@@ -18,6 +18,8 @@
         <key>CHRONICLE_LOG_BACKEND</key>
         <string>oslog</string>
     </dict>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>ExitTimeOut</key>
     <integer>30</integer>
 </dict>

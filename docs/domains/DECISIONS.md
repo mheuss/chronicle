@@ -1184,3 +1184,21 @@ what was true during the walk, not of the tree today.
   that something changed, and pipeline decides what to do. Its contract term
   differs. A post carries no state, so the supervisor reads the state itself.
   A 60 s re-read while locked covers a missed unlock post.
+
+- **[2026-12-09] `child_process.rs` placed in pipeline.** CHR-212 adds it. It
+  launches every process the daemon starts, under one lock (ADR-023).
+  Pipeline starts and stops the daemon's own process. That makes permissions
+  depend on pipeline, because permissions launches its helper through it.
+  Pipeline already depended on permissions, so the two now depend on each
+  other.
+
+- **[2026-12-09] `ocr_worker.rs` placed in pipeline.** CHR-212 adds it. It
+  runs the daemon binary as the OCR worker, with `--ocr-worker` (ADR-023).
+  Starting and running a process is pipeline's placement test. The text comes
+  from OCR's `extract_text`, so `SEAM-ocr-extraction` keeps its owner.
+
+- **[2026-12-10] `qos.rs` placed in pipeline.** CHR-212 adds it. It lowers a
+  thread to utility QoS for one call. Pipeline calls it around HEIF encoding
+  and transcription. The transcription domain calls it around model checks,
+  and around model loads after startup. It sets how the daemon's own work is
+  scheduled. It belongs with the process and not with any one kind of work.

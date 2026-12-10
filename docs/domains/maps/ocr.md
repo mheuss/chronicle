@@ -1,6 +1,6 @@
 # Domain: OCR
 
-**Status:** Decided 2026-09-16, edited 2026-09-18, revised 2026-09-21
+**Status:** Decided 2026-09-16, edited 2026-09-18, revised 2026-09-21, revised 2026-12-09
 **Owns:** Turning an image file into text, and nothing about when that should happen.
 **Code:** `chronicle-daemon/crates/ocr/src/`
 
@@ -9,7 +9,7 @@
 - inside: extracting text from an image on disk — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text`
 - inside: the vocabulary for an extraction failure — `chronicle-daemon/crates/ocr/src/lib.rs` — `OcrError`
 - outside: deciding which images get extracted and when — `chronicle-daemon/src/pipeline.rs` — `ocr_loop`
-- outside: moving extraction off the async runtime — `chronicle-daemon/src/pipeline.rs` — `spawn_blocking`
+- outside: running extraction in a child process and killing one that hangs — `chronicle-daemon/src/ocr_worker.rs` — `OcrClient`
 - outside: storing the extracted text — `chronicle-daemon/crates/storage/src/lib.rs` — `update_ocr_text`
 - outside: counting what the OCR queue did, which is pipeline's bookkeeping published by IPC — `chronicle-daemon/crates/ipc/src/lib.rs` — `OcrStats`
 
@@ -26,21 +26,21 @@
 
 ## Depended On By
 
-- pipeline — `chronicle-daemon/src/pipeline.rs` — `extract_text`
+- pipeline — `chronicle-daemon/src/ocr_worker.rs` — `extract_text`
 
 ## Seams
 
-- SEAM-ocr-extraction — pipeline — a blocking synchronous call taking a path and returning text, invoked from an async loop through `spawn_blocking`; this domain decides the signature and the error vocabulary, pipeline decides the scheduling — owner: OCR — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text`
+- SEAM-ocr-extraction — pipeline — a blocking synchronous call taking a path and returning text, made only in the OCR worker process; this domain decides the signature and the error vocabulary, pipeline decides the scheduling — owner: OCR — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text`
 
 ## How The Existing Documents Saw This
 
 | Document | Said | Verdict |
 |---|---|---|
-| `docs/use-cases/pipeline.md` | Names `ocr_loop` among the downstream async tasks a `CaptureRuntime` bundles, under "Drop Engine Before Joining Tasks" | accurate about the loop, and the loop is outside this domain |
+| `docs/use-cases/pipeline.md` | Named `ocr_loop` among the downstream async tasks a `CaptureRuntime` bundles, under "Drop Engine Before Joining Tasks" | went stale when CHR-212 changed it; the daemon now runs one `ocr_loop` for its whole life. The loop is outside this domain |
 | `docs/use-cases/INDEX.md` | Does not name OCR; it is not one of the six candidates assigned a code location | stale by omission |
 | `docs/project-description.md` | Names OCR among the daemon's components | accurate |
 | `docs/guides/storage-engine.md` | Mentions OCR in the context of stored text | accurate, and describes the consumer rather than this domain |
-| `docs/decisions/` | Two ADRs mention OCR in passing; none decides anything about it | accurate |
+| `docs/decisions/` | ADR-023 runs OCR in a child process. Two other ADRs mention OCR in passing | accurate |
 
 ## Offshoots Filed
 

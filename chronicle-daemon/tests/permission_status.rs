@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 /// Runs the binary with `args` and an empty `HOME`. Returns the exit code,
 /// stdout and stderr. Fails the test if it is still running after 10 s, which
 /// means it started the daemon instead of answering as the helper.
+#[allow(clippy::disallowed_methods, reason = "launches from a test process")]
 fn helper(home: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_chronicle-daemon"))
         .args(args)

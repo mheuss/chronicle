@@ -28,7 +28,7 @@ chronicle-audio = { path = "crates/audio" }
 chronicle-storage = { path = "crates/storage" }
 chronicle-ipc = { path = "crates/ipc" }
 chronicle-transcription = { path = "crates/transcription", default-features = false }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net", "process", "io-util"] }
 env_logger = "0.11"
 log = "0.4"
 # Unified-logging backend, used when CHRONICLE_LOG_BACKEND=oslog.
@@ -37,6 +37,7 @@ oslog = "0.2"
 # DEFAULT_LOG_FILTER mean the same thing on both backends.
 env_filter = "1"
 anyhow = "1"
+serde_json = "1"
 # objc2 + NSString for the AVCaptureDevice permission check in permissions.rs,
 # and NSFileManager + NSURL for the app group container call in main.rs.
 # NSWorkspace / CFRunLoop / block2 were dropped when the power observer
@@ -78,13 +79,9 @@ transcription-cpu = ["chronicle-transcription/cpu"]
 
 [dev-dependencies]
 tempfile = "3"
-serde_json = "1"
 opus = "0.3"
 # test-util unlocks tokio::time::pause/advance for the StartRetry policy tests.
-# net + io-util back the hand-rolled HTTP fixture in provisioning tests. They
-# already arrive via chronicle-ipc, but naming them here keeps our tests from
-# depending on another crate's feature choices.
-tokio = { version = "1", features = ["test-util", "net", "io-util"] }
+tokio = { version = "1", features = ["test-util"] }
 # A second connection to a test database, so a pipeline test can hold the
 # write lock or install a trigger that forces a write to fail. Same version and
 # features as chronicle-storage, so it adds no new build.

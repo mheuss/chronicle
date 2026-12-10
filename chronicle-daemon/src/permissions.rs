@@ -206,10 +206,25 @@ pub(crate) fn fresh_screen_recording_status() -> PermissionRead {
     }
 }
 
-/// Spawns the helper and returns its stdout, or `None` on any failure.
+/// Why a helper read failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HelperError {
+    #[error("it didn't launch: {0}")]
+    Launch(std::io::Error),
+    #[error("it was still running after {0:?}")]
+    Timeout(std::time::Duration),
+    #[error("it ended with {0}")]
+    BadExit(std::process::ExitStatus),
+    #[error("its exit or output couldn't be read: {0}")]
+    Unreadable(std::io::Error),
+    #[error("its output wasn't a permission word")]
+    UnexpectedOutput,
+}
+
+/// Spawns the helper and returns its stdout.
 /// `run_helper` is the production runner; tests pass a stub.
 pub(crate) type HelperRunner<'a> =
-    dyn Fn(&std::path::Path, &[&str], std::time::Duration) -> Option<String> + 'a;
+    dyn Fn(&std::path::Path, &[&str], std::time::Duration) -> Result<String, HelperError> + 'a;
 
 /// Run the helper through `run` and parse its answer. Any failure is
 /// `Unavailable`.
@@ -218,55 +233,66 @@ pub(crate) fn fresh_status_with(
     name: &str,
     run: &HelperRunner<'_>,
 ) -> PermissionRead {
-    let Some(out) = run(exe, &[STATUS_FLAG, name], HELPER_TIMEOUT) else {
-        log::warn!("permission helper: no answer for {name}");
-        return PermissionRead::Unavailable;
-    };
-    let read = PermissionRead::from_word(&out);
-    if read == PermissionRead::Unavailable {
-        log::warn!("permission helper: unexpected output for {name}");
-    }
-    read
+    helper_read(exe, name, run).unwrap_or_else(|e| {
+        log::warn!("permission helper: no answer for {name}: {e}");
+        PermissionRead::Unavailable
+    })
 }
 
-/// Spawn `exe` with `args` and return its stdout after a zero exit, or `None`
-/// on any failure. A child still running at `timeout` is killed and reaped.
+fn helper_read(
+    exe: &std::path::Path,
+    name: &str,
+    run: &HelperRunner<'_>,
+) -> Result<PermissionRead, HelperError> {
+    let out = run(exe, &[STATUS_FLAG, name], HELPER_TIMEOUT)?;
+    match PermissionRead::from_word(&out) {
+        PermissionRead::Unavailable => Err(HelperError::UnexpectedOutput),
+        read => Ok(read),
+    }
+}
+
+/// Spawn `exe` with `args` and return its stdout after a zero exit. A child
+/// still running at `timeout` is killed and reaped.
 /// `timeout` bounds the child's exit only, so `exe` must start no children of
 /// its own and write little output, as `--permission-status` does.
 pub(crate) fn run_helper(
     exe: &std::path::Path,
     args: &[&str],
     timeout: std::time::Duration,
-) -> Option<String> {
+) -> Result<String, HelperError> {
     use std::io::Read;
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new(exe)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child = crate::child_process::spawn(
+        Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .map_err(HelperError::Launch)?;
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let failure = loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
                 let mut out = String::new();
-                child.stdout.take()?.read_to_string(&mut out).ok()?;
-                return Some(out);
+                let mut stdout = child.stdout.take().expect("stdout is piped");
+                stdout
+                    .read_to_string(&mut out)
+                    .map_err(HelperError::Unreadable)?;
+                return Ok(out);
             }
-            Ok(Some(_)) => return None,
+            Ok(Some(status)) => return Err(HelperError::BadExit(status)),
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+            Ok(None) => break HelperError::Timeout(timeout),
+            Err(e) => break HelperError::Unreadable(e),
         }
-    }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(failure)
 }
 
 // ---------------------------------------------------------------------------
@@ -326,8 +352,10 @@ mod tests {
         assert_eq!(boot.mic, PermissionRead::NotDetermined);
     }
 
-    fn answer(out: Option<&'static str>) -> impl Fn(&Path, &[&str], Duration) -> Option<String> {
-        move |_, _, _| out.map(str::to_string)
+    fn answer(
+        out: Option<&'static str>,
+    ) -> impl Fn(&Path, &[&str], Duration) -> Result<String, HelperError> {
+        move |_, _, timeout| out.map(str::to_string).ok_or(HelperError::Timeout(timeout))
     }
 
     #[test]
@@ -372,7 +400,7 @@ mod tests {
         let run = |_: &Path, args: &[&str], timeout: Duration| {
             seen.borrow_mut().extend(args.iter().map(|s| s.to_string()));
             assert_eq!(timeout, HELPER_TIMEOUT);
-            Some("authorized".to_string())
+            Ok("authorized".to_string())
         };
         fresh_status_with(Path::new("/unused"), "microphone", &run);
         assert_eq!(*seen.borrow(), vec!["--permission-status", "microphone"]);
@@ -383,29 +411,53 @@ mod tests {
         let out = run_helper(
             Path::new("/bin/echo"),
             &["authorized"],
-            Duration::from_secs(1),
+            Duration::from_secs(30),
         );
-        assert_eq!(out.as_deref(), Some("authorized\n"));
+        assert_eq!(out.unwrap(), "authorized\n");
     }
 
     #[test]
-    fn run_helper_returns_none_on_nonzero_exit_or_missing_binary() {
-        assert_eq!(
-            run_helper(Path::new("/usr/bin/false"), &[], Duration::from_secs(1)),
-            None
-        );
-        assert_eq!(
-            run_helper(Path::new("/no/such/helper"), &[], Duration::from_secs(1)),
-            None
-        );
+    fn run_helper_names_a_launch_error() {
+        let missing = Path::new("/no/such/helper");
+        let e = run_helper(missing, &[], Duration::from_secs(1)).unwrap_err();
+        assert!(matches!(e, HelperError::Launch(_)), "{e:?}");
+        assert!(e.to_string().starts_with("it didn't launch: "), "{e}");
+    }
+
+    #[test]
+    fn run_helper_names_a_nonzero_exit() {
+        let fails = Path::new("/usr/bin/false");
+        let e = run_helper(fails, &[], Duration::from_secs(30)).unwrap_err();
+        assert!(matches!(e, HelperError::BadExit(_)), "{e:?}");
+        assert_eq!(e.to_string(), "it ended with exit status: 1");
+    }
+
+    #[test]
+    fn run_helper_names_unreadable_output() {
+        let printf = Path::new("/usr/bin/printf");
+        let e = run_helper(printf, &["secret\\377"], Duration::from_secs(30)).unwrap_err();
+        assert!(matches!(e, HelperError::Unreadable(_)), "{e:?}");
+        assert!(!format!("{e} {e:?}").contains("secret"), "{e:?}");
+    }
+
+    #[test]
+    fn helper_read_names_unexpected_output() {
+        for word in ["", "yes\n", "unavailable\n"] {
+            let e = helper_read(Path::new("/unused"), "microphone", &answer(Some(word)));
+            let e = e.unwrap_err();
+            assert!(matches!(e, HelperError::UnexpectedOutput), "{word:?}");
+            assert_eq!(e.to_string(), "its output wasn't a permission word");
+        }
     }
 
     #[test]
     fn run_helper_kills_a_slow_helper_at_the_timeout() {
         let start = Instant::now();
-        let out = run_helper(Path::new("/bin/sleep"), &["5"], Duration::from_millis(100));
-        assert_eq!(out, None);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        let e = run_helper(Path::new("/bin/sleep"), &["60"], Duration::from_millis(100));
+        let e = e.unwrap_err();
+        assert!(matches!(e, HelperError::Timeout(_)), "{e:?}");
+        assert_eq!(e.to_string(), "it was still running after 100ms");
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     fn run(args: &[&str]) -> (Option<u8>, String) {
@@ -448,7 +500,7 @@ mod tests {
         let seen = std::cell::RefCell::new(Vec::new());
         let run = |_: &Path, args: &[&str], _: Duration| {
             seen.borrow_mut().extend(args.iter().map(|s| s.to_string()));
-            Some("denied\n".to_string())
+            Ok("denied\n".to_string())
         };
         let read = fresh_status_with(Path::new("/unused"), SCREEN_RECORDING, &run);
         assert_eq!(read, PermissionRead::Denied);
