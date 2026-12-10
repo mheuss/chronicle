@@ -184,7 +184,7 @@ type Program = Box<dyn Fn(bool) -> std::io::Result<Command> + Send>;
 /// next job after one ends.
 pub(crate) struct OcrClient {
     program: Program,
-    /// False once the first worker held to utility QoS has failed to start.
+    /// False once holding a worker to utility QoS has failed without ever working.
     hold_down: bool,
     /// True once a worker held to utility QoS has sent any reply.
     hold_down_works: bool,
