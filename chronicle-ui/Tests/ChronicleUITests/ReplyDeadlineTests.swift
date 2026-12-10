@@ -53,6 +53,7 @@ struct ReplyDeadlineTests {
         await waitUntil { session.state == .finished }
         #expect(session.state == .finished)
         conn.disconnect()
+        #expect(!conn.replyOverdue)
         await server.value
     }
 
@@ -80,6 +81,7 @@ struct ReplyDeadlineTests {
         let conn = connection(log: log, replyTimeout: .seconds(1)) { _ in
             answering.isOn ? Self.statusReply : nil
         }
+        defer { conn.disconnect() }
         conn.connect()
         await waitUntil { conn.sessionForTesting != nil }
         let first = try #require(conn.sessionForTesting)
@@ -90,6 +92,7 @@ struct ReplyDeadlineTests {
         answering.turnOn()
         await waitUntil(ticks: 2_000) { conn.currentStatus != nil }
         #expect(conn.currentStatus != nil)
+        #expect(!conn.replyOverdue)
         conn.disconnect()
         await log.awaitServers()
     }
@@ -105,10 +108,11 @@ struct ReplyDeadlineTests {
             release.wait()
             return Self.segmentReply(id: 1)
         }
+        defer { conn.disconnect() }
         conn.connect()
-        await waitUntil(ticks: 2_000) { conn.currentStatus != nil }
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
         #expect(await ipcError { _ = try await conn.getAudioSegment(id: 1) } == .replyTimedOut)
-        await waitUntil(ticks: 2_000) { conn.currentStatus != nil }
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
         release.signal()
         let segment = try await conn.getAudioSegment(id: 2)
         #expect(segment?.id == 2)
@@ -128,7 +132,7 @@ struct ReplyDeadlineTests {
             testingSocketFD: pair.clientFD, replyTimeout: .seconds(3))
         let session = try #require(conn.sessionForTesting)
         let first = Task { await ipcError { _ = try await conn.requestStatus() } }
-        await waitUntil { requests.count == 1 }
+        try #require(await waitUntil { requests.count == 1 })
         let second = Task { await ipcError { _ = try await conn.requestStatus() } }
         try await Task.sleep(for: .milliseconds(100))
         #expect(session.state == .live, "the two requests did not overlap")
@@ -150,6 +154,7 @@ struct ReplyDeadlineTests {
             heartbeats.bump()
             return Self.statusReply
         }
+        defer { conn.disconnect() }
         conn.connect()
         await waitUntil { conn.sessionForTesting != nil }
         let session = try #require(conn.sessionForTesting)
@@ -183,6 +188,23 @@ struct ReplyDeadlineTests {
         #expect(pending)
         #expect(!conn.replyOverdue)
         #expect(session.state == .live)
+        conn.disconnect()
+        await server.value
+    }
+
+    @Test("time spent queued behind another request doesn't count toward the timeout")
+    func queuedTimeDoesNotCount() async throws {
+        let pair = try SocketPairHelper.make()
+        let server = scriptedServer(on: pair.serverFD) { _ in
+            Thread.sleep(forTimeInterval: 5)
+            return Self.statusReply
+        }
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD, replyTimeout: .seconds(8))
+        let first = Task { try await conn.requestStatus() }
+        let second = Task { try await conn.requestStatus() }
+        _ = try await first.value
+        _ = try await second.value
+        #expect(!conn.replyOverdue)
         conn.disconnect()
         await server.value
     }
