@@ -20,7 +20,7 @@ use crate::ipc_handler;
 use crate::mic_gate;
 use crate::permissions;
 use crate::pipeline::counters::PipelineCounters;
-use crate::pipeline::sinks::AppMetadataProvider;
+use crate::pipeline::sinks::{AppMetadataProvider, OcrSink};
 use crate::session_lock::LockReading;
 use crate::settings;
 use crate::stall_watch::{self, StallCheck, StallWatch};
@@ -251,7 +251,7 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     storage: Arc<Storage>,
     metadata: Arc<M>,
     counters: Arc<PipelineCounters>,
-    ocr_channel_capacity: usize,
+    ocr_sink: Arc<dyn OcrSink>,
     probe_holder: Arc<Mutex<Option<EngineStatusProbe>>>,
     /// IPC-visible mirror of `user_paused`. Written by `mark_user_paused`,
     /// and kept here so the supervisor owns the persistence atom
@@ -301,7 +301,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         storage: Arc<Storage>,
         metadata: Arc<M>,
         counters: Arc<PipelineCounters>,
-        ocr_channel_capacity: usize,
+        ocr_sink: Arc<dyn OcrSink>,
         probe_holder: Arc<Mutex<Option<EngineStatusProbe>>>,
         capture_paused: Arc<AtomicBool>,
         mic_state_atom: Arc<AtomicU8>,
@@ -324,7 +324,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             storage,
             metadata,
             counters,
-            ocr_channel_capacity,
+            ocr_sink,
             probe_holder,
             capture_paused,
             mic_state_atom,
@@ -559,7 +559,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             Arc::clone(&self.storage),
             Arc::clone(&self.metadata),
             Arc::clone(&self.counters),
-            self.ocr_channel_capacity,
+            Arc::clone(&self.ocr_sink),
         ) {
             Ok(rt) => {
                 let probe = rt.status_probe();
@@ -829,6 +829,11 @@ mod tests {
 
     use crate::pipeline::counters::PipelineCounters;
     use crate::pipeline::metadata::CachingAppMetadataProvider;
+    use crate::pipeline::sinks::TokioOcrSink;
+
+    fn no_ocr() -> Arc<dyn OcrSink> {
+        Arc::new(TokioOcrSink(mpsc::channel(1).0))
+    }
 
     #[test]
     fn start_retry_backs_off_then_falls_back() {
@@ -932,7 +937,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,
@@ -955,7 +960,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,
@@ -993,7 +998,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,
@@ -1063,7 +1068,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_state_atom,
@@ -1149,7 +1154,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,
@@ -1179,7 +1184,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,
@@ -1305,7 +1310,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,
@@ -1334,7 +1339,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,
@@ -1367,7 +1372,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,
@@ -1421,7 +1426,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             Arc::clone(&capture_paused),
             mic_atom,
@@ -1474,7 +1479,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,
@@ -1516,7 +1521,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,
@@ -1566,7 +1571,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,
@@ -1589,7 +1594,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,
@@ -1617,7 +1622,7 @@ mod tests {
             storage,
             metadata,
             counters,
-            1024,
+            no_ocr(),
             probe_holder,
             capture_paused,
             mic_atom,

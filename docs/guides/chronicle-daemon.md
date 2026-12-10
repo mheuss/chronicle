@@ -95,8 +95,9 @@ flowchart TD
 12. `CaptureSupervisor::reconcile()` — starts the capture runtime, unless
    capture is paused in settings or the screen is locked. A locked boot waits
    for the unlock. The runtime is `CaptureEngine` plus
-   `capture_store_loop` (Task A) and `ocr_loop` (Task B), started and stopped
-   as one unit. A failed start is retried five times
+   `capture_store_loop` (Task A), started and stopped as one unit. `ocr_loop`
+   (Task B) is spawned just before this step and runs until shutdown. A failed
+   start is retried five times
    (`StartRetry::MAX_ATTEMPTS`) on a 5 to 30 second schedule. After that it is
    retried every 30 seconds until a start succeeds or a stop reason holds.
    Before the first successful start, a failed start that may have left
@@ -167,19 +168,22 @@ ordered teardown that cascades through the system. After a failed first start
 after a grant, an exit watchdog ends the process with status 4 if the teardown
 takes longer than 15 s:
 
-1. `supervisor.shutdown()` — stops SCStream and joins the store/ocr tasks. The join
-   waits up to `STOP_JOIN_LIMIT` (10 s). It then logs an error naming each task
-   still running and detaches that task
-2. `audio_pipeline.stop()` — drops the audio handler and flushes the encoding thread
-3. `bridge_handle.join()` — bridge thread drains and exits, closing `audio_tx`
-4. `await` all async tasks — they exit when their input channels close, except
-   the backfill task, which stops on the cancellation token
-5. `join_cleanup_task(cleanup_handle, CLEANUP_GRACE)` — the retention cleanup
-   loop, joined last so it keeps winding down while steps 1-4 drain
+1. `supervisor.shutdown()` — stops SCStream and joins `capture_store_loop`. The
+   join waits up to `STOP_JOIN_LIMIT` (10 s). It then logs an error and detaches
+   the task
+2. `stop_ocr()` — aborts `ocr_loop`, which kills the OCR worker. Queued
+   screenshots stay without text
+3. `audio_pipeline.stop()` — drops the audio handler and flushes the encoding thread
+4. `bridge_handle.join()` — bridge thread drains and exits, closing `audio_tx`
+5. `await` all other async tasks — they exit when their input channels close,
+   except the backfill task, which stops on the cancellation token
+6. `join_cleanup_task(cleanup_handle, CLEANUP_GRACE)` — the retention cleanup
+   loop, joined last so it keeps winding down while steps 1-5 drain
 
-Of the five steps above, only retention cleanup and the backfill task in step 4
-do not drain on a closing channel. They watch the cancellation token instead.
-The store/ocr tasks in step 1 do drain on a closing channel, but only until
+Of the six steps above, `ocr_loop`, retention cleanup and the backfill task in
+step 5 do not drain on a closing channel. `ocr_loop` is aborted. The other two
+watch the cancellation token.
+`capture_store_loop` in step 1 does drain on a closing channel, but only until
 `STOP_JOIN_LIMIT` runs out.
 The storage status refresher watches the same token. It is spawned detached. No
 step joins it.
@@ -191,7 +195,7 @@ ends at the next batch boundary instead of running to completion.
 `CLEANUP_GRACE` is not a deadline. When it expires the join logs that cleanup
 is running long, then keeps waiting. Two other waits do force work to stop.
 The provisioning wait, earlier in teardown, aborts its task. `DRAIN_GRACE` in
-step 4 raises `stop_transcription`, and the transcribe loop then abandons what
+step 5 raises `stop_transcription`, and the transcribe loop then abandons what
 is still queued. `CLEANUP_GRACE` is the only one whose expiry raises nothing,
 because `cancel.cancel()` already raised its signal.
 
@@ -240,11 +244,11 @@ Debug builds also compile `fault_hook`. Its trigger files go in
 `~/Library/Caches/dev.heuss.chronicle/`. Create that directory first.
 Creating `hang-arm` there hangs the `StallTick` arm once. That ends in a
 code-5 exit after 120 s. Creating `hang-stop-join` makes `capture_store_loop`
-hang once, at the next capture stop that closes its frame channel. That loop
-holds the OCR sender, so `ocr_loop` stays parked too. The stop join logs both
-loops and detaches them after `STOP_JOIN_LIMIT`. It causes no code-5 exit. A
-poisoned stop aborts them instead. Creating `hang-ocr` makes the OCR worker
-hang once, at its next image. Each file is deleted before its hang
+hang once, at the next capture stop that closes its frame channel. The stop
+join logs that loop and detaches it after `STOP_JOIN_LIMIT`. It causes no
+code-5 exit. A poisoned stop aborts it instead. Creating `hang-ocr` makes the
+OCR worker hang once, at its next image. The worker has no log, so nothing
+records that hang when it starts. Each file is deleted before its hang
 starts. Every debug daemon on the Mac reads the same directory. So do
 `cargo test -- --ignored` runs that start a real capture runtime. Remove a
 trigger you no longer want. A test that takes it hangs.
