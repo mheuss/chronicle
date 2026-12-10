@@ -1006,7 +1006,6 @@ enum IPCError: Error, LocalizedError, Equatable {
     case writeFailed(errno: Int32)
     case readFailed(errno: Int32)
     case connectionClosed
-    /// No reply to a request arrived in time.
     case replyTimedOut
     case encodingFailed
     case responseTooLarge

@@ -7,7 +7,6 @@ struct TranscriptDetailView: View {
     @State private var state: TranscriptLoadState = .loading
     @State private var playback: PlaybackController?
     @State private var autoplayWanted = false
-    /// The ref this window last tried to fetch.
     @State private var fetchedRef: TranscriptRef?
 
     private struct LoadKey: Hashable {
