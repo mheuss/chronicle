@@ -267,9 +267,9 @@ children run at normal priority. A throttled permission helper misses its 1 s
 limit on a busy Mac. Three misses in a row stop capture. Run heavy work
 through `qos::at_utility`, which lowers the calling thread for that call. GCD
 work that the call starts is lowered too. Plain threads are not. That is why
-whisper runs on one thread. `taskpolicy` lowers the whole OCR worker. If the
-worker can't start that way, workers run at normal priority until the daemon
-restarts. The daemon logs one warning.
+whisper runs on one thread. `taskpolicy` lowers the whole OCR worker. If that
+fails before any lowered worker has replied, workers run at normal priority
+until the daemon restarts. The daemon logs one warning.
 
 **Two-process architecture:** The daemon and UI are separate
 processes. If the UI crashes, capture continues. The app registers the
