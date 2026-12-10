@@ -351,9 +351,10 @@ final class DaemonConnection {
             switch error {
             case .replyTimedOut:
                 segmentFetchTimeouts += 1
-            case .daemonError, .malformedResponse:
+            case .daemonError, .malformedResponse, .responseTooLarge, .invalidUTF8:
                 if !isResend { segmentFetchTimeouts = 0 }
-            default:
+            case .socketCreationFailed, .pathTooLong, .connectionFailed, .notConnected,
+                 .writeFailed, .readFailed, .connectionClosed, .encodingFailed:
                 break
             }
             throw error

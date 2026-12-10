@@ -13,6 +13,7 @@ struct ReplyDeadlineTests {
     }
     nonisolated static let errorReply =
         #"{"type":"error","ok":false,"code":"invalid_request","message":"no"}"#
+    nonisolated static let malformedReply = #"{"unexpected":"shape"}"#
 
     /// Makes a socket pair with a scripted server on it. Returns the client end.
     private func serve(
@@ -236,7 +237,8 @@ struct ReplyDeadlineTests {
     }
 
     @Test("only a first fetch's reply resets the count",
-          arguments: [ReplyDeadlineTests.segmentReply(id: 3), ReplyDeadlineTests.errorReply])
+          arguments: [ReplyDeadlineTests.segmentReply(id: 3), ReplyDeadlineTests.errorReply,
+                      ReplyDeadlineTests.malformedReply])
     func onlyAFirstFetchResetsTheCount(reply: String) async throws {
         let log = FactoryLog()
         let answering = TestSwitch()
@@ -251,10 +253,36 @@ struct ReplyDeadlineTests {
         #expect(conn.segmentFetchTimeouts == 1)
         answering.turnOn()
         try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
-        _ = try? await conn.getAudioSegment(id: 3, isResend: true)
+        let error = await ipcError { _ = try await conn.getAudioSegment(id: 3, isResend: true) }
+        let lost = error?.isConnectionLoss ?? false
+        #expect(!lost, "the resend got no reply")
         #expect(conn.segmentFetchTimeouts == 1, "a resend's reply must not reset the count")
         _ = try? await conn.getAudioSegment(id: 3)
         #expect(conn.segmentFetchTimeouts == 0)
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
+    @Test("a connection lost for another reason leaves the count alone")
+    func aLostConnectionLeavesTheCountAlone() async throws {
+        let log = FactoryLog()
+        let fetches = ReadCount()
+        let conn = connection(log: log, replyTimeout: .seconds(3)) { request in
+            guard request.contains("get_audio_segment") else { return Self.statusReply }
+            fetches.bump()
+            return nil
+        }
+        defer { conn.disconnect() }
+        conn.connect()
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
+        _ = try? await conn.getAudioSegment(id: 3)
+        #expect(conn.segmentFetchTimeouts == 1)
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
+        let fetch = Task { await ipcError { _ = try await conn.getAudioSegment(id: 3) } }
+        try #require(await waitUntil { fetches.count == 2 })
+        conn.sessionForTesting?.fail(IPCError.connectionClosed)
+        #expect(await fetch.value == .connectionClosed)
+        #expect(conn.segmentFetchTimeouts == 1)
         conn.disconnect()
         await log.awaitServers()
     }
