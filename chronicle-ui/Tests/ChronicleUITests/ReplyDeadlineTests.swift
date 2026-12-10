@@ -315,14 +315,30 @@ struct ReplyDeadlineTests {
         #expect(conn.availability(background: background) == .starting)
         defer { conn.disconnect() }
         conn.connect()
-        await waitUntil(ticks: 1_000) { log.count >= 2 && conn.state == .connected }
-        #expect(log.count >= 2, "no second connection: \(log.count)")
+        try #require(await waitUntil(ticks: 1_000) { log.count >= 2 && conn.state == .connected },
+                     "no second connection")
         #expect(conn.replyOverdue)
         #expect(conn.availability(background: background) == .notRunning)
         answering.turnOn()
         await waitUntil(ticks: 2_000) { !conn.replyOverdue && conn.currentStatus != nil }
         #expect(!conn.replyOverdue)
         #expect(conn.currentStatus != nil)
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
+    @Test("an error reply clears overdue too")
+    func anErrorReplyClearsOverdue() async throws {
+        let log = FactoryLog()
+        let answering = TestSwitch()
+        let conn = connection(log: log, replyTimeout: .seconds(1)) { _ in
+            answering.isOn ? Self.errorReply : nil
+        }
+        defer { conn.disconnect() }
+        conn.connect()
+        try #require(await waitUntil(ticks: 1_000) { conn.replyOverdue })
+        answering.turnOn()
+        #expect(await waitUntil(ticks: 2_000) { !conn.replyOverdue })
         conn.disconnect()
         await log.awaitServers()
     }
