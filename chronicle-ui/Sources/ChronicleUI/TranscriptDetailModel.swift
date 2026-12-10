@@ -18,8 +18,8 @@ enum TranscriptLoadState: Equatable {
     case error(String)
 
     /// The state after a fetch for `ref`, or `nil` to stay loading: a lost
-    /// connection reloads once the reconnect flips the window's task key, if
-    /// `shouldFetch` allows it.
+    /// connection reloads once the window's task key flips back to connected,
+    /// if `shouldFetch` allows it.
     static func after(
         _ result: Result<AudioSegmentDetail?, any Error>,
         for ref: TranscriptRef
