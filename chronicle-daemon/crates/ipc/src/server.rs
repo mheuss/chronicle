@@ -1116,7 +1116,9 @@ mod tests {
         let payload = format!(
             "{{\"type\":\"hello\",\"secret\":\"s\"}}\n{{\"type\":\"search\",\"query\":\"{big}\",\"limit\":1,\"offset\":0}}\n"
         );
-        stream.write_all(payload.as_bytes()).await.unwrap();
+        // The server can reject and close before the whole payload is written,
+        // so a write error here is not a test failure; the reply is what matters.
+        let _ = stream.write_all(payload.as_bytes()).await;
         let mut reader = BufReader::new(&mut stream);
         let mut ack = String::new();
         reader.read_line(&mut ack).await.unwrap();

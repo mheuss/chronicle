@@ -93,6 +93,17 @@ func blockingServer<T: Sendable>(_ body: @escaping @Sendable () -> T) -> Task<T,
     }
 }
 
+/// Runs a blocking, possibly-throwing client call off the cooperative pool on
+/// its own thread, and awaits the result. A test body must never call a
+/// blocking function (`performHandshake`, `connectAndHandshake`) directly: that
+/// parks a cooperative-pool thread and can starve the server tasks and other
+/// tests. See docs/development/swiftui-concurrency.md.
+func blockingCall<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, any Error>) in
+        Thread.detachNewThread { cont.resume(with: Result { try body() }) }
+    }
+}
+
 /// Binds and listens a Unix stream socket at `path`. Returns the listener fd,
 /// or nil on failure. The caller closes it.
 func makeUnixListener(at path: String) -> Int32? {

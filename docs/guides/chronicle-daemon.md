@@ -361,10 +361,13 @@ The `cargo run` command does not exit on its own. The shell waits on `cargo`.
 Press Ctrl-C once you have the line.
 
 The bundled UI can't reach this daemon's socket, so turn the mic on from a
-second shell:
+second shell. Send the hello first, on the same connection, or the daemon
+closes it:
 
 ```bash
-printf '{"type":"set_mic_enabled","enabled":true}\n' | nc -U -w 1 "$HOME/chronicle-dev/ipc.sock"
+SECRET=$(cat "$HOME/chronicle-dev/ipc.secret")
+printf '{"type":"hello","secret":"%s"}\n{"type":"set_mic_enabled","enabled":true}\n' "$SECRET" \
+  | nc -U -w 1 "$HOME/chronicle-dev/ipc.sock"
 ```
 
 This command never asks for mic access. The daemon uses the grant of the
