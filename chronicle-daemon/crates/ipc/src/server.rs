@@ -366,8 +366,13 @@ impl IpcServer {
                         Ok(_) => {
                             // Detect oversized request (hit the Take limit
                             // without finding a newline delimiter)
-                            let hit_limit = buf.len() as u64 == MAX_REQUEST_LINE
-                                && !buf.ends_with(b"\n");
+                            // Count retained bytes too: the hello read can
+                            // leave buffered request bytes that the Take limit
+                            // never counted, so a pipelined line can land over
+                            // MAX_REQUEST_LINE. Reject at or over the limit.
+                            let len = buf.len() as u64;
+                            let hit_limit = len > MAX_REQUEST_LINE
+                                || (len == MAX_REQUEST_LINE && !buf.ends_with(b"\n"));
                             if hit_limit {
                                 log::warn!("IPC request exceeded max line length");
                                 let resp = Response::Error {
@@ -1086,6 +1091,76 @@ mod tests {
         assert!(
             resp.contains("\"type\":\"search\"") && resp.contains("\"ok\":true"),
             "the over-256-byte request gets the normal reply, not a truncated parse error: {resp}"
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn server_rejects_a_pipelined_request_over_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("test.sock");
+        let cancel = CancellationToken::new();
+        let _s = IpcServer::start(
+            &sock,
+            MockHandler,
+            Arc::new(FixedSecret("s".into())),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        // One write: a valid hello, then a request line past MAX_REQUEST_LINE.
+        // The hello read buffers some request bytes that the Take limit never
+        // counts, so the line reaches the loop over the limit.
+        let big = "x".repeat(MAX_REQUEST_LINE as usize + 1024);
+        let payload = format!(
+            "{{\"type\":\"hello\",\"secret\":\"s\"}}\n{{\"type\":\"search\",\"query\":\"{big}\",\"limit\":1,\"offset\":0}}\n"
+        );
+        stream.write_all(payload.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut ack = String::new();
+        reader.read_line(&mut ack).await.unwrap();
+        assert!(ack.contains("\"ok\":true"));
+        let mut resp = String::new();
+        reader.read_line(&mut resp).await.unwrap();
+        assert!(
+            resp.contains("request_too_large"),
+            "an over-limit pipelined request is rejected as too large, not parsed: {resp}"
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn server_serves_a_pipelined_request_under_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("test.sock");
+        let cancel = CancellationToken::new();
+        let _s = IpcServer::start(
+            &sock,
+            MockHandler,
+            Arc::new(FixedSecret("s".into())),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        // A hello and a request well under the limit, in one write. The query
+        // is over the 256-byte hello cap, so it exercises the retained-byte
+        // path without hitting MAX_REQUEST_LINE.
+        let query = "y".repeat(1000);
+        let payload = format!(
+            "{{\"type\":\"hello\",\"secret\":\"s\"}}\n{{\"type\":\"search\",\"query\":\"{query}\",\"limit\":1,\"offset\":0}}\n"
+        );
+        stream.write_all(payload.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut ack = String::new();
+        reader.read_line(&mut ack).await.unwrap();
+        assert!(ack.contains("\"ok\":true"));
+        let mut resp = String::new();
+        reader.read_line(&mut resp).await.unwrap();
+        assert!(
+            resp.contains("\"type\":\"search\"") && resp.contains("\"ok\":true"),
+            "a pipelined under-limit request is served: {resp}"
         );
         cancel.cancel();
     }
