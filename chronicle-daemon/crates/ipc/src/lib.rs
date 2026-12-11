@@ -64,6 +64,38 @@ pub enum Request {
     },
 }
 
+/// The first message on every connection. Carries the shared secret.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Hello {
+    #[serde(rename = "type")]
+    pub kind: HelloTag,
+    pub secret: String,
+}
+
+/// The `type` tag of a hello message. A one-variant enum, so a line with any
+/// other `type` fails to parse as a `Hello` or a `HelloAck`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum HelloTag {
+    #[serde(rename = "hello")]
+    Hello,
+}
+
+impl std::fmt::Debug for Hello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The daemon's reply to a hello whose secret matched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelloAck {
+    #[serde(rename = "type")]
+    pub kind: HelloTag,
+    pub ok: bool,
+}
+
 /// Stable, machine-readable error code on an error response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -480,6 +512,37 @@ pub use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hello_round_trips_through_json() {
+        let json = r#"{"type":"hello","secret":"abc123"}"#;
+        let hello: Hello = serde_json::from_str(json).unwrap();
+        assert_eq!(hello.secret, "abc123");
+        assert_eq!(serde_json::to_string(&hello).unwrap(), json);
+    }
+
+    #[test]
+    fn hello_ack_serializes_with_ok() {
+        let ack = HelloAck {
+            kind: HelloTag::Hello,
+            ok: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&ack).unwrap(),
+            r#"{"type":"hello","ok":true}"#
+        );
+    }
+
+    #[test]
+    fn hello_debug_redacts_the_secret() {
+        let hello = Hello {
+            kind: HelloTag::Hello,
+            secret: "topsecretvalue".to_string(),
+        };
+        let shown = format!("{hello:?}");
+        assert!(!shown.contains("topsecretvalue"), "secret leaked: {shown}");
+        assert!(shown.contains("Hello"), "type name should still show: {shown}");
+    }
 
     #[test]
     fn status_data_round_trips_permissions() {
