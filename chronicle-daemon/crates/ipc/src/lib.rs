@@ -506,7 +506,7 @@ pub trait RequestHandler: Send + Sync + 'static {
 
 mod server;
 
-pub use server::{IpcServer, ServerError};
+pub use server::{IpcServer, PeerAuthenticator, ServerError};
 pub use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
@@ -541,7 +541,10 @@ mod tests {
         };
         let shown = format!("{hello:?}");
         assert!(!shown.contains("topsecretvalue"), "secret leaked: {shown}");
-        assert!(shown.contains("Hello"), "type name should still show: {shown}");
+        assert!(
+            shown.contains("Hello"),
+            "type name should still show: {shown}"
+        );
     }
 
     #[test]

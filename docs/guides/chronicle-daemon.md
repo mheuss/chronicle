@@ -87,9 +87,11 @@ flowchart TD
    `Status` request doesn't see zeros. If the read fails, the snapshot keeps
    zero counters until a refresh succeeds. It also walks the media directory. A
    task refreshes the snapshot every 30 seconds after that.
-10. `IpcServer::start()` — starts the Unix-socket request server. The sleep and
-   wake observer and the screen lock watcher start earlier in `run()`, before
-   it.
+10. `IpcServer::start()` — starts the Unix-socket request server. After the
+   bind and before it accepts connections, it writes `ipc.secret` next to the
+   socket through the `PeerAuthenticator`, and fails startup if that write
+   fails. The sleep and wake observer and the screen lock watcher start earlier
+   in `run()`, before it.
 11. `AudioPipeline::create()` — prepares the audio handler, dispatch queue, and
    encoding thread used by ScreenCaptureKit audio callbacks. The microphone tap
    is built later, when the mic is first turned on.

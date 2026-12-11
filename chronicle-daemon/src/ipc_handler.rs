@@ -1117,7 +1117,10 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let (handler, _mic_rx, _atom, _dir) = handler_with_mic_channel(8, true).await;
-        let _server = IpcServer::start(&sock, handler, cancel.clone())
+        let authenticator = std::sync::Arc::new(
+            crate::peer_auth::ContainerSecretAuthenticator::new(dir.path().join("ipc.secret")),
+        );
+        let _server = IpcServer::start(&sock, handler, authenticator, cancel.clone())
             .await
             .unwrap();
 

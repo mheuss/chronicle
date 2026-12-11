@@ -25,6 +25,19 @@ pub enum ServerError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("failed to write the secret file: {source}")]
+    SecretInstall { source: std::io::Error },
+}
+
+/// Decides whether a connecting peer may be served. The daemon supplies the
+/// real one; the crate's tests supply a double (design §1).
+pub trait PeerAuthenticator: Send + Sync + 'static {
+    /// Write the secret file. Called once, after bind and before the first
+    /// accept. An error fails the server start (design §2).
+    fn install(&self) -> std::io::Result<()>;
+
+    /// Constant-time compare of the presented secret against the expected one.
+    fn verify(&self, presented: &[u8]) -> bool;
 }
 
 /// Remove the socket file, logging any failure other than "not found".
@@ -72,6 +85,7 @@ impl IpcServer {
     pub async fn start(
         socket_path: &Path,
         handler: impl RequestHandler,
+        authenticator: Arc<dyn PeerAuthenticator>,
         cancel: CancellationToken,
     ) -> Result<Self, ServerError> {
         // Clean up stale socket file if present
@@ -102,6 +116,11 @@ impl IpcServer {
         })?;
 
         harden_socket_permissions(socket_path)?;
+
+        if let Err(source) = authenticator.install() {
+            remove_socket_file(socket_path);
+            return Err(ServerError::SecretInstall { source });
+        }
 
         log::info!("IPC server listening on {}", socket_path.display());
 
@@ -279,6 +298,29 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
+    /// A no-op authenticator: install succeeds, verify is unused (the
+    /// handshake is wired in Task 3).
+    struct OkInstall;
+    impl PeerAuthenticator for OkInstall {
+        fn install(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn verify(&self, _presented: &[u8]) -> bool {
+            false
+        }
+    }
+
+    /// An authenticator whose install always errors.
+    struct FailingInstall;
+    impl PeerAuthenticator for FailingInstall {
+        fn install(&self) -> std::io::Result<()> {
+            Err(std::io::Error::other("install failed"))
+        }
+        fn verify(&self, _presented: &[u8]) -> bool {
+            false
+        }
+    }
+
     /// Mock handler that always returns a fixed status response.
     struct MockHandler;
 
@@ -356,9 +398,14 @@ mod tests {
         let sock = dir.path().join("test.sock");
         let cancel = CancellationToken::new();
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let _server = IpcServer::start(&sock, CountingHandler(Arc::clone(&count)), cancel.clone())
-            .await
-            .unwrap();
+        let _server = IpcServer::start(
+            &sock,
+            CountingHandler(Arc::clone(&count)),
+            Arc::new(OkInstall),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
 
         for _ in 0..2 {
             let stream = UnixStream::connect(&sock).await.unwrap();
@@ -379,7 +426,7 @@ mod tests {
         let sock = dir.path().join("test.sock");
         let cancel = CancellationToken::new();
 
-        let _server = IpcServer::start(&sock, MockHandler, cancel.clone())
+        let _server = IpcServer::start(&sock, MockHandler, Arc::new(OkInstall), cancel.clone())
             .await
             .unwrap();
 
@@ -406,7 +453,7 @@ mod tests {
         let sock = dir.path().join("test.sock");
         let cancel = CancellationToken::new();
 
-        let _server = IpcServer::start(&sock, MockHandler, cancel.clone())
+        let _server = IpcServer::start(&sock, MockHandler, Arc::new(OkInstall), cancel.clone())
             .await
             .unwrap();
 
@@ -436,7 +483,7 @@ mod tests {
         let sock = dir.path().join("test.sock");
         let cancel = CancellationToken::new();
 
-        let _server = IpcServer::start(&sock, MockHandler, cancel.clone())
+        let _server = IpcServer::start(&sock, MockHandler, Arc::new(OkInstall), cancel.clone())
             .await
             .unwrap();
 
@@ -469,7 +516,7 @@ mod tests {
         let sock = dir.path().join("test.sock");
         let cancel = CancellationToken::new();
 
-        let _server = IpcServer::start(&sock, MockHandler, cancel.clone())
+        let _server = IpcServer::start(&sock, MockHandler, Arc::new(OkInstall), cancel.clone())
             .await
             .unwrap();
 
@@ -495,7 +542,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("test.sock");
         let cancel = CancellationToken::new();
-        let _server = IpcServer::start(&sock, MockHandler, cancel.clone())
+        let _server = IpcServer::start(&sock, MockHandler, Arc::new(OkInstall), cancel.clone())
             .await
             .unwrap();
 
@@ -523,7 +570,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("test.sock");
         let cancel = CancellationToken::new();
-        let _server = IpcServer::start(&sock, MockHandler, cancel.clone())
+        let _server = IpcServer::start(&sock, MockHandler, Arc::new(OkInstall), cancel.clone())
             .await
             .unwrap();
 
@@ -553,7 +600,7 @@ mod tests {
         assert!(sock.exists());
 
         let cancel = CancellationToken::new();
-        let _server = IpcServer::start(&sock, MockHandler, cancel.clone())
+        let _server = IpcServer::start(&sock, MockHandler, Arc::new(OkInstall), cancel.clone())
             .await
             .unwrap();
 
@@ -571,7 +618,7 @@ mod tests {
         let sock = dir.path().join("test.sock");
         let cancel = CancellationToken::new();
 
-        let _server = IpcServer::start(&sock, MockHandler, cancel.clone())
+        let _server = IpcServer::start(&sock, MockHandler, Arc::new(OkInstall), cancel.clone())
             .await
             .unwrap();
 
@@ -599,6 +646,19 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn start_fails_and_removes_the_socket_when_install_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("test.sock");
+        let cancel = CancellationToken::new();
+        let result = IpcServer::start(&sock, MockHandler, Arc::new(FailingInstall), cancel).await;
+        assert!(matches!(result, Err(ServerError::SecretInstall { .. })));
+        assert!(
+            !sock.exists(),
+            "a failed install must remove the socket file"
+        );
+    }
+
     #[test]
     fn remove_socket_file_deletes_existing_and_ignores_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -618,7 +678,7 @@ mod tests {
         let sock = dir.path().join("test.sock");
         let cancel = CancellationToken::new();
 
-        let _server = IpcServer::start(&sock, MockHandler, cancel.clone())
+        let _server = IpcServer::start(&sock, MockHandler, Arc::new(OkInstall), cancel.clone())
             .await
             .unwrap();
 
@@ -645,7 +705,7 @@ mod tests {
         let sock = dir.path().join("test.sock");
         let cancel = CancellationToken::new();
 
-        let server = IpcServer::start(&sock, MockHandler, cancel.clone())
+        let server = IpcServer::start(&sock, MockHandler, Arc::new(OkInstall), cancel.clone())
             .await
             .unwrap();
         assert!(sock.exists());
@@ -665,7 +725,7 @@ mod tests {
         let cancel = CancellationToken::new();
 
         {
-            let _server = IpcServer::start(&sock, MockHandler, cancel.clone())
+            let _server = IpcServer::start(&sock, MockHandler, Arc::new(OkInstall), cancel.clone())
                 .await
                 .unwrap();
             assert!(sock.exists());

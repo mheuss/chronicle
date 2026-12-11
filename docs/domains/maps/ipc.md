@@ -2,12 +2,13 @@
 
 **Status:** Decided 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21
 **Owns:** The daemon–UI wire — the request and response vocabulary, the value types carried on it, the socket transport at both ends, the dispatch that turns a request into a response and gathers what it reports, and the rules that keep the two sides talking across a version gap.
-**Code:** `chronicle-daemon/crates/ipc/src/lib.rs`, `chronicle-daemon/crates/ipc/src/retention.rs`, `chronicle-daemon/crates/ipc/src/server.rs`, `chronicle-daemon/src/ipc_handler.rs`, `chronicle-daemon/src/media_presence.rs`, `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift`, `chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift`, `chronicle-ui/Sources/ChronicleUI/DataRoot.swift`
+**Code:** `chronicle-daemon/crates/ipc/src/lib.rs`, `chronicle-daemon/crates/ipc/src/retention.rs`, `chronicle-daemon/crates/ipc/src/server.rs`, `chronicle-daemon/src/ipc_handler.rs`, `chronicle-daemon/src/media_presence.rs`, `chronicle-daemon/src/peer_auth.rs`, `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift`, `chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift`, `chronicle-ui/Sources/ChronicleUI/DataRoot.swift`
 
 ## Boundary
 
 - inside: declaring the request and response vocabulary both processes serialize against — `chronicle-daemon/crates/ipc/src/lib.rs` — `Request`
 - inside: accepting connections on the Unix socket, framing newline-delimited JSON, and bounding a request line — `chronicle-daemon/crates/ipc/src/server.rs` — `IpcServer`
+- inside: the daemon-side gate that writes the per-run secret next to the socket and checks the one a connection presents — `chronicle-daemon/src/peer_auth.rs` — `ContainerSecretAuthenticator`
 - inside: the trait a daemon-side handler implements to answer a request — `chronicle-daemon/crates/ipc/src/lib.rs` — `RequestHandler`
 - inside: dispatching each request variant against the daemon's runtime and shaping the response — `chronicle-daemon/src/ipc_handler.rs` — `DaemonHandler`
 - inside: converting a domain's own type into the wire shape at the daemon boundary — `chronicle-daemon/src/ipc_handler.rs` — `search_hit_from_storage`
@@ -32,6 +33,7 @@
 - chronicle-daemon/crates/ipc/src/server.rs
 - chronicle-daemon/src/ipc_handler.rs
 - chronicle-daemon/src/media_presence.rs
+- chronicle-daemon/src/peer_auth.rs
 - chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift
 - chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift
 - chronicle-ui/Sources/ChronicleUI/DataRoot.swift

@@ -66,6 +66,12 @@ reqwest = { version = "0.12.16", default-features = false, features = [
 ] }
 # statvfs for the pre-download free-space check.
 libc = "0.2"
+# 32-byte secret for the IPC handshake (CHR-219). Already in the lockfile; a
+# direct dep adds no build. The 0.4 API is getrandom::fill.
+getrandom = "0.4"
+# Constant-time secret compare for the IPC handshake (CHR-219). Already in the
+# lockfile; a direct dep adds no build.
+subtle = "2"
 # Matches the storage crate verbatim so both resolve to one version. The
 # checkpoint has to sit on the same epoch and units as storage's own clock:
 # retention.rs computes its cutoff from chrono::Utc::now().timestamp_millis(),
