@@ -34,7 +34,15 @@ impl ContainerSecretAuthenticator {
 impl PeerAuthenticator for ContainerSecretAuthenticator {
     fn install(&self) -> std::io::Result<()> {
         let dir: &Path = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let tmp = dir.join("ipc.secret.tmp");
+        // Derive the temp name from the secret's own filename, so a different
+        // secret path never collides on a hardcoded "ipc.secret.tmp".
+        let mut tmp_name = self
+            .path
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("ipc.secret"))
+            .to_os_string();
+        tmp_name.push(".tmp");
+        let tmp = dir.join(tmp_name);
         let write = || -> std::io::Result<()> {
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
@@ -97,5 +105,18 @@ mod tests {
         let a = ContainerSecretAuthenticator::new("/tmp/unused-a".into());
         let b = ContainerSecretAuthenticator::new("/tmp/unused-b".into());
         assert_ne!(a.expected_for_test(), b.expected_for_test());
+    }
+
+    #[test]
+    fn install_derives_the_temp_name_from_the_secret_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.secret");
+        let auth = ContainerSecretAuthenticator::new(path.clone());
+        auth.install().unwrap();
+        assert!(path.exists());
+        assert!(
+            !dir.path().join("ipc.secret.tmp").exists(),
+            "the temp name follows the secret filename, not a hardcoded ipc.secret.tmp"
+        );
     }
 }

@@ -1059,6 +1059,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn server_serves_a_request_larger_than_the_hello_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("test.sock");
+        let cancel = CancellationToken::new();
+        let _s = IpcServer::start(
+            &sock,
+            MockHandler,
+            Arc::new(FixedSecret("s".into())),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        assert!(hello(&mut stream, "s").await.contains("\"ok\":true"));
+        // A valid request whose line is well over MAX_HELLO_LINE. It is
+        // truncated unless the handshake restored the full request limit.
+        let query = "x".repeat(300);
+        let req =
+            format!("{{\"type\":\"search\",\"query\":\"{query}\",\"limit\":1,\"offset\":0}}\n");
+        assert!(req.len() > MAX_HELLO_LINE as usize);
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut resp = String::new();
+        reader.read_line(&mut resp).await.unwrap();
+        assert!(
+            resp.contains("\"type\":\"search\"") && resp.contains("\"ok\":true"),
+            "the over-256-byte request gets the normal reply, not a truncated parse error: {resp}"
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
     async fn server_rotates_the_secret_on_restart() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("test.sock");

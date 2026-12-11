@@ -58,6 +58,20 @@ final class DaemonConnection {
         return resolved
     }()
 
+    /// Path to the handshake secret file, resolved the same way as
+    /// `socketPath`. A failure is logged once, and every connect attempt throws
+    /// it, so the UI stays in its can't-connect state.
+    static let secretPath: Result<String, DataRootError> = {
+        let resolved = DataRoot.resolve(
+            environment: ProcessInfo.processInfo.environment,
+            containerURL: { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
+        ).map { $0.appendingPathComponent(DataRoot.secretName).path }
+        if case .failure(let error) = resolved {
+            logger.error("\(error.localizedDescription, privacy: .public)")
+        }
+        return resolved
+    }()
+
     // MARK: - Constants
 
     private static let maxResponseSize = 64 * 1024
@@ -466,74 +480,87 @@ final class DaemonConnection {
 
     // MARK: - Socket Operations
 
-    /// Connects to the daemon's socket and returns the connected descriptor.
+    /// Connects to the daemon's socket, performs the hello handshake, and
+    /// returns the connected descriptor. Resolves the socket and secret paths,
+    /// then runs the blocking connect-and-handshake off the main actor.
     private static func connectToDaemonSocket() async throws -> Int32 {
-        let path = try Self.socketPath.get()
-        let fd: Int32 = try await withCheckedThrowingContinuation { cont in
+        let socketPath = try Self.socketPath.get()
+        let secretPath = try Self.secretPath.get()
+        return try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global().async {
-                let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-                guard fd >= 0 else {
-                    cont.resume(throwing: IPCError.socketCreationFailed(errno: errno))
-                    return
-                }
-
-                var noSigPipe: Int32 = 1
-                let setoptResult = setsockopt(
-                    fd,
-                    SOL_SOCKET,
-                    SO_NOSIGPIPE,
-                    &noSigPipe,
-                    socklen_t(MemoryLayout<Int32>.size)
-                )
-                guard setoptResult == 0 else {
-                    let setoptErrno = errno
-                    Darwin.close(fd)
-                    cont.resume(throwing: IPCError.socketCreationFailed(errno: setoptErrno))
-                    return
-                }
-
-                var addr = sockaddr_un()
-                addr.sun_family = sa_family_t(AF_UNIX)
-                let pathBytes = path.utf8CString
-                guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
-                    Darwin.close(fd)
-                    cont.resume(throwing: IPCError.pathTooLong)
-                    return
-                }
-                withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-                    ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dest in
-                        pathBytes.withUnsafeBufferPointer { src in
-                            _ = memcpy(dest, src.baseAddress!, src.count)
-                        }
-                    }
-                }
-
-                let result = withUnsafePointer(to: &addr) { ptr in
-                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                        Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-                    }
-                }
-
-                guard result == 0 else {
-                    let connectErrno = errno
-                    Darwin.close(fd)
-                    cont.resume(throwing: IPCError.connectionFailed(errno: connectErrno))
-                    return
-                }
-
-                // Present the secret before the fd is handed to a session, so
-                // the ack never reaches the session layer (design §6, AD-6).
                 do {
-                    let secret = try Self.readSecret()
-                    try Self.performHandshake(fd: fd, secret: secret, deadline: .seconds(5))
+                    cont.resume(
+                        returning: try connectAndHandshake(
+                            socketPath: socketPath, secretPath: secretPath))
                 } catch {
-                    Darwin.close(fd)
                     cont.resume(throwing: error)
-                    return
                 }
-
-                cont.resume(returning: fd)
             }
+        }
+    }
+
+    /// Opens a Unix socket to `socketPath`, presents the hello read from
+    /// `secretPath` as the first line, and returns the connected fd. The hello
+    /// runs before the fd reaches any session, so the ack never reaches the
+    /// session layer (design §6, AD-6). Any failure after the socket opens
+    /// closes the fd before throwing. Synchronous and `nonisolated`: it runs on
+    /// a background queue, and a test drives it against a real listener.
+    nonisolated static func connectAndHandshake(
+        socketPath: String, secretPath: String
+    ) throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw IPCError.socketCreationFailed(errno: errno)
+        }
+
+        var noSigPipe: Int32 = 1
+        let setoptResult = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            &noSigPipe,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
+        guard setoptResult == 0 else {
+            let setoptErrno = errno
+            Darwin.close(fd)
+            throw IPCError.socketCreationFailed(errno: setoptErrno)
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = socketPath.utf8CString
+        guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
+            Darwin.close(fd)
+            throw IPCError.pathTooLong
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dest in
+                pathBytes.withUnsafeBufferPointer { src in
+                    _ = memcpy(dest, src.baseAddress!, src.count)
+                }
+            }
+        }
+
+        let result = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard result == 0 else {
+            let connectErrno = errno
+            Darwin.close(fd)
+            throw IPCError.connectionFailed(errno: connectErrno)
+        }
+
+        // Present the secret before the fd is handed to a session, so the ack
+        // never reaches the session layer (design §6, AD-6).
+        do {
+            let secret = try readSecret(at: secretPath)
+            try performHandshake(fd: fd, secret: secret, deadline: .seconds(5))
+        } catch {
+            Darwin.close(fd)
+            throw error
         }
 
         return fd
@@ -553,15 +580,10 @@ final class DaemonConnection {
         let ok: Bool
     }
 
-    /// Reads the handshake secret from the data root. A thrown error never
-    /// carries the secret. `nonisolated`: it runs on the background queue.
-    nonisolated private static func readSecret() throws -> String {
-        let root = try DataRoot.resolve(
-            environment: ProcessInfo.processInfo.environment,
-            containerURL: { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
-        ).get()
-        let url = root.appendingPathComponent(DataRoot.secretName)
-        return try String(contentsOf: url, encoding: .utf8)
+    /// Reads the handshake secret from `path`. A thrown error never carries the
+    /// secret. `nonisolated`: it runs on the background queue.
+    nonisolated private static func readSecret(at path: String) throws -> String {
+        try String(contentsOfFile: path, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
