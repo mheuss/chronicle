@@ -31,7 +31,7 @@ flowchart TD
     subgraph Pipelines
         CE -->|frame_rx| CSL[capture_store_loop]
         CSL -->|ocr_tx| OCR[ocr_loop]
-        OCR <-->|image path, text| W[OCR worker process]
+        OCR <-->|image bytes, text| W[OCR worker process]
         AP -->|segment_rx| BT[Bridge Thread]
         BT -->|audio_tx| ASL[audio_store_loop]
     end
@@ -146,8 +146,8 @@ segment means data loss.
 
 ### OCR Worker
 
-`ocr_loop` sends each image path to a child process and gets one line of JSON
-back (ADR-023). The child is the daemon binary, run with `--ocr-worker`.
+`ocr_loop` reads each screenshot and sends its bytes to a child process and
+gets one line of JSON back (ADR-023). The child is the daemon binary, run with `--ocr-worker`.
 Apple's Vision framework sometimes hangs forever. A hung call blocks every
 later one in its process. A child can be killed.
 
