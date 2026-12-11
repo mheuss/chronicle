@@ -88,6 +88,17 @@ mod tests {
 
     #[test]
     #[ignore = "needs Vision text recognition; run manually on the host"]
+    fn extract_text_from_bytes_reads_known_text_from_heif() {
+        let bytes = std::fs::read(fixtures_dir().join("sample-text.heic")).unwrap();
+        let text = extract_text_from_bytes(&bytes).unwrap().to_lowercase();
+        assert!(
+            text.contains("hello") || text.contains("chronicle") || text.contains("ocr"),
+            "got: '{text}'"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Vision text recognition; run manually on the host"]
     fn extract_text_from_bytes_returns_empty_for_blank_image() {
         let bytes = std::fs::read(fixtures_dir().join("blank.png")).unwrap();
         assert!(extract_text_from_bytes(&bytes).unwrap().trim().is_empty());
