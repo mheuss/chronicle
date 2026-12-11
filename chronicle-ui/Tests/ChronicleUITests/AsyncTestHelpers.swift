@@ -1,4 +1,6 @@
+import Foundation
 import Synchronization
+@testable import ChronicleUI
 
 /// Counts calls from any isolation.
 final class ReadCount: Sendable {
@@ -33,4 +35,14 @@ final class TestSwitch: Sendable {
     private let value = Mutex(false)
     var isOn: Bool { value.withLock { $0 } }
     func turnOn() { value.withLock { $0 = true } }
+}
+
+/// The `type` of each request a test server has read, in order.
+final class RequestLog: Sendable {
+    private let value = Mutex<[String]>([])
+    var types: [String] { value.withLock { $0 } }
+    func add(_ line: String) {
+        let type = (try? JSONDecoder().decode(IPCRequest.self, from: Data(line.utf8)))?.type
+        value.withLock { $0.append(type ?? line) }
+    }
 }

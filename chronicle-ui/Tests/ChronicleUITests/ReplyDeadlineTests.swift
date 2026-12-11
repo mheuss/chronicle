@@ -123,6 +123,60 @@ struct ReplyDeadlineTests {
         await log.awaitServers()
     }
 
+    enum LostOff: String, Codable, CaseIterable, Sendable { case held, queued, inFlight }
+
+    @Test("a mic off lost to a timeout reaches the next connection", arguments: LostOff.allCases)
+    func aLostMicOffIsResent(how: LostOff) async throws {
+        let log = FactoryLog()
+        let first = RequestLog()
+        let later = RequestLog()
+        let stalled = TestSwitch()
+        // The heartbeat polls once per connection, so no other poll can take
+        // the wire ahead of the request a case needs.
+        let conn = DaemonConnection(connectionFactory: {
+            let onFirst = log.count == 0
+            return try serve(log) { request in
+                (onFirst ? first : later).add(request)
+                if onFirst && stalled.isOn { return nil }
+                return request.contains("set_mic_enabled")
+                    ? #"{"type":"set_mic_enabled","ok":true,"state":"off","pending":false}"#
+                    : Self.statusReply
+            }
+        }, heartbeatInterval: .seconds(300), replyTimeout: .seconds(3))
+        defer { conn.disconnect() }
+        let mic = MicController(
+            daemon: conn,
+            permission: MicrophonePermission(readHelper: { "authorized" }, requestAccess: { true }),
+            pollInterval: .milliseconds(20), pollLimit: 5)
+        conn.connect()
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
+        #expect(first.types == ["status"])
+        stalled.turnOn()
+
+        let stalledRequest: String
+        switch how {
+        case .held:
+            stalledRequest = "status"
+            await mic.recheck()
+        case .queued:
+            stalledRequest = "get_screenshot"
+            Task { _ = try? await conn.getScreenshot(id: 1) }
+            try #require(await waitUntil { first.types.last == "get_screenshot" })
+        case .inFlight:
+            stalledRequest = "set_mic_enabled"
+        }
+        await mic.setEnabled(false)
+        #expect(mic.mark == .unconfirmed)
+
+        #expect(await waitUntil(ticks: 2_000) { later.types.contains("set_mic_enabled") })
+        #expect(first.types == ["status", stalledRequest])
+        #expect(later.types == ["status", "set_mic_enabled"])
+        // Also keeps the controller alive until here.
+        #expect(!mic.isBusy)
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
     @Test("overlapping requests fail together, and only one reaches the daemon")
     func overlappingRequestsFailOnce() async throws {
         let pair = try SocketPairHelper.make()

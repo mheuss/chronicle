@@ -4,6 +4,7 @@ import os
 /// The daemon calls the microphone controller makes, so tests can use a fake.
 @MainActor
 protocol MicDaemonClient: AnyObject {
+    var onStatusReply: (@MainActor () -> Void)? { get set }
     func setMicEnabled(_ enabled: Bool) async throws -> SetMicEnabledResponse
     func requestStatus() async throws -> StatusResponse
 }
@@ -19,8 +20,8 @@ final class MicController {
     let permission: MicrophonePermission
     private(set) var mark: MicOperationMark = .none
     private(set) var isBusy = false
-    /// Counts every on or off that goes through `send`, from any caller. A
-    /// held off that `flushPendingOff` replays was counted when it was refused.
+    /// Counts every on or off that goes through `send`, from any caller. An
+    /// off that `flushPendingOff` sends was counted already.
     private(set) var sendCount = 0
 
     @ObservationIgnored private let daemon: MicDaemonClient
@@ -42,6 +43,7 @@ final class MicController {
         self.permission = permission
         self.pollInterval = pollInterval
         self.pollLimit = pollLimit
+        daemon.onStatusReply = { [weak self] in self?.flushPendingOff() }
     }
 
     /// The user flipped the toggle.
@@ -142,7 +144,7 @@ final class MicController {
     private func send(_ on: Bool) async -> (MicOperationMark?, MicState?) {
         sendCount += 1
         var outcome: MicOperationMark?
-        switch await bounded(pollInterval * pollLimit, { try await self.daemon.setMicEnabled(on) }) {
+        switch await bounded(pollInterval * pollLimit, { try await self.setMic(on) }) {
         case .value(let reply):
             if reply.pending == true {
                 let (matched, seen) = await poll(until: on ? .on : .off)
@@ -151,28 +153,59 @@ final class MicController {
             if !reply.ok { outcome = .rejected }
         case .failed(let error):
             Self.logger.error("set_mic_enabled failed: \(error.localizedDescription, privacy: .public)")
-            outcome = .rejected
+            outcome = !on && Self.isConnectionLoss(error) ? .unconfirmed : .rejected
         case .timedOut:
             outcome = .unconfirmed
         case .refused:
             // An off must not be lost to a stalled call. It goes out when that
-            // call finishes. An on is never replayed.
+            // call finishes, or after a reconnect if the connection is lost.
+            // An on is never replayed.
             if !on { pendingOff = true }
             outcome = .unconfirmed
         }
         return (outcome, await readMicState())
     }
 
-    /// Sends a held off once no call is outstanding, outside the operation
-    /// queue, so it never holds `isBusy`.
+    /// An on that reaches the daemon replaces a kept off. An off that the
+    /// connection loses is kept, even after the caller stopped waiting.
+    private func setMic(_ on: Bool) async throws -> SetMicEnabledResponse {
+        let keptOff = pendingOff
+        if on { pendingOff = false }
+        do {
+            return try await daemon.setMicEnabled(on)
+        } catch {
+            if on {
+                if keptOff, Self.neverReachedDaemon(error) { pendingOff = true }
+            } else if Self.isConnectionLoss(error) {
+                pendingOff = true
+            }
+            throw error
+        }
+    }
+
+    private static func neverReachedDaemon(_ error: any Error) -> Bool {
+        switch error as? IPCError {
+        case .notConnected, .writeFailed: true
+        default: false
+        }
+    }
+
+    private static func isConnectionLoss(_ error: any Error) -> Bool {
+        (error as? IPCError)?.isConnectionLoss ?? false
+    }
+
+    /// Sends a kept off once no call is outstanding, outside the operation
+    /// queue, so it never holds `isBusy`. A starting daemon refuses it, so a
+    /// refused off stays kept for the next Status reply.
     private func flushPendingOff() {
         guard pendingOff, !callOutstanding else { return }
         pendingOff = false
         callOutstanding = true
         Task { @MainActor in
-            _ = try? await self.daemon.setMicEnabled(false)
+            let reply = try? await self.daemon.setMicEnabled(false)
+            let accepted = reply.map { $0.ok || $0.pending == true } ?? false
             self.callOutstanding = false
-            self.flushPendingOff()
+            if accepted { self.flushPendingOff() } else { self.pendingOff = true }
         }
     }
 
@@ -221,9 +254,16 @@ final class MicController {
         callOutstanding = true
         let slot = Slot<T>()
         Task { @MainActor in
-            do { slot.result = .value(try await call()) } catch { slot.result = .failed(error) }
+            var lost = false
+            do {
+                slot.result = .value(try await call())
+            } catch {
+                lost = Self.isConnectionLoss(error)
+                slot.result = .failed(error)
+            }
             self.callOutstanding = false
-            self.flushPendingOff()
+            // With the connection gone, a kept off waits for a Status reply.
+            if !lost { self.flushPendingOff() }
         }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: limit)

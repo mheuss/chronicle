@@ -29,6 +29,9 @@ final class DaemonConnection {
     /// `lastStatus`, but only when it came from the current connection.
     var currentStatus: StatusResponse? { statusIsCurrent ? lastStatus : nil }
 
+    /// Called after each Status reply on the current connection.
+    @ObservationIgnored var onStatusReply: (@MainActor () -> Void)?
+
     /// How long a request waits for its reply before the client drops the
     /// connection. The daemon caps a command's wait at 20 s.
     static let defaultReplyTimeout: Duration = .seconds(30)
@@ -216,6 +219,7 @@ final class DaemonConnection {
         }
         lastStatus = response
         statusIsCurrent = true
+        onStatusReply?()
         return response
     }
 
