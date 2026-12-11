@@ -4,6 +4,7 @@ import Foundation
 enum DataRoot {
     static let appGroupID = "7TJEE2YF4G.chronicle"
     static let socketName = "ipc.sock"
+    static let secretName = "ipc.secret"
 
     static func resolve(
         environment: [String: String],

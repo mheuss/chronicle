@@ -60,6 +60,20 @@ final class DaemonConnection {
         return resolved
     }()
 
+    /// Path to the handshake secret file, resolved the same way as
+    /// `socketPath`. A failure is logged once, and every connect attempt throws
+    /// it, so the UI stays in its can't-connect state.
+    static let secretPath: Result<String, DataRootError> = {
+        let resolved = DataRoot.resolve(
+            environment: ProcessInfo.processInfo.environment,
+            containerURL: { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
+        ).map { $0.appendingPathComponent(DataRoot.secretName).path }
+        if case .failure(let error) = resolved {
+            logger.error("\(error.localizedDescription, privacy: .public)")
+        }
+        return resolved
+    }()
+
     // MARK: - Constants
 
     private static let maxResponseSize = 64 * 1024
@@ -492,66 +506,180 @@ final class DaemonConnection {
 
     // MARK: - Socket Operations
 
-    /// Connects to the daemon's socket and returns the connected descriptor.
+    /// Connects to the daemon's socket, performs the hello handshake, and
+    /// returns the connected descriptor. Resolves the socket and secret paths,
+    /// then runs the blocking connect-and-handshake off the main actor.
     private static func connectToDaemonSocket() async throws -> Int32 {
-        let path = try Self.socketPath.get()
-        let fd: Int32 = try await withCheckedThrowingContinuation { cont in
+        let socketPath = try Self.socketPath.get()
+        let secretPath = try Self.secretPath.get()
+        return try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global().async {
-                let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-                guard fd >= 0 else {
-                    cont.resume(throwing: IPCError.socketCreationFailed(errno: errno))
-                    return
+                do {
+                    cont.resume(
+                        returning: try connectAndHandshake(
+                            socketPath: socketPath, secretPath: secretPath))
+                } catch {
+                    cont.resume(throwing: error)
                 }
+            }
+        }
+    }
 
-                var noSigPipe: Int32 = 1
-                let setoptResult = setsockopt(
-                    fd,
-                    SOL_SOCKET,
-                    SO_NOSIGPIPE,
-                    &noSigPipe,
-                    socklen_t(MemoryLayout<Int32>.size)
-                )
-                guard setoptResult == 0 else {
-                    let setoptErrno = errno
-                    Darwin.close(fd)
-                    cont.resume(throwing: IPCError.socketCreationFailed(errno: setoptErrno))
-                    return
-                }
+    /// Opens a Unix socket to `socketPath`, presents the hello read from
+    /// `secretPath` as the first line, and returns the connected fd. The hello
+    /// runs before the fd reaches any session, so the ack never reaches the
+    /// session layer (design §6, AD-6). Any failure after the socket opens
+    /// closes the fd before throwing. Synchronous and `nonisolated`: it runs on
+    /// a background queue, and a test drives it against a real listener.
+    nonisolated static func connectAndHandshake(
+        socketPath: String, secretPath: String
+    ) throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw IPCError.socketCreationFailed(errno: errno)
+        }
 
-                var addr = sockaddr_un()
-                addr.sun_family = sa_family_t(AF_UNIX)
-                let pathBytes = path.utf8CString
-                guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
-                    Darwin.close(fd)
-                    cont.resume(throwing: IPCError.pathTooLong)
-                    return
-                }
-                withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-                    ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dest in
-                        pathBytes.withUnsafeBufferPointer { src in
-                            _ = memcpy(dest, src.baseAddress!, src.count)
-                        }
-                    }
-                }
+        var noSigPipe: Int32 = 1
+        let setoptResult = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            &noSigPipe,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
+        guard setoptResult == 0 else {
+            let setoptErrno = errno
+            Darwin.close(fd)
+            throw IPCError.socketCreationFailed(errno: setoptErrno)
+        }
 
-                let result = withUnsafePointer(to: &addr) { ptr in
-                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                        Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-                    }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = socketPath.utf8CString
+        guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
+            Darwin.close(fd)
+            throw IPCError.pathTooLong
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dest in
+                pathBytes.withUnsafeBufferPointer { src in
+                    _ = memcpy(dest, src.baseAddress!, src.count)
                 }
-
-                guard result == 0 else {
-                    let connectErrno = errno
-                    Darwin.close(fd)
-                    cont.resume(throwing: IPCError.connectionFailed(errno: connectErrno))
-                    return
-                }
-
-                cont.resume(returning: fd)
             }
         }
 
+        let result = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard result == 0 else {
+            let connectErrno = errno
+            Darwin.close(fd)
+            throw IPCError.connectionFailed(errno: connectErrno)
+        }
+
+        // Present the secret before the fd is handed to a session, so the ack
+        // never reaches the session layer (design §6, AD-6).
+        do {
+            let secret = try readSecret(at: secretPath)
+            try performHandshake(fd: fd, secret: secret, deadline: .seconds(5))
+        } catch {
+            Darwin.close(fd)
+            throw error
+        }
+
         return fd
+    }
+
+    /// The hello request. `description` and `debugDescription` both redact the
+    /// secret, so no print, log, or interpolation can leak it.
+    struct HelloRequest: Encodable, CustomStringConvertible, CustomDebugStringConvertible {
+        let type = "hello"
+        let secret: String
+        var description: String { "HelloRequest(secret: <redacted>)" }
+        var debugDescription: String { description }
+    }
+
+    private struct HelloAckWire: Decodable {
+        let type: String
+        let ok: Bool
+    }
+
+    /// Reads the handshake secret from `path`. A thrown error never carries the
+    /// secret. `nonisolated`: it runs on the background queue.
+    nonisolated private static func readSecret(at path: String) throws -> String {
+        try String(contentsOfFile: path, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Sends the hello and reads the ack on a raw fd, under one deadline. Byte
+    /// by byte up to the newline, so no byte after the ack is swallowed. The
+    /// caller closes the fd on a throw. `nonisolated`: it runs on the
+    /// background queue.
+    nonisolated static func performHandshake(fd: Int32, secret: String, deadline: Duration) throws {
+        let end = ContinuousClock.now.advanced(by: deadline)
+        var line = try JSONEncoder().encode(HelloRequest(secret: secret))
+        line.append(0x0a)
+        try line.withUnsafeBytes { try writeAll(fd, $0, until: end) }
+
+        var ackBytes: [UInt8] = []
+        var byte: UInt8 = 0
+        var sawNewline = false
+        while ackBytes.count < 256 {
+            try waitReadable(fd, until: end)
+            let n = Darwin.read(fd, &byte, 1)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { throw IPCError.connectionClosed }
+            if byte == 0x0a {
+                sawNewline = true
+                break
+            }
+            ackBytes.append(byte)
+        }
+        guard sawNewline else { throw IPCError.responseTooLarge }
+        let ack = try JSONDecoder().decode(HelloAckWire.self, from: Data(ackBytes))
+        guard ack.type == "hello", ack.ok else { throw IPCError.notConnected }
+    }
+
+    /// Milliseconds left until `end`, or 0 when it has passed.
+    nonisolated private static func remainingMillis(until end: ContinuousClock.Instant) -> Int32 {
+        let left = ContinuousClock.now.duration(to: end)
+        if left <= .zero { return 0 }
+        let (s, attos) = left.components
+        return Int32(clamping: s * 1000 + attos / 1_000_000_000_000_000)
+    }
+
+    /// Polls `fd` for one event, retrying on EINTR, until `end`.
+    nonisolated private static func pollOne(
+        _ fd: Int32, _ events: Int16, until end: ContinuousClock.Instant
+    ) throws {
+        while true {
+            var pfd = pollfd(fd: fd, events: events, revents: 0)
+            let r = poll(&pfd, 1, remainingMillis(until: end))
+            if r < 0 && errno == EINTR { continue }
+            guard r > 0 else {
+                throw IPCError.connectionFailed(errno: r == 0 ? ETIMEDOUT : errno)
+            }
+            return
+        }
+    }
+
+    nonisolated private static func waitReadable(_ fd: Int32, until end: ContinuousClock.Instant) throws {
+        try pollOne(fd, Int16(POLLIN), until: end)
+    }
+
+    nonisolated private static func writeAll(
+        _ fd: Int32, _ bytes: UnsafeRawBufferPointer, until end: ContinuousClock.Instant
+    ) throws {
+        var off = 0
+        while off < bytes.count {
+            try pollOne(fd, Int16(POLLOUT), until: end)
+            let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: off), bytes.count - off)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { throw IPCError.writeFailed(errno: errno) }
+            off += n
+        }
     }
 
     /// Run the heartbeat and the session's completion against each other, and

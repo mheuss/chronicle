@@ -87,9 +87,11 @@ flowchart TD
    `Status` request doesn't see zeros. If the read fails, the snapshot keeps
    zero counters until a refresh succeeds. It also walks the media directory. A
    task refreshes the snapshot every 30 seconds after that.
-10. `IpcServer::start()` — starts the Unix-socket request server. The sleep and
-   wake observer and the screen lock watcher start earlier in `run()`, before
-   it.
+10. `IpcServer::start()` — starts the Unix-socket request server. After the
+   bind and before it accepts connections, it writes `ipc.secret` next to the
+   socket through the `PeerAuthenticator`. Startup fails if that write fails.
+   The sleep and wake observer and the screen lock watcher start earlier in
+   `run()`, before it.
 11. `AudioPipeline::create()` — prepares the audio handler, dispatch queue, and
    encoding thread used by ScreenCaptureKit audio callbacks. The microphone tap
    is built later, when the mic is first turned on.
@@ -359,10 +361,13 @@ The `cargo run` command does not exit on its own. The shell waits on `cargo`.
 Press Ctrl-C once you have the line.
 
 The bundled UI can't reach this daemon's socket, so turn the mic on from a
-second shell:
+second shell. Send the hello first, on the same connection, or the daemon
+closes it:
 
 ```bash
-printf '{"type":"set_mic_enabled","enabled":true}\n' | nc -U -w 1 "$HOME/chronicle-dev/ipc.sock"
+SECRET=$(cat "$HOME/chronicle-dev/ipc.secret")
+printf '{"type":"hello","secret":"%s"}\n{"type":"set_mic_enabled","enabled":true}\n' "$SECRET" \
+  | nc -U -w 1 "$HOME/chronicle-dev/ipc.sock"
 ```
 
 This command never asks for mic access. The daemon uses the grant of the

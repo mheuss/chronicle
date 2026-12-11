@@ -11,6 +11,7 @@ mod loop_watchdog;
 mod media_presence;
 mod mic_gate;
 mod ocr_worker;
+mod peer_auth;
 mod permission_gate;
 mod permission_monitor;
 mod permissions;
@@ -863,7 +864,15 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     )
     .with_capture_failed(Arc::clone(&capture_failed_mirror))
     .with_ui_refresh(Arc::clone(&ui_refresh));
-    let ipc_server = IpcServer::start(&socket_path, handler, cancel.clone()).await?;
+    // Next to the socket, so the secret shares the socket's data root (§6).
+    let secret_path = socket_path
+        .parent()
+        .expect("socket path has a parent")
+        .join("ipc.secret");
+    let authenticator = std::sync::Arc::new(crate::peer_auth::ContainerSecretAuthenticator::new(
+        secret_path,
+    ));
+    let ipc_server = IpcServer::start(&socket_path, handler, authenticator, cancel.clone()).await?;
     log::info!("IPC server started");
 
     // --- Audio pipeline (create first — capture engine needs the handler) ---

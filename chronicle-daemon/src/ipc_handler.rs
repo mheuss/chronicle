@@ -1117,13 +1117,28 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let (handler, _mic_rx, _atom, _dir) = handler_with_mic_channel(8, true).await;
-        let _server = IpcServer::start(&sock, handler, cancel.clone())
+        let authenticator = std::sync::Arc::new(
+            crate::peer_auth::ContainerSecretAuthenticator::new(dir.path().join("ipc.secret")),
+        );
+        let _server = IpcServer::start(&sock, handler, authenticator, cancel.clone())
             .await
             .unwrap();
 
         let stream = UnixStream::connect(&sock).await.unwrap();
         let (reader, mut writer) = tokio::io::split(stream);
         let mut buf_reader = BufReader::new(reader);
+
+        // Present the handshake secret the server wrote next to the socket.
+        let secret = std::fs::read_to_string(dir.path().join("ipc.secret")).unwrap();
+        writer
+            .write_all(
+                format!("{{\"type\":\"hello\",\"secret\":\"{}\"}}\n", secret.trim()).as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut ack = String::new();
+        buf_reader.read_line(&mut ack).await.unwrap();
+        assert!(ack.contains("\"ok\":true"));
 
         writer.write_all(b"{\"type\":\"status\"}\n").await.unwrap();
 

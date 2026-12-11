@@ -93,6 +93,53 @@ func blockingServer<T: Sendable>(_ body: @escaping @Sendable () -> T) -> Task<T,
     }
 }
 
+/// Runs a blocking, possibly-throwing client call off the cooperative pool on
+/// its own thread, and awaits the result. A test body must never call a
+/// blocking function (`performHandshake`, `connectAndHandshake`) directly: that
+/// parks a cooperative-pool thread and can starve the server tasks and other
+/// tests. See docs/development/swiftui-concurrency.md.
+func blockingCall<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, any Error>) in
+        Thread.detachNewThread { cont.resume(with: Result { try body() }) }
+    }
+}
+
+/// Binds and listens a Unix stream socket at `path`. Returns the listener fd,
+/// or nil on failure. The caller closes it.
+func makeUnixListener(at path: String) -> Int32? {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = path.utf8CString
+    guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
+        Darwin.close(fd)
+        return nil
+    }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dest in
+            pathBytes.withUnsafeBufferPointer { src in
+                _ = memcpy(dest, src.baseAddress!, src.count)
+            }
+        }
+    }
+    let bound = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sp in
+            Darwin.bind(fd, sp, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard bound == 0, Darwin.listen(fd, 1) == 0 else {
+        Darwin.close(fd)
+        return nil
+    }
+    return fd
+}
+
+/// Accepts one connection on `listener`. Returns the accepted fd, negative on error.
+func acceptOne(_ listener: Int32) -> Int32 {
+    Darwin.accept(listener, nil, nil)
+}
+
 /// Polls until `condition` holds, or gives up after `ticks` 10 ms waits.
 /// Returns whether it held, so a caller can write `#expect(await waitUntil { … })`.
 ///
