@@ -42,7 +42,7 @@ agreed. For the full picture, read each domain file's `## Depends On` and
 |---|---|---|
 | capture | Turning connected displays into encoded frames, and deciding when that should be happening. | maps/capture.md |
 | permissions | Asking macOS what this process is allowed to record, and saying so in terms the rest of the daemon can act on. | maps/permissions.md |
-| OCR | Turning an image file into text, and nothing about when that should happen. | maps/ocr.md |
+| OCR | Turning an image into text, and nothing about when that should happen. | maps/ocr.md |
 | audio | Getting sound off the microphone and the system, turning it into Opus segments on disk, and holding the vocabulary the rest of the daemon uses to talk about it. | maps/audio.md |
 | power | Hearing the operating system say the machine is going to sleep or has woken, and saying so in one word. | maps/power.md |
 | transcription | Turning a stored audio segment into text, and having a working model to do it with. | maps/transcription.md |
