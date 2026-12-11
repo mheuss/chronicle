@@ -529,7 +529,7 @@ process inside the App Group container, so the default root does not work here.
 Some tests need text from Vision. They are in `chronicle-ocr` and
 `tests/ocr_worker.rs`, and they are `#[ignore]`d too. They need no
 permissions. Vision fails on GitHub's hosted runners and in a macOS VM, so
-they only run with `--ignored`. `extract_text_never_panics` still runs in CI. There it only
+they only run with `--ignored`. `extract_text_from_bytes_never_panics` still runs in CI. There it only
 covers Vision's error path. The `ocr_loop` tests use a shell script as the
 worker, so they need no Vision.
 

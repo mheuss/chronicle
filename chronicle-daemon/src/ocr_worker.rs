@@ -6,6 +6,8 @@ use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -234,6 +236,9 @@ pub(crate) struct OcrClient {
     /// True in production: the file read runs on a plain thread under a limit.
     read_on_thread: bool,
     read_limit: Duration,
+    /// Held by the one in-flight read thread; a stuck read keeps it, so a
+    /// persistent stall leaks one thread, not one per screenshot.
+    read_slot: Arc<AtomicBool>,
 }
 
 impl OcrClient {
@@ -265,6 +270,7 @@ impl OcrClient {
             next_launch: None,
             read_on_thread: true,
             read_limit: READ_LIMIT,
+            read_slot: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -277,7 +283,13 @@ impl OcrClient {
     }
 
     pub(crate) async fn extract(&mut self, image: &Path) -> Result<Reply, OcrFailure> {
-        let bytes = read_image(image, self.read_on_thread, self.read_limit).await?;
+        let bytes = read_image(
+            image,
+            self.read_on_thread,
+            self.read_limit,
+            self.read_slot.clone(),
+        )
+        .await?;
         let mut worker = match self.worker.take() {
             Some(worker) => worker,
             None => match self.launch() {
@@ -361,17 +373,37 @@ async fn read_image(
     image: &Path,
     read_on_thread: bool,
     read_limit: Duration,
+    read_slot: Arc<AtomicBool>,
 ) -> Result<Vec<u8>, OcrFailure> {
     if !read_on_thread {
         return read_capped(image, MAX_IMAGE_BYTES).map_err(OcrFailure::ReadImage);
     }
+    // One read thread at a time. A stuck read holds the slot until the thread
+    // ends, so a persistent stall leaks one thread rather than one per
+    // screenshot. The timeout below never frees the slot; only the thread does.
+    if read_slot
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return Err(OcrFailure::ReadImage(std::io::Error::other(
+            "a previous screenshot read is still in progress",
+        )));
+    }
     let path = image.to_owned();
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let thread_slot = Arc::clone(&read_slot);
     // A plain thread, not spawn_blocking: the runtime waits for its blocking
-    // pool when it drops, so a stuck read would delay shutdown.
-    std::thread::spawn(move || {
-        let _ = tx.send(read_capped(&path, MAX_IMAGE_BYTES));
+    // pool when it drops, so a stuck read would delay shutdown. Builder::spawn
+    // turns a spawn failure into a read failure instead of a panic.
+    let spawned = std::thread::Builder::new().spawn(move || {
+        let result = read_capped(&path, MAX_IMAGE_BYTES);
+        thread_slot.store(false, Ordering::Release);
+        let _ = tx.send(result);
     });
+    if let Err(e) = spawned {
+        read_slot.store(false, Ordering::Release);
+        return Err(OcrFailure::ReadImage(e));
+    }
     match tokio::time::timeout(read_limit, rx).await {
         Ok(Ok(Ok(bytes))) => Ok(bytes),
         Ok(Ok(Err(e))) => Err(OcrFailure::ReadImage(e)),
@@ -827,6 +859,51 @@ read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#;
             started.elapsed() < Duration::from_secs(30),
             "the drop waited"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stuck_read_blocks_the_next_then_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c` is a valid C string for its call. A FIFO with no writer
+        // makes File::open block, which stands in for a stuck read.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+
+        let slot = Arc::new(AtomicBool::new(false));
+        let limit = Duration::from_millis(300);
+
+        // The first read blocks on the writerless FIFO and times out, leaving
+        // its thread stuck and the slot held.
+        let first = read_image(&fifo, true, limit, slot.clone()).await;
+        assert!(matches!(first, Err(OcrFailure::ReadImage(_))), "{first:?}");
+
+        // While that thread is stuck, the next read fails at once and starts no
+        // thread, so it returns well before the limit.
+        let (_keep, good) = temp_image(b"second");
+        let before = Instant::now();
+        let second = read_image(&good, true, limit, slot.clone()).await;
+        assert!(
+            matches!(second, Err(OcrFailure::ReadImage(_))),
+            "{second:?}"
+        );
+        assert!(
+            before.elapsed() < limit,
+            "the second read waited on a thread"
+        );
+
+        // A writer lets the stuck read finish and free the slot, so reads work
+        // again.
+        std::fs::write(&fifo, b"x").unwrap();
+        let mut third = read_image(&good, true, limit, slot.clone()).await;
+        for _ in 0..50 {
+            if third.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            third = read_image(&good, true, limit, slot.clone()).await;
+        }
+        assert!(third.is_ok(), "reads did not recover: {third:?}");
     }
 
     #[tokio::test(start_paused = true)]
