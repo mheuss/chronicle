@@ -205,7 +205,12 @@ final class MicController {
             let reply = try? await self.daemon.setMicEnabled(false)
             let accepted = reply.map { $0.ok || $0.pending == true } ?? false
             self.callOutstanding = false
-            if accepted { self.flushPendingOff() } else { self.pendingOff = true }
+            if accepted {
+                self.flushPendingOff()
+            } else {
+                Self.logger.error("mic off resend failed; trying again after the next status reply")
+                self.pendingOff = true
+            }
         }
     }
 

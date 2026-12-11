@@ -594,6 +594,8 @@ struct MicControllerTests {
         daemon.onStatusReply?()
         await settle()
         #expect(daemon.sets == ["set(false)", "set(true)"])
+        // Keeps the controller alive until here.
+        #expect(!mic.isBusy)
     }
 
     @Test(arguments: [IPCError.notConnected, .writeFailed(errno: EPIPE)])
@@ -621,6 +623,8 @@ struct MicControllerTests {
         daemon.onStatusReply?()
         await settle()
         #expect(daemon.sets == ["set(false)", "set(true)"])
+        // Keeps the controller alive until here.
+        #expect(!mic.isBusy)
     }
 
     @Test func aRefusedResendIsTriedAgainUntilAccepted() async {
@@ -644,9 +648,10 @@ struct MicControllerTests {
         #expect(mic.mark == .unconfirmed)
     }
 
-    @Test func aLostOnIsNotResent() async {
+    @Test(arguments: [IPCError.connectionClosed, .notConnected, .writeFailed(errno: EPIPE)])
+    func aLostOnIsNotResent(error: IPCError) async {
         let daemon = FakeMicDaemon()
-        daemon.setError = IPCError.connectionClosed
+        daemon.setError = error
         let mic = controller(daemon)
         await mic.setEnabled(true)
         #expect(mic.mark == .rejected)
@@ -654,5 +659,73 @@ struct MicControllerTests {
         daemon.onStatusReply?()
         await settle()
         #expect(daemon.sets == ["set(true)"])
+        // Keeps the controller alive until here.
+        #expect(!mic.isBusy)
+    }
+
+    @Test func aResendThatGetsNoReplyIsTriedAgain() async {
+        let daemon = FakeMicDaemon()
+        daemon.setError = IPCError.replyTimedOut
+        let mic = controller(daemon)
+        await mic.setEnabled(false)
+        daemon.onStatusReply?()
+        #expect(await eventually { daemon.sets.count == 2 })
+        await settle()
+        daemon.setError = nil
+        daemon.onStatusReply?()
+        #expect(await eventually { daemon.sets.count == 3 })
+        await settle()
+        daemon.onStatusReply?()
+        await settle()
+        #expect(daemon.sets == ["set(false)", "set(false)", "set(false)"])
+        // Keeps the controller alive until here.
+        #expect(!mic.isBusy)
+    }
+
+    @Test func aPendingReplyToAResendEndsIt() async {
+        let daemon = FakeMicDaemon()
+        daemon.setError = IPCError.replyTimedOut
+        let mic = controller(daemon)
+        await mic.setEnabled(false)
+        daemon.setError = nil
+        daemon.replies = [SetMicEnabledResponse(
+            type: "set_mic_enabled", ok: false, state: .on, pending: true)]
+        daemon.onStatusReply?()
+        #expect(await eventually { daemon.sets.count == 2 })
+        await settle()
+        daemon.onStatusReply?()
+        await settle()
+        #expect(daemon.sets == ["set(false)", "set(false)"])
+        // Keeps the controller alive until here.
+        #expect(!mic.isBusy)
+    }
+
+    @Test func aStatusReplyDoesNotSendAnOffHeldBehindAStalledCall() async {
+        let daemon = FakeMicDaemon()
+        daemon.holdSet = true
+        let mic = controller(daemon)
+        await mic.setEnabled(true)
+        await mic.setEnabled(false)
+        daemon.onStatusReply?()
+        await settle()
+        #expect(daemon.sets == ["set(true)"])
+        daemon.release()
+        #expect(await eventually { daemon.sets == ["set(true)", "set(false)"] })
+        // Keeps the controller alive until here.
+        #expect(!mic.isBusy)
+    }
+
+    @Test func anOffTheDaemonAnswersWithAnErrorIsNotKept() async {
+        let daemon = FakeMicDaemon()
+        daemon.setError = IPCError.daemonError("no", code: .invalidRequest)
+        let mic = controller(daemon)
+        await mic.setEnabled(false)
+        #expect(mic.mark == .rejected)
+        daemon.setError = nil
+        daemon.onStatusReply?()
+        await settle()
+        #expect(daemon.sets == ["set(false)"])
+        // Keeps the controller alive until here.
+        #expect(!mic.isBusy)
     }
 }
