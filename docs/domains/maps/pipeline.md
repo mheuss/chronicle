@@ -22,7 +22,7 @@
 - inside: holding heavy work at utility QoS, so it gives way to other apps — `chronicle-daemon/src/qos.rs` — `at_utility`
 - inside: persisting the daemon's process-level settings, whichever domain each key belongs to — `chronicle-daemon/src/settings.rs` — `read_capture_paused`
 - outside: producing the frames and segments these loops consume — `chronicle-daemon/src/capture_runtime.rs` — `CaptureRuntime`
-- outside: the work a stage performs once scheduled — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text`
+- outside: the work a stage performs once scheduled — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text_from_bytes`
 - outside: where an item ends up — `chronicle-daemon/crates/storage/src/lib.rs` — `Storage`
 - outside: deciding when recurring work is due — `chronicle-daemon/src/retention_task.rs` — `run_cleanup_loop`
 
@@ -52,7 +52,7 @@
 
 - storage — `chronicle-daemon/src/pipeline.rs` — `Storage`
 - transcription — `chronicle-daemon/src/pipeline.rs` — `decode_opus_16k_mono`
-- OCR — `chronicle-daemon/src/ocr_worker.rs` — `extract_text`
+- OCR — `chronicle-daemon/src/ocr_worker.rs` — `extract_text_from_bytes`
 - capture — `chronicle-daemon/src/main.rs` — `CaptureSupervisor`
 - audio — `chronicle-daemon/src/pipeline.rs` — `CompletedSegment`
 - power — `chronicle-daemon/src/main.rs` — `spawn_power_observer`
@@ -71,7 +71,7 @@
 ## Seams
 
 - SEAM-stage-enqueue — capture — a producer holds an `Arc<dyn OcrSink>` and enqueues through a bounded channel whose full case is a typed result rather than a block or a panic; this domain decides the trait and the outcome vocabulary, the producer decides what it sends — owner: pipeline — `chronicle-daemon/src/pipeline/sinks.rs` — `OcrSink`
-- SEAM-ocr-extraction — OCR — a blocking synchronous call taking a path and returning text, made only in the OCR worker process; OCR decides the signature and the error vocabulary, this domain decides the scheduling — owner: OCR — `chronicle-daemon/src/ocr_worker.rs` — `recognize`
+- SEAM-ocr-extraction — OCR — a blocking synchronous call taking image bytes and returning text, made only in the OCR worker process; OCR decides the signature and the error vocabulary; this domain decides the scheduling — owner: OCR — `chronicle-daemon/src/ocr_worker.rs` — `recognize`
 - SEAM-power-event — power — power names the transition and this domain decides what it means. A two-variant `PowerEvent` is delivered fire-and-forget. `try_send` at `power.rs:141` logs at warn and discards its error. So an event is dropped, not queued, when the bounded `power_tx` channel in `main.rs` is full — owner: power — `chronicle-daemon/src/main.rs` — `power_rx`
 - SEAM-lock-post — power — a post only prompts a read of the lock state. power's `SessionLockWatcher::changed` drains every queued post. This domain's lock arm then reads the state and reconciles only if the read is available and differs from the stored state, so a repeated post, or a lock and unlock drained together, runs no reconcile. A missed lock post can't start capture while locked as long as the next read is available. An Unavailable read keeps the stored state, so a screen stored as unlocked can still be captured while locked. The 60 s re-read catches a missed unlock only while the screen is stored as locked — owner: power — `chronicle-daemon/src/main.rs` — `next_lock_post`
 

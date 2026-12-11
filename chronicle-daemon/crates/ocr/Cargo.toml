@@ -15,10 +15,10 @@ objc2-vision = { version = "0.3", features = [
     "VNObservation",
 ] }
 objc2-foundation = { version = "0.3", features = [
-    "NSURL",
     "NSArray",
     "NSString",
     "NSDictionary",
     "NSError",
+    "NSData",
 ] }
 thiserror = "2"

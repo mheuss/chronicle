@@ -49,8 +49,18 @@ fn worker(home: &Path) -> Worker {
 }
 
 impl Worker {
-    fn send(&mut self, path: &str) {
-        writeln!(self.stdin.as_mut().unwrap(), "{path}").unwrap();
+    fn send(&mut self, bytes: &[u8]) {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", bytes.len()).unwrap();
+        stdin.write_all(bytes).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// Sends raw bytes, for a frame the daemon would never send.
+    fn send_raw(&mut self, raw: &[u8]) {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(raw).unwrap();
+        stdin.flush().unwrap();
     }
 
     /// Waits up to 2 minutes, because a new build's first Vision call is slow.
@@ -72,13 +82,17 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 #[test]
-fn a_missing_image_gets_an_error_reply() {
+fn a_path_string_gets_no_reply() {
     let home = tempfile::tempdir().unwrap();
     let mut worker = worker(home.path());
-    worker.send("/no/such/image.heif");
-    assert_eq!(
-        worker.reply(),
-        r#"{"error":"image not found: /no/such/image.heif"}"#
+    worker.send_raw(b"/no/such/image.heif\n");
+    assert!(
+        worker.child.wait().unwrap().success(),
+        "the worker must exit 0"
+    );
+    assert!(
+        worker.replies.recv().is_err(),
+        "the reply channel must disconnect with no reply"
     );
 }
 
@@ -92,7 +106,7 @@ fn a_hung_worker_exits_when_its_stdin_closes() {
     std::fs::write(&trigger, b"").unwrap();
 
     let mut worker = worker(home.path());
-    worker.send("/no/such/image.heif");
+    worker.send(b"image");
     wait_for("the worker never took the trigger", || !trigger.exists());
     assert!(
         worker.child.try_wait().unwrap().is_none(),
@@ -115,7 +129,7 @@ fn an_image_gets_its_text() {
     let image =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/ocr/tests/fixtures/sample-text.png");
     let mut worker = worker(home.path());
-    worker.send(image.to_str().unwrap());
+    worker.send(&std::fs::read(&image).unwrap());
     let reply = worker.reply();
     assert!(reply.contains("Chronicle"), "{reply}");
 }
