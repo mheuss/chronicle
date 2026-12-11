@@ -1,12 +1,12 @@
 # Domain: OCR
 
 **Status:** Decided 2026-09-16, edited 2026-09-18, revised 2026-09-21, revised 2026-12-09
-**Owns:** Turning an image file into text, and nothing about when that should happen.
+**Owns:** Turning an image into text, and nothing about when that should happen.
 **Code:** `chronicle-daemon/crates/ocr/src/`
 
 ## Boundary
 
-- inside: extracting text from an image on disk — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text`
+- inside: extracting text from image bytes — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text_from_bytes`
 - inside: the vocabulary for an extraction failure — `chronicle-daemon/crates/ocr/src/lib.rs` — `OcrError`
 - outside: deciding which images get extracted and when — `chronicle-daemon/src/pipeline.rs` — `ocr_loop`
 - outside: running extraction in a child process and killing one that hangs — `chronicle-daemon/src/ocr_worker.rs` — `OcrClient`
@@ -26,11 +26,11 @@
 
 ## Depended On By
 
-- pipeline — `chronicle-daemon/src/ocr_worker.rs` — `extract_text`
+- pipeline — `chronicle-daemon/src/ocr_worker.rs` — `extract_text_from_bytes`
 
 ## Seams
 
-- SEAM-ocr-extraction — pipeline — a blocking synchronous call taking a path and returning text, made only in the OCR worker process; this domain decides the signature and the error vocabulary, pipeline decides the scheduling — owner: OCR — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text`
+- SEAM-ocr-extraction — pipeline — a blocking synchronous call taking image bytes and returning text, made only in the OCR worker process; this domain decides the signature and the error vocabulary, pipeline decides the scheduling — owner: OCR — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text_from_bytes`
 
 ## How The Existing Documents Saw This
 

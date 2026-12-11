@@ -22,7 +22,7 @@
 - inside: holding heavy work at utility QoS, so it gives way to other apps — `chronicle-daemon/src/qos.rs` — `at_utility`
 - inside: persisting the daemon's process-level settings, whichever domain each key belongs to — `chronicle-daemon/src/settings.rs` — `read_capture_paused`
 - outside: producing the frames and segments these loops consume — `chronicle-daemon/src/capture_runtime.rs` — `CaptureRuntime`
-- outside: the work a stage performs once scheduled — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text`
+- outside: the work a stage performs once scheduled — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text_from_bytes`
 - outside: where an item ends up — `chronicle-daemon/crates/storage/src/lib.rs` — `Storage`
 - outside: deciding when recurring work is due — `chronicle-daemon/src/retention_task.rs` — `run_cleanup_loop`
 
@@ -52,7 +52,7 @@
 
 - storage — `chronicle-daemon/src/pipeline.rs` — `Storage`
 - transcription — `chronicle-daemon/src/pipeline.rs` — `decode_opus_16k_mono`
-- OCR — `chronicle-daemon/src/ocr_worker.rs` — `extract_text`
+- OCR — `chronicle-daemon/src/ocr_worker.rs` — `extract_text_from_bytes`
 - capture — `chronicle-daemon/src/main.rs` — `CaptureSupervisor`
 - audio — `chronicle-daemon/src/pipeline.rs` — `CompletedSegment`
 - power — `chronicle-daemon/src/main.rs` — `spawn_power_observer`
