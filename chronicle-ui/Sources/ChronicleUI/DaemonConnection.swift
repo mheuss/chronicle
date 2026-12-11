@@ -521,11 +521,115 @@ final class DaemonConnection {
                     return
                 }
 
+                // Present the secret before the fd is handed to a session, so
+                // the ack never reaches the session layer (design §6, AD-6).
+                do {
+                    let secret = try Self.readSecret()
+                    try Self.performHandshake(fd: fd, secret: secret, deadline: .seconds(5))
+                } catch {
+                    Darwin.close(fd)
+                    cont.resume(throwing: error)
+                    return
+                }
+
                 cont.resume(returning: fd)
             }
         }
 
         return fd
+    }
+
+    /// The hello request. `debugDescription` redacts the secret.
+    struct HelloRequest: Encodable, CustomDebugStringConvertible {
+        let type = "hello"
+        let secret: String
+        var debugDescription: String { "HelloRequest(secret: <redacted>)" }
+    }
+
+    private struct HelloAckWire: Decodable {
+        let type: String
+        let ok: Bool
+    }
+
+    /// Reads the handshake secret from the data root. A thrown error never
+    /// carries the secret. `nonisolated`: it runs on the background queue.
+    nonisolated private static func readSecret() throws -> String {
+        let root = try DataRoot.resolve(
+            environment: ProcessInfo.processInfo.environment,
+            containerURL: { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
+        ).get()
+        let url = root.appendingPathComponent(DataRoot.secretName)
+        return try String(contentsOf: url, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Sends the hello and reads the ack on a raw fd, under one deadline. Byte
+    /// by byte up to the newline, so no byte after the ack is swallowed. The
+    /// caller closes the fd on a throw. `nonisolated`: it runs on the
+    /// background queue.
+    nonisolated static func performHandshake(fd: Int32, secret: String, deadline: Duration) throws {
+        let end = ContinuousClock.now.advanced(by: deadline)
+        var line = try JSONEncoder().encode(HelloRequest(secret: secret))
+        line.append(0x0a)
+        try line.withUnsafeBytes { try writeAll(fd, $0, until: end) }
+
+        var ackBytes: [UInt8] = []
+        var byte: UInt8 = 0
+        var sawNewline = false
+        while ackBytes.count < 256 {
+            try waitReadable(fd, until: end)
+            let n = Darwin.read(fd, &byte, 1)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { throw IPCError.connectionClosed }
+            if byte == 0x0a {
+                sawNewline = true
+                break
+            }
+            ackBytes.append(byte)
+        }
+        guard sawNewline else { throw IPCError.responseTooLarge }
+        let ack = try JSONDecoder().decode(HelloAckWire.self, from: Data(ackBytes))
+        guard ack.type == "hello", ack.ok else { throw IPCError.notConnected }
+    }
+
+    /// Milliseconds left until `end`, or 0 when it has passed.
+    nonisolated private static func remainingMillis(until end: ContinuousClock.Instant) -> Int32 {
+        let left = ContinuousClock.now.duration(to: end)
+        if left <= .zero { return 0 }
+        let (s, attos) = left.components
+        return Int32(clamping: s * 1000 + attos / 1_000_000_000_000_000)
+    }
+
+    /// Polls `fd` for one event, retrying on EINTR, until `end`.
+    nonisolated private static func pollOne(
+        _ fd: Int32, _ events: Int16, until end: ContinuousClock.Instant
+    ) throws {
+        while true {
+            var pfd = pollfd(fd: fd, events: events, revents: 0)
+            let r = poll(&pfd, 1, remainingMillis(until: end))
+            if r < 0 && errno == EINTR { continue }
+            guard r > 0 else {
+                throw IPCError.connectionFailed(errno: r == 0 ? ETIMEDOUT : errno)
+            }
+            return
+        }
+    }
+
+    nonisolated private static func waitReadable(_ fd: Int32, until end: ContinuousClock.Instant) throws {
+        try pollOne(fd, Int16(POLLIN), until: end)
+    }
+
+    nonisolated private static func writeAll(
+        _ fd: Int32, _ bytes: UnsafeRawBufferPointer, until end: ContinuousClock.Instant
+    ) throws {
+        var off = 0
+        while off < bytes.count {
+            try pollOne(fd, Int16(POLLOUT), until: end)
+            let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: off), bytes.count - off)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { throw IPCError.writeFailed(errno: errno) }
+            off += n
+        }
     }
 
     /// Run the heartbeat and the session's completion against each other, and
