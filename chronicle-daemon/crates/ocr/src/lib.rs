@@ -39,6 +39,56 @@ pub fn extract_text(image_path: &Path) -> Result<String> {
     objc2::rc::autoreleasepool(|_pool| unsafe { extract_text_inner(path_str) })
 }
 
+/// Extract text from raw image bytes using Apple Vision.
+///
+/// Supports any ImageIO-compatible format (HEIF, PNG, JPEG, etc.).
+pub fn extract_text_from_bytes(image_data: &[u8]) -> Result<String> {
+    objc2::rc::autoreleasepool(|_pool| extract_text_from_bytes_inner(image_data))
+}
+
+fn extract_text_from_bytes_inner(image_data: &[u8]) -> Result<String> {
+    use objc2::AnyThread;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
+    use objc2_vision::{
+        VNImageRequestHandler, VNRecognizeTextRequest, VNRequestTextRecognitionLevel,
+    };
+
+    let data = NSData::with_bytes(image_data);
+    let options: objc2::rc::Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
+    let handler = VNImageRequestHandler::initWithData_options(
+        VNImageRequestHandler::alloc(),
+        &data,
+        &options,
+    );
+
+    let request = VNRecognizeTextRequest::new();
+    request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
+
+    let request_as_vn =
+        objc2::rc::Retained::into_super(objc2::rc::Retained::into_super(request.clone()));
+    let requests = NSArray::from_retained_slice(&[request_as_vn]);
+    handler
+        .performRequests_error(&requests)
+        .map_err(|e| OcrError::VisionError(e.localizedDescription().to_string()))?;
+
+    let mut texts: Vec<String> = Vec::new();
+    if let Some(observations) = request.results() {
+        for i in 0..observations.len() {
+            let observation = observations.objectAtIndex(i);
+            let candidates = observation.topCandidates(1);
+            if !candidates.is_empty() {
+                let recognized = candidates.objectAtIndex(0);
+                let s = recognized.string().to_string();
+                if !s.is_empty() {
+                    texts.push(s);
+                }
+            }
+        }
+    }
+    Ok(texts.join("\n"))
+}
+
 /// Inner implementation wrapped in autoreleasepool.
 ///
 /// # Safety
@@ -162,5 +212,29 @@ mod tests {
         for _ in 0..50 {
             let _ = extract_text(&path);
         }
+    }
+
+    #[test]
+    #[ignore = "needs Vision text recognition; run manually on the host"]
+    fn bytes_and_path_agree() {
+        for name in ["sample-text.png", "blank.png", "sample-text.heic"] {
+            let path = fixtures_dir().join(name);
+            assert!(path.exists(), "fixture missing: {}", path.display());
+            let from_path = extract_text(&path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let from_bytes = extract_text_from_bytes(&bytes).unwrap();
+            assert_eq!(from_path, from_bytes, "{name}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs Vision text recognition; run manually on the host"]
+    fn extract_text_from_bytes_reads_known_text() {
+        let bytes = std::fs::read(fixtures_dir().join("sample-text.png")).unwrap();
+        let text = extract_text_from_bytes(&bytes).unwrap().to_lowercase();
+        assert!(
+            text.contains("hello") || text.contains("chronicle") || text.contains("ocr"),
+            "got: '{text}'"
+        );
     }
 }
