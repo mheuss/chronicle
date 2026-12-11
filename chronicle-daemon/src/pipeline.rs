@@ -732,14 +732,20 @@ mod tests {
 
     /// Runs `ocr_loop` over one screenshot per path, with a worker that runs
     /// `script`. Returns each screenshot's stored text.
-    async fn ocr_texts(script: &str, paths: &[&str]) -> Vec<Option<String>> {
+    async fn ocr_texts(script: &str, contents: &[&[u8]]) -> Vec<Option<String>> {
         let (storage, _dir) = temp_storage().await;
         let (ocr_tx, ocr_rx) = mpsc::channel(32);
         let mut rows = Vec::new();
-        for (i, path) in paths.iter().enumerate() {
-            let row_id = insert_test_screenshot(&storage, path, 1_700_000_000_000 + i as i64).await;
-            ocr_tx.try_send((row_id, PathBuf::from(path))).unwrap();
+        let mut keep = Vec::new();
+        for (i, bytes) in contents.iter().enumerate() {
+            let mut f = tempfile::NamedTempFile::new().unwrap();
+            std::io::Write::write_all(&mut f, bytes).unwrap();
+            let path = f.path().to_str().unwrap().to_owned();
+            let row_id =
+                insert_test_screenshot(&storage, &path, 1_700_000_000_000 + i as i64).await;
+            ocr_tx.try_send((row_id, PathBuf::from(&path))).unwrap();
             rows.push(row_id);
+            keep.push(f);
         }
         drop(ocr_tx); // close channel so loop exits after processing
 
@@ -755,33 +761,33 @@ mod tests {
 
     #[tokio::test]
     async fn ocr_loop_stores_extracted_text() {
-        let texts = ocr_texts(ocr_worker::HANGS_ON_HANG, &["/a.heif"]).await;
-        assert_eq!(texts, [Some("saw /a.heif".into())]);
+        let texts = ocr_texts(ocr_worker::HANGS_ON_HANG, &[b"a.heif"]).await;
+        assert_eq!(texts, [Some("saw a.heif".into())]);
     }
 
     #[tokio::test]
     async fn ocr_loop_skips_empty_text() {
-        let script = r#"while read -r path; do printf '{"text":""}\n'; done"#;
-        assert_eq!(ocr_texts(script, &["/a.heif"]).await, [None]);
+        let script = r#"while read -r len; do dd bs=1 count="$len" >/dev/null 2>&1; printf '{"text":""}\n'; done"#;
+        assert_eq!(ocr_texts(script, &[b"a.heif"]).await, [None]);
     }
 
     #[tokio::test]
     async fn ocr_loop_continues_after_an_error_reply() {
         let script = r#"
-read -r path; printf '{"error":"image not found"}\n'
-read -r path; printf '{"text":"found"}\n'
-read -r path"#;
-        let texts = ocr_texts(script, &["/missing.heif", "/b.heif"]).await;
+read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"error":"image not found"}\n'
+read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"text":"found"}\n'
+read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#;
+        let texts = ocr_texts(script, &[b"missing.heif", b"b.heif"]).await;
         assert_eq!(texts, [None, Some("found".into())]);
     }
 
     #[tokio::test]
     async fn ocr_loop_stores_text_after_a_hung_call() {
-        let paths = ["/a.heif", "/hang.heif", "/b.heif"];
-        let texts = ocr_texts(ocr_worker::HANGS_ON_HANG, &paths).await;
+        let contents: [&[u8]; 3] = [b"a.heif", b"hang.heif", b"b.heif"];
+        let texts = ocr_texts(ocr_worker::HANGS_ON_HANG, &contents).await;
         assert_eq!(
             texts,
-            [Some("saw /a.heif".into()), None, Some("saw /b.heif".into())]
+            [Some("saw a.heif".into()), None, Some("saw b.heif".into())]
         );
     }
 
@@ -789,10 +795,18 @@ read -r path"#;
     async fn ocr_loop_takes_no_jobs_during_the_back_off() {
         let (storage, _dir) = temp_storage().await;
         let (ocr_tx, ocr_rx) = mpsc::channel(2);
+        let mut keep = Vec::new();
         for row_id in 1..=2 {
-            ocr_tx.try_send((row_id, PathBuf::from("/a.heif"))).unwrap();
+            let mut f = tempfile::NamedTempFile::new().unwrap();
+            std::io::Write::write_all(&mut f, b"x").unwrap();
+            ocr_tx.try_send((row_id, f.path().to_owned())).unwrap();
+            keep.push(f);
         }
-        let looping = tokio::spawn(ocr_loop(storage, ocr_rx, ocr_worker::unlaunchable()));
+        let looping = tokio::spawn(ocr_loop(
+            storage,
+            ocr_rx,
+            ocr_worker::unlaunchable().read_in_process(),
+        ));
 
         tokio::time::sleep(Duration::from_secs(29)).await;
         assert_eq!(

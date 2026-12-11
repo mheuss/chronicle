@@ -211,7 +211,6 @@ mod tests {
     use crate::pipeline::sinks::TokioOcrSink;
     use chronicle_capture::AppMetadata;
     use chronicle_storage::StorageConfig;
-    use std::path::PathBuf;
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
 
@@ -355,10 +354,15 @@ mod tests {
         let storage = Arc::new(Storage::open(config).await.unwrap());
 
         let taken = dir.path().join("taken");
-        let hang = format!("read -r path; touch '{}'; exec sleep 600", taken.display());
+        let hang = format!(
+            "read -r len; dd bs=1 count=\"$len\" >/dev/null 2>&1; touch '{}'; exec sleep 600",
+            taken.display()
+        );
         let long = Duration::from_secs(600);
+        let mut img = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut img, b"x").unwrap();
         let (ocr_tx, ocr_rx) = mpsc::channel(1);
-        ocr_tx.try_send((1, PathBuf::from("/a.heif"))).unwrap();
+        ocr_tx.try_send((1, img.path().to_owned())).unwrap();
         let ocr = tokio::spawn(pipeline::ocr_loop(
             Arc::clone(&storage),
             ocr_rx,

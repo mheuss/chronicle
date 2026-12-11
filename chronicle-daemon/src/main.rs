@@ -1955,7 +1955,6 @@ fn after_drain(loop_exit: Option<u8>, shutdown_failed: bool) -> Result<u8> {
 mod tests {
     #[tokio::test]
     async fn stop_ocr_kills_a_hung_worker_with_jobs_queued() {
-        use std::path::PathBuf;
         use std::time::{Duration, Instant};
 
         async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -1974,13 +1973,15 @@ mod tests {
         let storage = super::Storage::open(config).await.unwrap();
         let pid_file = dir.path().join("pid");
         let hang = format!(
-            "read -r path; echo $$ > '{}'; exec sleep 600",
+            "read -r len; dd bs=1 count=\"$len\" >/dev/null 2>&1; echo $$ > '{}'; exec sleep 600",
             pid_file.display()
         );
         let long = Duration::from_secs(600);
+        let mut img = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut img, b"x").unwrap();
         let (ocr_tx, ocr_rx) = tokio::sync::mpsc::channel(8);
         for row_id in 1..=3 {
-            ocr_tx.try_send((row_id, PathBuf::from("/a.heif"))).unwrap();
+            ocr_tx.try_send((row_id, img.path().to_owned())).unwrap();
         }
         let handle = tokio::spawn(super::pipeline::ocr_loop(
             std::sync::Arc::new(storage),

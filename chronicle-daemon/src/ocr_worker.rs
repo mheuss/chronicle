@@ -2,7 +2,7 @@
 //! child's side, and `OcrClient` is the daemon's.
 
 use std::fs::File;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
 use std::process::Stdio;
@@ -20,14 +20,15 @@ pub(crate) const WORKER_FLAG: &str = "--ocr-worker";
 /// The worker. Each line on stdin is an image path, and each gets one line of
 /// JSON back. Exits 0 when stdin closes, even while `extract` is stuck.
 /// Returns an exit code only when it can't start or can't reply.
-pub(crate) fn run_worker(mut extract: impl FnMut(&Path) -> Result<String, String>) -> u8 {
+pub(crate) fn run_worker(mut extract: impl FnMut(&[u8]) -> Result<String, String>) -> u8 {
     let Ok(mut replies) = claim_stdout() else {
         return 1;
     };
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
-        for path in std::io::stdin().lock().lines().map_while(Result::ok) {
-            if tx.send(path).is_err() {
+        let mut stdin = std::io::stdin().lock();
+        while let Ok(Some(bytes)) = read_frame(&mut stdin) {
+            if tx.send(bytes).is_err() {
                 break;
             }
         }
@@ -35,8 +36,8 @@ pub(crate) fn run_worker(mut extract: impl FnMut(&Path) -> Result<String, String
         // stuck Vision call can't block it.
         unsafe { libc::_exit(0) }
     });
-    for path in rx {
-        let reply = match extract(Path::new(&path)) {
+    for bytes in rx {
+        let reply = match extract(&bytes) {
             Ok(text) => serde_json::json!({ "text": text }),
             Err(error) => serde_json::json!({ "error": error }),
         };
@@ -45,6 +46,31 @@ pub(crate) fn run_worker(mut extract: impl FnMut(&Path) -> Result<String, String
         }
     }
     1
+}
+
+/// Reads one frame: a decimal byte count on its own line, then that many bytes.
+/// Returns `None` at end of input, on a count that does not parse or exceeds
+/// the cap, or on a frame shorter than its count.
+fn read_frame(stdin: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    (&mut *stdin)
+        .take(MAX_COUNT_LINE)
+        .read_until(b'\n', &mut line)?;
+    if line.last() != Some(&b'\n') {
+        return Ok(None);
+    }
+    let count = match std::str::from_utf8(&line[..line.len() - 1])
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        Some(n) if n <= MAX_IMAGE_BYTES => n,
+        _ => return Ok(None),
+    };
+    let mut bytes = vec![0u8; count];
+    match stdin.read_exact(&mut bytes) {
+        Ok(()) => Ok(Some(bytes)),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Moves stdout to a private descriptor and points fd 1 at `/dev/null`, so
@@ -60,14 +86,14 @@ fn claim_stdout() -> std::io::Result<File> {
 }
 
 /// Reads one image's text, in the worker.
-pub(crate) fn recognize(image: &Path) -> Result<String, String> {
+pub(crate) fn recognize(image: &[u8]) -> Result<String, String> {
     #[cfg(debug_assertions)]
     if crate::fault_hook::take(crate::fault_hook::HANG_OCR) {
         loop {
             std::thread::park();
         }
     }
-    chronicle_ocr::extract_text(image).map_err(|e| e.to_string())
+    chronicle_ocr::extract_text_from_bytes(image).map_err(|e| e.to_string())
 }
 
 /// The limit for each job until a worker's first text reply. The first Vision
@@ -78,6 +104,13 @@ const LATER_LIMIT: Duration = Duration::from_secs(60);
 const BACKOFF_START: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(600);
 const REAP_LIMIT: Duration = Duration::from_secs(5);
+
+/// The largest image the daemon will send, and the worker will read.
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// The largest count line the worker will read before it gives up.
+const MAX_COUNT_LINE: u64 = 32;
+/// The default limit on reading one screenshot from disk.
+const READ_LIMIT: Duration = Duration::from_secs(10);
 
 /// The wait before the next launch, after `barren` workers in a row ended
 /// without a text reply.
@@ -93,13 +126,13 @@ pub(crate) enum Reply {
     Error(String),
 }
 
-/// Why a screenshot got no reply. All but `BadPath` and `Launch` end a worker.
+/// Why a screenshot got no reply. All but `ReadImage` and `Launch` end a worker.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OcrFailure {
-    #[error("its path can't be sent to the OCR worker")]
-    BadPath,
     #[error("the OCR worker didn't launch: {0}")]
     Launch(std::io::Error),
+    #[error("the screenshot could not be read: {0}")]
+    ReadImage(std::io::Error),
     #[error("the OCR worker gave no reply in {0:?}, so it was killed")]
     Timeout(Duration),
     #[error("the OCR worker's pipe failed, so it was killed: {0}")]
@@ -145,9 +178,12 @@ impl Worker {
         })
     }
 
-    async fn ask(&mut self, path: &str, limit: Duration) -> Result<Reply, OcrFailure> {
+    async fn ask(&mut self, bytes: &[u8], limit: Duration) -> Result<Reply, OcrFailure> {
         let exchange = async {
-            self.stdin.write_all(format!("{path}\n").as_bytes()).await?;
+            self.stdin
+                .write_all(format!("{}\n", bytes.len()).as_bytes())
+                .await?;
+            self.stdin.write_all(bytes).await?;
             self.stdin.flush().await?;
             let mut line = String::new();
             self.replies.read_line(&mut line).await?;
@@ -194,6 +230,9 @@ pub(crate) struct OcrClient {
     /// Workers in a row that ended without a text reply.
     barren: u32,
     next_launch: Option<Instant>,
+    /// True in production: the file read runs on a plain thread under a limit.
+    read_on_thread: bool,
+    read_limit: Duration,
 }
 
 impl OcrClient {
@@ -223,6 +262,8 @@ impl OcrClient {
             worker: None,
             barren: 0,
             next_launch: None,
+            read_on_thread: true,
+            read_limit: READ_LIMIT,
         }
     }
 
@@ -235,10 +276,7 @@ impl OcrClient {
     }
 
     pub(crate) async fn extract(&mut self, image: &Path) -> Result<Reply, OcrFailure> {
-        let path = image
-            .to_str()
-            .filter(|path| !path.contains('\n'))
-            .ok_or(OcrFailure::BadPath)?;
+        let bytes = read_image(image, self.read_on_thread, self.read_limit).await?;
         let mut worker = match self.worker.take() {
             Some(worker) => worker,
             None => match self.launch() {
@@ -254,7 +292,7 @@ impl OcrClient {
         } else {
             self.first_limit
         };
-        match worker.ask(path, limit).await {
+        match worker.ask(&bytes, limit).await {
             Ok(reply) => {
                 self.hold_down_works |= self.hold_down;
                 if matches!(reply, Reply::Text(_)) {
@@ -307,6 +345,57 @@ impl OcrClient {
         log::warn!("OCR is paused for {wait:?} before the next worker launches");
         self.next_launch = Some(Instant::now() + wait);
     }
+
+    /// Reads the file synchronously, so a paused-clock test sees no read timer.
+    #[cfg(test)]
+    pub(crate) fn read_in_process(mut self) -> Self {
+        self.read_on_thread = false;
+        self
+    }
+}
+
+/// Reads the screenshot. In production this runs on a plain thread under
+/// `read_limit`; a test reads it synchronously, so a paused clock sees no timer.
+/// The fields come in by value so the future borrows no `&self` across the
+/// await, which would make `ocr_loop` not `Send`.
+async fn read_image(
+    image: &Path,
+    read_on_thread: bool,
+    read_limit: Duration,
+) -> Result<Vec<u8>, OcrFailure> {
+    if !read_on_thread {
+        return read_capped(image, MAX_IMAGE_BYTES).map_err(OcrFailure::ReadImage);
+    }
+    let path = image.to_owned();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // A plain thread, not spawn_blocking: the runtime waits for its blocking
+    // pool when it drops, so a stuck read would delay shutdown.
+    std::thread::spawn(move || {
+        let _ = tx.send(read_capped(&path, MAX_IMAGE_BYTES));
+    });
+    match tokio::time::timeout(read_limit, rx).await {
+        Ok(Ok(Ok(bytes))) => Ok(bytes),
+        Ok(Ok(Err(e))) => Err(OcrFailure::ReadImage(e)),
+        Ok(Err(_)) => Err(OcrFailure::ReadImage(std::io::Error::other(
+            "read thread died",
+        ))),
+        Err(_) => Err(OcrFailure::ReadImage(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "read timed out",
+        ))),
+    }
+}
+
+/// Reads the file, but no more than `cap` bytes. The cap is on the read, so the
+/// file cannot grow between a size check and the read.
+fn read_capped(path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > cap {
+        return Err(std::io::Error::other("image over the size cap"));
+    }
+    Ok(bytes)
 }
 
 /// A client whose worker is the shell script `script`.
@@ -330,13 +419,14 @@ pub(crate) fn unlaunchable() -> OcrClient {
     OcrClient::with_program(Box::new(|_| Err(std::io::Error::other("gone"))))
 }
 
-/// A worker script that answers each path with `saw <path>`, and hangs on any
-/// path that contains `hang`.
+/// A worker script that answers each frame with `saw <bytes>`, and hangs on any
+/// frame whose bytes contain `hang`.
 #[cfg(test)]
 pub(crate) const HANGS_ON_HANG: &str = r#"
-while read -r path; do
-    case "$path" in *hang*) exec sleep 600 ;; esac
-    printf '{"text":"saw %s"}\n' "$path"
+while read -r len; do
+    data=$(dd bs=1 count="$len" 2>/dev/null)
+    case "$data" in *hang*) exec sleep 600 ;; esac
+    printf '{"text":"saw %s"}\n' "$data"
 done"#;
 
 #[cfg(test)]
@@ -345,6 +435,17 @@ mod tests {
     use std::sync::mpsc::{RecvTimeoutError, channel};
 
     const STRAY_CHILD: &str = "CHRONICLE_TEST_STRAY_OUTPUT_CHILD";
+
+    /// Writes `contents` to a temp file and returns the handle and its path.
+    /// Keep the handle in scope: dropping it deletes the file.
+    fn temp_image(contents: &[u8]) -> (tempfile::NamedTempFile, std::path::PathBuf) {
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(contents).unwrap();
+        f.flush().unwrap();
+        let path = f.path().to_owned();
+        (f, path)
+    }
 
     /// The worker that `stray_output_never_reaches_a_reply` launches. It does
     /// nothing in a normal run.
@@ -374,7 +475,8 @@ mod tests {
         )
         .unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        writeln!(stdin, "/image").unwrap();
+        writeln!(stdin, "5").unwrap();
+        stdin.write_all(b"image").unwrap();
 
         let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
         let (tx, lines) = channel();
@@ -445,11 +547,12 @@ mod tests {
 
     #[tokio::test]
     async fn one_worker_answers_many_images() {
-        let script = r#"while read -r path; do printf '{"text":"%s"}\n' "$$"; done"#;
+        let script = r#"while read -r len; do dd bs=1 count="$len" >/dev/null 2>&1; printf '{"text":"%s"}\n' "$$"; done"#;
         let mut client = scripted(script, LONG, LONG);
-        let first = text(client.extract(Path::new("/a")).await);
-        let second = text(client.extract(Path::new("/b")).await);
-        let third = text(client.extract(Path::new("/c")).await);
+        let (_keep, p) = temp_image(b"x");
+        let first = text(client.extract(&p).await);
+        let second = text(client.extract(&p).await);
+        let third = text(client.extract(&p).await);
         assert_eq!(first, second);
         assert_eq!(first, third);
     }
@@ -457,36 +560,41 @@ mod tests {
     #[tokio::test]
     async fn a_hung_worker_is_replaced_at_its_limit() {
         let mut client = scripted(HANGS_ON_HANG, LONG, SHORT);
-        assert_eq!(text(client.extract(Path::new("/a")).await), "saw /a");
+        let (_a, a) = temp_image(b"a");
+        let (_hang, hang) = temp_image(b"hang");
+        let (_b, b) = temp_image(b"b");
+        assert_eq!(text(client.extract(&a).await), "saw a");
 
-        let hung = client.extract(Path::new("/hang")).await.unwrap_err();
+        let hung = client.extract(&hang).await.unwrap_err();
         assert!(matches!(hung, OcrFailure::Timeout(SHORT)), "{hung:?}");
         assert!(client.worker.is_none());
         assert_eq!(client.barren, 0, "that worker had succeeded");
 
         client.ready().await;
-        assert_eq!(text(client.extract(Path::new("/b")).await), "saw /b");
+        assert_eq!(text(client.extract(&b).await), "saw b");
     }
 
     #[tokio::test]
     async fn an_error_reply_does_not_shorten_the_next_limit() {
         let script = r#"
-read -r path; printf '{"error":"no image"}\n'
-read -r path; sleep 1; printf '{"text":"slow"}\n'
-read -r path"#;
+read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"error":"no image"}\n'
+read -r len; dd bs=1 count="$len" >/dev/null 2>&1; sleep 1; printf '{"text":"slow"}\n'
+read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#;
         let mut client = scripted(script, LONG, Duration::from_millis(100));
+        let (_keep, p) = temp_image(b"x");
         assert_eq!(
-            client.extract(Path::new("/a")).await.unwrap(),
+            client.extract(&p).await.unwrap(),
             Reply::Error("no image".into())
         );
-        assert_eq!(text(client.extract(Path::new("/b")).await), "slow");
+        assert_eq!(text(client.extract(&p).await), "slow");
     }
 
     #[tokio::test(start_paused = true)]
     async fn workers_that_never_succeed_back_off_to_10_minutes() {
-        let mut client = unlaunchable();
+        let mut client = unlaunchable().read_in_process();
+        let (_keep, p) = temp_image(b"x");
         for want in [30, 60, 120, 240, 480, 600, 600].map(Duration::from_secs) {
-            let failure = client.extract(Path::new("/a")).await.unwrap_err();
+            let failure = client.extract(&p).await.unwrap_err();
             assert!(matches!(failure, OcrFailure::Launch(_)), "{failure:?}");
             let start = Instant::now();
             client.ready().await;
@@ -497,11 +605,12 @@ read -r path"#;
     #[tokio::test]
     async fn a_worker_that_ends_before_any_text_is_barren() {
         for script in [
-            "read -r path",
-            r#"read -r path; printf '{"error":"x"}\n'; read -r path"#,
+            "read -r len; dd bs=1 count=\"$len\" >/dev/null 2>&1",
+            r#"read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"error":"x"}\n'; read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#,
         ] {
             let mut client = scripted(script, LONG, LONG);
-            while client.extract(Path::new("/a")).await.is_ok() {}
+            let (_keep, p) = temp_image(b"x");
+            while client.extract(&p).await.is_ok() {}
             assert_eq!(client.barren, 1, "{script}");
             assert!(client.next_launch.is_some(), "{script}");
         }
@@ -518,7 +627,8 @@ read -r path"#;
     #[tokio::test]
     async fn a_worker_starts_when_it_cannot_be_held_down() {
         let mut client = held_down_as("/no/such/taskpolicy");
-        assert_eq!(text(client.extract(Path::new("/a")).await), "saw /a");
+        let (_keep, p) = temp_image(b"a");
+        assert_eq!(text(client.extract(&p).await), "saw a");
         assert!(!client.hold_down);
         assert_eq!(client.barren, 0);
     }
@@ -526,9 +636,11 @@ read -r path"#;
     #[tokio::test]
     async fn a_held_down_worker_that_ends_at_once_is_replaced_by_a_plain_one() {
         let mut client = held_down_as("/usr/bin/false");
-        client.extract(Path::new("/a")).await.unwrap_err();
+        let (_a, a) = temp_image(b"a");
+        let (_b, b) = temp_image(b"b");
+        client.extract(&a).await.unwrap_err();
         assert!(!client.hold_down);
-        assert_eq!(text(client.extract(Path::new("/b")).await), "saw /b");
+        assert_eq!(text(client.extract(&b).await), "saw b");
     }
 
     #[tokio::test]
@@ -536,7 +648,8 @@ read -r path"#;
         for program in ["/usr/bin/false", "/no/such/taskpolicy"] {
             let mut client = held_down_as(program);
             client.hold_down_works = true;
-            client.extract(Path::new("/a")).await.unwrap_err();
+            let (_keep, p) = temp_image(b"a");
+            client.extract(&p).await.unwrap_err();
             assert!(client.hold_down, "{program}");
             assert_eq!(client.barren, 1, "{program}");
         }
@@ -545,10 +658,13 @@ read -r path"#;
     #[tokio::test]
     async fn any_reply_shows_that_holding_down_works() {
         for reply in [r#"{"text":"x"}"#, r#"{"error":"x"}"#] {
-            let script = format!("read -r path; printf '%s\\n' '{reply}'; read -r path");
+            let script = format!(
+                "read -r len; dd bs=1 count=\"$len\" >/dev/null 2>&1; printf '%s\\n' '{reply}'; read -r len; dd bs=1 count=\"$len\" >/dev/null 2>&1"
+            );
             let mut client = scripted(&script, LONG, LONG);
+            let (_keep, p) = temp_image(b"x");
             assert!(!client.hold_down_works);
-            client.extract(Path::new("/a")).await.unwrap();
+            client.extract(&p).await.unwrap();
             assert!(client.hold_down_works, "{reply}");
         }
     }
@@ -556,7 +672,8 @@ read -r path"#;
     #[tokio::test]
     async fn a_timeout_keeps_workers_held_down() {
         let mut client = scripted(HANGS_ON_HANG, SHORT, LONG);
-        let hung = client.extract(Path::new("/hang")).await.unwrap_err();
+        let (_keep, hang) = temp_image(b"hang");
+        let hung = client.extract(&hang).await.unwrap_err();
         assert!(matches!(hung, OcrFailure::Timeout(SHORT)), "{hung:?}");
         assert!(client.hold_down);
     }
@@ -564,7 +681,8 @@ read -r path"#;
     #[tokio::test]
     async fn workers_stay_held_down_when_a_plain_one_cannot_launch_either() {
         let mut client = unlaunchable();
-        client.extract(Path::new("/a")).await.unwrap_err();
+        let (_keep, p) = temp_image(b"x");
+        client.extract(&p).await.unwrap_err();
         assert!(client.hold_down);
     }
 
@@ -596,48 +714,128 @@ read -r path"#;
     async fn a_text_reply_resets_the_back_off() {
         let mut client = scripted(HANGS_ON_HANG, LONG, LONG);
         client.barren = 4;
-        text(client.extract(Path::new("/a")).await);
+        let (_keep, p) = temp_image(b"a");
+        text(client.extract(&p).await);
         assert_eq!(client.barren, 0);
     }
 
     #[tokio::test]
     async fn a_worker_that_succeeded_and_exits_is_replaced_with_no_wait() {
-        let script = r#"read -r path; printf '{"text":"one"}\n'; read -r path"#;
+        let script = r#"read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"text":"one"}\n'; read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#;
         let mut client = scripted(script, LONG, LONG);
-        text(client.extract(Path::new("/a")).await);
-        let failure = client.extract(Path::new("/b")).await.unwrap_err();
+        let (_keep, p) = temp_image(b"x");
+        text(client.extract(&p).await);
+        let failure = client.extract(&p).await.unwrap_err();
         assert!(matches!(failure, OcrFailure::Exited), "{failure:?}");
         assert!(client.next_launch.is_none());
-        assert_eq!(text(client.extract(Path::new("/c")).await), "one");
+        assert_eq!(text(client.extract(&p).await), "one");
     }
 
     #[tokio::test]
     async fn a_malformed_reply_is_reported_without_its_contents() {
-        let mut client = scripted("read -r path; echo secret; read -r path", LONG, LONG);
-        let failure = client.extract(Path::new("/a")).await.unwrap_err();
+        let mut client = scripted(
+            "read -r len; dd bs=1 count=\"$len\" >/dev/null 2>&1; echo secret; read -r len; dd bs=1 count=\"$len\" >/dev/null 2>&1",
+            LONG,
+            LONG,
+        );
+        let (_keep, p) = temp_image(b"x");
+        let failure = client.extract(&p).await.unwrap_err();
         assert!(matches!(failure, OcrFailure::Malformed), "{failure:?}");
         assert!(!format!("{failure} {failure:?}").contains("secret"));
         assert!(client.worker.is_none());
     }
 
     #[tokio::test]
-    async fn a_path_that_cannot_be_sent_is_refused_and_keeps_the_worker() {
-        use std::os::unix::ffi::OsStrExt;
+    async fn a_file_that_cannot_be_read_is_a_read_failure_and_keeps_the_worker() {
+        let (_keep, good) = temp_image(b"image");
         let mut client = scripted(HANGS_ON_HANG, LONG, LONG);
-        text(client.extract(Path::new("/a")).await);
-        for path in [&b"/a\nb"[..], b"/\xff"] {
-            let path = Path::new(std::ffi::OsStr::from_bytes(path));
-            let failure = client.extract(path).await.unwrap_err();
-            assert!(matches!(failure, OcrFailure::BadPath), "{failure:?}");
-            assert!(client.worker.is_some(), "{path:?}");
-        }
+        assert_eq!(text(client.extract(&good).await), "saw image");
+        let missing = Path::new("/no/such/file.heif");
+        let failure = client.extract(missing).await.unwrap_err();
+        assert!(matches!(failure, OcrFailure::ReadImage(_)), "{failure:?}");
+        assert!(client.worker.is_some(), "the worker is kept");
         assert_eq!(client.barren, 0);
+        assert!(!format!("{failure} {failure:?}").contains("/no/such/file"));
+    }
+
+    #[tokio::test]
+    async fn a_read_failure_spends_no_worker() {
+        let mut client = unlaunchable();
+        let failure = client
+            .extract(Path::new("/no/such/file.heif"))
+            .await
+            .unwrap_err();
+        assert!(matches!(failure, OcrFailure::ReadImage(_)), "{failure:?}");
+        assert!(client.worker.is_none());
+        assert_eq!(client.barren, 0, "no launch was attempted");
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_reaches_the_worker() {
+        let (_keep, empty) = temp_image(b"");
+        let mut client = scripted(HANGS_ON_HANG, LONG, LONG);
+        assert_eq!(text(client.extract(&empty).await), "saw ");
+    }
+
+    #[test]
+    fn read_capped_rejects_a_file_over_the_cap_without_leaking_bytes() {
+        let (_keep, f) = temp_image(b"secret");
+        let err = read_capped(&f, 2).unwrap_err();
+        assert!(
+            !err.to_string().contains("secret"),
+            "the message holds no bytes"
+        );
+        assert_eq!(read_capped(&f, 6).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn read_frame_handles_good_and_bad_frames() {
+        fn frame(input: &[u8]) -> Option<Vec<u8>> {
+            let mut r = input;
+            read_frame(&mut r).unwrap()
+        }
+        assert_eq!(frame(b"5\nhello"), Some(b"hello".to_vec()));
+        assert_eq!(frame(b"0\n"), Some(Vec::new()));
+        assert_eq!(frame(b""), None);
+        assert_eq!(frame(b"abc\nx"), None);
+        assert_eq!(frame(b"10\nshort"), None);
+        let over = format!("{}\n", MAX_IMAGE_BYTES + 1);
+        assert_eq!(frame(over.as_bytes()), None);
+        let no_newline = vec![b'9'; MAX_COUNT_LINE as usize + 4];
+        assert_eq!(frame(&no_newline), None);
+    }
+
+    #[test]
+    fn a_stuck_read_does_not_block_a_runtime_drop() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c` is a valid C string for its call. A FIFO with no writer
+        // makes File::open block, which stands in for a stuck read.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let started = Instant::now();
+        {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let mut client = scripted(HANGS_ON_HANG, LONG, LONG);
+                client.read_limit = Duration::from_millis(500);
+                let failure = client.extract(&fifo).await.unwrap_err();
+                assert!(matches!(failure, OcrFailure::ReadImage(_)), "{failure:?}");
+            });
+            // Dropping `rt` here must not wait for the stuck read thread.
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the drop waited"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_dropped_wait_keeps_the_back_off() {
-        let mut client = unlaunchable();
-        client.extract(Path::new("/a")).await.unwrap_err();
+        let mut client = unlaunchable().read_in_process();
+        let (_keep, p) = temp_image(b"x");
+        client.extract(&p).await.unwrap_err();
         let cut_short = tokio::time::timeout(Duration::from_secs(10), client.ready()).await;
         assert!(cut_short.is_err());
         let start = Instant::now();
@@ -650,6 +848,7 @@ read -r path"#;
         let io = || std::io::Error::other("cause");
         for (failure, cause) in [
             (OcrFailure::Launch(io()), "didn't launch: cause"),
+            (OcrFailure::ReadImage(io()), "could not be read: cause"),
             (OcrFailure::Timeout(LATER_LIMIT), "no reply in 60s"),
             (
                 OcrFailure::Pipe(io()),
