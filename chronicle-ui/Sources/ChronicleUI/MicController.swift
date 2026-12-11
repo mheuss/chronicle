@@ -4,7 +4,7 @@ import os
 /// The daemon calls the microphone controller makes, so tests can use a fake.
 @MainActor
 protocol MicDaemonClient: AnyObject {
-    var onStatusReply: (@MainActor () -> Void)? { get set }
+    var onStatusReply: (@MainActor (MicState?) -> Void)? { get set }
     func setMicEnabled(_ enabled: Bool) async throws -> SetMicEnabledResponse
     func requestStatus() async throws -> StatusResponse
 }
@@ -34,6 +34,7 @@ final class MicController {
     @ObservationIgnored private var markedPermission: HelperPermission?
     @ObservationIgnored private var callOutstanding = false
     @ObservationIgnored private var pendingOff = false
+    @ObservationIgnored private var lastToggleWasOff = false
 
     init(daemon: MicDaemonClient,
          permission: MicrophonePermission = MicrophonePermission(),
@@ -43,7 +44,7 @@ final class MicController {
         self.permission = permission
         self.pollInterval = pollInterval
         self.pollLimit = pollLimit
-        daemon.onStatusReply = { [weak self] in self?.flushPendingOff() }
+        daemon.onStatusReply = { [weak self] micState in self?.statusReplied(micState) }
     }
 
     /// The user flipped the toggle.
@@ -79,6 +80,7 @@ final class MicController {
 
     private func runToggle(_ on: Bool) async {
         mark = .none
+        lastToggleWasOff = !on
         if on {
             await permission.refresh()
             if permission.status == .notDetermined {
@@ -192,6 +194,14 @@ final class MicController {
 
     private static func isConnectionLoss(_ error: any Error) -> Bool {
         (error as? IPCError)?.isConnectionLoss ?? false
+    }
+
+    private func statusReplied(_ micState: MicState?) {
+        // The off that was unconfirmed has now happened.
+        if micState == .off, mark == .unconfirmed, lastToggleWasOff, !pendingOff, !callOutstanding {
+            mark = .none
+        }
+        flushPendingOff()
     }
 
     /// Sends a kept off once no call is outstanding, outside the operation

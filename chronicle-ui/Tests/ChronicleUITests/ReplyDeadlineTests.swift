@@ -123,6 +123,9 @@ struct ReplyDeadlineTests {
         await log.awaitServers()
     }
 
+    nonisolated static let micOffStatusReply =
+        #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"v","audio":{"segments_persisted":0,"mic_state":"off"}}}"#
+
     enum LostOff: String, Codable, CaseIterable, Sendable { case held, queued, inFlight }
 
     @Test("a mic off lost to a timeout reaches the next connection", arguments: LostOff.allCases)
@@ -140,7 +143,7 @@ struct ReplyDeadlineTests {
                 if onFirst && stalled.isOn { return nil }
                 return request.contains("set_mic_enabled")
                     ? #"{"type":"set_mic_enabled","ok":true,"state":"off","pending":false}"#
-                    : Self.statusReply
+                    : onFirst ? Self.statusReply : Self.micOffStatusReply
             }
         }, heartbeatInterval: .seconds(300), replyTimeout: .seconds(3))
         defer { conn.disconnect() }
@@ -171,6 +174,9 @@ struct ReplyDeadlineTests {
         #expect(await waitUntil(ticks: 2_000) { later.types.contains("set_mic_enabled") })
         #expect(first.types == ["status", stalledRequest])
         #expect(later.types == ["status", "set_mic_enabled"])
+        // The first Status here can still beat the end of the resend.
+        for _ in 0..<20 where mic.mark != .none { _ = try await conn.requestStatus() }
+        #expect(mic.mark == .none)
         // Also keeps the controller alive until here.
         #expect(!mic.isBusy)
         conn.disconnect()

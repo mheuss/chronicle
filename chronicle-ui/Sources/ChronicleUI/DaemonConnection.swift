@@ -29,8 +29,9 @@ final class DaemonConnection {
     /// `lastStatus`, but only when it came from the current connection.
     var currentStatus: StatusResponse? { statusIsCurrent ? lastStatus : nil }
 
-    /// Called after each Status reply on the current connection.
-    @ObservationIgnored var onStatusReply: (@MainActor () -> Void)?
+    /// Called after each Status reply on the current connection, with the mic
+    /// state it reported.
+    @ObservationIgnored var onStatusReply: (@MainActor (MicState?) -> Void)?
 
     /// How long a request waits for its reply before the client drops the
     /// connection. The daemon caps a command's wait at 20 s.
@@ -219,7 +220,7 @@ final class DaemonConnection {
         }
         lastStatus = response
         statusIsCurrent = true
-        onStatusReply?()
+        onStatusReply?(response.data.audio?.micState)
         return response
     }
 
