@@ -2,7 +2,7 @@ import Foundation
 
 /// The outcome of the last microphone operation, shown until the next toggle
 /// or a re-check that finds the mic state or the permission read changed
-/// (design §2.3). A Status reply that shows the mic off also clears an
+/// (design §2.3). `MicController.statusReplied` can also clear an
 /// unconfirmed off.
 enum MicOperationMark: Equatable, Sendable {
     case none, rejected, unconfirmed
