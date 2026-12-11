@@ -132,6 +132,8 @@ final class MicController {
     /// as its baseline. An unconfirmed mark is cleared by that read instead.
     private func clearStaleMark(micState: MicState?) {
         guard mark != .none else { return }
+        // The daemon hasn't answered that off yet, so no read can settle it.
+        if mark == .unconfirmed, lastToggleWasOff, pendingOff || callOutstanding { return }
         if mark == .rejected, markedMicState == nil, micState != nil {
             markedMicState = micState
         }
@@ -212,15 +214,16 @@ final class MicController {
         pendingOff = false
         callOutstanding = true
         Task { @MainActor in
-            let reply = try? await self.daemon.setMicEnabled(false)
-            let accepted = reply.map { $0.ok || $0.pending == true } ?? false
-            self.callOutstanding = false
-            if accepted {
-                self.flushPendingOff()
-            } else {
-                Self.logger.error("mic off resend failed; trying again after the next status reply")
-                self.pendingOff = true
+            var accepted = false
+            do {
+                let reply = try await self.daemon.setMicEnabled(false)
+                accepted = reply.ok || reply.pending == true
+                if !accepted { Self.logger.error("the daemon refused a mic off resend") }
+            } catch {
+                Self.logger.error("mic off resend failed: \(error.localizedDescription, privacy: .public)")
             }
+            self.callOutstanding = false
+            if accepted { self.flushPendingOff() } else { self.pendingOff = true }
         }
     }
 

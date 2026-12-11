@@ -578,8 +578,7 @@ final class DaemonConnection {
             // waits out the rest of monitorConnection's 5 second sleep — the
             // delay this feature removes. `idleEOFReconnectsPromptly` fails
             // when it is removed. It is also the only thing that frees the
-            // other child when the monitor exits first, though no test is in
-            // that shape today.
+            // other child when the monitor exits first.
             group.cancelAll()
             await group.waitForAll()
         }

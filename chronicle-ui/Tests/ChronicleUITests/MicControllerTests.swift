@@ -787,4 +787,84 @@ struct MicControllerTests {
         daemon.statusReply(.off)
         #expect(mic.mark == .rejected)
     }
+
+    @Test func aRecheckLeavesTheMarkOfAKeptOff() async {
+        let daemon = FakeMicDaemon()
+        daemon.setError = IPCError.connectionClosed
+        let mic = controller(daemon)
+        await mic.setEnabled(false)
+        daemon.statuses = [statusWithMic(.on)]
+        await mic.recheck()
+        #expect(mic.mark == .unconfirmed)
+        daemon.setError = nil
+        daemon.statusReply()
+        #expect(await eventually { daemon.sets.count == 3 })
+        await settle()
+        await mic.recheck()
+        #expect(mic.mark == .none)
+    }
+
+    @Test func aRecheckLeavesTheMarkOfAnOffBeingResent() async {
+        let daemon = FakeMicDaemon()
+        daemon.setError = IPCError.connectionClosed
+        let mic = controller(daemon)
+        await mic.setEnabled(false)
+        daemon.setError = nil
+        daemon.holdSet = true
+        daemon.statuses = [statusWithMic(.on)]
+        await mic.recheck()
+        #expect(daemon.sets.count == 2)
+        #expect(mic.mark == .unconfirmed)
+        daemon.release()
+        await settle()
+        await mic.recheck()
+        #expect(mic.mark == .none)
+    }
+
+    @Test func anOnDuringAResendIsRefused() async {
+        let daemon = FakeMicDaemon()
+        daemon.setError = IPCError.connectionClosed
+        let mic = controller(daemon)
+        await mic.setEnabled(false)
+        daemon.setError = nil
+        daemon.holdSet = true
+        daemon.statusReply()
+        #expect(await eventually { daemon.sets.count == 2 })
+        await mic.setEnabled(true)
+        #expect(mic.mark == .unconfirmed)
+        daemon.release()
+        await settle()
+        #expect(daemon.sets == ["set(false)", "set(false)"])
+    }
+
+    @Test func aRecheckStillSettlesAnOnsMarkWhileAnOffIsKept() async {
+        let daemon = FakeMicDaemon()
+        daemon.holdStatus = true
+        daemon.setError = IPCError.connectionClosed
+        let mic = controller(daemon)
+        await mic.recheck()
+        await mic.setEnabled(false)
+        await mic.setEnabled(true)
+        #expect(mic.mark == .unconfirmed)
+        daemon.statuses = [statusWithMic(.on)]
+        daemon.releaseStatus()
+        #expect(await eventually { daemon.sets.count == 1 })
+        await settle()
+        await mic.recheck()
+        #expect(mic.mark == .none)
+    }
+
+    @Test func aRecheckStillSettlesARejectedOffWhileAnOffIsKept() async {
+        let daemon = FakeMicDaemon()
+        daemon.setError = IPCError.connectionClosed
+        let mic = controller(daemon)
+        await mic.setEnabled(false)
+        daemon.setError = IPCError.daemonError("no", code: .invalidRequest)
+        daemon.statuses = [statusWithMic(.on)]
+        await mic.setEnabled(false)
+        #expect(mic.mark == .rejected)
+        daemon.statuses = [statusWithMic(.off)]
+        await mic.recheck()
+        #expect(mic.mark == .none)
+    }
 }
