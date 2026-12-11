@@ -1,5 +1,6 @@
 mod capture_runtime;
 mod capture_supervisor;
+mod child_process;
 mod drop_reporter;
 #[cfg(debug_assertions)]
 mod fault_hook;
@@ -9,12 +10,14 @@ mod logging;
 mod loop_watchdog;
 mod media_presence;
 mod mic_gate;
+mod ocr_worker;
 mod permission_gate;
 mod permission_monitor;
 mod permissions;
 mod pipeline;
 mod power;
 mod provisioning;
+mod qos;
 mod retention_task;
 mod session_lock;
 mod settings;
@@ -171,8 +174,9 @@ async fn finish_boot<T>(
 
 /// The code the post-loop exit watchdog exits with, if one is needed. A
 /// poisoned engine and a failed start after a grant can both leave a stream
-/// running, and either can block the shutdown below. A monitor stop leaves
-/// the engine healthy, so the normal teardown stops capture and none is armed.
+/// running, and either can block the shutdown below. A stopped monitor or OCR
+/// loop leaves the engine healthy, so the normal teardown stops capture and none
+/// is armed.
 fn exit_watchdog_code(loop_poisoned: bool, loop_exit: Option<u8>) -> Option<u8> {
     if loop_poisoned { Some(3) } else { loop_exit }
 }
@@ -602,6 +606,9 @@ fn main() -> std::process::ExitCode {
     ) {
         return std::process::ExitCode::from(code);
     }
+    if std::env::args_os().skip(1).eq([ocr_worker::WORKER_FLAG]) {
+        return std::process::ExitCode::from(ocr_worker::run_worker(ocr_worker::recognize));
+    }
     logging::init(DEFAULT_LOG_FILTER);
     log::info!("chronicle-daemon starting");
     std::process::ExitCode::from(exit_code_for(run_main()))
@@ -626,12 +633,13 @@ fn boot_permissions_snapshot(
 /// |---|---|
 /// | 0 | Clean shutdown, or another daemon holds the lock |
 /// | 1 | Startup or runtime error |
-/// | 3 | Capture start or stop left streams possibly running, or the permission monitor stopped (`process::exit`) |
+/// | 3 | Capture start or stop left streams possibly running, or the permission monitor or OCR loop stopped (`process::exit`) |
 /// | 4 | Restart for fresh permissions, after the full shutdown (design §4) |
 /// | 5 | The loop watchdog ended a process that stopped making progress (`process::exit`, see `loop_watchdog`) |
 ///
 /// The `--permission-status` helper has its own codes, 0 to 2, documented on
-/// `permissions::run_status_command`.
+/// `permissions::run_status_command`. The OCR worker's are on
+/// `ocr_worker::run_worker`.
 fn exit_code_for(result: Result<u8>) -> u8 {
     match result {
         Ok(code) => code,
@@ -871,8 +879,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
 
     // --- Screen capture pipeline (with audio on primary display) ---
     //
-    // CHR-121: `CaptureRuntime` wraps the engine + capture_store_loop +
-    // ocr_loop as one atomic unit so pause/resume cycle them together. If
+    // CHR-121: `CaptureRuntime` wraps the engine + capture_store_loop
+    // as one atomic unit so pause/resume cycle them together. If
     // the persisted `capture_paused` is true, we boot with no runtime, and
     // `Status` reports "paused" until Resume clears the flag.
     //
@@ -887,6 +895,14 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // the supervisor.
     let capture_drops = Arc::new(chronicle_capture::CaptureDropCounters::default());
 
+    // Outlives every capture runtime, so a capture stop never waits for OCR.
+    let (ocr_tx, ocr_rx) = tokio::sync::mpsc::channel(1024);
+    let mut ocr_handle = tokio::spawn(pipeline::ocr_loop(
+        Arc::clone(&storage),
+        ocr_rx,
+        ocr_worker::OcrClient::new(),
+    ));
+
     let mut supervisor: CaptureSupervisor<
         '_,
         crate::pipeline::metadata::CachingAppMetadataProvider<_, _>,
@@ -895,7 +911,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::clone(&storage),
         Arc::clone(&metadata_provider),
         Arc::clone(&counters),
-        1024, // OCR channel capacity
+        Arc::new(pipeline::sinks::TokioOcrSink(ocr_tx)),
         Arc::clone(&capture_probe_holder),
         Arc::clone(&capture_paused),
         Arc::clone(&mic_state_atom),
@@ -1186,7 +1202,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // technically still unfinished. Harmless: by then the superseded task has
     // already sent its event and has nothing left but to return.)
     let mut loop_poisoned = false;
-    let mut monitor_stopped = false;
+    // Set when the permission monitor or `ocr_loop` ends early. The daemon then
+    // shuts down in full and exits with code 3.
+    let mut stopped: Option<&'static str> = None;
     // Set when the first start after a grant fails (design §4). The daemon
     // then shuts down in full and exits with this code.
     let mut loop_exit: Option<u8> = None;
@@ -1213,7 +1231,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
             res = &mut monitor_handle => {
                 let _arm = beacon.enter(LoopArm::MonitorStopped);
                 log::error!("permission monitor stopped ({res:?}); shutting down for a fresh process");
-                monitor_stopped = true;
+                stopped = Some("permission monitor stopped");
+                break;
+            }
+            reason = ocr_loop_stopped(&mut ocr_handle) => {
+                let _arm = beacon.enter(LoopArm::OcrStopped);
+                stopped = Some(reason);
                 break;
             }
             Some(n) = stop_rx.recv() => {
@@ -1725,12 +1748,11 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     ipc_server.shutdown().await;
 
     // Stop the capture runtime FIRST (if active) — stops SCStream and joins
-    // the downstream store/ocr tasks for up to `STOP_JOIN_LIMIT`, detaching
-    // any still running (aborts them if the stop poisoned the engine). Must
-    // run before `audio_pipeline.stop()`
-    // so the handler Retained ref is released and the audio buffer channel
-    // can close. If no runtime is active (paused at shutdown), this is a
-    // no-op.
+    // the store loop for up to `STOP_JOIN_LIMIT`, detaching it if it is still
+    // running (aborts it if the stop poisoned the engine). Must run before
+    // `audio_pipeline.stop()` so the handler Retained ref is released and the
+    // audio buffer channel can close. If no runtime is active (paused at
+    // shutdown), this is a no-op.
     //
     // shutdown() returns true only when the engine is poisoned
     // (`engine_poisoned`) — escalates to exit(3) below. The poison-exit
@@ -1738,6 +1760,11 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // supervisor, which releases the &audio_pipeline borrow so
     // audio_pipeline.stop() (which needs &mut self) can run next.
     let poisoned = supervisor.shutdown().await;
+
+    // The OCR arm already took this handle's result, and a second await panics.
+    if stopped != Some(OCR_STOPPED) && stop_ocr(ocr_handle).await {
+        shutdown_failed = true;
+    }
 
     // Stop audio pipeline — encoding thread sees EOF, flushes segments.
     if let Err(e) = audio_pipeline.stop() {
@@ -1779,8 +1806,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         log::error!("audio bridge thread panicked; continuing shutdown");
     }
 
-    // Wait for the audio store task (the capture/OCR tasks are owned by
-    // `CaptureRuntime::stop()` above, which joins or detaches them).
+    // Wait for the audio store task (the capture store loop is owned by
+    // `CaptureRuntime::stop()` above, which joins or detaches it).
     if let Err(e) = audio_store_handle.await {
         shutdown_failed = true;
         log::error!("Audio store task failed: {e}");
@@ -1811,9 +1838,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         // headroom inside the launch agent's 30s ExitTimeOut — which this was
         // never the sole consumer of, and is less so now that the provision
         // wait above can add up to 5s. The other steps between them
-        // (`ipc_server.shutdown`, the engine stop in `supervisor.shutdown`, the
-        // bridge join, the audio-store await, the backfill join) have no
-        // ceiling of their own. The store/ocr join in `supervisor.shutdown`
+        // (`ipc_server.shutdown`, the engine stop in `supervisor.shutdown`,
+        // `stop_ocr`, the bridge join, the audio-store await, the backfill
+        // join) have no ceiling of their own. The store loop join in `supervisor.shutdown`
         // stops at `STOP_JOIN_LIMIT`. The loop watchdog ends the process if the
         // whole shutdown outruns `SIGNAL_DEADLINE` or `SHUTDOWN_LIMIT`.
         // The three graces (provision, drain, cleanup) differ in what expiry
@@ -1860,15 +1887,44 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     }
 
     log::info!("chronicle-daemon stopped");
-    if poisoned || loop_poisoned {
-        logging::fatal("daemon exiting with code 3 (engine poisoned)");
-        std::process::exit(3);
-    }
-    if monitor_stopped {
-        logging::fatal("daemon exiting with code 3 (permission monitor stopped)");
+    if let Some(reason) = fresh_process_reason(poisoned || loop_poisoned, stopped) {
+        logging::fatal(&format!("daemon exiting with code 3 ({reason})"));
         std::process::exit(3);
     }
     after_drain(loop_exit, shutdown_failed)
+}
+
+/// Why the daemon must exit with code 3 once the shutdown is done, if it must.
+fn fresh_process_reason(poisoned: bool, stopped: Option<&'static str>) -> Option<&'static str> {
+    if poisoned {
+        Some("engine poisoned")
+    } else {
+        stopped
+    }
+}
+
+const OCR_STOPPED: &str = "OCR loop stopped";
+
+/// Waits for `ocr_loop` to end. The supervisor holds the queue's sender until
+/// shutdown, so ending while the event loop runs means it panicked.
+async fn ocr_loop_stopped(handle: &mut tokio::task::JoinHandle<()>) -> &'static str {
+    // The panic hook has already logged the message.
+    let panicked = handle.await.is_err_and(|e| e.is_panic());
+    log::error!("{OCR_STOPPED} (panicked: {panicked}); shutting down for a fresh process");
+    OCR_STOPPED
+}
+
+/// Ends `ocr_loop`, which kills the OCR worker and drops the queued jobs.
+/// Returns true if the loop had panicked.
+async fn stop_ocr(handle: tokio::task::JoinHandle<()>) -> bool {
+    handle.abort();
+    match handle.await {
+        Err(e) if e.is_panic() => {
+            log::error!("OCR loop failed: {e}");
+            true
+        }
+        _ => false,
+    }
 }
 
 /// What `run` returns once the shutdown drain is done. A restart for fresh
@@ -1889,6 +1945,100 @@ fn after_drain(loop_exit: Option<u8>, shutdown_failed: bool) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn stop_ocr_kills_a_hung_worker_with_jobs_queued() {
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+
+        async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = super::Storage::open(config).await.unwrap();
+        let pid_file = dir.path().join("pid");
+        let hang = format!(
+            "read -r path; echo $$ > '{}'; exec sleep 600",
+            pid_file.display()
+        );
+        let long = Duration::from_secs(600);
+        let (ocr_tx, ocr_rx) = tokio::sync::mpsc::channel(8);
+        for row_id in 1..=3 {
+            ocr_tx.try_send((row_id, PathBuf::from("/a.heif"))).unwrap();
+        }
+        let handle = tokio::spawn(super::pipeline::ocr_loop(
+            std::sync::Arc::new(storage),
+            ocr_rx,
+            super::ocr_worker::scripted(&hang, long, long),
+        ));
+        let pid = || {
+            std::fs::read_to_string(&pid_file)
+                .ok()?
+                .trim()
+                .parse::<i32>()
+                .ok()
+        };
+        wait_for("the worker never took a job", || pid().is_some()).await;
+        let pid = pid().unwrap();
+
+        let panicked = tokio::time::timeout(Duration::from_secs(10), super::stop_ocr(handle))
+            .await
+            .expect("stop_ocr waited for the hung call");
+        assert!(!panicked);
+        // SAFETY: signal 0 sends nothing.
+        let gone = || unsafe { libc::kill(pid, 0) } == -1;
+        wait_for("the worker outlived stop_ocr", gone).await;
+        drop(ocr_tx);
+    }
+
+    #[tokio::test]
+    async fn an_ocr_loop_that_ends_early_restarts_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = std::sync::Arc::new(super::Storage::open(config).await.unwrap());
+        let (ocr_tx, ocr_rx) = tokio::sync::mpsc::channel(1);
+        drop(ocr_tx);
+        let ended = super::pipeline::ocr_loop(storage, ocr_rx, super::ocr_worker::unlaunchable());
+        let panicked = async { panic!("on purpose") };
+        for mut handle in [tokio::spawn(ended), tokio::spawn(panicked)] {
+            let stopped = super::ocr_loop_stopped(&mut handle).await;
+            assert_eq!(stopped, super::OCR_STOPPED);
+            let reason = super::fresh_process_reason(false, Some(stopped));
+            assert_eq!(reason, Some("OCR loop stopped"));
+        }
+    }
+
+    #[test]
+    fn a_fresh_process_needs_a_poisoned_engine_or_a_stopped_task() {
+        use super::fresh_process_reason;
+        assert_eq!(fresh_process_reason(false, None), None);
+        assert_eq!(fresh_process_reason(true, None), Some("engine poisoned"));
+        assert_eq!(
+            fresh_process_reason(true, Some(super::OCR_STOPPED)),
+            Some("engine poisoned")
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_ocr_reports_a_panic() {
+        let handle = tokio::spawn(async { panic!("on purpose") });
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(super::stop_ocr(handle).await);
+    }
+
+    #[tokio::test]
     async fn the_boot_entry_lasts_until_the_boot_load_returns() {
         use crate::loop_watchdog::{LoopArm, LoopBeacon};
         let beacon = LoopBeacon::new();
@@ -1902,10 +2052,24 @@ mod tests {
         assert_ne!(after.last_entry, 0, "the stall check starts once boot ends");
     }
 
+    const AGENT_PLIST: &str = include_str!("../../packaging/dev.heuss.chronicle.daemon.plist");
+
+    #[test]
+    fn the_launch_agent_runs_at_normal_priority() {
+        let value = AGENT_PLIST
+            .split("<key>ProcessType</key>")
+            .nth(1)
+            .expect("the plist sets ProcessType");
+        assert!(
+            value
+                .trim_start()
+                .starts_with("<string>Interactive</string>")
+        );
+    }
+
     #[test]
     fn exit_timeout_matches_the_launch_agent_plist() {
-        let plist = include_str!("../../packaging/dev.heuss.chronicle.daemon.plist");
-        let after_key = plist
+        let after_key = AGENT_PLIST
             .split("<key>ExitTimeOut</key>")
             .nth(1)
             .expect("the plist sets ExitTimeOut");

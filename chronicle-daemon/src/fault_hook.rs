@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 pub(crate) const HANG_STOP_JOIN: &str = "hang-stop-join";
 /// Makes the `StallTick` arm hang once.
 pub(crate) const HANG_ARM: &str = "hang-arm";
+/// Makes the OCR worker hang once, before its next Vision call.
+pub(crate) const HANG_OCR: &str = "hang-ocr";
 
 fn trigger_dir(home: &OsStr) -> Option<PathBuf> {
     let home = Path::new(home);
@@ -65,7 +67,7 @@ mod tests {
     #[test]
     fn the_release_guard_checks_every_trigger_name() {
         let guard = include_str!("../../scripts/check-no-fault-hook.sh");
-        for name in [HANG_STOP_JOIN, HANG_ARM] {
+        for name in [HANG_STOP_JOIN, HANG_ARM, HANG_OCR] {
             assert!(
                 guard.contains(name),
                 "check-no-fault-hook.sh must check {name}"

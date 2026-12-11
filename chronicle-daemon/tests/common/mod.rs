@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 /// is `None` the variable is removed, so a developer's exported override cannot
 /// leak in. Returns the exit status and stderr. Kills the daemon and fails the
 /// test if it is still running after 10 s.
+#[allow(clippy::disallowed_methods, reason = "launches from a test process")]
 pub fn run_daemon(home: &Path, data_dir: Option<&OsStr>, rust_log: &str) -> (ExitStatus, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_chronicle-daemon"));
     command

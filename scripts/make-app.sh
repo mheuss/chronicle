@@ -252,6 +252,8 @@ plutil -lint "$CONTENTS/Info.plist" "$CONTENTS/Library/LaunchAgents/$AGENT_PLIST
     || { echo "agent plist must set CHRONICLE_LOG_BACKEND=oslog" >&2; exit 1; }
 [ "$(plutil -extract ExitTimeOut raw "$CONTENTS/Library/LaunchAgents/$AGENT_PLIST" 2>/dev/null)" = 30 ] \
     || { echo "agent plist must set ExitTimeOut=30" >&2; exit 1; }
+[ "$(plutil -extract ProcessType raw "$CONTENTS/Library/LaunchAgents/$AGENT_PLIST" 2>/dev/null)" = Interactive ] \
+    || { echo "agent plist must set ProcessType=Interactive" >&2; exit 1; }
 
 DAEMON_ENT="packaging/daemon.entitlements"
 UI_ENT="packaging/ui.entitlements"

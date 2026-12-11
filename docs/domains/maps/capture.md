@@ -9,7 +9,7 @@
 - inside: the ScreenCaptureKit stream and its frame callback — `chronicle-daemon/crates/capture/src/engine.rs` — `CaptureEngine`
 - inside: encoding a captured frame to HEIF — `chronicle-daemon/crates/capture/src/encoder.rs` — `encode_heif`
 - inside: the foreground-app metadata attached to a frame — `chronicle-daemon/crates/capture/src/metadata.rs` — `get_frontmost_app`
-- inside: binding an engine's lifetime to its consuming tasks — `chronicle-daemon/src/capture_runtime.rs` — `CaptureRuntime`
+- inside: binding an engine's lifetime to the task that consumes its frames — `chronicle-daemon/src/capture_runtime.rs` — `CaptureRuntime`
 - inside: deciding whether capture should be running, and retrying a failed start — `chronicle-daemon/src/capture_supervisor.rs` — `CaptureSupervisor`
 - inside: deciding whether a microphone start may go ahead on a fresh permission read — `chronicle-daemon/src/mic_gate.rs` — `apply_mic_intent`
 - inside: clearing the saved intent when a start is refused for a missing grant — `chronicle-daemon/src/mic_gate.rs` — `apply_mic_intent`

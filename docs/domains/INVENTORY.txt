@@ -39,6 +39,7 @@ chronicle-daemon/crates/storage/src/search.rs
 chronicle-daemon/crates/transcription/src/lib.rs
 chronicle-daemon/src/capture_runtime.rs
 chronicle-daemon/src/capture_supervisor.rs
+chronicle-daemon/src/child_process.rs
 chronicle-daemon/src/drop_reporter.rs
 chronicle-daemon/src/fault_hook.rs
 chronicle-daemon/src/instance_lock.rs
@@ -48,6 +49,7 @@ chronicle-daemon/src/loop_watchdog.rs
 chronicle-daemon/src/main.rs
 chronicle-daemon/src/media_presence.rs
 chronicle-daemon/src/mic_gate.rs
+chronicle-daemon/src/ocr_worker.rs
 chronicle-daemon/src/permission_gate.rs
 chronicle-daemon/src/permission_monitor.rs
 chronicle-daemon/src/permissions.rs
@@ -58,6 +60,7 @@ chronicle-daemon/src/pipeline/metadata.rs
 chronicle-daemon/src/pipeline/sinks.rs
 chronicle-daemon/src/power.rs
 chronicle-daemon/src/provisioning.rs
+chronicle-daemon/src/qos.rs
 chronicle-daemon/src/retention_task.rs
 chronicle-daemon/src/session_lock.rs
 chronicle-daemon/src/settings.rs

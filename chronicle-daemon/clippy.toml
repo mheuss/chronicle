@@ -1,0 +1,16 @@
+# A launch outside child_process can leak a pipe into another child (ADR-023).
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "use child_process::spawn (ADR-023)" },
+    { path = "std::process::Command::output", reason = "use child_process::spawn (ADR-023)" },
+    { path = "std::process::Command::status", reason = "use child_process::spawn (ADR-023)" },
+    # A crate built alone may lack the tokio feature, hence allow-invalid.
+    { path = "tokio::process::Command::spawn", reason = "use child_process (ADR-023)", allow-invalid = true },
+    { path = "tokio::process::Command::output", reason = "use child_process (ADR-023)", allow-invalid = true },
+    { path = "tokio::process::Command::status", reason = "use child_process (ADR-023)", allow-invalid = true },
+    { path = "libc::posix_spawn", reason = "use child_process (ADR-023)" },
+    { path = "libc::posix_spawnp", reason = "use child_process (ADR-023)" },
+    { path = "libc::fork", reason = "use child_process (ADR-023)" },
+    { path = "libc::forkpty", reason = "use child_process (ADR-023)" },
+    { path = "libc::popen", reason = "use child_process (ADR-023)" },
+    { path = "libc::system", reason = "use child_process (ADR-023)" },
+]

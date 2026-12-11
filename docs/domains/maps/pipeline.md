@@ -1,8 +1,8 @@
 # Domain: pipeline
 
-**Status:** Decided 2026-09-17, revised 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-06, revised 2026-12-08
+**Status:** Decided 2026-09-17, revised 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-06, revised 2026-12-08, revised 2026-12-09, revised 2026-12-10
 **Owns:** The daemon binary itself — the stage loops that move a captured item to storage, the contracts they run on, the counters they report through, and the process that wires them together.
-**Code:** `chronicle-daemon/src/pipeline.rs`, `chronicle-daemon/src/pipeline/`, `chronicle-daemon/src/main.rs`, `chronicle-daemon/src/instance_lock.rs`, `chronicle-daemon/src/logging.rs`, `chronicle-daemon/src/loop_watchdog.rs`, `chronicle-daemon/src/settings.rs`, `chronicle-daemon/src/drop_reporter.rs`, `chronicle-daemon/src/fault_hook.rs`, `chronicle-daemon/build.rs`
+**Code:** `chronicle-daemon/src/pipeline.rs`, `chronicle-daemon/src/pipeline/`, `chronicle-daemon/src/main.rs`, `chronicle-daemon/src/instance_lock.rs`, `chronicle-daemon/src/logging.rs`, `chronicle-daemon/src/loop_watchdog.rs`, `chronicle-daemon/src/settings.rs`, `chronicle-daemon/src/drop_reporter.rs`, `chronicle-daemon/src/fault_hook.rs`, `chronicle-daemon/src/child_process.rs`, `chronicle-daemon/src/ocr_worker.rs`, `chronicle-daemon/src/qos.rs`, `chronicle-daemon/build.rs`
 
 ## Boundary
 
@@ -16,7 +16,10 @@
 - inside: refusing to start while another daemon holds the data directory, and holding that claim until the runtime is gone — `chronicle-daemon/src/instance_lock.rs` — `run_holding`
 - inside: choosing where the process logs, stderr or unified logging, and making sure a fatal error is never filtered out before exit — `chronicle-daemon/src/logging.rs` — `fatal`
 - inside: ending the process when it stops making progress, so launchd starts a fresh one — `chronicle-daemon/src/loop_watchdog.rs` — `LoopBeacon`
-- inside: debug-only hangs a VM run triggers once on purpose, to exercise the loop watchdog — `chronicle-daemon/src/fault_hook.rs` — `take`
+- inside: debug-only hangs a VM run triggers once on purpose, to exercise the loop watchdog and the OCR worker — `chronicle-daemon/src/fault_hook.rs` — `take`
+- inside: running OCR in a child process, and killing one that hangs — `chronicle-daemon/src/ocr_worker.rs` — `OcrClient`
+- inside: launching every child process under one lock, so no child inherits another's pipe — `chronicle-daemon/src/child_process.rs` — `spawn`
+- inside: holding heavy work at utility QoS, so it gives way to other apps — `chronicle-daemon/src/qos.rs` — `at_utility`
 - inside: persisting the daemon's process-level settings, whichever domain each key belongs to — `chronicle-daemon/src/settings.rs` — `read_capture_paused`
 - outside: producing the frames and segments these loops consume — `chronicle-daemon/src/capture_runtime.rs` — `CaptureRuntime`
 - outside: the work a stage performs once scheduled — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text`
@@ -29,24 +32,27 @@
 ## Owned Files
 
 - chronicle-daemon/build.rs
+- chronicle-daemon/src/child_process.rs
 - chronicle-daemon/src/drop_reporter.rs
 - chronicle-daemon/src/fault_hook.rs
 - chronicle-daemon/src/instance_lock.rs
 - chronicle-daemon/src/logging.rs
 - chronicle-daemon/src/loop_watchdog.rs
 - chronicle-daemon/src/main.rs
+- chronicle-daemon/src/ocr_worker.rs
 - chronicle-daemon/src/pipeline.rs
 - chronicle-daemon/src/pipeline/backfill.rs
 - chronicle-daemon/src/pipeline/counters.rs
 - chronicle-daemon/src/pipeline/metadata.rs
 - chronicle-daemon/src/pipeline/sinks.rs
+- chronicle-daemon/src/qos.rs
 - chronicle-daemon/src/settings.rs
 
 ## Depends On
 
 - storage — `chronicle-daemon/src/pipeline.rs` — `Storage`
 - transcription — `chronicle-daemon/src/pipeline.rs` — `decode_opus_16k_mono`
-- OCR — `chronicle-daemon/src/pipeline.rs` — `ocr_loop`
+- OCR — `chronicle-daemon/src/ocr_worker.rs` — `extract_text`
 - capture — `chronicle-daemon/src/main.rs` — `CaptureSupervisor`
 - audio — `chronicle-daemon/src/pipeline.rs` — `CompletedSegment`
 - power — `chronicle-daemon/src/main.rs` — `spawn_power_observer`
@@ -59,11 +65,13 @@
 - capture — `chronicle-daemon/src/capture_runtime.rs` — `OcrSink`
 - capture — `chronicle-daemon/src/capture_supervisor.rs` — `AppMetadataProvider`
 - IPC — `chronicle-daemon/src/ipc_handler.rs` — `PipelineCounters`
+- permissions — `chronicle-daemon/src/permissions.rs` — `child_process`
+- transcription — `chronicle-daemon/src/provisioning.rs` — `at_utility`
 
 ## Seams
 
 - SEAM-stage-enqueue — capture — a producer holds an `Arc<dyn OcrSink>` and enqueues through a bounded channel whose full case is a typed result rather than a block or a panic; this domain decides the trait and the outcome vocabulary, the producer decides what it sends — owner: pipeline — `chronicle-daemon/src/pipeline/sinks.rs` — `OcrSink`
-- SEAM-ocr-extraction — OCR — a blocking synchronous call taking a path and returning text, invoked from this domain's async loop through `spawn_blocking`; OCR decides the signature and the error vocabulary, this domain decides the scheduling — owner: OCR — `chronicle-daemon/src/pipeline.rs` — `ocr_loop`
+- SEAM-ocr-extraction — OCR — a blocking synchronous call taking a path and returning text, made only in the OCR worker process; OCR decides the signature and the error vocabulary, this domain decides the scheduling — owner: OCR — `chronicle-daemon/src/ocr_worker.rs` — `recognize`
 - SEAM-power-event — power — power names the transition and this domain decides what it means. A two-variant `PowerEvent` is delivered fire-and-forget. `try_send` at `power.rs:141` logs at warn and discards its error. So an event is dropped, not queued, when the bounded `power_tx` channel in `main.rs` is full — owner: power — `chronicle-daemon/src/main.rs` — `power_rx`
 - SEAM-lock-post — power — a post only prompts a read of the lock state. power's `SessionLockWatcher::changed` drains every queued post. This domain's lock arm then reads the state and reconciles only if the read is available and differs from the stored state, so a repeated post, or a lock and unlock drained together, runs no reconcile. A missed lock post can't start capture while locked as long as the next read is available. An Unavailable read keeps the stored state, so a screen stored as unlocked can still be captured while locked. The 60 s re-read catches a missed unlock only while the screen is stored as locked — owner: power — `chronicle-daemon/src/main.rs` — `next_lock_post`
 
