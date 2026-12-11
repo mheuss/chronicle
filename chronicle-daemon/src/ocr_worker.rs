@@ -396,7 +396,15 @@ async fn read_image(
     // pool when it drops, so a stuck read would delay shutdown. Builder::spawn
     // turns a spawn failure into a read failure instead of a panic.
     let spawned = std::thread::Builder::new().spawn(move || {
-        let result = read_capped(&path, MAX_IMAGE_BYTES);
+        // catch_unwind so a panic in the read still reaches the store below and
+        // frees the slot, instead of stranding it. read_capped shares no state
+        // across the boundary, so AssertUnwindSafe is sound.
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read_capped(&path, MAX_IMAGE_BYTES)
+        })) {
+            Ok(result) => result,
+            Err(_) => Err(std::io::Error::other("the screenshot read panicked")),
+        };
         thread_slot.store(false, Ordering::Release);
         let _ = tx.send(result);
     });
