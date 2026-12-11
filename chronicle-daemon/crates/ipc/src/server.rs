@@ -20,8 +20,8 @@ const MAX_HELLO_LINE: u64 = 256;
 /// At most this many connections may be awaiting a hello at once.
 const MAX_PENDING_HELLO: usize = 8;
 
-/// Logs a rejected connection at most once per second (NFR-4, design §3). The
-/// clock is monotonic (`Instant`), so a wall-clock change cannot silence it.
+/// Logs a rejected connection at most once per second (NFR-4, design §3).
+/// The clock is a monotonic `Instant`, so a wall-clock change cannot silence it.
 struct RejectLog {
     start: std::time::Instant,
     /// `u64::MAX` until the first line is logged.
@@ -64,8 +64,8 @@ pub(crate) enum HandshakeOutcome {
 }
 
 /// Read the first line as a `Hello`, verify its secret, and acknowledge.
-/// Reads from the same buffered reader the request loop reuses, and resets the
-/// `Take` limit before returning, so a byte after the hello is not lost.
+/// It reads from the same buffered reader the request loop reuses.
+/// It resets the `Take` limit before returning, so a byte after the hello is not lost.
 pub(crate) async fn perform_handshake<R, W>(
     reader: &mut BufReader<tokio::io::Take<R>>,
     writer: &mut W,
