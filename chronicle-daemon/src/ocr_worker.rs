@@ -17,9 +17,10 @@ use crate::child_process;
 /// Starts the daemon binary as the OCR worker.
 pub(crate) const WORKER_FLAG: &str = "--ocr-worker";
 
-/// The worker. Each line on stdin is an image path, and each gets one line of
-/// JSON back. Exits 0 when stdin closes, even while `extract` is stuck.
-/// Returns an exit code only when it can't start or can't reply.
+/// The worker. Each stdin frame is a decimal byte count on its own line, then
+/// that many image bytes; each frame gets one line of JSON back. Exits 0 when
+/// stdin closes, even while `extract` is stuck. Returns an exit code only when
+/// it can't start or can't reply.
 pub(crate) fn run_worker(mut extract: impl FnMut(&[u8]) -> Result<String, String>) -> u8 {
     let Ok(mut replies) = claim_stdout() else {
         return 1;
