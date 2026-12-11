@@ -862,7 +862,11 @@ struct MicControllerTests {
         daemon.setError = IPCError.daemonError("no", code: .invalidRequest)
         daemon.statuses = [statusWithMic(.on)]
         await mic.setEnabled(false)
+        // The toggle's own read can be refused, so this one sets the baseline.
+        await settle()
+        await mic.recheck()
         #expect(mic.mark == .rejected)
+        await settle()
         daemon.statuses = [statusWithMic(.off)]
         await mic.recheck()
         #expect(mic.mark == .none)

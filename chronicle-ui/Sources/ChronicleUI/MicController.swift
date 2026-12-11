@@ -129,10 +129,10 @@ final class MicController {
     /// or the permission read differs from when it was set. A failed read of
     /// either kind is no news, so it keeps the mark (design §2.3 step 7).
     /// A rejected mark set without a state read takes the first answered read
-    /// as its baseline. An unconfirmed mark is cleared by that read instead.
+    /// as its baseline. An unconfirmed mark is cleared by that read instead,
+    /// unless its off is still kept or being sent.
     private func clearStaleMark(micState: MicState?) {
         guard mark != .none else { return }
-        // The daemon hasn't answered that off yet, so no read can settle it.
         if mark == .unconfirmed, lastToggleWasOff, pendingOff || callOutstanding { return }
         if mark == .rejected, markedMicState == nil, micState != nil {
             markedMicState = micState

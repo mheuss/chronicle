@@ -346,10 +346,9 @@ struct DaemonConnectionReconnectTests {
             // second read holds the peer OPEN afterwards, which is what makes
             // this pin BR-13: closing here instead would EOF the reader, and
             // the reconnect would happen whether or not the decode failure was
-            // handled at all. Holding it open also makes this the one test
-            // where the monitor exits first on a live session, so `cancelAll`
-            // is what frees the other child and the backoff tail is what
-            // closes the session.
+            // handled at all. Holding it open also means the monitor exits
+            // first on a live session, so `cancelAll` is what frees the other
+            // child and the backoff tail is what closes the session.
             _ = blockingServer {
                 // The server owns serverFD, so the test cannot free the number
                 // back to the next socketpair while this thread is in a read.
