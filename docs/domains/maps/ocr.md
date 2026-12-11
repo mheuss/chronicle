@@ -30,7 +30,7 @@
 
 ## Seams
 
-- SEAM-ocr-extraction — pipeline — a blocking synchronous call taking image bytes and returning text, made only in the OCR worker process; this domain decides the signature and the error vocabulary, pipeline decides the scheduling — owner: OCR — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text_from_bytes`
+- SEAM-ocr-extraction — pipeline — a blocking synchronous call taking image bytes and returning text, made only in the OCR worker process; this domain decides the signature and the error vocabulary; pipeline decides the scheduling — owner: OCR — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text_from_bytes`
 
 ## How The Existing Documents Saw This
 

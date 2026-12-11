@@ -355,10 +355,8 @@ impl OcrClient {
     }
 }
 
-/// Reads the screenshot. In production this runs on a plain thread under
-/// `read_limit`; a test reads it synchronously, so a paused clock sees no timer.
-/// The fields come in by value so the future borrows no `&self` across the
-/// await, which would make `ocr_loop` not `Send`.
+/// Reads the screenshot. The fields come in by value so the future borrows no
+/// `&self` across the await, which would make `ocr_loop` not `Send`.
 async fn read_image(
     image: &Path,
     read_on_thread: bool,
@@ -824,7 +822,6 @@ read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#;
                 let failure = client.extract(&fifo).await.unwrap_err();
                 assert!(matches!(failure, OcrFailure::ReadImage(_)), "{failure:?}");
             });
-            // Dropping `rt` here must not wait for the stuck read thread.
         }
         assert!(
             started.elapsed() < Duration::from_secs(30),
