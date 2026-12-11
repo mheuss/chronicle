@@ -539,11 +539,13 @@ final class DaemonConnection {
         return fd
     }
 
-    /// The hello request. `debugDescription` redacts the secret.
-    struct HelloRequest: Encodable, CustomDebugStringConvertible {
+    /// The hello request. `description` and `debugDescription` both redact the
+    /// secret, so no print, log, or interpolation can leak it.
+    struct HelloRequest: Encodable, CustomStringConvertible, CustomDebugStringConvertible {
         let type = "hello"
         let secret: String
-        var debugDescription: String { "HelloRequest(secret: <redacted>)" }
+        var description: String { "HelloRequest(secret: <redacted>)" }
+        var debugDescription: String { description }
     }
 
     private struct HelloAckWire: Decodable {

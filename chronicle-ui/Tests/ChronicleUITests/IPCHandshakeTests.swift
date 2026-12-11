@@ -13,6 +13,13 @@ struct IPCHandshakeTests {
         #expect(!shown.contains("topsecret"))
     }
 
+    @Test("a hello value excludes the secret under describing and interpolation")
+    func helloRequestRedactsUnderDescribingAndInterpolation() {
+        let hello = DaemonConnection.HelloRequest(secret: "topsecret")
+        #expect(!String(describing: hello).contains("topsecret"))
+        #expect(!"\(hello)".contains("topsecret"))
+    }
+
     @Test("the secret path honors CHRONICLE_DATA_DIR")
     func secretPathHonorsDataDirOverride() throws {
         let root = try #require(
