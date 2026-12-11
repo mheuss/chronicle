@@ -223,8 +223,7 @@ struct SearchPopoverView: View {
 
     @ViewBuilder
     private var connectionRowOrSearchField: some View {
-        switch connection.state {
-        case .connected:
+        if connection.isConnected {
             VStack(spacing: 6) {
                 HStack {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -246,7 +245,7 @@ struct SearchPopoverView: View {
                 .labelsHidden()
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
-        case .connecting, .disconnected:
+        } else {
             // From the same availability as the menu bar icon above it, so
             // the two can't disagree (design AD11).
             let a = connection.availability(background: background)
@@ -266,7 +265,7 @@ struct SearchPopoverView: View {
     @ViewBuilder
     private var content: some View {
         switch Self.searchContent(
-            connected: connection.state == .connected,
+            connected: connection.isConnected,
             queryEmpty: query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             isLoading: isLoading,
             searchError: searchError,

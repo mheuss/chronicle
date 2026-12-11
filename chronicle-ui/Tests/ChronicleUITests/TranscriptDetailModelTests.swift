@@ -107,6 +107,13 @@ struct TranscriptDetailModelTests {
         )
     }
 
+    @Test("a resend stops after two timeouts, and a first fetch never does")
+    func resendsStopAfterTwoTimeouts() {
+        #expect(TranscriptLoadState.shouldFetch(isFirst: false, timeouts: 1))
+        #expect(!TranscriptLoadState.shouldFetch(isFirst: false, timeouts: 2))
+        #expect(TranscriptLoadState.shouldFetch(isFirst: true, timeouts: 2))
+    }
+
     @Test("source labels name mic and system and pass anything else through")
     func sourceLabels() {
         #expect(SourceLabel.of("mic") == "Mic")

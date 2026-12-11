@@ -24,6 +24,7 @@ struct DaemonConnectionGateTests {
         #expect(IPCError.notConnected.isConnectionLoss)
         #expect(IPCError.readFailed(errno: EIO).isConnectionLoss)
         #expect(IPCError.writeFailed(errno: EPIPE).isConnectionLoss)
+        #expect(IPCError.replyTimedOut.isConnectionLoss)
         #expect(!IPCError.daemonError("invalid request", code: .invalidRequest).isConnectionLoss)
         #expect(!IPCError.malformedResponse("x").isConnectionLoss)
         #expect(!IPCError.invalidUTF8.isConnectionLoss)

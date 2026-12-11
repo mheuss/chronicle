@@ -35,8 +35,8 @@ final class BackgroundService {
     private(set) var isEnabled: Bool
     /// True for `startingWindow` after background capture turns on, or after
     /// launch if it was already on. While it holds, a daemon that isn't
-    /// connected reads as starting (design §6.1). The flip to false is what
-    /// redraws a view once the window ends.
+    /// connected reads as starting, unless it stopped answering (design
+    /// §6.1). The flip to false is what redraws a view once the window ends.
     private(set) var startingWindowOpen = false
     /// How long a missing daemon still reads as starting.
     static let defaultStartingWindow: Duration = .seconds(60)

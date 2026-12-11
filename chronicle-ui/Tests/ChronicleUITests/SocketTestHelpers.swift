@@ -83,11 +83,12 @@ func setReceiveTimeout(_ fd: Int32, seconds: Int32) -> Bool {
 /// blocking syscall on the cooperative pool, which is about as wide as the core
 /// count. Enough blocked servers deadlock the runtime outright, including the
 /// MainActor work that would have unblocked them. `DispatchQueue.global()`
-/// grows instead, so blocking on it is safe.
+/// grows, but stops at a limit. Each `ConnectionSession` reader already parks
+/// one of its threads, so a server gets a thread of its own.
 func blockingServer<T: Sendable>(_ body: @escaping @Sendable () -> T) -> Task<T, Never> {
     Task {
         await withCheckedContinuation { (cont: CheckedContinuation<T, Never>) in
-            DispatchQueue.global().async { cont.resume(returning: body()) }
+            Thread.detachNewThread { cont.resume(returning: body()) }
         }
     }
 }
@@ -107,4 +108,19 @@ func waitUntil(ticks: Int = 200, _ condition: @MainActor () -> Bool) async -> Bo
         n += 1
     }
     return condition()
+}
+
+/// Answers requests on `fd` until the client goes, then closes it. `reply`
+/// returns nil to leave a request unanswered.
+func scriptedServer(
+    on fd: Int32, reply: @escaping @Sendable (String) -> String?
+) -> Task<Void, Never> {
+    setReceiveTimeout(fd, seconds: 30)
+    return blockingServer {
+        defer { Darwin.close(fd) }
+        while let bytes = readLineSync(from: fd) {
+            guard let answer = reply(String(decoding: bytes, as: UTF8.self)) else { continue }
+            guard writeAll(answer + "\n", to: fd) else { return }
+        }
+    }
 }

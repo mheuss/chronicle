@@ -7,6 +7,7 @@ struct TranscriptDetailView: View {
     @State private var state: TranscriptLoadState = .loading
     @State private var playback: PlaybackController?
     @State private var autoplayWanted = false
+    @State private var fetchedRef: TranscriptRef?
 
     private struct LoadKey: Hashable {
         let ref: TranscriptRef
@@ -18,7 +19,7 @@ struct TranscriptDetailView: View {
             switch state {
             case .loading:
                 Group {
-                    if connection.state == .connected {
+                    if connection.isConnected {
                         ProgressView("Loading…")
                     } else {
                         ProgressView("Waiting for Chronicle…")
@@ -50,8 +51,8 @@ struct TranscriptDetailView: View {
                 )
             }
         }
-        .task(id: LoadKey(ref: ref, connected: connection.state == .connected)) {
-            await load(connected: connection.state == .connected)
+        .task(id: LoadKey(ref: ref, connected: connection.isConnected)) {
+            await load(connected: connection.isConnected)
         }
         .onChange(of: state) { old, new in
             TranscriptLoadState.pauseOnLeavingLoaded(from: old, to: new, playback)
@@ -129,9 +130,18 @@ struct TranscriptDetailView: View {
     private func load(connected: Bool) async {
         state = .loading
         guard connected else { return }
+        let isFirst = fetchedRef != ref
+        guard TranscriptLoadState.shouldFetch(
+            isFirst: isFirst, timeouts: connection.segmentFetchTimeouts
+        ) else {
+            state = .error(IPCError.replyTimedOut.localizedDescription)
+            autoplayWanted = false
+            return
+        }
+        fetchedRef = ref
         let result: Result<AudioSegmentDetail?, any Error>
         do {
-            result = .success(try await connection.getAudioSegment(id: ref.id))
+            result = .success(try await connection.getAudioSegment(id: ref.id, isResend: !isFirst))
         } catch {
             result = .failure(error)
         }
