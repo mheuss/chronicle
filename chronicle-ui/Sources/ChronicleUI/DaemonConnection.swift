@@ -29,17 +29,19 @@ final class DaemonConnection {
     /// `lastStatus`, but only when it came from the current connection.
     var currentStatus: StatusResponse? { statusIsCurrent ? lastStatus : nil }
 
-    /// No reply on the current connection for this long means the daemon has
-    /// stopped answering. The longest a healthy daemon holds a reply is a
-    /// command's 20 s `recv_timeout`, so this leaves 10 s of margin. Requests
-    /// are serial, so a heartbeat queued behind that command waits too.
-    static let defaultStaleAfter: Duration = .seconds(30)
-    let staleAfter: Duration
+    /// Called after each Status reply on the current connection, with the mic
+    /// state it reported.
+    @ObservationIgnored var onStatusReply: (@MainActor (MicState?) -> Void)?
 
-    /// True once the current connection has gone `staleAfter` without a reply
-    /// of any kind. It also makes `currentStatus` nil. Any reply clears it.
+    /// How long a request waits for its reply before the client drops the
+    /// connection. The daemon caps a command's wait at 20 s.
+    static let defaultReplyTimeout: Duration = .seconds(30)
+    let replyTimeout: Duration
+
+    /// True from a reply timeout until a reply arrives, a connection attempt
+    /// fails, or `disconnect()` runs. It outlives the connection, so a retry
+    /// doesn't read as starting. It also makes `currentStatus` nil.
     private(set) var replyOverdue = false
-    private var overdueTask: Task<Void, Never>?
 
     // MARK: - Socket Path
 
@@ -108,7 +110,7 @@ final class DaemonConnection {
     init() {
         self.connectionFactory = { try await Self.connectToDaemonSocket() }
         self.heartbeatInterval = Self.defaultHeartbeatInterval
-        self.staleAfter = Self.defaultStaleAfter
+        self.replyTimeout = Self.defaultReplyTimeout
     }
 
     /// Builds a connection whose descriptors come from `connectionFactory`
@@ -116,11 +118,11 @@ final class DaemonConnection {
     internal init(
         connectionFactory: @escaping @MainActor @Sendable () async throws -> Int32,
         heartbeatInterval: Duration = DaemonConnection.defaultHeartbeatInterval,
-        staleAfter: Duration = DaemonConnection.defaultStaleAfter
+        replyTimeout: Duration = DaemonConnection.defaultReplyTimeout
     ) {
         self.connectionFactory = connectionFactory
         self.heartbeatInterval = heartbeatInterval
-        self.staleAfter = staleAfter
+        self.replyTimeout = replyTimeout
     }
 
     /// **Test-only.** Not for production use. Wires `DaemonConnection` to a
@@ -135,7 +137,7 @@ final class DaemonConnection {
     /// throws `IPCError.socketCreationFailed` on failure.
     ///
     /// This connection never reconnects, so its factory is never called.
-    internal init(testingSocketFD fd: Int32, staleAfter: Duration = DaemonConnection.defaultStaleAfter) {
+    internal init(testingSocketFD fd: Int32, replyTimeout: Duration = DaemonConnection.defaultReplyTimeout) {
         var noSigPipe: Int32 = 1
         let result = setsockopt(
             fd,
@@ -147,12 +149,11 @@ final class DaemonConnection {
         precondition(result == 0, "SO_NOSIGPIPE failed in testing init: errno=\(errno)")
         self.connectionFactory = { preconditionFailure("testing connections do not reconnect") }
         self.heartbeatInterval = Self.defaultHeartbeatInterval
-        self.staleAfter = staleAfter
+        self.replyTimeout = replyTimeout
         let session = ConnectionSession(fd: fd, maxResponseSize: Self.maxResponseSize)
         session.start()
         self.session = session
         self.state = .connected
-        watchForReplies()
     }
 
     // MARK: - Lifecycle
@@ -178,14 +179,15 @@ final class DaemonConnection {
                     statusIsCurrent = false
                     session = newSession
                     state = .connected
-                    watchForReplies()
                     delay = .seconds(1)
                     await raceHeartbeatAgainstSession(newSession)
                 } catch is CancellationError {
                     break
                 } catch {
                     // Establishment failed. The backoff below is shared with
-                    // the race returning, which does not throw.
+                    // the race returning, which does not throw. A cancelled
+                    // attempt says nothing about the daemon.
+                    if !Task.isCancelled { replyOverdue = false }
                 }
                 // Only this task's own session is ours to close. A cancelled
                 // task is one `disconnect()` already cleaned up after, and by
@@ -205,6 +207,7 @@ final class DaemonConnection {
         reconnectTask?.cancel()
         reconnectTask = nil
         closeSocket()
+        replyOverdue = false
         state = .disconnected
     }
 
@@ -231,6 +234,7 @@ final class DaemonConnection {
         }
         lastStatus = response
         statusIsCurrent = true
+        onStatusReply?(response.data.audio?.micState)
         return response
     }
 
@@ -345,19 +349,39 @@ final class DaemonConnection {
         return response.hit
     }
 
+    /// Transcript fetches that timed out, across every window, since a first
+    /// fetch last got a reply.
+    private(set) var segmentFetchTimeouts = 0
+
     /// Fetch one audio segment by id. Returns `nil` when the id is unknown,
     /// such as after retention cleanup. Throws `daemonError` when the daemon
-    /// reports a failure or doesn't know the request.
-    func getAudioSegment(id: Int64) async throws -> AudioSegmentDetail? {
+    /// reports a failure or doesn't know the request. `isResend` marks a
+    /// window's automatic reload, whose reply leaves `segmentFetchTimeouts`
+    /// alone.
+    func getAudioSegment(id: Int64, isResend: Bool = false) async throws -> AudioSegmentDetail? {
         struct Req: Codable, Sendable {
             let type: String
             let id: Int64
         }
-        let response = try await sendRequest(
-            Req(type: "get_audio_segment", id: id),
-            expecting: GetAudioSegmentResponse.self
-        )
-        return response.segment
+        do {
+            let response = try await sendRequest(
+                Req(type: "get_audio_segment", id: id),
+                expecting: GetAudioSegmentResponse.self
+            )
+            if !isResend { segmentFetchTimeouts = 0 }
+            return response.segment
+        } catch let error as IPCError {
+            switch error {
+            case .replyTimedOut:
+                segmentFetchTimeouts += 1
+            case .daemonError, .malformedResponse, .responseTooLarge, .invalidUTF8:
+                if !isResend { segmentFetchTimeouts = 0 }
+            case .socketCreationFailed, .pathTooLong, .connectionFailed, .notConnected,
+                 .writeFailed, .readFailed, .connectionClosed, .encodingFailed:
+                break
+            }
+            throw error
+        }
     }
 
     /// Ask the daemon for a playable file for one audio segment. Returns `nil`
@@ -454,8 +478,10 @@ final class DaemonConnection {
                 throw IPCError.encodingFailed
             }
             line.append("\n")
+            let deadline = self.replyDeadline(for: mySession)
+            defer { deadline.cancel() }
             let responseLine = try await mySession.send(line)
-            if self.session === mySession { self.watchForReplies() }
+            if self.session === mySession { self.replyOverdue = false }
             let responseData = Data(responseLine.utf8)
             // Before `Res`: a `Res` whose payload is optional decodes an error
             // reply as a success with no payload.
@@ -680,8 +706,7 @@ final class DaemonConnection {
             // waits out the rest of monitorConnection's 5 second sleep — the
             // delay this feature removes. `idleEOFReconnectsPromptly` fails
             // when it is removed. It is also the only thing that frees the
-            // other child when the monitor exits first, though no test is in
-            // that shape today.
+            // other child when the monitor exits first.
             group.cancelAll()
             await group.waitForAll()
         }
@@ -698,25 +723,25 @@ final class DaemonConnection {
         session?.close()
         session = nil
         statusIsCurrent = false
-        overdueTask?.cancel()
-        overdueTask = nil
-        replyOverdue = false
         requestQueue = nil
     }
 
-    /// Restart the `staleAfter` wait. Runs on a new connection and after
-    /// every reply on it.
-    private func watchForReplies() {
-        overdueTask?.cancel()
-        replyOverdue = false
-        let wait = staleAfter
-        overdueTask = Task { [weak self] in
-            // Suspending: time the Mac spends asleep doesn't count, so the
-            // heartbeat answers first on wake.
-            try? await Task.sleep(for: wait, tolerance: nil, clock: .suspending)
-            guard !Task.isCancelled, let self else { return }
+    /// Fails `target` if its request still has no reply after `replyTimeout`.
+    /// The whole session fails, because replies carry no id to match one
+    /// abandoned request. The clock doesn't count time the Mac spends asleep.
+    private func replyDeadline(for target: ConnectionSession) -> Task<Void, Never> {
+        let wait = replyTimeout
+        let clock = SuspendingClock()
+        let deadline = clock.now.advanced(by: wait)
+        return Task { [weak self] in
+            try? await Task.sleep(until: deadline, tolerance: nil, clock: clock)
+            guard !Task.isCancelled, let self,
+                  self.session === target, target.isAwaitingReply else { return }
             self.replyOverdue = true
             self.statusIsCurrent = false
+            Self.logger.error(
+                "no reply from the daemon for \(wait, privacy: .public); reconnecting")
+            target.fail(IPCError.replyTimedOut)
         }
     }
 }
@@ -1113,6 +1138,7 @@ enum IPCError: Error, LocalizedError, Equatable {
     case writeFailed(errno: Int32)
     case readFailed(errno: Int32)
     case connectionClosed
+    case replyTimedOut
     case encodingFailed
     case responseTooLarge
     /// The daemon refused the request. `code` is the stable, machine-readable
@@ -1132,6 +1158,7 @@ enum IPCError: Error, LocalizedError, Equatable {
         case .writeFailed(let e): "Write failed: \(String(cString: strerror(e)))"
         case .readFailed(let e): "Read failed: \(String(cString: strerror(e)))"
         case .connectionClosed: "Connection closed by daemon"
+        case .replyTimedOut: "Chronicle stopped answering."
         case .encodingFailed: "Failed to encode request"
         case .responseTooLarge: "Response exceeded maximum size"
         case .daemonError(let msg, _): "Daemon error: \(msg)"
@@ -1145,7 +1172,7 @@ enum IPCError: Error, LocalizedError, Equatable {
     /// ends the session but is not one of these.
     var isConnectionLoss: Bool {
         switch self {
-        case .notConnected, .writeFailed, .readFailed, .connectionClosed:
+        case .notConnected, .writeFailed, .readFailed, .connectionClosed, .replyTimedOut:
             true
         case .socketCreationFailed, .pathTooLong, .connectionFailed, .encodingFailed,
              .responseTooLarge, .daemonError, .invalidUTF8, .malformedResponse:

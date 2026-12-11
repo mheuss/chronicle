@@ -9,8 +9,8 @@ enum CaptureAvailability: Equatable, Hashable, CaseIterable {
     /// `status` must be `DaemonConnection.currentStatus`: nil until this
     /// connection's first Status. `startingWindowOpen` is
     /// `BackgroundService.startingWindowOpen`. `replyOverdue` is
-    /// `DaemonConnection.replyOverdue`: a connected daemon that stopped
-    /// answering reads as not running.
+    /// `DaemonConnection.replyOverdue`: a daemon that stopped answering reads
+    /// as not running, connected or not.
     static func classify(
         connection: DaemonConnection.ConnectionState,
         status: StatusResponse?,
@@ -20,7 +20,7 @@ enum CaptureAvailability: Equatable, Hashable, CaseIterable {
     ) -> CaptureAvailability {
         guard connection == .connected else {
             guard backgroundEnabled else { return .backgroundOff }
-            return startingWindowOpen ? .starting : .notRunning
+            return startingWindowOpen && !replyOverdue ? .starting : .notRunning
         }
         guard let status else { return replyOverdue ? .notRunning : .starting }
         guard let capture = status.data.capture else { return .notCapturing }

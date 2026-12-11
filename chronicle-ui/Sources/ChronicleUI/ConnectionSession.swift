@@ -33,6 +33,9 @@ final class ConnectionSession {
     private let eventContinuation: AsyncStream<String>.Continuation
     private var readerTask: Task<Void, Never>?
     private var waiters: [CheckedContinuation<String, Error>] = []
+    /// True while a caller waits. False as soon as its reply is delivered,
+    /// which is before that caller resumes.
+    var isAwaitingReply: Bool { !waiters.isEmpty }
     private var lastWrite: Task<Void, Never>?
 
     private let io: IO

@@ -18,7 +18,8 @@ enum TranscriptLoadState: Equatable {
     case error(String)
 
     /// The state after a fetch for `ref`, or `nil` to stay loading: a lost
-    /// connection reloads once the reconnect flips the window's task key.
+    /// connection reloads once the window's task key flips back to connected,
+    /// if `shouldFetch` allows it.
     static func after(
         _ result: Result<AudioSegmentDetail?, any Error>,
         for ref: TranscriptRef
@@ -33,6 +34,14 @@ enum TranscriptLoadState: Equatable {
         case .failure(let error):
             .error(error.localizedDescription)
         }
+    }
+
+    static let maxTimeouts = 2
+
+    /// Whether a window may send its fetch. Each one that times out can hold
+    /// a daemon database connection, so automatic resends stop.
+    static func shouldFetch(isFirst: Bool, timeouts: Int) -> Bool {
+        isFirst || timeouts < maxTimeouts
     }
 }
 
