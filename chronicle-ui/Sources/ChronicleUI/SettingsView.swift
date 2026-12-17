@@ -205,13 +205,18 @@ struct SettingsView: View {
     }
 
     private var statusBadge: some View {
-        HStack(spacing: 6) {
-            Image(systemName: availability.badgeSymbol).foregroundStyle(availability.tint.color)
-                .accessibilityHidden(true)
-            Text(CaptureAvailabilityCopy.settingsText(availability))
-            if availability == .needsScreenRecording {
-                Button(CaptureAvailabilityCopy.fixButton) { onboarding.show(.screenRecording) }
-                    .accessibilityLabel(CaptureAvailabilityCopy.fixButtonAccessibilityLabel)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: availability.badgeSymbol).foregroundStyle(availability.tint.color)
+                    .accessibilityHidden(true)
+                Text(CaptureAvailabilityCopy.settingsText(availability))
+                if availability == .needsScreenRecording {
+                    Button(CaptureAvailabilityCopy.fixButton) { onboarding.show(.screenRecording) }
+                        .accessibilityLabel(CaptureAvailabilityCopy.fixButtonAccessibilityLabel)
+                }
+            }
+            ForEach(PipelineLossCopy.lines(connection.pipelineLoss.losing), id: \.self) { line in
+                Text(line).font(.caption).foregroundStyle(.secondary)
             }
         }
     }
