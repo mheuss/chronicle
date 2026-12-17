@@ -52,3 +52,31 @@ enum TranscriptionRowFallback {
         hasCurrentStatus ? requiresDaemonUpdate : CaptureAvailabilityCopy.settingsText(availability)
     }
 }
+
+/// The Settings lines under Status for each pipeline that is losing data
+/// (CHR-213 design §4).
+enum PipelineLossCopy {
+    static var windowMinutes: UInt64 {
+        PipelineLossTracker.windowBuckets * PipelineLossTracker.bucketSecs / 60
+    }
+
+    static func lines(_ losing: [LossPipeline: UInt64]) -> [String] {
+        LossPipeline.allCases.compactMap { pipeline in
+            losing[pipeline].map { line(pipeline, count: $0) }
+        }
+    }
+
+    static func line(_ pipeline: LossPipeline, count n: UInt64) -> String {
+        let window = "in the last \(windowMinutes) minutes"
+        switch pipeline {
+        case .screenshotSave:
+            return n == 1
+                ? "1 screenshot couldn't be saved \(window)."
+                : "\(n) screenshots couldn't be saved \(window)."
+        case .screenshotText:
+            return n == 1
+                ? "1 screenshot was saved without searchable text \(window)."
+                : "\(n) screenshots were saved without searchable text \(window)."
+        }
+    }
+}
