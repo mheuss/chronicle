@@ -97,6 +97,11 @@ struct SearchResultNavigationTests {
         #expect(SearchPopoverView.retained(nil, in: [hit(.screen, id: 4)]) == nil)
     }
 
+    @Test("no selection is kept in an empty result list")
+    func retainedEmptyResults() {
+        #expect(SearchPopoverView.retained(RowKey(source: .audio, id: 4), in: []) == nil)
+    }
+
     @Test("new results clear the selection when the list doesn't have focus")
     func newResultsClearSelectionWithoutListFocus() {
         let key = RowKey(source: .audio, id: 4)
@@ -124,8 +129,10 @@ struct SearchResultNavigationTests {
         #expect(SearchPopoverView.selectionAfterResultsChange(RowKey(source: .audio, id: 4), in: [], listFocused: true) == nil)
     }
 
-    @Test("no selection is kept in an empty result list")
-    func retainedEmptyResults() {
-        #expect(SearchPopoverView.retained(RowKey(source: .audio, id: 4), in: []) == nil)
+    @Test("all-unknown results leave a focused list with no selection")
+    func allUnknownResultsLeaveNoSelection() {
+        let results = [hit(.unknown, id: 4), hit(.unknown, id: 5)]
+        #expect(SearchPopoverView.selectionAfterResultsChange(RowKey(source: .audio, id: 4), in: results, listFocused: true) == nil)
+        #expect(SearchPopoverView.selectionAfterResultsChange(nil, in: results, listFocused: true) == nil)
     }
 }

@@ -282,7 +282,11 @@ struct SearchPopoverView: View {
                     TextField("Search what you've seen", text: $query)
                         .textFieldStyle(.plain)
                         .focused($focus, equals: .field)
-                        .onKeyPress(.downArrow, phases: .down) { _ in
+                        .onKeyPress(.downArrow, phases: .down) { press in
+                            // Shift-Down and the like stay with the field for text selection.
+                            guard press.modifiers.isDisjoint(with: [.shift, .command, .option, .control]) else {
+                                return .ignored
+                            }
                             guard let first = Self.firstKey(results) else { return .ignored }
                             selection = first
                             focus = .results
