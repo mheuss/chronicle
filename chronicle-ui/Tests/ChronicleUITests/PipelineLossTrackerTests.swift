@@ -5,7 +5,6 @@ import Testing
 struct PipelineLossTrackerTests {
     typealias T = PipelineLossTracker.Transition
 
-    /// Feeds one reading and returns its transitions.
     @discardableResult
     func feed(_ t: inout PipelineLossTracker, _ uptime: UInt64,
               save: UInt64? = nil, text: UInt64? = nil) -> [T] {

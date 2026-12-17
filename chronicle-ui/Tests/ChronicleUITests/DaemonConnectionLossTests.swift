@@ -64,10 +64,9 @@ struct DaemonConnectionLossTests {
                 defer { Darwin.close(serverFD) }
                 var n: UInt64 = 0
                 while readLineSync(from: serverFD) != nil {
-                    // No blocks at uptime 0, then the counter under test reads
-                    // 1000, 1001 and 1002 in buckets 1 to 3, and that last reading
-                    // repeats. Reading the missing block as 0 would make 0 to 1000
-                    // a third rise and raise.
+                    // Uptime 0 has no blocks. Then the counter reads 1000, 1001
+                    // and 1002 in buckets 1 to 3, and repeats 1002. Reading the
+                    // missing block as 0 would make 0 to 1000 a third rise.
                     let k = min(n, 3)
                     let line = k == 0
                         ? #"{"type":"status","ok":true,"data":{"uptime_secs":0,"version":"0.0.1"}}"#
@@ -100,10 +99,10 @@ struct DaemonConnectionLossTests {
                 var n: UInt64 = 0
                 while readLineSync(from: serverFD) != nil {
                     if isFirst && dropFirst.isOn { return }
-                    // The first server climbs to 4 and then repeats that reading,
-                    // so its window never ages out. The second always answers 5 at
-                    // uptime 6000, a rise that only the connection reset turns into
-                    // a baseline. Its uptime never moves, so its window never clears.
+                    // The first server climbs to 4, then repeats that reading.
+                    // The second always answers 5 at uptime 6000. Only the
+                    // connection reset turns that rise into a baseline. Neither
+                    // server's uptime moves at the end, so no window ages out.
                     let k = min(n, 4)
                     let line = isFirst
                         ? Self.reply(uptime: k * 60, counter: .framesFailed, value: k)

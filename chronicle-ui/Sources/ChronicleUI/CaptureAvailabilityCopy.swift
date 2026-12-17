@@ -56,7 +56,7 @@ enum TranscriptionRowFallback {
 }
 
 /// The Settings lines under Status for each pipeline that is losing data
-/// (CHR-213 design §4).
+/// (CHR-213).
 enum PipelineLossCopy {
     static var windowMinutes: UInt64 {
         PipelineLossTracker.windowBuckets * PipelineLossTracker.bucketSecs / 60

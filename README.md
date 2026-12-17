@@ -171,7 +171,7 @@ open dist/Chronicle.app
 ```
 
 An icon should appear in the menu bar. The menu bar draws it as a plain
-template image, so each state has its own shape:
+template image. Each state has its own shape:
 
 - `record.circle.fill`: capture is running.
 - `pause.circle.fill`: capture is paused.
