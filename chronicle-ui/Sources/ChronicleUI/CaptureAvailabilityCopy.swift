@@ -13,6 +13,7 @@ enum CaptureAvailabilityCopy {
         case .permissionUnverified: "Chronicle can't check Screen Recording right now."
         case .paused: "Paused"
         case .capturing: "Active"
+        case .losingData: "Active, but losing data"
         case .notCapturing: "Not capturing"
         }
     }
@@ -26,6 +27,7 @@ enum CaptureAvailabilityCopy {
         case .permissionUnverified: "Chronicle can't check Screen Recording"
         case .paused: "Chronicle capture paused"
         case .capturing: "Chronicle capture active"
+        case .losingData: "Chronicle capture active, but losing data"
         case .notCapturing: "Chronicle capture stopped"
         }
     }

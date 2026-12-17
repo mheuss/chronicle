@@ -7,10 +7,10 @@ import Observation
 struct CaptureAvailabilityTests {
     func classify(_ c: DaemonConnection.ConnectionState, _ s: StatusResponse?,
                   background: Bool = true, windowOpen: Bool = true,
-                  overdue: Bool = false) -> CaptureAvailability {
+                  overdue: Bool = false, losing: Set<LossPipeline> = []) -> CaptureAvailability {
         CaptureAvailability.classify(
             connection: c, status: s, backgroundEnabled: background,
-            startingWindowOpen: windowOpen, replyOverdue: overdue)
+            startingWindowOpen: windowOpen, replyOverdue: overdue, losing: losing)
     }
 
     @Test func notConnectedStates() {
@@ -49,6 +49,26 @@ struct CaptureAvailabilityTests {
     @Test(arguments: ["unknown", "idle", "stopping", "poisoned", "failed", "frobnicating"])
     func anyOtherStateIsNotCapturing(state: String) {
         #expect(classify(.connected, statusWithCapture(state: state, paused: false)) == .notCapturing)
+    }
+
+    @Test func losingDataOnlyReplacesCapturing() {
+        let loss: Set<LossPipeline> = [.screenshotSave]
+        #expect(classify(.connected, statusWithCapture(state: "running", paused: false), losing: loss)
+                == .losingData)
+        #expect(classify(.disconnected, nil, background: false, losing: loss) == .backgroundOff)
+        #expect(classify(.disconnected, nil, windowOpen: true, losing: loss) == .starting)
+        #expect(classify(.disconnected, nil, windowOpen: false, losing: loss) == .notRunning)
+        #expect(classify(.connected, nil, windowOpen: false, losing: loss) == .starting)
+        #expect(classify(.connected, nil, windowOpen: true, overdue: true, losing: loss) == .notRunning)
+        #expect(classify(.connected, statusWithoutCapture(), losing: loss) == .notCapturing)
+        #expect(classify(.connected, statusWithCapture(state: "running", paused: true), losing: loss)
+                == .paused)
+        #expect(classify(.connected, statusDenied(screenRecording: .denied), losing: loss)
+                == .needsScreenRecording)
+        #expect(classify(.connected, statusDenied(screenRecording: .unavailable), losing: loss)
+                == .permissionUnverified)
+        #expect(classify(.connected, statusWithCapture(state: "failed", paused: false), losing: loss)
+                == .notCapturing)
     }
 
     @Test("a disconnected daemon reads as not running once the window ends, with no other change")
@@ -122,6 +142,7 @@ struct CaptureAvailabilityTests {
             case .permissionUnverified: expected = "Chronicle can't check Screen Recording right now."
             case .paused: expected = "Paused"
             case .capturing: expected = "Active"
+            case .losingData: expected = "Active, but losing data"
             case .notCapturing: expected = "Not capturing"
             }
             #expect(CaptureAvailabilityCopy.settingsText(a) == expected)

@@ -177,6 +177,7 @@ An icon should appear in the menu bar. Each state has its own shape:
 - Orange `power.circle`: background capture is off.
 - Yellow `ellipsis.circle`: Chronicle is starting.
 - Yellow `questionmark.circle`: Chronicle can't check Screen Recording right now.
+- Yellow `exclamationmark.triangle.fill`: capture is running but losing screenshots or their text.
 - Red `lock.circle`: Chronicle needs Screen Recording.
 - Red `xmark.circle`: Chronicle isn't running.
 - Red `exclamationmark.circle`: the daemon is up but capture is not running.
