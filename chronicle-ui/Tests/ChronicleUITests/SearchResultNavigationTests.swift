@@ -97,6 +97,33 @@ struct SearchResultNavigationTests {
         #expect(SearchPopoverView.retained(nil, in: [hit(.screen, id: 4)]) == nil)
     }
 
+    @Test("new results clear the selection when the list doesn't have focus")
+    func newResultsClearSelectionWithoutListFocus() {
+        let key = RowKey(source: .audio, id: 4)
+        let results = [hit(.screen, id: 1), hit(.audio, id: 4)]
+        #expect(SearchPopoverView.selectionAfterResultsChange(key, in: results, listFocused: false) == nil)
+    }
+
+    @Test("new results keep a focused list's selection when it is still there")
+    func newResultsKeepPresentSelectionWithListFocus() {
+        let key = RowKey(source: .audio, id: 4)
+        let results = [hit(.screen, id: 1), hit(.audio, id: 4)]
+        #expect(SearchPopoverView.selectionAfterResultsChange(key, in: results, listFocused: true) == key)
+    }
+
+    @Test("new results move a focused list's lost or missing selection to the first row")
+    func newResultsSelectFirstRowWithListFocus() {
+        let results = [hit(.unknown, id: 9), hit(.screen, id: 1), hit(.audio, id: 4)]
+        let first = RowKey(source: .screen, id: 1)
+        #expect(SearchPopoverView.selectionAfterResultsChange(RowKey(source: .audio, id: 7), in: results, listFocused: true) == first)
+        #expect(SearchPopoverView.selectionAfterResultsChange(nil, in: results, listFocused: true) == first)
+    }
+
+    @Test("empty results leave a focused list with no selection")
+    func emptyResultsLeaveNoSelection() {
+        #expect(SearchPopoverView.selectionAfterResultsChange(RowKey(source: .audio, id: 4), in: [], listFocused: true) == nil)
+    }
+
     @Test("no selection is kept in an empty result list")
     func retainedEmptyResults() {
         #expect(SearchPopoverView.retained(RowKey(source: .audio, id: 4), in: []) == nil)

@@ -99,6 +99,14 @@ struct SearchPopoverView: View {
         hit(for: key, in: results)?.rowKey
     }
 
+    /// The selection once new results land. Only a focused list keeps one.
+    nonisolated static func selectionAfterResultsChange(
+        _ key: RowKey?, in results: [SearchHit], listFocused: Bool
+    ) -> RowKey? {
+        guard listFocused else { return nil }
+        return retained(key, in: results) ?? firstKey(results)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if ScreenRecordingPrompt.showsPopoverRow(connection.availability(background: background)) {
@@ -179,7 +187,7 @@ struct SearchPopoverView: View {
             if new == .results, selection == nil { selection = Self.firstKey(results) }
         }
         .onChange(of: results) { _, new in
-            selection = Self.retained(selection, in: new)
+            selection = Self.selectionAfterResultsChange(selection, in: new, listFocused: focus == .results)
         }
         .task {
             connection.connect()
@@ -355,12 +363,12 @@ struct SearchPopoverView: View {
             }
             .listStyle(.plain)
             .focused($focus, equals: .results)
-            .onKeyPress(.return) {
+            .onKeyPress(.return, phases: .down) { _ in
                 guard let hit = Self.hit(for: selection, in: results) else { return .ignored }
                 open(hit)
                 return .handled
             }
-            .onKeyPress(.upArrow) {
+            .onKeyPress(.upArrow, phases: .down) { _ in
                 guard Self.isFirst(selection, in: results) else { return .ignored }
                 focus = .field
                 return .handled
