@@ -29,6 +29,10 @@ final class DaemonConnection {
     /// `lastStatus`, but only when it came from the current connection.
     var currentStatus: StatusResponse? { statusIsCurrent ? lastStatus : nil }
 
+    /// Screenshot loss seen in this connection's Status replies. Reset with
+    /// every new or closed connection.
+    private(set) var pipelineLoss = PipelineLossTracker()
+
     /// Called after each Status reply on the current connection, with the mic
     /// state it reported.
     @ObservationIgnored var onStatusReply: (@MainActor (MicState?) -> Void)?
@@ -177,6 +181,7 @@ final class DaemonConnection {
                     }
                     newSession.start()
                     statusIsCurrent = false
+                    resetLoss()
                     session = newSession
                     state = .connected
                     delay = .seconds(1)
@@ -234,8 +239,34 @@ final class DaemonConnection {
         }
         lastStatus = response
         statusIsCurrent = true
+        recordLoss(response.data)
         onStatusReply?(response.data.audio?.micState)
         return response
+    }
+
+    private func recordLoss(_ data: StatusData) {
+        var counters: [LossPipeline: UInt64] = [:]
+        if let capture = data.capture { counters[.screenshotSave] = capture.framesFailed }
+        if let ocr = data.ocr { counters[.screenshotText] = ocr.dropped }
+        logLoss(pipelineLoss.record(uptimeSecs: data.uptimeSecs, counters: counters))
+    }
+
+    private func resetLoss() {
+        logLoss(pipelineLoss.reset())
+    }
+
+    private func logLoss(_ transitions: [PipelineLossTracker.Transition]) {
+        for transition in transitions {
+            switch transition {
+            case .raised(let pipeline, let count):
+                Self.logger.notice(
+                    "screenshot loss raised: \(pipeline.rawValue, privacy: .public), \(count, privacy: .public) in the window")
+            case .cleared(let pipeline, let reason):
+                let why = reason == .reset ? "reset" : "recovered"
+                Self.logger.notice(
+                    "screenshot loss cleared: \(pipeline.rawValue, privacy: .public) (\(why, privacy: .public))")
+            }
+        }
     }
 
     /// Toggle microphone capture on the daemon. Returns the daemon's reply.
@@ -723,6 +754,7 @@ final class DaemonConnection {
         session?.close()
         session = nil
         statusIsCurrent = false
+        resetLoss()
         requestQueue = nil
     }
 

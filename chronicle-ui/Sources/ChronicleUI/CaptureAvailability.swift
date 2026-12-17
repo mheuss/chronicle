@@ -97,6 +97,6 @@ extension DaemonConnection {
             connection: state, status: currentStatus,
             backgroundEnabled: background.isEnabled,
             startingWindowOpen: background.startingWindowOpen,
-            replyOverdue: replyOverdue, losing: [])
+            replyOverdue: replyOverdue, losing: Set(pipelineLoss.losing.keys))
     }
 }
