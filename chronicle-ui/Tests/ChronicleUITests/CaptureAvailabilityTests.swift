@@ -55,6 +55,8 @@ struct CaptureAvailabilityTests {
         let loss: Set<LossPipeline> = [.screenshotSave]
         #expect(classify(.connected, statusWithCapture(state: "running", paused: false), losing: loss)
                 == .losingData)
+        #expect(classify(.connected, statusWithCapture(state: "running", paused: false),
+                         losing: [.screenshotText]) == .losingData)
         #expect(classify(.disconnected, nil, background: false, losing: loss) == .backgroundOff)
         #expect(classify(.disconnected, nil, windowOpen: true, losing: loss) == .starting)
         #expect(classify(.disconnected, nil, windowOpen: false, losing: loss) == .notRunning)
