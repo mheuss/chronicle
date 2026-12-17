@@ -23,6 +23,10 @@ struct SearchPopoverView: View {
     /// else would ever tell the user the click did nothing.
     @State private var provisionRejection: String?
 
+    enum SearchFocus: Hashable { case field, results }
+    @FocusState private var focus: SearchFocus?
+    @State private var selection: RowKey?
+
     /// Which message the search area should render. A pure function of the
     /// inputs so it can be unit-tested without driving the SwiftUI view — the
     /// CHR-68 error-vs-no-match disambiguation lives here.
@@ -171,6 +175,12 @@ struct SearchPopoverView: View {
             .font(.callout)
         }
         .frame(width: 420, height: 520)
+        .onChange(of: focus) { _, new in
+            if new == .results, selection == nil { selection = Self.firstKey(results) }
+        }
+        .onChange(of: results) { _, new in
+            selection = Self.retained(selection, in: new)
+        }
         .task {
             connection.connect()
         }
@@ -262,6 +272,13 @@ struct SearchPopoverView: View {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField("Search what you've seen", text: $query)
                         .textFieldStyle(.plain)
+                        .focused($focus, equals: .field)
+                        .onKeyPress(.downArrow) {
+                            guard let first = Self.firstKey(results) else { return .ignored }
+                            selection = first
+                            focus = .results
+                            return .handled
+                        }
                     if isLoading {
                         ProgressView().controlSize(.small)
                     }
@@ -319,33 +336,35 @@ struct SearchPopoverView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .results:
-            List(results, id: \.rowKey) { hit in
+            List(results, id: \.rowKey, selection: $selection) { hit in
                 switch hit.source {
-                case .screen:
-                    // [A11y] Button row. Keyboard opening doesn't work yet (CHR-201).
-                    Button {
-                        NSApp.activate(ignoringOtherApps: true)
-                        openWindow(id: "screenshot", value: hit.id)
-                    } label: {
-                        ResultRow(hit: hit)
-                    }
-                    .buttonStyle(.plain)
-                case .audio:
-                    Button {
-                        NSApp.activate(ignoringOtherApps: true)
-                        let ref = TranscriptRef(id: hit.id, startTimestampMs: hit.timestampMs)
-                        autoplay.request(ref)
-                        openWindow(id: "transcript", value: ref)
-                    } label: {
-                        ResultRow(hit: hit)
-                    }
-                    .buttonStyle(.plain)
+                case .screen, .audio:
+                    // Not a Button: in a selectable List a row Button's click only selects.
+                    ResultRow(hit: hit)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(TapGesture().onEnded { open(hit) })
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { open(hit) }
                 case .unknown:
                     ResultRow(hit: hit)
                         .accessibilityElement(children: .combine)
+                        .selectionDisabled()
                 }
             }
             .listStyle(.plain)
+            .focused($focus, equals: .results)
+            .onKeyPress(.return) {
+                guard let hit = Self.hit(for: selection, in: results) else { return .ignored }
+                open(hit)
+                return .handled
+            }
+            .onKeyPress(.upArrow) {
+                guard Self.isFirst(selection, in: results) else { return .ignored }
+                focus = .field
+                return .handled
+            }
         }
     }
 
@@ -397,6 +416,18 @@ struct SearchPopoverView: View {
         // and auto-dismisses via the resume edge. Pre-dismissing here would
         // hide the warning even when the daemon failed to resume.
         Task { _ = try? await connection.resumeCapture() }
+    }
+
+    private func open(_ hit: SearchHit) {
+        guard let target = Self.openTarget(for: hit) else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        switch target {
+        case .screenshot(let id):
+            openWindow(id: "screenshot", value: id)
+        case .transcript(let ref):
+            autoplay.request(ref)
+            openWindow(id: "transcript", value: ref)
+        }
     }
 }
 
