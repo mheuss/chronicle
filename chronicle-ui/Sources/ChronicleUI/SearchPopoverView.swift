@@ -282,7 +282,7 @@ struct SearchPopoverView: View {
                     TextField("Search what you've seen", text: $query)
                         .textFieldStyle(.plain)
                         .focused($focus, equals: .field)
-                        .onKeyPress(.downArrow) {
+                        .onKeyPress(.downArrow, phases: .down) { _ in
                             guard let first = Self.firstKey(results) else { return .ignored }
                             selection = first
                             focus = .results
@@ -457,20 +457,23 @@ private struct WindowObserver: NSViewRepresentable {
 
     final class ObservingView: NSView {
         var onOpen: (NSWindow) -> Void = { _ in }
-        private var observation: NSObjectProtocol?
 
+        // A selector observer is dropped by NotificationCenter when the view is freed.
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let observation { NotificationCenter.default.removeObserver(observation) }
-            observation = nil
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
             guard let window else { return }
-            observation = NotificationCenter.default.addObserver(
-                forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.reportIfVisible() }
-            }
+            center.addObserver(
+                self, selector: #selector(occlusionChanged(_:)),
+                name: NSWindow.didChangeOcclusionStateNotification, object: window
+            )
             // Deferred: this can run inside a SwiftUI update, which must not write state.
             DispatchQueue.main.async { [weak self] in self?.reportIfVisible() }
+        }
+
+        @objc private func occlusionChanged(_ note: Notification) {
+            reportIfVisible()
         }
 
         private func reportIfVisible() {
