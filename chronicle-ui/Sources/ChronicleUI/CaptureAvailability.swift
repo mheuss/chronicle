@@ -13,7 +13,8 @@ enum CaptureAvailability: Equatable, Hashable, CaseIterable {
     /// as not running, connected or not. `losing` is the set of raised
     /// pipelines.
     ///
-    /// The checks run in this order, and the first match wins:
+    /// Precedence, highest first. Steps 6 to 9 are branches of one switch on
+    /// the capture state, so only one of them can match.
     /// 1. backgroundOff: not connected, and background capture is off.
     /// 2. starting or notRunning: not connected.
     /// 3. starting or notRunning: connected, with no current Status.
