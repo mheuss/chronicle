@@ -39,11 +39,23 @@ struct SearchResultNavigationTests {
         #expect(SearchPopoverView.firstKey(results) == RowKey(source: .audio, id: 2))
     }
 
+    @Test("the first key is nil when every hit is unknown")
+    func firstKeyAllUnknown() {
+        #expect(SearchPopoverView.firstKey([hit(.unknown, id: 1)]) == nil)
+    }
+
     @Test("isFirst is true only for the first selectable key")
     func isFirstMatchesFirstKey() {
         let results = [hit(.screen, id: 1), hit(.audio, id: 2)]
         #expect(SearchPopoverView.isFirst(RowKey(source: .screen, id: 1), in: results))
         #expect(!SearchPopoverView.isFirst(RowKey(source: .audio, id: 2), in: results))
+    }
+
+    @Test("isFirst skips a leading unknown row")
+    func isFirstSkipsLeadingUnknown() {
+        let results = [hit(.unknown, id: 1), hit(.audio, id: 2)]
+        #expect(SearchPopoverView.isFirst(RowKey(source: .audio, id: 2), in: results))
+        #expect(!SearchPopoverView.isFirst(RowKey(source: .unknown, id: 1), in: results))
     }
 
     @Test("isFirst is false for no selection and for no results")
