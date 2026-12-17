@@ -26,7 +26,6 @@ struct SearchPopoverView: View {
     enum SearchFocus: Hashable { case field, results }
     @FocusState private var focus: SearchFocus?
     @State private var selection: RowKey?
-    @State private var popoverWindow: NSWindow?
 
     /// Which message the search area should render. A pure function of the
     /// inputs so it can be unit-tested without driving the SwiftUI view — the
@@ -184,13 +183,7 @@ struct SearchPopoverView: View {
             .font(.callout)
         }
         .frame(width: 420, height: 520)
-        .background(WindowObserver { popoverWindow = $0 })
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
-            guard let window = note.object as? NSWindow, window === popoverWindow else { return }
-            guard window.occlusionState.contains(.visible) else { return }
-            selection = nil
-            focus = .field
-        }
+        .background(WindowObserver(onOpen: popoverOpened))
         .onChange(of: focus) { _, new in
             if new == .results, selection == nil { selection = Self.firstKey(results) }
         }
@@ -426,6 +419,16 @@ struct SearchPopoverView: View {
         }
     }
 
+    /// Each open starts in the field with the query selected, so typing replaces it.
+    private func popoverOpened(_ window: NSWindow) {
+        selection = nil
+        focus = .field
+        // A field that already had focus doesn't re-select its text, so select it after focus lands.
+        DispatchQueue.main.async {
+            (window.firstResponder as? NSTextView)?.selectAll(nil)
+        }
+    }
+
     private func resumeCapture() {
         // Do NOT pre-dismiss the banner. `connection.resumeCapture` refreshes
         // status on success, which calls `StartupAlertState.evaluate(status:)`
@@ -447,26 +450,45 @@ struct SearchPopoverView: View {
     }
 }
 
-/// Reports the window this view lands in, so the popover can tell when it opens.
+/// Calls `onOpen` each time the window holding this view turns visible,
+/// including when it is already visible as the view arrives.
 private struct WindowObserver: NSViewRepresentable {
-    let onWindow: (NSWindow?) -> Void
+    let onOpen: (NSWindow) -> Void
 
     final class ObservingView: NSView {
-        var onWindow: (NSWindow?) -> Void = { _ in }
+        var onOpen: (NSWindow) -> Void = { _ in }
+        private var observation: NSObjectProtocol?
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            onWindow(window)
+            if let observation { NotificationCenter.default.removeObserver(observation) }
+            observation = nil
+            guard let window else { return }
+            observation = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.reportIfVisible() }
+            }
+            // Deferred: this can run inside a SwiftUI update, which must not write state.
+            DispatchQueue.main.async { [weak self] in self?.reportIfVisible() }
         }
+
+        private func reportIfVisible() {
+            guard let window, window.occlusionState.contains(.visible) else { return }
+            onOpen(window)
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
     func makeNSView(context: Context) -> ObservingView {
         let view = ObservingView()
-        view.onWindow = onWindow
+        view.onOpen = onOpen
         return view
     }
 
     func updateNSView(_ nsView: ObservingView, context: Context) {
-        nsView.onWindow = onWindow
+        nsView.onOpen = onOpen
     }
 }
 
