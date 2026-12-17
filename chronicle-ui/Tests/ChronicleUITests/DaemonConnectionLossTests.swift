@@ -53,7 +53,8 @@ struct DaemonConnectionLossTests {
         await log.awaitServers()
     }
 
-    @Test func statusWithoutBlocksRaisesNothing() async throws {
+    @Test(arguments: Counter.allCases)
+    func statusWithoutBlocksRaisesNothing(counter: Counter) async throws {
         let log = FactoryLog()
         let conn = DaemonConnection(connectionFactory: {
             let fd = try log.make()
@@ -63,13 +64,14 @@ struct DaemonConnectionLossTests {
                 defer { Darwin.close(serverFD) }
                 var n: UInt64 = 0
                 while readLineSync(from: serverFD) != nil {
-                    // No blocks at uptime 0, then 1000, 1001 and 1002 in buckets
-                    // 1 to 3, then that last reading repeats. Reading the missing
-                    // block as 0 would make 0 to 1000 a third rise and raise.
+                    // No blocks at uptime 0, then the counter under test reads
+                    // 1000, 1001 and 1002 in buckets 1 to 3, and that last reading
+                    // repeats. Reading the missing block as 0 would make 0 to 1000
+                    // a third rise and raise.
                     let k = min(n, 3)
                     let line = k == 0
                         ? #"{"type":"status","ok":true,"data":{"uptime_secs":0,"version":"0.0.1"}}"#
-                        : Self.reply(uptime: k * 60, counter: .framesFailed, value: 999 + k)
+                        : Self.reply(uptime: k * 60, counter: counter, value: 999 + k)
                     n += 1
                     guard writeAll(line + "\n", to: serverFD) else { return }
                 }
@@ -77,8 +79,8 @@ struct DaemonConnectionLossTests {
             return fd
         }, heartbeatInterval: .milliseconds(20))
         conn.connect()
-        let held = await waitUntil(ticks: 500) { (conn.currentStatus?.data.uptimeSecs ?? 0) >= 180 }
-        #expect(held)
+        let reached = await waitUntil(ticks: 500) { (conn.currentStatus?.data.uptimeSecs ?? 0) >= 180 }
+        #expect(reached)
         #expect(conn.pipelineLoss.losing.isEmpty)
         conn.disconnect()
         await log.awaitServers()
