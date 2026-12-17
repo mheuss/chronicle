@@ -155,13 +155,15 @@ struct PipelineLossTrackerTests {
     @Test func missingCounterNeverRaises() {
         var t = PipelineLossTracker()
         #expect(feed(&t, 0).isEmpty)
-        // A counter that comes back after an absence is a new baseline.
+        // A counter's first reading after one without it is a new baseline.
         #expect(feed(&t, 30, save: 1000).isEmpty)
         #expect(feed(&t, 90, save: 1001).isEmpty)
         #expect(feed(&t, 150, save: 1002).isEmpty)
         #expect(t.losing.isEmpty)
         var u = raised(save: false, text: true)
         #expect(feed(&u, 160, save: 0) == [.cleared(.screenshotText, .reset)])
+        #expect(u.losing.isEmpty)
+        #expect(feed(&u, 170, save: 0, text: 10).isEmpty)
         #expect(u.losing.isEmpty)
     }
 
