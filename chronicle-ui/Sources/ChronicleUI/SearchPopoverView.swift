@@ -62,6 +62,39 @@ struct SearchPopoverView: View {
         return .results
     }
 
+    /// Where a result row opens. Only this depends on the hit's source.
+    enum OpenTarget: Equatable {
+        case screenshot(Int64)
+        case transcript(TranscriptRef)
+    }
+
+    nonisolated static func openTarget(for hit: SearchHit) -> OpenTarget? {
+        switch hit.source {
+        case .screen: .screenshot(hit.id)
+        case .audio: .transcript(TranscriptRef(id: hit.id, startTimestampMs: hit.timestampMs))
+        case .unknown: nil
+        }
+    }
+
+    /// The first row the list can select. Unknown rows can't be selected.
+    nonisolated static func firstKey(_ results: [SearchHit]) -> RowKey? {
+        results.first { $0.source != .unknown }?.rowKey
+    }
+
+    nonisolated static func isFirst(_ key: RowKey?, in results: [SearchHit]) -> Bool {
+        guard let key else { return false }
+        return key == firstKey(results)
+    }
+
+    nonisolated static func hit(for key: RowKey?, in results: [SearchHit]) -> SearchHit? {
+        guard let key else { return nil }
+        return results.first { $0.rowKey == key }
+    }
+
+    nonisolated static func retained(_ key: RowKey?, in results: [SearchHit]) -> RowKey? {
+        hit(for: key, in: results)?.rowKey
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if ScreenRecordingPrompt.showsPopoverRow(connection.availability(background: background)) {
