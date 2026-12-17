@@ -154,9 +154,12 @@ struct PipelineLossTrackerTests {
 
     @Test func missingCounterNeverRaises() {
         var t = PipelineLossTracker()
-        for uptime in stride(from: UInt64(0), through: 600, by: 30) {
-            #expect(feed(&t, uptime).isEmpty)
-        }
+        #expect(feed(&t, 0).isEmpty)
+        // A counter that comes back after an absence is a new baseline.
+        #expect(feed(&t, 30, save: 1000).isEmpty)
+        #expect(feed(&t, 90, save: 1001).isEmpty)
+        #expect(feed(&t, 150, save: 1002).isEmpty)
+        #expect(t.losing.isEmpty)
         var u = raised(save: false, text: true)
         #expect(feed(&u, 160, save: 0) == [.cleared(.screenshotText, .reset)])
         #expect(u.losing.isEmpty)
@@ -172,9 +175,7 @@ struct PipelineLossTrackerTests {
 
     @Test func resetReportsResetNotRecovery() {
         var t = raised()
-        let out = t.reset()
-        #expect(out == [.cleared(.screenshotSave, .reset)])
-        #expect(!out.contains(.cleared(.screenshotSave, .recovered)))
+        #expect(t.reset() == [.cleared(.screenshotSave, .reset)])
     }
 
     @Test func losingCountSumsTheWindow() {
