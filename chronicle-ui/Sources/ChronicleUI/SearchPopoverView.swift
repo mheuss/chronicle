@@ -26,6 +26,7 @@ struct SearchPopoverView: View {
     enum SearchFocus: Hashable { case field, results }
     @FocusState private var focus: SearchFocus?
     @State private var selection: RowKey?
+    @State private var popoverWindow: NSWindow?
 
     /// Which message the search area should render. A pure function of the
     /// inputs so it can be unit-tested without driving the SwiftUI view — the
@@ -183,6 +184,13 @@ struct SearchPopoverView: View {
             .font(.callout)
         }
         .frame(width: 420, height: 520)
+        .background(WindowObserver { popoverWindow = $0 })
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
+            guard let window = note.object as? NSWindow, window === popoverWindow else { return }
+            guard window.occlusionState.contains(.visible) else { return }
+            selection = nil
+            focus = .field
+        }
         .onChange(of: focus) { _, new in
             if new == .results, selection == nil { selection = Self.firstKey(results) }
         }
@@ -436,6 +444,29 @@ struct SearchPopoverView: View {
             autoplay.request(ref)
             openWindow(id: "transcript", value: ref)
         }
+    }
+}
+
+/// Reports the window this view lands in, so the popover can tell when it opens.
+private struct WindowObserver: NSViewRepresentable {
+    let onWindow: (NSWindow?) -> Void
+
+    final class ObservingView: NSView {
+        var onWindow: (NSWindow?) -> Void = { _ in }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindow(window)
+        }
+    }
+
+    func makeNSView(context: Context) -> ObservingView {
+        let view = ObservingView()
+        view.onWindow = onWindow
+        return view
+    }
+
+    func updateNSView(_ nsView: ObservingView, context: Context) {
+        nsView.onWindow = onWindow
     }
 }
 
