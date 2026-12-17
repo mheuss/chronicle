@@ -6,7 +6,9 @@ struct PipelineLossCopyTests {
     @Test func windowMinutesMatchTracker() {
         #expect(PipelineLossCopy.windowMinutes * 60
                 == PipelineLossTracker.windowBuckets * PipelineLossTracker.bucketSecs)
-        for line in PipelineLossCopy.lines([.screenshotSave: 2, .screenshotText: 2]) {
+        let lines = PipelineLossCopy.lines([.screenshotSave: 2, .screenshotText: 2])
+        #expect(lines.count == 2)
+        for line in lines {
             #expect(line.contains("in the last \(PipelineLossCopy.windowMinutes) minutes"), "\(line)")
         }
     }
@@ -40,7 +42,8 @@ struct PipelineLossCopyTests {
         for (uptime, value): (UInt64, UInt64) in [(0, 0), (30, 1), (90, 2), (150, 3)] {
             _ = t.record(uptimeSecs: uptime, counters: [.screenshotSave: value])
         }
-        #expect(PipelineLossCopy.lines(t.losing).count == 1)
+        #expect(PipelineLossCopy.lines(t.losing)
+                == ["3 screenshots couldn't be saved in the last 5 minutes."])
         for uptime: UInt64 in [210, 270, 330, 390, 450] {
             _ = t.record(uptimeSecs: uptime, counters: [.screenshotSave: 3])
         }

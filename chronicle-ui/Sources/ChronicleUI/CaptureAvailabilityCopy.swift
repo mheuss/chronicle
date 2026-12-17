@@ -66,7 +66,7 @@ enum PipelineLossCopy {
         }
     }
 
-    static func line(_ pipeline: LossPipeline, count n: UInt64) -> String {
+    private static func line(_ pipeline: LossPipeline, count n: UInt64) -> String {
         let window = "in the last \(windowMinutes) minutes"
         switch pipeline {
         case .screenshotSave:
