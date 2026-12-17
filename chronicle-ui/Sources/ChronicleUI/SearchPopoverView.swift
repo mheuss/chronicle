@@ -62,7 +62,7 @@ struct SearchPopoverView: View {
         return .results
     }
 
-    /// Where a result row opens. The only place that tells screen and audio rows apart.
+    /// Where a result row opens.
     enum OpenTarget: Equatable {
         case screenshot(Int64)
         case transcript(TranscriptRef)
