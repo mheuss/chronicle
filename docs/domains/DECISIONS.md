@@ -1213,5 +1213,4 @@ what was true during the walk, not of the tree today.
   CI. Tracked files are never reported as ignored, so a committed stray still
   fails. Outside a git checkout the sweep works as before. Three falsify cases
   cover it on a git fixture that reads none of the user's git config or ignore
-  files. The harness is at
-  77 cases, 76 bit, one no-op control.
+  files. The harness is at 77 cases, 76 bit, one no-op control.
