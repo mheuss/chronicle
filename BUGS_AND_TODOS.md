@@ -23,12 +23,10 @@ mutation that shows it.
   3. find reports `./scratch/probe.rs`. `git check-ignore` calls that
      spelling ignored, because it doesn't match the index entry.
   4. Check 8 passes locally. CI checks out `Probe.rs` and fails.
-  CI still catches it, so the failure is local-pass, CI-fail. Fix: build the
-  ignored set from `git ls-files -z -o -i --exclude-standard`, limited to the
-  stray paths with `--literal-pathspecs`. It leaves out tracked files under
-  any spelling. Its paths have no leading `./`, so normalize before comparing.
-  Related, unproven: with `GIT_DIR` exported and no `GIT_WORK_TREE`, git
-  treats the current directory as the checkout's top. The filter would then
-  apply another repo's ignore rules to a tree that is not a checkout. No
-  hook or `rebase --exec` run was seen to set it. The same rework could
-  clear `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` before calling git.
+  CI still catches it, so the failure is local-pass, CI-fail. Possible fix:
+  keep `git check-ignore` for each stray path, then put back any path that
+  matches a tracked file case-insensitively (`git ls-files -z`, compared
+  case-folded). A swap to `git ls-files -z -o -i --exclude-standard` alone
+  doesn't work. It lists a nested checkout, such as one under
+  `.claude/worktrees/`, as one directory entry, so the files inside it would
+  no longer match and would be reported as strays (PR #95 review).

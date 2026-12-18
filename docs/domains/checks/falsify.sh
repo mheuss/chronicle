@@ -26,6 +26,9 @@
 # Invoke as: bash falsify.sh [MAP_ROOT] [REPO_ROOT]
 set -u
 set -o pipefail
+# The fixtures' git init must make a new repo, not reinitialize one an
+# inherited GIT_DIR points at.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 
 MAP_ROOT="${1:-docs/domains}"
 REPO_ROOT="${2:-.}"
@@ -639,6 +642,17 @@ run_synth_git "a repo root inside another repo's ignored dir" check8_coverage.sh
     'git init -q . && printf "repo/\n" > .gitignore &&
      mkdir -p repo/extra && echo "fn main(){}" > repo/extra/stray.rs' \
     'check8: source files outside every known root'
+# An inherited GIT_DIR makes git treat the current directory as a checkout's
+# top, so the filter would read another repo's ignore rules.
+OUTER=$(mktemp -d) || { echo "falsify: mktemp failed"; exit 1; }
+GIT_CONFIG_PARAMETERS= GIT_TEMPLATE_DIR= GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    git init -q "$OUTER" && mkdir -p "$OUTER/.git/info" \
+    && printf 'extra/\n' > "$OUTER/.git/info/exclude" \
+    || { echo "falsify: could not build the outer repo"; exit 1; }
+GIT_DIR="$OUTER/.git" run_synth_git "a repo root that is not a checkout, with GIT_DIR set" check8_coverage.sh \
+    'mkdir -p repo/extra && echo "fn main(){}" > repo/extra/stray.rs' \
+    'check8: source files outside every known root'
+rm -rf "$OUTER"
 # Four siblings report a short register row by name. check8 did not, and read the
 # missing cells as a domain that owns nothing.
 run_synth "a truncated register row is named, not inferred" check8_coverage.sh \

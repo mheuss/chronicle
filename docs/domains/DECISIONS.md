@@ -1210,10 +1210,13 @@ what was true during the walk, not of the tree today.
   check 8 failed locally and passed in CI. When the repo root is the top of a
   git checkout, the sweep now drops every path `git check-ignore` reports.
   That trusts the local ignore rules, `.git/info/exclude` included, and it
-  makes the local result match CI. Tracked files are never reported as
-  ignored, so a committed stray still fails. A repo root below a checkout's
-  top is not filtered, since it would take an outer repo's rules. A swept
-  source file whose name holds a newline fails the check, because the filter
-  reads one name per line. Otherwise the sweep works as before. Five falsify cases
+  makes the local result match CI. A tracked file is not reported as ignored
+  under its indexed spelling, so a committed stray still fails.
+  `BUGS_AND_TODOS.md` records the case-only rename that slips past this
+  locally. A repo root below a checkout's top is not filtered, since it would
+  take an outer repo's rules. For the same reason check 8 ignores an
+  inherited `GIT_DIR` and finds the repo from the root itself. A swept source
+  file whose name holds a newline fails the check, because the filter reads
+  one name per line. Otherwise the sweep works as before. Six falsify cases
   cover it on git fixtures that read none of the user's git config, ignore
-  files or templates. The harness is at 79 cases, 78 bit, one no-op control.
+  files or templates. The harness is at 80 cases, 79 bit, one no-op control.

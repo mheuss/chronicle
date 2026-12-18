@@ -95,6 +95,9 @@ STRAY=$(LC_ALL=C tr '\0' '\n' < "$STRAY_Z") || { echo "check8: reading the stray
 # repo's ignore rules, so it is not filtered. check-ignore exits 1 when it finds
 # nothing ignored, and grep exits 1 when it filters out every line. Without -z,
 # check-ignore quotes non-ASCII names and the grep below never matches them.
+# An inherited GIT_DIR would make git take REPO_ABS as a checkout's top and
+# read another repo's ignore rules, so git finds the repo from REPO_ABS itself.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 TOP=$(git -C "$REPO_ABS" rev-parse --show-toplevel 2>/dev/null)
 if [ -n "$STRAY" ] && [ -n "$TOP" ] && [ "$TOP" = "$(cd "$REPO_ABS" && pwd -P)" ]; then
     IGNORED=$(cd "$REPO_ABS" && printf '%s\n' "$STRAY" | LC_ALL=C tr '\n' '\0' \
