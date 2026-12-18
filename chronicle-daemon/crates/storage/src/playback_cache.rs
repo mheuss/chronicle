@@ -19,7 +19,7 @@ use crate::error::{Result, StorageError};
 use crate::media::MediaManager;
 
 pub(crate) const SUBDIR: &str = "playback-cache";
-const MAX_FILES: usize = 8;
+const CAP_BYTES: u64 = 64 * 1024 * 1024;
 const RATE: u64 = 48_000;
 const HEADER_LEN: u64 = 44;
 
@@ -80,6 +80,7 @@ pub(crate) struct PlaybackCache {
     media: MediaManager,
     lock: Mutex<()>,
     seq: AtomicU64,
+    cap_bytes: AtomicU64,
     #[cfg(test)]
     pub(crate) fail_row_lookup: AtomicBool,
 }
@@ -91,6 +92,7 @@ impl PlaybackCache {
             media,
             lock: Mutex::new(()),
             seq: AtomicU64::new(0),
+            cap_bytes: AtomicU64::new(CAP_BYTES),
             #[cfg(test)]
             fail_row_lookup: AtomicBool::new(false),
         }
@@ -274,25 +276,44 @@ impl PlaybackCache {
         Ok(())
     }
 
-    /// Deletes the oldest cached files by mtime until `MAX_FILES` remain,
-    /// never `keep`, the file just written. Caller holds the lock.
+    /// Deletes the oldest cached files by mtime until the folder holds at most
+    /// `cap_bytes`, never `keep`, the file just written. Caller holds the lock.
     fn evict_to_cap(&self, keep: &Path) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
-        let mut cached: Vec<(std::time::SystemTime, PathBuf)> = entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-            .filter(|e| e.file_name().to_str().and_then(parse_cache_name).is_some())
-            .filter(|e| e.path() != keep)
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-            .collect();
-        if cached.len() < MAX_FILES {
-            return;
+        let cap = self.cap_bytes.load(Ordering::Relaxed);
+        let mut total = 0u64;
+        let mut others: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+        for entry in entries.filter_map(|e| e.ok()) {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(parse_cache_name)
+                .is_none()
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            total += meta.len();
+            if entry.path() != keep
+                && let Ok(modified) = meta.modified()
+            {
+                others.push((modified, meta.len(), entry.path()));
+            }
         }
-        cached.sort();
-        for (_, path) in &cached[..=cached.len() - MAX_FILES] {
-            remove_logged(&self.media, path);
+        others.sort();
+        for (_, len, path) in others {
+            if total <= cap {
+                break;
+            }
+            remove_logged(&self.media, &path);
+            total -= len;
         }
     }
 }
@@ -375,6 +396,15 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok(vec![0.0; 48_000])
         }
+    }
+
+    /// The size of a cached 1 s WAV: the header plus 48,000 16-bit samples.
+    const ONE_SECOND_WAV: u64 = 44 + 96_000;
+
+    fn cap_files(s: &Storage, n: u64) {
+        s.playback
+            .cap_bytes
+            .store(n * ONE_SECOND_WAV, Ordering::SeqCst);
     }
 
     fn cache_files(s: &Storage) -> Vec<String> {
@@ -542,6 +572,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_hit_touches_mtime_so_a_replayed_file_survives_eviction() {
         let (_d, s) = storage(2).await;
+        cap_files(&s, 8);
         let calls = Arc::new(AtomicUsize::new(0));
         let mut rows = Vec::new();
         for i in 0..9 {
@@ -580,8 +611,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_cap_keeps_at_most_eight_files() {
+    async fn the_byte_cap_keeps_eight_one_second_files() {
         let (_d, s) = storage(2).await;
+        cap_files(&s, 8);
         let calls = Arc::new(AtomicUsize::new(0));
         for i in 0..10 {
             let start = 1_000 * (i + 1);
@@ -591,6 +623,31 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(cache_files(&s).len(), 8);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_default_cap_is_64_mb() {
+        let (_d, s) = storage(2).await;
+        assert_eq!(
+            s.playback.cap_bytes.load(Ordering::SeqCst),
+            64 * 1024 * 1024
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_file_just_written_survives_a_cap_below_its_size() {
+        let (_d, s) = storage(2).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let a = insert(&s, 1_000, "audio/a.opus").await;
+        s.prepare_playback(a, 1_000, one_second(&calls))
+            .await
+            .unwrap();
+        s.playback.cap_bytes.store(0, Ordering::SeqCst);
+        let b = insert(&s, 2_000, "audio/b.opus").await;
+        s.prepare_playback(b, 2_000, one_second(&calls))
+            .await
+            .unwrap();
+        assert_eq!(cache_files(&s), vec![cache_name(b, 2_000)]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
