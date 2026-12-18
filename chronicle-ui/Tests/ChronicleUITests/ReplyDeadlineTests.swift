@@ -192,7 +192,7 @@ struct ReplyDeadlineTests {
             return nil
         }
         let conn = DaemonConnection(
-            testingSocketFD: pair.clientFD, replyTimeout: .seconds(3))
+            testingSocketFD: pair.clientFD, replyTimeout: .seconds(10))
         let session = try #require(conn.sessionForTesting)
         let first = Task { await ipcError { _ = try await conn.requestStatus() } }
         try #require(await waitUntil { requests.count == 1 })

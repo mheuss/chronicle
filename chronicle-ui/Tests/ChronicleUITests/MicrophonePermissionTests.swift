@@ -78,8 +78,8 @@ struct MicrophonePermissionTests {
     @Test func runHelperGivesUpAtTheTimeout() async {
         let start = Date()
         let out = await MicrophonePermission.runHelper(
-            at: URL(fileURLWithPath: "/bin/sleep"), arguments: ["5"], timeout: 0.1)
+            at: URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"], timeout: 0.1)
         #expect(out == nil)
-        #expect(Date().timeIntervalSince(start) < 2)
+        #expect(Date().timeIntervalSince(start) < 10)
     }
 }

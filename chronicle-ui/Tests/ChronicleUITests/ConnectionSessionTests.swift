@@ -77,9 +77,8 @@ struct ConnectionSessionLifecycleTests {
     func resumesOnFinish() async throws {
         try await withSession { session, _ in
             let waiter = Task { await session.waitUntilFinished() }
-            try await Task.sleep(for: .milliseconds(20))
-            #expect(session.finishedWaiterCountForTesting == 1,
-                    "without a registered waiter this passes on the latch instead")
+            try #require(await waitUntil { session.finishedWaiterCountForTesting == 1 },
+                         "without a registered waiter this passes on the latch instead")
             session.close()
             await waiter.value
         }
@@ -89,7 +88,7 @@ struct ConnectionSessionLifecycleTests {
     func resumesOnCancellation() async throws {
         try await withSession { session, _ in
             let waiter = Task { await session.waitUntilFinished() }
-            try await Task.sleep(for: .milliseconds(20))
+            try #require(await waitUntil { session.finishedWaiterCountForTesting == 1 })
             waiter.cancel()
             await waiter.value
         }
@@ -99,7 +98,7 @@ struct ConnectionSessionLifecycleTests {
     func cancelledWaiterIsNotDoubleResumed() async throws {
         try await withSession { session, _ in
             let waiter = Task { await session.waitUntilFinished() }
-            try await Task.sleep(for: .milliseconds(20))
+            try #require(await waitUntil { session.finishedWaiterCountForTesting == 1 })
             waiter.cancel()
             await waiter.value
             session.close()          // a double resume traps here
@@ -182,10 +181,9 @@ struct ConnectionSessionRoutingTests {
     func idleEventDoesNotDisturbNextRequest() async throws {
         try await withStartedSession { session, serverFD in
             _ = writeAll(#"{"type":"event","event":"capture_changed"}"# + "\n", to: serverFD)
-            await waitUntil { session.eventsYieldedForTesting == 1 }
             // Without this the test passes even with routing deleted: the event
             // would hit the empty-waiter drop and the send below still works.
-            #expect(session.eventsYieldedForTesting == 1)
+            try #require(await waitUntil { session.eventsYieldedForTesting == 1 })
 
             let server = respond(on: serverFD, with: #"{"type":"status","ok":true}"#)
             let received = try await session.send("{\"type\":\"status\"}\n")
@@ -217,8 +215,7 @@ struct ConnectionSessionRoutingTests {
             // The send below must not start until the reader has dropped this
             // line. Otherwise it registers a waiter first and is handed the
             // stale line as its own response.
-            await waitUntil { session.droppedResponsesForTesting == 1 }
-            #expect(session.droppedResponsesForTesting == 1)
+            try #require(await waitUntil { session.droppedResponsesForTesting == 1 })
 
             // The counter alone cannot catch this: it is incremented only in
             // the event branch, so a drop branch that published would not move
@@ -408,8 +405,7 @@ struct ConnectionSessionWriteTests {
         // macOS, so the write cannot complete while the peer is never read.
         let big = String(repeating: "x", count: 4_000_000) + "\n"
         let sendTask = Task { try await session.send(big) }
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(session.writesInFlightForTesting == 1)
+        #expect(await waitUntil { session.writesInFlightForTesting == 1 })
 
         // Checked synchronously, with no suspension after close(). Darwin's
         // shutdown() aborts the blocked write at once, so the window where a
@@ -420,9 +416,9 @@ struct ConnectionSessionWriteTests {
         #expect(session.state == .closing, "must not finish while a write holds the fd")
         #expect(session.descriptorCloseCountForTesting == 0)
 
-        // close() already broke the write via shutdown(); measured, a blocked
-        // write returns EPIPE from shutdown alone with no peer close at all.
-        // This line just returns the peer descriptor.
+        // close() has already ended the write. A write blocked in write() gets
+        // EPIPE from shutdown alone (measured), and one still queued finds the
+        // session no longer live. This line just returns the peer descriptor.
         Darwin.close(pair.serverFD)
         _ = try? await sendTask.value
         await session.waitUntilFinished()
@@ -440,8 +436,7 @@ struct ConnectionSessionWriteTests {
         // The peer never answers, so this caller is parked in `send` with its
         // waiter registered. Only teardown can resume it.
         let caller = Task { try await session.send("{\"type\":\"status\"}\n") }
-        try await Task.sleep(for: .milliseconds(50))
-        #expect(session.waiterCountForTesting == 1)
+        #expect(await waitUntil { session.waiterCountForTesting == 1 })
 
         session.close()
         do {
@@ -500,8 +495,7 @@ struct ConnectionSessionWriteTests {
         let big = String(repeating: "y", count: 4_000_000) + "\n"
         let first = Task { try await session.send(big) }
         let second = Task { try await session.send(big) }
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(session.writesInFlightForTesting == 2,
+        #expect(await waitUntil { session.writesInFlightForTesting == 2 },
                 "a flag instead of a count would read 1 here and close too early")
 
         session.close()

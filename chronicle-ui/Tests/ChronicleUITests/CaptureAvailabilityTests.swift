@@ -131,7 +131,7 @@ struct CaptureAvailabilityTests {
             redraw.fired = true
         }
         #expect(before == .starting)
-        await waitUntil(ticks: 100) { !background.startingWindowOpen }
+        await waitUntil { !background.startingWindowOpen }
         #expect(redraw.fired, "closing the window notifies a view that reads availability")
         #expect(conn.availability(background: background) == .notRunning)
     }

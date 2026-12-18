@@ -96,7 +96,7 @@ final class BackoffRecorder {
 @MainActor
 func steppedWaits(_ recorder: BackoffRecorder, count: Int) async -> [Duration] {
     for n in 1...count {
-        guard await waitUntil(ticks: 500, { recorder.waits.count >= n }) else { break }
+        guard await waitUntil({ recorder.waits.count >= n }) else { break }
         if n < count { recorder.release() }
     }
     return recorder.waits
@@ -127,6 +127,7 @@ struct DaemonConnectionReconnectTests {
             let fd = try log.make()
             #expect(setNoSigPipe(fd))
             let serverFD = log.pairs.last!.serverFD
+            #expect(setReceiveTimeout(serverFD, seconds: 60))
             let line = behavior == .malformed ? Self.malformedLine : Self.statusLine
             log.track(blockingServer {
                 defer { Darwin.close(serverFD) }
@@ -142,18 +143,19 @@ struct DaemonConnectionReconnectTests {
     @Test("reconnectNow skips the backoff wait")
     func reconnectNowSkipsTheBackoff() async throws {
         let attempts = Attempts()
+        let recorder = BackoffRecorder()
         let conn = DaemonConnection(connectionFactory: {
             attempts.count += 1
             throw IPCError.connectionFailed(errno: ECONNREFUSED)
-        })
+        }, backoffSleep: { try await recorder.sleep($0) })
+        defer { conn.disconnect() }
         conn.connect()
-        // Let the backoff grow: attempts at 0 s, 1 s, 3 s. The next wait is 4 s.
-        await waitUntil(ticks: 500) { attempts.count >= 3 }
+        try #require(await waitUntil { recorder.waits.count == 1 })
         let before = attempts.count
         conn.reconnectNow()
-        await waitUntil(ticks: 50) { attempts.count > before }
-        #expect(attempts.count > before, "a new attempt starts within 0.5 s, not after the 4 s wait")
-        conn.disconnect()
+        // The old loop is parked in a backoff wait the test never releases, so
+        // only a skipped backoff can add an attempt.
+        #expect(await waitUntil { attempts.count > before })
     }
 
     @Test("a cancelled backoff wait throws")
@@ -213,6 +215,7 @@ struct DaemonConnectionReconnectTests {
         let recorder = BackoffRecorder()
         let conn = DaemonConnection(
             connectionFactory: scriptedFactory(log) { _ in .malformed },
+            heartbeatInterval: .seconds(30),
             backoffSleep: { try await recorder.sleep($0) })
         conn.connect()
         let waits = await steppedWaits(recorder, count: 3)
@@ -260,6 +263,7 @@ struct DaemonConnectionReconnectTests {
             let fd = try log.make()
             #expect(setNoSigPipe(fd))
             let serverFD = log.pairs.last!.serverFD
+            #expect(setReceiveTimeout(serverFD, seconds: 60))
             log.track(blockingServer {
                 defer { Darwin.close(serverFD) }
                 guard readLineSync(from: serverFD) != nil else { return }
@@ -268,9 +272,9 @@ struct DaemonConnectionReconnectTests {
             })
             return fd
         }, heartbeatInterval: .seconds(30))
+        defer { conn.disconnect() }
         conn.connect()
-        await waitUntil { conn.currentStatus != nil }
-        #expect(conn.currentStatus != nil)
+        try #require(await waitUntil { conn.currentStatus != nil })
         let before = conn.sessionForTesting
         conn.reconnectNow()
         try await Task.sleep(for: .milliseconds(300))
@@ -292,6 +296,7 @@ struct DaemonConnectionReconnectTests {
             let fd = try log.make()
             #expect(setNoSigPipe(fd))
             let serverFD = log.pairs.last!.serverFD
+            #expect(setReceiveTimeout(serverFD, seconds: 60))
             log.track(blockingServer {
                 defer { Darwin.close(serverFD) }
                 guard readLineSync(from: serverFD) != nil else { return }
@@ -426,12 +431,14 @@ struct DaemonConnectionReconnectTests {
         // Releases the connect task, which a throw before `open()` below would
         // otherwise leave parked on the gate holding the client descriptor.
         defer { Task { await gate.open() } }
+        let entered = Attempts()
         let conn = DaemonConnection(connectionFactory: {
+            entered.count = 1
             await gate.wait()                 // hold establishment open
             return pair.clientFD
         })
         conn.connect()
-        try await Task.sleep(for: .milliseconds(50))
+        #expect(await waitUntil { entered.count == 1 })
 
         conn.disconnect()                     // lands mid-establishment
         await gate.open()
@@ -456,6 +463,7 @@ struct DaemonConnectionReconnectTests {
     @Test("an idle end of file reconnects without waiting for the heartbeat")
     func idleEOFReconnectsPromptly() async throws {
         let log = FactoryLog()
+        let recorder = BackoffRecorder()
         let conn = DaemonConnection(connectionFactory: {
             let fd = try log.make()
             // Nothing on this path sets SO_NOSIGPIPE; a write to a closed peer
@@ -465,6 +473,7 @@ struct DaemonConnectionReconnectTests {
             // sleep. Closing the peer before this would test a blocked
             // request instead, which is a different path.
             let serverFD = log.pairs.last!.serverFD
+            #expect(setReceiveTimeout(serverFD, seconds: 60))
             // Each server closes its own descriptor, so the test never frees a
             // number another thread may still read.
             log.track(blockingServer {
@@ -474,26 +483,33 @@ struct DaemonConnectionReconnectTests {
                 _ = readLineSync(from: serverFD)
             })
             return fd
-        }, heartbeatInterval: .seconds(30))
+        }, heartbeatInterval: .seconds(30), backoffSleep: { try await recorder.sleep($0) })
+        defer { conn.disconnect() }
         conn.connect()
         // `lastStatus`, not `log.count`: it proves the round trip completed, so
         // monitorConnection is in its 30s sleep.
-        await waitUntil { conn.lastStatus != nil }
-        #expect(conn.lastStatus != nil, "the heartbeat never completed; the wait below proves nothing")
+        try #require(await waitUntil { conn.lastStatus != nil },
+                     "the heartbeat never completed; the wait below proves nothing")
 
-        // Headroom, not a derived bound: a cycle costs about a second (the
-        // backoff floor), so anything cycling a healthy connection shows up
-        // here. A slower cycler still slips through. The 30 second stall this
-        // task removes is a different failure, caught by the budget below.
+        // Headroom, not a derived bound. A session that ends in this window
+        // parks in the recorder, so the recorder check catches it. The attempt
+        // count catches a reconnect that skips the backoff. The 30 second stall
+        // is a different failure, caught by the recorder check below.
         try await Task.sleep(for: .milliseconds(2500))
         #expect(log.count == 1, "a healthy connection must not reconnect")
+        #expect(recorder.waits.isEmpty, "a healthy connection must not reach the backoff")
 
         // The monitor is now asleep. Shut the peer down and require a prompt
         // reconnect rather than a 30 second one. Pair 0's server still owns
         // the descriptor, so it closes it after its read sees the shutdown.
         shutdown(log.pairs[0].serverFD, SHUT_RDWR)
-        await waitUntil(ticks: 300) { log.count >= 2 }
-        #expect(log.count >= 2, "idle EOF did not reconnect: \(log.count) attempts")
+        // The loop reaches its backoff only once the session ends. The monitor
+        // sleeps 30 s, so a wait recorded inside this 10 s bound means the end
+        // of file was seen without waiting for the heartbeat.
+        try #require(await waitUntil { recorder.waits == [.seconds(1)] },
+                     "idle EOF did not reach the backoff: \(recorder.waits)")
+        recorder.release()
+        #expect(await waitUntil { log.count >= 2 }, "no attempt followed the backoff")
 
         conn.disconnect()
         await log.awaitServers()
@@ -510,6 +526,7 @@ struct DaemonConnectionReconnectTests {
             let fd = try log.make()
             #expect(setNoSigPipe(fd))
             let serverFD = log.pairs.last!.serverFD
+            #expect(setReceiveTimeout(serverFD, seconds: 60))
             // Held until the test has captured the session below. Without it
             // the reply lands, the monitor throws and the backoff tail closes
             // the session inside a few milliseconds — faster than waitUntil's
@@ -534,14 +551,16 @@ struct DaemonConnectionReconnectTests {
                 _ = readLineSync(from: serverFD)   // park, keeping the peer open
             }
             return fd
-        })
+        }, heartbeatInterval: .seconds(30))
         conn.connect()
         await waitUntil { conn.sessionForTesting != nil }
         let first = conn.sessionForTesting
         #expect(first != nil, "never observed a live session to watch")
         gates.releaseAll()   // now let the malformed reply through
 
-        await waitUntil(ticks: 300) { log.count >= 2 }
+        // Neither a second heartbeat nor the server's receive timeout can
+        // land inside this wait, so only a handled decode failure reconnects.
+        await waitUntil { log.count >= 2 }
         #expect(log.count >= 2, "heartbeat failure did not reconnect: \(log.count) attempts")
 
         // This session never EOFs on its own — its peer stays open — so
@@ -562,6 +581,7 @@ struct DaemonConnectionReconnectTests {
             let fd = try log.make()
             #expect(setNoSigPipe(fd))
             let serverFD = log.pairs.last!.serverFD
+            #expect(setReceiveTimeout(serverFD, seconds: 60))
             _ = blockingServer {
                 defer { Darwin.close(serverFD) }
                 guard readLineSync(from: serverFD) != nil else { return }
@@ -603,7 +623,7 @@ struct DaemonConnectionReconnectTests {
         #expect(first != nil)
 
         Darwin.close(log.pairs[0].serverFD)
-        await waitUntil(ticks: 300) { first?.state == .finished && conn.sessionForTesting !== first }
+        await waitUntil { first?.state == .finished && conn.sessionForTesting !== first }
         #expect(first?.state == .finished)
         #expect(conn.sessionForTesting !== first)
 

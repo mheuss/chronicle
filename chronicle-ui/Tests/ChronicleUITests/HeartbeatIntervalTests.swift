@@ -33,14 +33,15 @@ struct HeartbeatIntervalTests {
             }
             return fd
         }, heartbeatInterval: .milliseconds(100))
+        defer { conn.disconnect() }
         let start = ContinuousClock.now
         conn.connect()
-        await waitUntil { (conn.lastStatus?.data.uptimeSecs ?? 0) >= 3 }
-        #expect((conn.lastStatus?.data.uptimeSecs ?? 0) >= 3,
-                "expected 3 heartbeats within the wait budget at a 100 ms interval")
-        // The third heartbeat follows two full sleeps.
-        #expect(ContinuousClock.now - start >= .milliseconds(200))
+        // Ten heartbeats take about 0.9 s at 100 ms but 45 s at the 5 s
+        // default, so a monitor that ignores the interval can't pass the wait.
+        try #require(await waitUntil { (conn.lastStatus?.data.uptimeSecs ?? 0) >= 10 },
+                     "expected 10 heartbeats within the wait budget at a 100 ms interval")
+        // The tenth heartbeat follows nine full sleeps.
+        #expect(ContinuousClock.now - start >= .milliseconds(900))
         #expect(log.count == 1, "the heartbeats should share one connection")
-        conn.disconnect()
     }
 }
