@@ -510,6 +510,7 @@ struct DaemonConnectionReconnectTests {
             let fd = try log.make()
             #expect(setNoSigPipe(fd))
             let serverFD = log.pairs.last!.serverFD
+            setReceiveTimeout(serverFD, seconds: 60)
             // Held until the test has captured the session below. Without it
             // the reply lands, the monitor throws and the backoff tail closes
             // the session inside a few milliseconds — faster than waitUntil's
@@ -534,13 +535,15 @@ struct DaemonConnectionReconnectTests {
                 _ = readLineSync(from: serverFD)   // park, keeping the peer open
             }
             return fd
-        })
+        }, heartbeatInterval: .seconds(30))
         conn.connect()
         await waitUntil { conn.sessionForTesting != nil }
         let first = conn.sessionForTesting
         #expect(first != nil, "never observed a live session to watch")
         gates.releaseAll()   // now let the malformed reply through
 
+        // Neither a second heartbeat nor the server's receive timeout can
+        // land inside this wait, so only a handled decode failure reconnects.
         await waitUntil { log.count >= 2 }
         #expect(log.count >= 2, "heartbeat failure did not reconnect: \(log.count) attempts")
 
