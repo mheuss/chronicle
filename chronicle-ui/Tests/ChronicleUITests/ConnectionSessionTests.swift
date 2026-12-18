@@ -182,10 +182,9 @@ struct ConnectionSessionRoutingTests {
     func idleEventDoesNotDisturbNextRequest() async throws {
         try await withStartedSession { session, serverFD in
             _ = writeAll(#"{"type":"event","event":"capture_changed"}"# + "\n", to: serverFD)
-            await waitUntil { session.eventsYieldedForTesting == 1 }
             // Without this the test passes even with routing deleted: the event
             // would hit the empty-waiter drop and the send below still works.
-            #expect(session.eventsYieldedForTesting == 1)
+            try #require(await waitUntil { session.eventsYieldedForTesting == 1 })
 
             let server = respond(on: serverFD, with: #"{"type":"status","ok":true}"#)
             let received = try await session.send("{\"type\":\"status\"}\n")
@@ -217,8 +216,7 @@ struct ConnectionSessionRoutingTests {
             // The send below must not start until the reader has dropped this
             // line. Otherwise it registers a waiter first and is handed the
             // stale line as its own response.
-            await waitUntil { session.droppedResponsesForTesting == 1 }
-            #expect(session.droppedResponsesForTesting == 1)
+            try #require(await waitUntil { session.droppedResponsesForTesting == 1 })
 
             // The counter alone cannot catch this: it is incremented only in
             // the event branch, so a drop branch that published would not move

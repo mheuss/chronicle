@@ -260,6 +260,7 @@ struct DaemonConnectionReconnectTests {
             let fd = try log.make()
             #expect(setNoSigPipe(fd))
             let serverFD = log.pairs.last!.serverFD
+            #expect(setReceiveTimeout(serverFD, seconds: 60))
             log.track(blockingServer {
                 defer { Darwin.close(serverFD) }
                 guard readLineSync(from: serverFD) != nil else { return }
@@ -268,9 +269,9 @@ struct DaemonConnectionReconnectTests {
             })
             return fd
         }, heartbeatInterval: .seconds(30))
+        defer { conn.disconnect() }
         conn.connect()
-        await waitUntil { conn.currentStatus != nil }
-        #expect(conn.currentStatus != nil)
+        try #require(await waitUntil { conn.currentStatus != nil })
         let before = conn.sessionForTesting
         conn.reconnectNow()
         try await Task.sleep(for: .milliseconds(300))
@@ -292,6 +293,7 @@ struct DaemonConnectionReconnectTests {
             let fd = try log.make()
             #expect(setNoSigPipe(fd))
             let serverFD = log.pairs.last!.serverFD
+            #expect(setReceiveTimeout(serverFD, seconds: 60))
             log.track(blockingServer {
                 defer { Darwin.close(serverFD) }
                 guard readLineSync(from: serverFD) != nil else { return }
@@ -565,6 +567,7 @@ struct DaemonConnectionReconnectTests {
             let fd = try log.make()
             #expect(setNoSigPipe(fd))
             let serverFD = log.pairs.last!.serverFD
+            #expect(setReceiveTimeout(serverFD, seconds: 60))
             _ = blockingServer {
                 defer { Darwin.close(serverFD) }
                 guard readLineSync(from: serverFD) != nil else { return }
