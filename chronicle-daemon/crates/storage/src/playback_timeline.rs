@@ -157,6 +157,10 @@ pub struct RangePlan {
 /// The range from `from` inside `run`. `rows` holds every row that overlaps
 /// `[from, from + RANGE_MS + SILENCE_MS)`.
 pub fn plan_range(rows: &[Row], run: Run, from: i64) -> RangePlan {
+    debug_assert!(
+        run.start <= from && from < run.end,
+        "from lies outside the run"
+    );
     let planned_to = (from + RANGE_MS).min(run.end);
     let scan_end = (planned_to + SILENCE_MS).min(run.end);
     let mut placements: Vec<Row> = rows
@@ -359,6 +363,59 @@ mod tests {
                 assert!(a.1 <= b.0 || b.1 <= a.0, "{a:?} overlaps {b:?}");
             }
         }
+    }
+
+    fn walk(rows: &[Row], at: i64) -> Option<Run> {
+        walk_run(at, |lo, hi| {
+            Ok::<_, ()>(
+                rows.iter()
+                    .copied()
+                    .filter(|r| r.overlaps(lo, hi))
+                    .collect(),
+            )
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn walk_joins_a_10_s_gap_that_crosses_the_upper_chunk_edge() {
+        let rows = [sys(1, -30_000, 3_595_000), sys(2, 3_605_000, 3_635_000)];
+        let run = walk(&rows, 0).unwrap();
+        assert_eq!((run.end, run.end_capped), (3_635_000, false));
+    }
+
+    #[test]
+    fn walk_joins_a_10_s_gap_that_crosses_the_lower_chunk_edge() {
+        let rows = [sys(1, -3_595_000, 30_000), sys(2, -3_635_000, -3_605_000)];
+        let run = walk(&rows, 0).unwrap();
+        assert_eq!((run.start, run.start_capped), (-3_635_000, false));
+    }
+
+    #[test]
+    fn walk_stops_at_a_gap_over_10_s_across_the_chunk_edge() {
+        let rows = [sys(1, -30_000, 3_595_000), sys(2, 3_605_001, 3_635_001)];
+        let run = walk(&rows, 0).unwrap();
+        assert_eq!((run.end, run.end_capped), (3_595_000, false));
+    }
+
+    #[test]
+    fn lookahead_excludes_a_row_that_crosses_planned_to() {
+        let rows = [
+            sys(1, 0, 30_000),
+            sys(2, 45_000, 75_000),
+            sys(3, 75_000, 100_000),
+        ];
+        let run = Run {
+            start: 0,
+            end: 100_000,
+            start_capped: false,
+            end_capped: false,
+        };
+        let plan = plan_range(&rows, run, 0);
+        let ids = |v: &[Row]| v.iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(&plan.placements), vec![1, 2]);
+        assert_eq!(ids(&plan.lookahead), vec![3]);
+        assert_eq!(plan.scan_end, 100_000);
     }
 
     #[test]
