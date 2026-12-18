@@ -491,7 +491,7 @@ final class OnboardingWindowControllerTests {
         controller.close()
     }
 
-    // Row 51: an open that replaces a pending wait is the window's first
+    // An open that replaces a pending wait is the window's first
     // present, so it refocuses once the window is key.
     @Test func aFixDuringTheWaitRefocusesWhenTheWindowBecomesKey() async {
         let ready = Ready()
