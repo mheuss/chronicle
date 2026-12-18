@@ -122,6 +122,14 @@ mutation that shows it.
   over the cap until the next miss. CHR-50's count cap behaved the same way,
   and the failure is logged. Fix: lower `total` only when the delete succeeds.
 
+- **A range miss copies decoded audio more than it needs to.** Review ledger
+  row 53, branch `mrheuss/chr-227-daemon-range-api`. `tracks_of` clones each
+  decoded sample vector before `place_track` copies it again, so a miss holds
+  about twice the decoded audio. The resume scan also decodes a row that
+  straddles two 60 s chunks twice, on hits as well, under the cache lock. Both
+  fit ADR-026's time budget. Fix if a profile shows it: pass references into
+  `tracks_of`, and carry a straddling row's samples into the next chunk.
+
 ## UI tests
 
 - **`runHelperGivesUpAtTheTimeout` can't tell whether the child was killed.**
