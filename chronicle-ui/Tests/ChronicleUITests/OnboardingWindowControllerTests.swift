@@ -160,7 +160,6 @@ final class OnboardingWindowControllerTests {
         return (controller, presenter, clock, log)
     }
 
-    // T1
     @Test func readyOnTheFirstPassPresentsWithNoSleepOrNudge() async {
         let (controller, _, _, log) = makeTimed(ready: { _ in true })
         await controller.resume()
@@ -168,7 +167,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T2
     @Test func readyAt300MillisecondsPresentsAfterTwoNudges() async {
         let (controller, _, clock, log) = makeTimed(ready: { $0 >= .milliseconds(300) })
         await controller.resume()
@@ -179,7 +177,7 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T3: the first sleep is cut to 30 ms, so the last one has to be clamped to 20 ms.
+    // The first sleep is cut to 30 ms, so the last one has to be clamped to 20 ms.
     @Test func neverReadyPresentsAtTwoSecondsWithTheLastSleepClamped() async {
         let (controller, _, clock, log) = makeTimed(
             connected: false,
@@ -194,7 +192,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T4
     @Test func oneSlowFirstTickPresentsWithNoSecondSleep() async {
         let (controller, _, _, log) = makeTimed(advance: { _, _ in .seconds(3) }, ready: { _ in false })
         await controller.resume()
@@ -202,7 +199,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T5
     @Test func anOvershootNearTheEndPresentsOnTheNextPass() async {
         let (controller, _, clock, log) = makeTimed(
             advance: { asked, at in at == .milliseconds(1800) ? .milliseconds(700) : asked },
@@ -214,7 +210,7 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T6: readiness held false while connected, as a hung recheck holds it.
+    // Readiness held false while connected, as a hung recheck holds it.
     @Test func readinessHeldFalseWhileConnectedPresentsAtTheDeadline() async {
         let (controller, _, clock, log) = makeTimed(ready: { _ in false })
         await controller.resume()
@@ -223,7 +219,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T7
     @Test func nudgesAreAtLeast250MillisecondsApart() async {
         let (controller, _, _, log) = makeTimed(
             advance: { _, _ in .milliseconds(100) }, ready: { $0 >= .milliseconds(700) })
@@ -232,7 +227,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T8
     @Test func aScreenRecordingOpenDoesNotWait() async {
         let (controller, _, _, log) = makeTimed(read: "denied", state: nil, ready: { _ in false })
         await controller.launchCheck()
@@ -240,7 +234,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T8
     @Test func backgroundOffDoesNotWait() async {
         let (controller, _, _, log) = makeTimed(backgroundEnabled: false, ready: { _ in false })
         await controller.resume()
@@ -248,7 +241,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T19
     @Test func aResumeWhileVisiblePresentsAtOnce() async {
         let (controller, presenter, _, log) = makeTimed(ready: { _ in false })
         await controller.resume()
@@ -299,7 +291,6 @@ final class OnboardingWindowControllerTests {
         return (controller, presenter, sleeper, daemon)
     }
 
-    // T9
     @Test func aFixDuringTheWaitPresentsOnceAndVoidsTheWait() async {
         let ready = Ready()
         let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
@@ -314,7 +305,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T14
     @Test func closeThenReopenDead() async {
         let ready = Ready()
         let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
@@ -330,7 +320,6 @@ final class OnboardingWindowControllerTests {
         #expect(!controller.isOpen)
     }
 
-    // T15
     @Test func finishAfterAFixDuringTheWaitKeepsTheWindowShut() async {
         let ready = Ready()
         let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
@@ -374,7 +363,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T16
     @Test func aSecondResumeJoinsThePendingWait() async {
         let ready = Ready()
         let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
@@ -389,7 +377,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T17
     @Test func aCancelledOpenStillPresentsOnce() async {
         let ready = Ready()
         let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
@@ -402,7 +389,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T20
     @Test func aVoidedWaitStops() async {
         let ready = Ready()
         let (controller, presenter, sleeper, daemon) = makeHeld(ready: ready)
@@ -424,7 +410,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T21
     @Test func aFreshOpenRefocusesOnceWhenTheWindowBecomesKey() {
         let (controller, _, _) = make(read: "authorized")
         controller.show(.microphone)
@@ -436,7 +421,6 @@ final class OnboardingWindowControllerTests {
         controller.close()
     }
 
-    // T21, the waiting path
     @Test func aWaitedOpenRefocusesWhenTheWindowBecomesKey() async {
         let (controller, _, _, _) = makeTimed(ready: { _ in true })
         await controller.resume()
@@ -445,7 +429,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T21, the open that presents at once
     @Test func anOpenThatDoesNotWaitRefocusesWhenTheWindowBecomesKey() async {
         let (controller, _, _, _) = makeTimed(backgroundEnabled: false, ready: { _ in false })
         await controller.resume()
@@ -454,7 +437,6 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
-    // T22
     @Test func anOpenOnAShownWindowDoesNotRefocus() async {
         let (controller, _, _) = make(state: .started, read: "authorized")
         controller.show(.microphone)
@@ -467,7 +449,7 @@ final class OnboardingWindowControllerTests {
         controller.close()
     }
 
-    // BR8: the window is reused, so each fresh open has to refocus.
+    // The window is reused, so each fresh open has to refocus.
     @Test func aReopenAfterACloseRefocusesAgain() async {
         let (controller, _, _) = make(state: .started, read: "authorized", backgroundEnabled: false)
         controller.show(.microphone)
@@ -533,7 +515,7 @@ final class OnboardingWindowControllerTests {
         #expect(controller.model.focusRequest == 0)
     }
 
-    // BR6: the synchronous Fix… path never waits.
+    // The synchronous Fix… path never waits.
     @Test func showNeverWaits() {
         let (controller, presenter, _, log) = makeTimed(ready: { _ in false })
         controller.show(.screenRecording)

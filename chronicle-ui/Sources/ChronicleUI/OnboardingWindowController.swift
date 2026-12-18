@@ -80,6 +80,12 @@ final class OnboardingWindowController {
     }
 
     func show(_ step: OnboardingStep, read: HelperPermission? = nil) {
+        presentNow(step, read: read)
+    }
+
+    /// Replaces any pending wait. The window's first present after a close
+    /// refocuses once the window is key, and that includes this one.
+    private func presentNow(_ step: OnboardingStep, read: HelperPermission?) {
         let waiting = pendingOpen != nil
         pendingOpen = nil
         if prepare(step, read: read) || waiting { refocusOnKey = true }
@@ -88,7 +94,6 @@ final class OnboardingWindowController {
 
     /// Saves `started`, sets the focus and starts the model if the window was
     /// closed. Returns whether this open started it.
-    @discardableResult
     private func prepare(_ step: OnboardingStep, read: HelperPermission?) -> Bool {
         if Self.savedState(in: defaults) == nil { save(.started) }
         model.focus = step
@@ -103,14 +108,11 @@ final class OnboardingWindowController {
     /// A mic step open during that wait joins it.
     private func open(_ step: OnboardingStep, read: HelperPermission?) async {
         if pendingOpen != nil && step == .microphone { return }
-        let waiting = pendingOpen != nil
-        pendingOpen = nil
-        let fresh = prepare(step, read: read)
-        guard fresh && step == .microphone && model.waitsForDaemon else {
-            if fresh || waiting { refocusOnKey = true }
-            presenter.present(self)
+        guard !isOpen && step == .microphone && model.waitsForDaemon else {
+            presentNow(step, read: read)
             return
         }
+        _ = prepare(step, read: read)
         openCount += 1
         let token = openCount
         pendingOpen = token

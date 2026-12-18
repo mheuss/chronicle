@@ -223,7 +223,6 @@ struct OnboardingModelTests {
         #expect(model.micStep == .locked)
     }
 
-    // T11
     @Test func openingRecheckDoneFollowsTheOpeningTask() async {
         let micDaemon = FakeMicDaemon()
         micDaemon.holdStatus = true
@@ -238,7 +237,6 @@ struct OnboardingModelTests {
         #expect(!model.openingRecheckDone)
     }
 
-    // T11, a recheck that finishes after stop()
     @Test func aLateRecheckAfterStopNeverSetsOpeningRecheckDone() async {
         let micDaemon = FakeMicDaemon()
         micDaemon.holdStatus = true
@@ -251,7 +249,6 @@ struct OnboardingModelTests {
         #expect(!model.openingRecheckDone, "a Task from before stop() set it")
     }
 
-    // T12
     @Test func connectedWithNoStatusYetIsReady() async {
         let daemon = FakeOnboardingDaemon()
         daemon.hold = true
@@ -264,7 +261,7 @@ struct OnboardingModelTests {
         daemon.release()
     }
 
-    // T13. An overdue connection reaches the model as isConnected false
+    // An overdue connection reaches the model as isConnected false
     // (DaemonConnectionReconnectTests.onboardingIsConnectedIsFalseWhileOverdue).
     @Test func anOverdueConnectionIsNotReady() async {
         let daemon = FakeOnboardingDaemon()
@@ -277,7 +274,6 @@ struct OnboardingModelTests {
         model.stop()
     }
 
-    // T18
     @Test func theOpeningWaitsForARunningToggleAndAQueuedRecheck() async {
         let micDaemon = FakeMicDaemon()
         micDaemon.holdSet = true
