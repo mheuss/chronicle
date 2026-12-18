@@ -33,6 +33,17 @@ final class DaemonConnection {
     /// every new or closed connection.
     private(set) var pipelineLoss = PipelineLossTracker()
 
+    /// Lives on the connection so it follows Status while the popover is closed.
+    private(set) var heldBannerDismissed = false
+
+    func dismissHeldBanner() {
+        heldBannerDismissed = true
+    }
+
+    nonisolated static func heldDismissalAfter(_ dismissed: Bool, captureState: String?) -> Bool {
+        dismissed && captureState == "held"
+    }
+
     /// Called after each Status reply on the current connection, with the mic
     /// state it reported.
     @ObservationIgnored var onStatusReply: (@MainActor (MicState?) -> Void)?
@@ -240,6 +251,8 @@ final class DaemonConnection {
         lastStatus = response
         statusIsCurrent = true
         recordLoss(response.data)
+        heldBannerDismissed = Self.heldDismissalAfter(
+            heldBannerDismissed, captureState: response.data.capture?.state)
         onStatusReply?(response.data.audio?.micState)
         return response
     }
@@ -755,6 +768,7 @@ final class DaemonConnection {
         session = nil
         statusIsCurrent = false
         resetLoss()
+        heldBannerDismissed = false
         requestQueue = nil
     }
 

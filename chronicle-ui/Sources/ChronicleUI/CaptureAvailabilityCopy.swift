@@ -43,6 +43,7 @@ enum CaptureAvailabilityCopy {
 
     /// Resume alone doesn't clear a hold. Only a pause, sleep, lock or denial does.
     static let heldHint = "Pause, then resume to try again."
+    static let heldBanner = "Capture stopped after repeated failures. Pause, then resume to try again."
 
     static let fixButton = "Fix…"
     /// What VoiceOver says for the Fix… button, which reads alone out of context.

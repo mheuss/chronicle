@@ -69,6 +69,24 @@ struct CaptureAvailabilityTests {
         #expect(SettingsView.statusCaptions(.recovering, losing: [:]).isEmpty)
     }
 
+    @Test func heldDismissalLastsOnlyWhileHeld() {
+        #expect(DaemonConnection.heldDismissalAfter(true, captureState: "held"))
+        #expect(!DaemonConnection.heldDismissalAfter(true, captureState: "running"))
+        #expect(!DaemonConnection.heldDismissalAfter(true, captureState: "recovering"))
+        #expect(!DaemonConnection.heldDismissalAfter(true, captureState: nil))
+        #expect(!DaemonConnection.heldDismissalAfter(false, captureState: "held"))
+    }
+
+    @Test func heldBannerShowsOnlyWhileHeldAndNotDismissed() {
+        #expect(SearchPopoverView.heldBannerShows(.held, dismissed: false))
+        #expect(!SearchPopoverView.heldBannerShows(.held, dismissed: true))
+        for a in CaptureAvailability.allCases where a != .held {
+            #expect(!SearchPopoverView.heldBannerShows(a, dismissed: false), "\(a)")
+        }
+        #expect(CaptureAvailabilityCopy.heldBanner
+            == "Capture stopped after repeated failures. Pause, then resume to try again.")
+    }
+
     @Test func losingDataOnlyReplacesCapturing() {
         let loss: Set<LossPipeline> = [.screenshotSave]
         #expect(classify(.connected, statusWithCapture(state: "running", paused: false), losing: loss)

@@ -135,6 +135,12 @@ struct SearchPopoverView: View {
                 )
                 Divider()
             }
+            if Self.heldBannerShows(
+                connection.availability(background: background),
+                dismissed: connection.heldBannerDismissed) {
+                HeldBanner(onDismiss: { connection.dismissHeldBanner() })
+                Divider()
+            }
 
             if transcriptionAlert.shouldShow,
                let transcription = connection.currentStatus?.data.transcription {
@@ -318,6 +324,10 @@ struct SearchPopoverView: View {
         }
     }
 
+    nonisolated static func heldBannerShows(_ a: CaptureAvailability, dismissed: Bool) -> Bool {
+        a == .held && !dismissed
+    }
+
     /// What the popover says while the daemon isn't connected.
     nonisolated static func notConnectedText(_ a: CaptureAvailability) -> String {
         a == .backgroundOff
@@ -496,6 +506,26 @@ private struct WindowObserver: NSViewRepresentable {
 
     func updateNSView(_ nsView: ObservingView, context: Context) {
         nsView.onOpen = onOpen
+    }
+}
+
+private struct HeldBanner: View {
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "stop.circle.fill").foregroundStyle(.red)
+            Text(CaptureAvailabilityCopy.heldBanner)
+                .font(.callout)
+            Spacer()
+            Button(action: onDismiss) {
+                Image(systemName: "xmark").foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss")
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Color.red.opacity(0.12))
     }
 }
 
