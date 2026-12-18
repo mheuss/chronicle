@@ -18,6 +18,14 @@ final class FakeOnboardingDaemon: OnboardingDaemon {
     }
 
     func release() { hold = false; gate?.resume(); gate = nil }
+
+    var nudges = 0
+    var onNudge: (@MainActor () -> Void)?
+
+    func nudgeReconnect() {
+        nudges += 1
+        onNudge?()
+    }
 }
 
 @MainActor
@@ -213,5 +221,125 @@ struct OnboardingModelTests {
         await model.refreshScreenRecording()
         model.skipMic()
         #expect(model.micStep == .locked)
+    }
+
+    @Test func openingRecheckDoneFollowsTheOpeningTask() async {
+        let micDaemon = FakeMicDaemon()
+        micDaemon.holdStatus = true
+        let model = onboardingModel(micDaemon: micDaemon)
+        model.start(seed: .authorized)
+        #expect(!model.openingRecheckDone)
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(!model.openingRecheckDone, "done before the recheck's read returned")
+        micDaemon.releaseStatus()
+        #expect(await waitUntil { model.openingRecheckDone })
+        model.stop()
+        #expect(!model.openingRecheckDone)
+    }
+
+    @Test func aLateRecheckAfterStopNeverSetsOpeningRecheckDone() async {
+        let micDaemon = FakeMicDaemon()
+        micDaemon.holdStatus = true
+        let model = onboardingModel(micDaemon: micDaemon)
+        model.start(seed: .authorized)
+        try? await Task.sleep(for: .milliseconds(50))
+        model.stop()
+        micDaemon.releaseStatus()
+        try? await Task.sleep(for: .milliseconds(200))
+        #expect(!model.openingRecheckDone, "a Task from before stop() set it")
+    }
+
+    @Test func connectedWithNoStatusYetIsReady() async {
+        let daemon = FakeOnboardingDaemon()
+        daemon.hold = true
+        let model = onboardingModel(daemon: daemon)
+        model.start(seed: .authorized)
+        #expect(await waitUntil { model.readyToShowMicStep })
+        #expect(model.status == nil)
+        #expect(model.micStep == .ready)
+        model.stop()
+        daemon.release()
+    }
+
+    // An overdue connection reaches the model as isConnected false
+    // (DaemonConnectionReconnectTests.onboardingIsConnectedIsFalseWhileOverdue).
+    @Test func anOverdueConnectionIsNotReady() async {
+        let daemon = FakeOnboardingDaemon()
+        daemon.isConnected = false
+        let model = onboardingModel(daemon: daemon)
+        model.start(seed: .authorized)
+        #expect(await waitUntil { model.openingRecheckDone })
+        #expect(!model.readyToShowMicStep)
+        #expect(model.micStep == .noDaemon(backgroundOff: false))
+        model.stop()
+    }
+
+    @Test func theOpeningWaitsForARunningToggleAndAQueuedRecheck() async {
+        let micDaemon = FakeMicDaemon()
+        micDaemon.holdSet = true
+        let model = onboardingModel(micDaemon: micDaemon)
+        Task { await model.mic.setEnabled(true) }
+        #expect(await waitUntil { micDaemon.sets.count == 1 })
+        Task { await model.mic.recheck() }
+        model.start(seed: .authorized)
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(!model.openingRecheckDone, "done while the toggle still ran")
+        micDaemon.release()
+        #expect(await waitUntil { model.openingRecheckDone })
+        model.stop()
+    }
+
+    @Test func notReadyRightAfterStartBeforeAnyMicWork() {
+        let model = onboardingModel()
+        model.start(seed: .authorized)
+        #expect(model.micStep == .ready)
+        #expect(!model.readyToShowMicStep, "ready before the opening's mic work ran")
+        model.stop()
+    }
+
+    @Test func micWorkAfterTheOpeningMakesTheStepNotReady() async {
+        let micDaemon = FakeMicDaemon()
+        let model = onboardingModel(micDaemon: micDaemon)
+        model.start(seed: .authorized)
+        #expect(await waitUntil { model.openingRecheckDone })
+        micDaemon.holdSet = true
+        let toggle = Task { await model.mic.setEnabled(true) }
+        #expect(await waitUntil { micDaemon.sets.count == 1 })
+        #expect(model.micStep == .working(turningOn: false))
+        #expect(!model.readyToShowMicStep)
+        micDaemon.release()
+        await toggle.value
+        model.stop()
+    }
+
+    @Test func aSettledStepIsReady() async {
+        let model = onboardingModel(micReads: ["denied"])
+        model.start(seed: .authorized)
+        #expect(await waitUntil { model.openingRecheckDone })
+        #expect(model.micStep == .noAccess(restricted: false))
+        #expect(model.readyToShowMicStep)
+        model.stop()
+    }
+
+    @Test func aHungRecheckKeepsTheStepNotReady() async {
+        let micDaemon = FakeMicDaemon()
+        micDaemon.holdStatus = true
+        let model = onboardingModel(micDaemon: micDaemon)
+        model.start(seed: .authorized)
+        try? await Task.sleep(for: .milliseconds(200))
+        #expect(!model.readyToShowMicStep)
+        model.stop()
+        micDaemon.releaseStatus()
+    }
+
+    @Test func waitsForDaemonFollowsTheBackgroundSetting() {
+        #expect(onboardingModel(backgroundEnabled: true).waitsForDaemon)
+        #expect(!onboardingModel(backgroundEnabled: false).waitsForDaemon)
+    }
+
+    @Test func nudgeReconnectForwardsToTheDaemon() {
+        let daemon = FakeOnboardingDaemon()
+        onboardingModel(daemon: daemon).nudgeReconnect()
+        #expect(daemon.nudges == 1)
     }
 }

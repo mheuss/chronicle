@@ -871,4 +871,37 @@ struct MicControllerTests {
         await mic.recheck()
         #expect(mic.mark == .none)
     }
+
+    @Test func waitUntilIdleReturnsAtOnceWhenNothingRan() async {
+        let mic = controller(FakeMicDaemon())
+        await mic.waitUntilIdle()
+        #expect(!mic.isBusy)
+    }
+
+    @Test func waitUntilIdleFollowsANewerQueuedOperation() async {
+        let daemon = FakeMicDaemon()
+        daemon.holdSet = true
+        let reads = ReadCount()
+        let gate = AsyncGate()
+        let permission = MicrophonePermission(
+            readHelper: {
+                reads.bump()
+                if reads.count == 2 { await gate.wait() }
+                return "authorized"
+            },
+            requestAccess: { true })
+        let mic = MicController(daemon: daemon, permission: permission,
+                                pollInterval: .milliseconds(20), pollLimit: 50)
+        Task { await mic.setEnabled(true) }
+        #expect(await waitUntil { daemon.sets.count == 1 })
+        var idle = false
+        Task { await mic.waitUntilIdle(); idle = true }
+        await Task.yield()
+        Task { await mic.recheck() }
+        daemon.release()
+        #expect(await waitUntil { reads.count == 2 })
+        #expect(!idle, "returned when the toggle ended, before the recheck queued after it")
+        await gate.open()
+        #expect(await waitUntil { idle })
+    }
 }

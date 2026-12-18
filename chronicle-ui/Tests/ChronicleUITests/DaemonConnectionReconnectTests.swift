@@ -323,6 +323,63 @@ struct DaemonConnectionReconnectTests {
         await log.awaitServers()
     }
 
+    @Test("a nudge during an attempt starts nothing")
+    func nudgeDuringAnAttemptStartsNothing() async throws {
+        let gate = AsyncGate()
+        defer { Task { await gate.open() } }
+        let calls = Attempts()
+        let recorder = BackoffRecorder()
+        let conn = DaemonConnection(connectionFactory: {
+            calls.count += 1
+            await gate.wait()
+            throw IPCError.connectionFailed(errno: ECONNREFUSED)
+        }, backoffSleep: { try await recorder.sleep($0) })
+        conn.connect()
+        #expect(await waitUntil { calls.count == 1 })
+        #expect(conn.state == .connecting)
+        conn.nudgeReconnect()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(calls.count == 1, "the nudge cancelled the attempt in flight")
+        conn.disconnect()
+    }
+
+    @Test("a nudge while connected does nothing")
+    func nudgeWhileConnectedDoesNothing() async throws {
+        let pair = try SocketPairHelper.make()
+        let server = scriptedServer(on: pair.serverFD) { _ in nil }
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let before = conn.sessionForTesting
+        conn.nudgeReconnect()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(conn.state == .connected)
+        #expect(conn.sessionForTesting === before, "the nudge replaced the session")
+        conn.disconnect()
+        await server.value
+    }
+
+    @Test("a nudge in backoff starts one attempt, and a second nudge waits for it")
+    func nudgeInBackoffStartsOneAttempt() async throws {
+        let gate = AsyncGate()
+        defer { Task { await gate.open() } }
+        let calls = Attempts()
+        let recorder = BackoffRecorder()
+        let conn = DaemonConnection(connectionFactory: {
+            calls.count += 1
+            if calls.count == 2 { await gate.wait() }
+            throw IPCError.connectionFailed(errno: ECONNREFUSED)
+        }, backoffSleep: { try await recorder.sleep($0) })
+        conn.connect()
+        #expect(await waitUntil { recorder.waits.count == 1 })
+        #expect(conn.state == .disconnected)
+        conn.nudgeReconnect()
+        #expect(await waitUntil { calls.count == 2 })
+        #expect(conn.state == .connecting)
+        conn.nudgeReconnect()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(calls.count == 2, "a second nudge stacked an attempt")
+        conn.disconnect()
+    }
+
     @Test("onboarding treats an overdue connection as down")
     func onboardingIsConnectedIsFalseWhileOverdue() async throws {
         let pair = try SocketPairHelper.make()

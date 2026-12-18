@@ -25,6 +25,10 @@ final class OnboardingWindowPresenter: NSObject, OnboardingPresenter, NSWindowDe
         controller?.didClose()
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        controller?.windowBecameKey()
+    }
+
     private func makeWindow(_ controller: OnboardingWindowController) -> NSWindow {
         let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable],
                               backing: .buffered, defer: false)
