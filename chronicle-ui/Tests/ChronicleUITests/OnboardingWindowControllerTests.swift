@@ -40,32 +40,36 @@ final class WaitLog {
 }
 
 /// A sleep that parks until the test steps it, so a test can act during the
-/// wait. Each step releases the oldest parked sleep and moves the clock.
+/// wait. Each step releases the oldest parked sleep and moves the clock. A
+/// cancelled sleep releases itself.
 @MainActor
 final class SteppedSleep {
     let clock: FakeClock
-    private(set) var parked = 0
-    private var conts: [CheckedContinuation<Void, Never>] = []
+    private(set) var entered = 0
+    private var conts: [(id: Int, cont: CheckedContinuation<Void, Never>)] = []
     private var waiters: [(count: Int, cont: CheckedContinuation<Void, Never>)] = []
 
     init(clock: FakeClock) { self.clock = clock }
 
     func sleep(_ duration: Duration) async {
-        parked += 1
-        let due = waiters.filter { $0.count <= parked }
-        waiters.removeAll { $0.count <= parked }
+        entered += 1
+        let id = entered
+        let due = waiters.filter { $0.count <= entered }
+        waiters.removeAll { $0.count <= entered }
         for waiter in due { waiter.cont.resume() }
         await withTaskCancellationHandler {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in conts.append(cont) }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                conts.append((id: id, cont: cont))
+            }
         } onCancel: {
-            Task { @MainActor in self.step() }
+            Task { @MainActor in self.release(id) }
         }
         clock.offset += duration
     }
 
     /// Returns once `sleep` has been entered `count` times.
     func untilParked(_ count: Int) async {
-        if parked >= count { return }
+        if entered >= count { return }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             waiters.append((count: count, cont: cont))
         }
@@ -73,7 +77,12 @@ final class SteppedSleep {
 
     func step() {
         guard !conts.isEmpty else { return }
-        conts.removeFirst().resume()
+        conts.removeFirst().cont.resume()
+    }
+
+    private func release(_ id: Int) {
+        guard let index = conts.firstIndex(where: { $0.id == id }) else { return }
+        conts.remove(at: index).cont.resume()
     }
 }
 
@@ -335,6 +344,33 @@ final class OnboardingWindowControllerTests {
         #expect(controller.state == .done)
     }
 
+    @Test func aCloseDuringTheWaitKeepsTheWindowShut() async {
+        let ready = Ready()
+        let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
+        let opening = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        controller.didClose()
+        ready.value = true
+        sleeper.step()
+        await opening.value
+        #expect(presenter.presents == 0, "the wait presented after didClose()")
+        #expect(!controller.isOpen)
+    }
+
+    @Test func aFinishDuringTheWaitKeepsTheWindowShut() async {
+        let ready = Ready()
+        let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
+        let opening = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        controller.finish()
+        ready.value = true
+        sleeper.step()
+        await opening.value
+        #expect(presenter.presents == 0, "the wait presented after finish()")
+        #expect(controller.state == .done)
+        controller.model.stop()
+    }
+
     // T16
     @Test func aSecondResumeJoinsThePendingWait() async {
         let ready = Ready()
@@ -359,7 +395,7 @@ final class OnboardingWindowControllerTests {
         opening.cancel()
         await opening.value
         #expect(presenter.presents == 1)
-        #expect(sleeper.parked == 1, "the loop slept again after the cancel")
+        #expect(sleeper.entered == 1, "the loop slept again after the cancel")
         controller.model.stop()
     }
 
@@ -377,7 +413,7 @@ final class OnboardingWindowControllerTests {
         sleeper.step()
         await first.value
         #expect(daemon.nudges == 2, "the voided wait nudged again")
-        #expect(sleeper.parked == 2, "the voided wait slept again")
+        #expect(sleeper.entered == 2, "the voided wait slept again")
         ready.value = true
         sleeper.step()
         await second.value
