@@ -19,6 +19,7 @@ pub mod media;
 /// Data models, configuration, and query types.
 pub mod models;
 pub(crate) mod playback_cache;
+pub mod playback_timeline;
 pub(crate) mod retention;
 pub(crate) mod schema;
 pub(crate) mod screenshots;

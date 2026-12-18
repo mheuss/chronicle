@@ -1,0 +1,421 @@
+//! Rules for playing stored audio on one clock timeline (ADR-026). No I/O.
+
+/// Longest span one range covers.
+pub const RANGE_MS: i64 = 60_000;
+/// Longest stretch with no audio that a run joins across.
+pub const GAP_MS: i64 = 10_000;
+/// Silence ahead of the play position that stops playback.
+pub const SILENCE_MS: i64 = 60_000;
+/// How far past the start of a silence the resume scan looks.
+pub const SCAN_MS: i64 = 600_000;
+/// A source is silent in a window when its RMS is below this level.
+pub const SILENCE_DBFS: f32 = -55.0;
+/// Longest stored segment. The daemon never overrides `AudioConfig`'s 30 s
+/// `segment_duration_secs` default (`chronicle-daemon/crates/audio/src/lib.rs`).
+pub const MAX_SEGMENT_MS: i64 = 30_000;
+/// Span of one run-walk step.
+pub const WALK_CHUNK_MS: i64 = 3_600_000;
+/// Farthest the run walk reaches on each side of its start point.
+pub const WALK_CAP_MS: i64 = 86_400_000;
+/// Samples per millisecond at 48 kHz.
+pub const SAMPLES_PER_MS: i64 = 48;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Source {
+    Mic,
+    System,
+}
+
+impl Source {
+    /// The value of `audio_segments.source`, which a CHECK limits to these two.
+    pub fn from_column(value: &str) -> Option<Self> {
+        match value {
+            "mic" => Some(Self::Mic),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
+/// One `audio_segments` row, in clock milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Row {
+    pub id: i64,
+    pub start: i64,
+    pub end: i64,
+    pub source: Source,
+}
+
+impl Row {
+    pub fn overlaps(&self, lo: i64, hi: i64) -> bool {
+        self.start < hi && self.end > lo
+    }
+}
+
+/// A stretch of stored audio with no gap over `GAP_MS`. A capped edge is where
+/// the walk stopped, not where the audio ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Run {
+    pub start: i64,
+    pub end: i64,
+    pub start_capped: bool,
+    pub end_capped: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopKind {
+    Gap,
+    Silence,
+    End,
+}
+
+/// Where playback stops. `resume_found` is false only when the resume scan found
+/// nothing audible, so `resume_at` is the scan's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stop {
+    pub kind: StopKind,
+    pub resume_at: Option<i64>,
+    pub resume_found: bool,
+}
+
+/// Both sources' rows joined into runs, sorted by start.
+pub fn joined_runs(rows: &[Row]) -> Vec<(i64, i64)> {
+    let mut spans: Vec<(i64, i64)> = rows.iter().map(|r| (r.start, r.end)).collect();
+    spans.sort_unstable();
+    let mut runs: Vec<(i64, i64)> = Vec::new();
+    for (start, end) in spans {
+        match runs.last_mut() {
+            Some(last) if start - last.1 <= GAP_MS => last.1 = last.1.max(end),
+            _ => runs.push((start, end)),
+        }
+    }
+    runs
+}
+
+/// The run that holds `at`, with `start <= at < end`.
+pub fn run_containing(rows: &[Row], at: i64) -> Option<(i64, i64)> {
+    joined_runs(rows)
+        .into_iter()
+        .find(|&(start, end)| start <= at && at < end)
+}
+
+/// The run that holds `at`. `rows_in(lo, hi)` returns the rows that overlap
+/// `[lo, hi)`. The window grows by `WALK_CHUNK_MS` on each side the run reaches,
+/// out to `WALK_CAP_MS`, and each step queries only the new chunk.
+pub fn walk_run<E>(
+    at: i64,
+    mut rows_in: impl FnMut(i64, i64) -> Result<Vec<Row>, E>,
+) -> Result<Option<Run>, E> {
+    let mut lo = at - WALK_CHUNK_MS;
+    let mut hi = at + WALK_CHUNK_MS;
+    let mut rows = rows_in(lo, hi)?;
+    loop {
+        let Some((start, end)) = run_containing(&rows, at) else {
+            return Ok(None);
+        };
+        let reaches_lo = start - lo <= GAP_MS;
+        let reaches_hi = hi - end <= GAP_MS;
+        let grow_lo = reaches_lo && at - lo < WALK_CAP_MS;
+        let grow_hi = reaches_hi && hi - at < WALK_CAP_MS;
+        if !grow_lo && !grow_hi {
+            return Ok(Some(Run {
+                start,
+                end,
+                start_capped: reaches_lo,
+                end_capped: reaches_hi,
+            }));
+        }
+        if grow_lo {
+            rows.extend(rows_in(lo - WALK_CHUNK_MS, lo)?);
+            lo -= WALK_CHUNK_MS;
+        }
+        if grow_hi {
+            rows.extend(rows_in(hi, hi + WALK_CHUNK_MS)?);
+            hi += WALK_CHUNK_MS;
+        }
+        rows.sort_by_key(|r| (r.start, r.id));
+        rows.dedup_by_key(|r| r.id);
+    }
+}
+
+/// What one range decodes, before the silence rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangePlan {
+    pub from: i64,
+    pub planned_to: i64,
+    /// Rows that overlap `[from, planned_to)`.
+    pub placements: Vec<Row>,
+    /// Other rows that overlap `[planned_to, scan_end)`. Decoded for the silence
+    /// rule only.
+    pub lookahead: Vec<Row>,
+    /// `planned_to` is where the run's audio really ends.
+    pub at_run_end: bool,
+    /// `min(planned_to + SILENCE_MS, run end)`.
+    pub scan_end: i64,
+}
+
+/// The range from `from` inside `run`. `rows` holds every row that overlaps
+/// `[from, from + RANGE_MS + SILENCE_MS)`.
+pub fn plan_range(rows: &[Row], run: Run, from: i64) -> RangePlan {
+    let planned_to = (from + RANGE_MS).min(run.end);
+    let scan_end = (planned_to + SILENCE_MS).min(run.end);
+    let mut placements: Vec<Row> = rows
+        .iter()
+        .copied()
+        .filter(|r| r.overlaps(from, planned_to))
+        .collect();
+    let mut lookahead: Vec<Row> = rows
+        .iter()
+        .copied()
+        .filter(|r| !r.overlaps(from, planned_to) && r.overlaps(planned_to, scan_end))
+        .collect();
+    placements.sort_by_key(|r| (r.start, r.id));
+    lookahead.sort_by_key(|r| (r.start, r.id));
+    RangePlan {
+        from,
+        planned_to,
+        placements,
+        lookahead,
+        at_run_end: planned_to == run.end && !run.end_capped,
+        scan_end,
+    }
+}
+
+/// The span whose rows a range file depends on. Prepare, the hit check, and the
+/// reconcile all fingerprint the rows that overlap it.
+pub fn dependency_interval(from: i64, planned_to: i64) -> (i64, i64) {
+    (from, planned_to + SILENCE_MS)
+}
+
+/// FNV-1a 64. Written here because `std`'s hasher output can change between
+/// Rust releases, and file names must not.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// FNV-1a over the sorted `(id, start)` keys, each as two little-endian i64s.
+pub fn fingerprint(keys: impl IntoIterator<Item = (i64, i64)>) -> u64 {
+    let mut keys: Vec<(i64, i64)> = keys.into_iter().collect();
+    keys.sort_unstable();
+    let mut bytes = Vec::with_capacity(keys.len() * 16);
+    for (id, start) in keys {
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(&start.to_le_bytes());
+    }
+    fnv1a(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sys(id: i64, start: i64, end: i64) -> Row {
+        Row {
+            id,
+            start,
+            end,
+            source: Source::System,
+        }
+    }
+    fn mic(id: i64, start: i64, end: i64) -> Row {
+        Row {
+            id,
+            start,
+            end,
+            source: Source::Mic,
+        }
+    }
+
+    #[test]
+    fn a_gap_of_9999_or_10000_ms_joins_and_10001_splits() {
+        for (gap, joined) in [(9_999, true), (10_000, true), (10_001, false)] {
+            let rows = [sys(1, 0, 30_000), sys(2, 30_000 + gap, 60_000 + gap)];
+            assert_eq!(joined_runs(&rows).len() == 1, joined, "gap {gap}");
+        }
+    }
+
+    #[test]
+    fn runs_join_both_sources() {
+        let rows = [
+            sys(1, 0, 30_000),
+            mic(2, 35_000, 65_000),
+            sys(3, 70_000, 100_000),
+        ];
+        assert_eq!(joined_runs(&rows), vec![(0, 100_000)]);
+    }
+
+    #[test]
+    fn run_containing_is_start_inclusive_end_exclusive() {
+        let rows = [sys(1, 1_000, 31_000)];
+        assert_eq!(run_containing(&rows, 1_000), Some((1_000, 31_000)));
+        assert_eq!(run_containing(&rows, 31_000), None);
+        assert_eq!(run_containing(&rows, 999), None);
+    }
+
+    #[test]
+    fn plan_places_unrelated_mic_and_system_starts_by_their_start() {
+        let rows = [
+            sys(1, 0, 30_000),
+            mic(2, 12_345, 42_345),
+            sys(3, 30_000, 60_000),
+        ];
+        let run = Run {
+            start: 0,
+            end: 60_000,
+            start_capped: false,
+            end_capped: false,
+        };
+        let plan = plan_range(&rows, run, 5_000);
+        assert_eq!(plan.planned_to, 60_000);
+        let starts: Vec<i64> = plan.placements.iter().map(|r| r.start).collect();
+        assert_eq!(starts, vec![0, 12_345, 30_000]);
+        assert!(plan.at_run_end);
+        assert!(plan.lookahead.is_empty());
+    }
+
+    #[test]
+    fn plan_ends_at_from_plus_range_and_lists_lookahead() {
+        let rows: Vec<Row> = (0..6)
+            .map(|i| sys(i, i * 30_000, (i + 1) * 30_000))
+            .collect();
+        let run = Run {
+            start: 0,
+            end: 180_000,
+            start_capped: false,
+            end_capped: false,
+        };
+        let plan = plan_range(&rows, run, 0);
+        assert_eq!(plan.planned_to, RANGE_MS);
+        assert_eq!(plan.scan_end, RANGE_MS + SILENCE_MS);
+        assert_eq!(plan.placements.len(), 2);
+        assert_eq!(plan.lookahead.len(), 2);
+        assert!(!plan.at_run_end);
+    }
+
+    #[test]
+    fn a_capped_run_end_is_not_a_run_end() {
+        let rows = [sys(1, 0, 30_000)];
+        let run = Run {
+            start: 0,
+            end: 30_000,
+            start_capped: false,
+            end_capped: true,
+        };
+        assert!(!plan_range(&rows, run, 0).at_run_end);
+    }
+
+    #[test]
+    fn walk_grows_by_chunks_until_the_run_ends() {
+        let rows: Vec<Row> = (0..400)
+            .map(|i| sys(i, i * 30_000, (i + 1) * 30_000))
+            .collect();
+        let mut calls = 0;
+        let run = walk_run(6_000_000, |lo, hi| {
+            calls += 1;
+            Ok::<_, ()>(
+                rows.iter()
+                    .copied()
+                    .filter(|r| r.overlaps(lo, hi))
+                    .collect(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!((run.start, run.end), (0, 12_000_000));
+        assert!(!run.start_capped && !run.end_capped);
+        assert!(calls > 1);
+    }
+
+    #[test]
+    fn walk_queries_each_new_chunk_once() {
+        let rows: Vec<Row> = (0..400)
+            .map(|i| sys(i, i * 30_000, (i + 1) * 30_000))
+            .collect();
+        let mut spans = Vec::new();
+        walk_run(6_000_000, |lo, hi| {
+            spans.push((lo, hi));
+            Ok::<_, ()>(
+                rows.iter()
+                    .copied()
+                    .filter(|r| r.overlaps(lo, hi))
+                    .collect(),
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            spans[0],
+            (6_000_000 - WALK_CHUNK_MS, 6_000_000 + WALK_CHUNK_MS)
+        );
+        for &(lo, hi) in &spans[1..] {
+            assert_eq!(hi - lo, WALK_CHUNK_MS);
+        }
+        for (i, a) in spans.iter().enumerate() {
+            for b in &spans[i + 1..] {
+                assert!(a.1 <= b.0 || b.1 <= a.0, "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn walk_stops_at_24_h_each_side() {
+        let day = WALK_CAP_MS;
+        let rows: Vec<Row> = (0..(4 * day / 30_000))
+            .map(|i| sys(i, i * 30_000, (i + 1) * 30_000))
+            .collect();
+        let at = 2 * day;
+        let run = walk_run(at, |lo, hi| {
+            Ok::<_, ()>(
+                rows.iter()
+                    .copied()
+                    .filter(|r| r.overlaps(lo, hi))
+                    .collect(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+        assert!(run.start_capped && run.end_capped);
+        assert!(at - run.start <= day + MAX_SEGMENT_MS);
+        assert!(run.end - at <= day + MAX_SEGMENT_MS);
+    }
+
+    #[test]
+    fn walk_returns_none_outside_every_run() {
+        let rows = [sys(1, 0, 30_000)];
+        let r = walk_run(100_000, |lo, hi| {
+            Ok::<_, ()>(
+                rows.iter()
+                    .copied()
+                    .filter(|r| r.overlaps(lo, hi))
+                    .collect(),
+            )
+        });
+        assert_eq!(r, Ok(None));
+    }
+
+    #[test]
+    fn the_dependency_interval_ends_silence_ms_past_planned_to() {
+        assert_eq!(
+            dependency_interval(1_000, 61_000),
+            (1_000, 61_000 + SILENCE_MS)
+        );
+    }
+
+    #[test]
+    fn fnv1a_matches_its_published_vectors() {
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn the_fingerprint_ignores_order_and_sees_every_key() {
+        let a = fingerprint([(1, 10), (2, 20)]);
+        assert_eq!(a, fingerprint([(2, 20), (1, 10)]));
+        assert_ne!(a, fingerprint([(1, 10)]));
+        assert_ne!(a, fingerprint([(1, 10), (2, 21)]));
+    }
+}
