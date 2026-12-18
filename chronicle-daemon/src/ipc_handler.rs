@@ -2494,6 +2494,61 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "release-build timing; run by hand"]
+    async fn range_miss_time_on_a_long_history() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let tone = write_tone(dir.path(), "tone.opus", 30, 0);
+        let quiet = write_samples(dir.path(), "quiet.opus", &vec![0.0; 48_000 * 30]);
+        let day = 86_400_000i64;
+        let t = 1_700_000_000_000i64;
+        let db = handler.storage_for_test().base_dir().join("chronicle.db");
+        let mut conn = rusqlite::Connection::open(db).unwrap();
+        let tx = conn.transaction().unwrap();
+        for i in 0..(30 * day / 30_000) {
+            let start = t + i * 30_000;
+            let quiet_stretch = (20 * day..20 * day + 900_000).contains(&(start - t));
+            let path = if quiet_stretch { &quiet } else { &tone };
+            tx.execute(
+                "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?2, 'system', ?3)",
+                rusqlite::params![start, start + 30_000, path],
+            )
+            .unwrap();
+            if (15 * day..16 * day).contains(&(start - t)) {
+                tx.execute(
+                    "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?2, 'mic', ?3)",
+                    rusqlite::params![start + 7_000, start + 37_000, &tone],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        for k in 0..3 {
+            let from = t + 15 * day + 3_600_000 * (k + 1);
+            let started = Instant::now();
+            assert!(matches!(
+                prepare_range(&handler, from),
+                Response::PreparePlaybackRange { range: Some(_), .. }
+            ));
+            println!("range miss {k}: {} ms", started.elapsed().as_millis());
+        }
+        let started = Instant::now();
+        let resp = prepare_range(&handler, t + 20 * day - 20_000);
+        println!(
+            "silence stop with resume scan: {} ms",
+            started.elapsed().as_millis()
+        );
+        let Response::PreparePlaybackRange {
+            stop: Some(stop), ..
+        } = resp
+        else {
+            panic!("expected a stop");
+        };
+        assert_eq!(stop.kind, chronicle_ipc::PlaybackStopKind::Silence);
+        assert!(!stop.resume_found, "the scan ran its full length");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn prepare_playback_range_outside_the_clock_is_the_fixed_error() {
         let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
             handler_with_full_channels(8, true).await;
