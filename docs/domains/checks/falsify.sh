@@ -26,6 +26,9 @@
 # Invoke as: bash falsify.sh [MAP_ROOT] [REPO_ROOT]
 set -u
 set -o pipefail
+# The fixtures' git init must make a new repo, not reinitialize one an
+# inherited GIT_DIR points at.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 
 MAP_ROOT="${1:-docs/domains}"
 REPO_ROOT="${2:-.}"
@@ -600,6 +603,56 @@ run_synth "a source file outside every known root" check8_coverage.sh \
 run_synth "a .swift beside Sources rather than inside it" check8_coverage.sh \
     'mkdir -p repo/chronicle-ui/Widgets && echo "struct X {}" > repo/chronicle-ui/Widgets/Stray.swift' \
     'check8: source files outside every known root'
+# In a git checkout the sweep skips what git ignores, so local scratch files
+# match what CI sees. The first case passes only with the filter in place, and
+# its second file needs check-ignore's -z, which leaves non-ASCII names
+# unquoted. The other two keep the sweep honest when git ignores some paths
+# and when it ignores none, which is CI's clean checkout. The fixture's git
+# reads no global or system config. Its excludes file is /dev/null in place of
+# git's default per-user ignore file, so a user's own ignore rules can't change
+# these cases. The settings last only for each call.
+run_synth_git() {
+    GIT_CONFIG_PARAMETERS= GIT_TEMPLATE_DIR= \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0=/dev/null \
+        run_synth "$@"
+}
+run_synth_git "an ignored stray in a git repo is skipped" check8_coverage.sh \
+    'git init -q repo && printf "scratch/\n" > repo/.gitignore &&
+     mkdir -p repo/scratch && echo "fn main(){}" > repo/scratch/probe.rs &&
+     echo "fn main(){}" > repo/scratch/pröbe.rs' \
+    'check8: 2 inventory paths' 0
+run_synth_git "an unignored stray beside an ignored one" check8_coverage.sh \
+    'git init -q repo && printf "scratch/\n" > repo/.gitignore &&
+     mkdir -p repo/scratch repo/extra && echo "fn main(){}" > repo/scratch/probe.rs &&
+     echo "fn main(){}" > repo/extra/stray.rs' \
+    '  extra/stray.rs'
+run_synth_git "a stray in a git repo that ignores nothing" check8_coverage.sh \
+    'git init -q repo && mkdir -p repo/extra && echo "fn main(){}" > repo/extra/stray.rs' \
+    '  extra/stray.rs'
+# A newline in a name would split it into two check-ignore queries. If both
+# halves match ignore rules, an unignored file would be filtered out.
+run_synth_git "a stray whose name holds a newline" check8_coverage.sh \
+    'git init -q repo && printf "extra/a\nb.rs\n" > repo/.gitignore &&
+     mkdir -p repo/extra && f=$(printf "repo/extra/a\nb.rs") && echo "fn main(){}" > "$f"' \
+    'check8: a file name holds a newline'
+# The repo root is not a git checkout's top. It sits in an ignored directory of
+# an outer repo, and the filter must not borrow that repo's ignore rules.
+run_synth_git "a repo root inside another repo's ignored dir" check8_coverage.sh \
+    'git init -q . && printf "repo/\n" > .gitignore &&
+     mkdir -p repo/extra && echo "fn main(){}" > repo/extra/stray.rs' \
+    'check8: source files outside every known root'
+# An inherited GIT_DIR makes git treat the current directory as a checkout's
+# top, so the filter would read another repo's ignore rules.
+OUTER=$(mktemp -d) || { echo "falsify: mktemp failed"; exit 1; }
+GIT_CONFIG_PARAMETERS= GIT_TEMPLATE_DIR= GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    git init -q "$OUTER" && mkdir -p "$OUTER/.git/info" \
+    && printf 'extra/\n' > "$OUTER/.git/info/exclude" \
+    || { echo "falsify: could not build the outer repo"; exit 1; }
+GIT_DIR="$OUTER/.git" run_synth_git "a repo root that is not a checkout, with GIT_DIR set" check8_coverage.sh \
+    'mkdir -p repo/extra && echo "fn main(){}" > repo/extra/stray.rs' \
+    'check8: source files outside every known root'
+rm -rf "$OUTER"
 # Four siblings report a short register row by name. check8 did not, and read the
 # missing cells as a domain that owns nothing.
 run_synth "a truncated register row is named, not inferred" check8_coverage.sh \

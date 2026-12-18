@@ -44,7 +44,8 @@ for root in chronicle-daemon chronicle-ui/Sources chronicle-daemon/crates/storag
 done
 
 FRESH=$(mktemp) || { echo "check8: mktemp failed"; exit 1; }
-trap 'rm -f "$FRESH"' EXIT
+STRAY_Z=$(mktemp) || { rm -f "$FRESH"; echo "check8: mktemp failed"; exit 1; }
+trap 'rm -f "$FRESH" "$STRAY_Z"' EXIT
 
 # Each find guards itself. A ( a; b; c; d ) group exits with d's status, so a
 # guard on the group alone sees only the last glob -- the first three could fail
@@ -69,7 +70,7 @@ trap 'rm -f "$FRESH"' EXIT
 # would leave a .swift in a sibling directory invisible to both. The three
 # entries pruned under it are the ones whose content does not ship -- tests, the
 # build directory, and the package manifest.
-STRAY=$(cd "$REPO_ABS" && /usr/bin/find . \
+( cd "$REPO_ABS" && /usr/bin/find . \
     -path './.git' -prune -o \
     -path './.sop-tmp' -prune -o \
     -path './chronicle-daemon' -prune -o \
@@ -78,8 +79,37 @@ STRAY=$(cd "$REPO_ABS" && /usr/bin/find . \
     -path './chronicle-ui/.build' -prune -o \
     -path './chronicle-ui/Package.swift' -prune -o \
     -path '*/target' -prune -o -path '*/.build' -prune -o \
-    \( -name '*.rs' -o -name '*.swift' \) -print) \
+    \( -name '*.rs' -o -name '*.swift' \) -print0 ) > "$STRAY_Z" \
   || { echo "check8: stray-source sweep failed"; exit 1; }
+# The list below is one name per line. A newline inside a name would split it
+# in two, and the ignore filter could then drop a file that is not ignored.
+nl=$(LC_ALL=C tr -cd '\n' < "$STRAY_Z" | wc -c | tr -d ' ')
+[ "$nl" = 0 ] || { echo "check8: a file name holds a newline, which this check cannot read:"; LC_ALL=C tr '\0' '\n' < "$STRAY_Z" | LC_ALL=C sed 's|^\./|  |'; exit 1; }
+# tr and grep run byte-wise. In a UTF-8 locale, BSD tr stops at a byte that is
+# not valid UTF-8, and GNU grep hides such a line, so a stray could drop out.
+STRAY=$(LC_ALL=C tr '\0' '\n' < "$STRAY_Z") || { echo "check8: reading the stray-source list failed"; exit 1; }
+
+# At the top of a git checkout, drop what git ignores. Local scratch files and
+# nested worktrees are ignored, and CI has neither, so without this the check
+# fails locally and passes in CI. A repo root below the top would take an outer
+# repo's ignore rules, so it is not filtered. check-ignore exits 1 when it finds
+# nothing ignored, and grep exits 1 when it filters out every line. Without -z,
+# check-ignore quotes non-ASCII names and the grep below never matches them.
+# An inherited GIT_DIR would make git take REPO_ABS as a checkout's top and
+# read another repo's ignore rules, so git finds the repo from REPO_ABS itself.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+TOP=$(git -C "$REPO_ABS" rev-parse --show-toplevel 2>/dev/null)
+if [ -n "$STRAY" ] && [ -n "$TOP" ] && [ "$TOP" = "$(cd "$REPO_ABS" && pwd -P)" ]; then
+    IGNORED=$(cd "$REPO_ABS" && printf '%s\n' "$STRAY" | LC_ALL=C tr '\n' '\0' \
+        | git check-ignore -z --stdin | LC_ALL=C tr '\0' '\n')
+    rc=$?
+    [ "$rc" -le 1 ] || { echo "check8: git check-ignore failed (exit $rc)"; exit 1; }
+    if [ -n "$IGNORED" ]; then
+        STRAY=$(printf '%s\n' "$STRAY" | LC_ALL=C grep -vxF -f <(printf '%s\n' "$IGNORED"))
+        rc=$?
+        [ "$rc" -le 1 ] || { echo "check8: filtering out ignored paths failed (grep exit $rc)"; exit 1; }
+    fi
+fi
 if [ -n "$STRAY" ]; then
     echo "check8: source files outside every known root; the map does not cover them:"
     echo "$STRAY" | sed 's|^\./|  |'
