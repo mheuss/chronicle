@@ -89,8 +89,8 @@ final class OnboardingModel {
             && OnboardingProgress.canFinish(screenRecording: screenRecordingRead, mic: micStep)
     }
 
-    /// True once the opening's mic work is done, unless the daemon is
-    /// disconnected or mic work is running.
+    /// True once the opening's mic work is done, while `micStep` is neither
+    /// `.noDaemon` nor `.working`.
     var readyToShowMicStep: Bool {
         guard openingRecheckDone else { return false }
         switch micStep {
