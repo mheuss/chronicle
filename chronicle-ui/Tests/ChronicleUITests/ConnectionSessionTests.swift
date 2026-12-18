@@ -416,9 +416,9 @@ struct ConnectionSessionWriteTests {
         #expect(session.state == .closing, "must not finish while a write holds the fd")
         #expect(session.descriptorCloseCountForTesting == 0)
 
-        // close() already broke the write via shutdown(); measured, a blocked
-        // write returns EPIPE from shutdown alone with no peer close at all.
-        // This line just returns the peer descriptor.
+        // close() has already ended the write. A write blocked in write() gets
+        // EPIPE from shutdown alone (measured), and one still queued finds the
+        // session no longer live. This line just returns the peer descriptor.
         Darwin.close(pair.serverFD)
         _ = try? await sendTask.value
         await session.waitUntilFinished()

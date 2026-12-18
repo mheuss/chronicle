@@ -30,3 +30,13 @@ mutation that shows it.
   doesn't work. It lists a nested checkout, such as one under
   `.claude/worktrees/`, as one directory entry, so the files inside it would
   no longer match and would be reported as strays (PR #95 review).
+
+## UI tests
+
+- **`runHelperGivesUpAtTheTimeout` can't tell whether the child was killed.**
+  Review ledger row 24, branch `mrheuss/chr-211-socket-test-waits`. Mutation
+  that survives: delete `kill(process.processIdentifier, SIGKILL)` in
+  `MicrophonePermission.runHelper`. The call still returns nil at the 0.1 s
+  timeout, and the test passes while a `/bin/sleep 30` runs on. The gap
+  predates that branch. Fix: have the test run a helper that writes its own
+  pid to a file, then check that the pid is gone after `runHelper` returns.

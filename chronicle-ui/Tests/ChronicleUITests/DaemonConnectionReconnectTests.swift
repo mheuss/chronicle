@@ -127,6 +127,7 @@ struct DaemonConnectionReconnectTests {
             let fd = try log.make()
             #expect(setNoSigPipe(fd))
             let serverFD = log.pairs.last!.serverFD
+            #expect(setReceiveTimeout(serverFD, seconds: 60))
             let line = behavior == .malformed ? Self.malformedLine : Self.statusLine
             log.track(blockingServer {
                 defer { Darwin.close(serverFD) }
@@ -214,6 +215,7 @@ struct DaemonConnectionReconnectTests {
         let recorder = BackoffRecorder()
         let conn = DaemonConnection(
             connectionFactory: scriptedFactory(log) { _ in .malformed },
+            heartbeatInterval: .seconds(30),
             backoffSleep: { try await recorder.sleep($0) })
         conn.connect()
         let waits = await steppedWaits(recorder, count: 3)
