@@ -46,6 +46,10 @@ pub enum Request {
         id: i64,
         start_timestamp_ms: i64,
     },
+    /// Mix up to 60 s of stored audio from `from_ms` into one WAV.
+    PreparePlaybackRange {
+        from_ms: i64,
+    },
     /// Pause screen + audio capture. Persists across daemon restarts via
     /// the settings file. Mic toggle (CHR-103) remains a separate granular
     /// control; pause is the master switch.
@@ -199,6 +203,14 @@ pub enum Response {
     PreparePlayback {
         ok: bool,
         playback: Option<Playback>,
+    },
+    /// Result of a `PreparePlaybackRange` request. `range` is `None` when
+    /// nothing plays from `from_ms`, and then `stop` says why.
+    PreparePlaybackRange {
+        ok: bool,
+        range: Option<PlaybackRange>,
+        run: Option<PlaybackRun>,
+        stop: Option<PlaybackStop>,
     },
     /// Result of a `PauseCapture` request. `paused` is the state after the
     /// command, or the last known state when `ok` is false. `ok: false` when
@@ -466,6 +478,38 @@ pub struct Playback {
     /// its own file.
     pub start_offset_ms: i64,
     pub duration_ms: i64,
+}
+
+/// A mixed WAV covering `[from_ms, to_ms)` on the clock, as sent over IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackRange {
+    pub path: String,
+    pub from_ms: i64,
+    pub to_ms: i64,
+}
+
+/// The stretch of stored audio around a range, for the scrubber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackRun {
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackStopKind {
+    Gap,
+    Silence,
+    End,
+}
+
+/// Where playback stops. `resume_found` is false only when `resume_at_ms` is
+/// the end of a resume scan that found nothing audible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackStop {
+    pub kind: PlaybackStopKind,
+    pub resume_at_ms: Option<i64>,
+    pub resume_found: bool,
 }
 
 /// Backing source of a search hit.
@@ -1031,6 +1075,71 @@ mod tests {
         };
         let value: serde_json::Value = serde_json::to_value(&resp).unwrap();
         assert!(value["playback"].is_null());
+    }
+
+    #[test]
+    fn prepare_playback_range_request_round_trips() {
+        let json = serde_json::to_string(&Request::PreparePlaybackRange {
+            from_ms: 1_700_000_000_000,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"prepare_playback_range","from_ms":1700000000000}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(&json).unwrap(),
+            Request::PreparePlaybackRange {
+                from_ms: 1_700_000_000_000
+            }
+        );
+    }
+
+    #[test]
+    fn prepare_playback_range_reply_carries_range_run_and_stop() {
+        let resp = Response::PreparePlaybackRange {
+            ok: true,
+            range: Some(PlaybackRange {
+                path: "/x/r.wav".into(),
+                from_ms: 1,
+                to_ms: 2,
+            }),
+            run: Some(PlaybackRun {
+                start_ms: 0,
+                end_ms: 3,
+            }),
+            stop: Some(PlaybackStop {
+                kind: PlaybackStopKind::Gap,
+                resume_at_ms: Some(9),
+                resume_found: true,
+            }),
+        };
+        let v: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["type"], "prepare_playback_range");
+        assert_eq!(v["range"]["to_ms"], 2);
+        assert_eq!(v["run"]["end_ms"], 3);
+        assert_eq!(v["stop"]["kind"], "gap");
+        assert_eq!(v["stop"]["resume_at_ms"], 9);
+        assert_eq!(v["stop"]["resume_found"], true);
+        assert_eq!(serde_json::from_value::<Response>(v).unwrap(), resp);
+    }
+
+    #[test]
+    fn a_reply_with_no_audio_has_null_range_and_run() {
+        let resp = Response::PreparePlaybackRange {
+            ok: true,
+            range: None,
+            run: None,
+            stop: Some(PlaybackStop {
+                kind: PlaybackStopKind::End,
+                resume_at_ms: None,
+                resume_found: false,
+            }),
+        };
+        let v: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert!(v["range"].is_null() && v["run"].is_null());
+        assert_eq!(v["stop"]["kind"], "end");
+        assert!(v["stop"]["resume_at_ms"].is_null());
     }
 
     #[test]

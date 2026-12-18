@@ -15,11 +15,13 @@ use crate::capture_supervisor::CapturePhase;
 use crate::pipeline::counters::PipelineCounters;
 use crate::provisioning::TranscriptionStatusCell;
 
-/// How long a `prepare_playback` waits for a requested exclusion refresh.
+/// How long a playback prepare waits for a requested exclusion refresh.
 const UI_REFRESH_WAIT: Duration = Duration::from_millis(500);
+/// Clock times a range request may start at: from 1970 to the year 10000.
+const CLOCK_MS: std::ops::Range<i64> = 0..253_402_300_800_000;
 
 /// Counts exclusion refreshes asked for and finished. The main loop runs
-/// them; a `prepare_playback` waits for the ones asked for before it.
+/// them; a playback prepare waits for the ones asked for before it.
 pub(crate) struct UiRefresh {
     requested: AtomicU64,
     completed: tokio::sync::watch::Sender<u64>,
@@ -192,11 +194,65 @@ pub struct DaemonHandler {
     /// store, so a real accept/reject replies in microseconds.
     model_reply_timeout: Duration,
     /// Exclusion refreshes, requested on every accepted IPC connection, and by
-    /// a `prepare_playback` while ChronicleUI is not known to be excluded.
+    /// a playback prepare while ChronicleUI is not known to be excluded.
     ui_refresh: Arc<UiRefresh>,
 }
 
+/// Storage's range result as a wire reply (ADR-018: storage keeps its own types).
+fn range_reply(p: chronicle_storage::PreparedRange) -> Response {
+    use chronicle_storage::playback_timeline::StopKind;
+    Response::PreparePlaybackRange {
+        ok: true,
+        range: p.range.map(|r| chronicle_ipc::PlaybackRange {
+            path: r.path.to_string_lossy().into_owned(),
+            from_ms: r.from_ms,
+            to_ms: r.to_ms,
+        }),
+        run: p.run.map(|r| chronicle_ipc::PlaybackRun {
+            start_ms: r.start,
+            end_ms: r.end,
+        }),
+        stop: p.stop.map(|s| chronicle_ipc::PlaybackStop {
+            kind: match s.kind {
+                StopKind::Gap => chronicle_ipc::PlaybackStopKind::Gap,
+                StopKind::Silence => chronicle_ipc::PlaybackStopKind::Silence,
+                StopKind::End => chronicle_ipc::PlaybackStopKind::End,
+            },
+            resume_at_ms: s.resume_at,
+            resume_found: s.resume_found,
+        }),
+    }
+}
+
 impl DaemonHandler {
+    /// Waits up to `UI_REFRESH_WAIT` for any requested ChronicleUI exclusion
+    /// refresh, so playback stays out of captured audio. A Play press means the
+    /// UI is up, so it asks for a refresh unless the filters already exclude it.
+    fn wait_for_ui_exclusion(&self) {
+        let look_again = self
+            .capture_probe
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|probe| !probe.ui_exclusion_known());
+        let target = if look_again {
+            self.ui_refresh.request()
+        } else {
+            self.ui_refresh.target()
+        };
+        let started = Instant::now();
+        let waited = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(tokio::time::timeout(
+                UI_REFRESH_WAIT,
+                self.ui_refresh.wait_for(target),
+            ))
+        });
+        log::debug!("ui refresh wait {} ms", started.elapsed().as_millis());
+        if waited.is_err() {
+            log::warn!("exclusion refresh took over 500 ms; playing anyway");
+        }
+    }
+
     /// Test accessor: returns the storage handle so tests can seed data and
     /// then exercise the handler against it.
     #[cfg(test)]
@@ -680,31 +736,7 @@ impl RequestHandler for DaemonHandler {
                 id,
                 start_timestamp_ms,
             } => {
-                // A refresh at UI launch can run before macOS lists the app,
-                // and a refresh can fail. A Play press means the UI is up, so
-                // look again unless the filters are known to exclude it.
-                let look_again = self
-                    .capture_probe
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|probe| !probe.ui_exclusion_known());
-                let target = if look_again {
-                    self.ui_refresh.request()
-                } else {
-                    self.ui_refresh.target()
-                };
-                let started = Instant::now();
-                let waited = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(tokio::time::timeout(
-                        UI_REFRESH_WAIT,
-                        self.ui_refresh.wait_for(target),
-                    ))
-                });
-                log::debug!("ui refresh wait {} ms", started.elapsed().as_millis());
-                if waited.is_err() {
-                    log::warn!("exclusion refresh took over 500 ms; playing anyway");
-                }
+                self.wait_for_ui_exclusion();
                 let storage = Arc::clone(&self.storage);
                 let result = tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(async {
@@ -727,6 +759,39 @@ impl RequestHandler for DaemonHandler {
                     },
                     Err(e) => {
                         log::warn!("prepare_playback {id}/{start_timestamp_ms} failed: {e}");
+                        Response::Error {
+                            ok: false,
+                            code: chronicle_ipc::ErrorCode::InvalidRequest,
+                            message: "audio could not be prepared".into(),
+                        }
+                    }
+                }
+            }
+            Request::PreparePlaybackRange { from_ms } => {
+                if !CLOCK_MS.contains(&from_ms) {
+                    log::warn!("prepare_playback_range {from_ms} is outside the clock");
+                    return Response::Error {
+                        ok: false,
+                        code: chronicle_ipc::ErrorCode::InvalidRequest,
+                        message: "audio could not be prepared".into(),
+                    };
+                }
+                self.wait_for_ui_exclusion();
+                let storage = Arc::clone(&self.storage);
+                let result = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        storage
+                            .prepare_playback_range(from_ms, |path| {
+                                chronicle_transcription::decode_opus_mono(path, 48_000)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                    })
+                });
+                match result {
+                    Ok(p) => range_reply(p),
+                    Err(e) => {
+                        log::warn!("prepare_playback_range {from_ms} failed: {e}");
                         Response::Error {
                             ok: false,
                             code: chronicle_ipc::ErrorCode::InvalidRequest,
@@ -2158,6 +2223,273 @@ mod tests {
         let id = insert_audio_file(&handler, start, p).await;
         let message = prepare_error(prepare(&handler, id, start));
         assert!(!message.contains(p), "{message}");
+    }
+
+    /// A 440 Hz tone at 0.2, `seconds` long, continuing the phase from `skip`
+    /// samples, written as Opus. The 1 rad offset keeps a whole-second start
+    /// from landing on a zero crossing.
+    fn write_tone(dir: &std::path::Path, name: &str, seconds: usize, skip: usize) -> String {
+        let path = dir.join("audio").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let samples: Vec<f32> = (skip..skip + 48_000 * seconds)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0 + 1.0).sin() * 0.2)
+            .collect();
+        chronicle_audio::OggOpusEncoder::new(1, 64_000, opus::Application::Voip)
+            .encode_to_file(&samples, &path)
+            .unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn write_samples(dir: &std::path::Path, name: &str, samples: &[f32]) -> String {
+        let path = dir.join("audio").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        chronicle_audio::OggOpusEncoder::new(1, 64_000, opus::Application::Voip)
+            .encode_to_file(samples, &path)
+            .unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn prepare_range(handler: &DaemonHandler, from_ms: i64) -> Response {
+        handler.handle(Request::PreparePlaybackRange { from_ms })
+    }
+
+    fn wav_samples(path: &str) -> Vec<f32> {
+        std::fs::read(path).unwrap()[44..]
+            .chunks(2)
+            .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32_767.0)
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_range_joins_real_segments_without_a_click() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let a = write_tone(dir.path(), "a.opus", 30, 0);
+        let b = write_tone(dir.path(), "b.opus", 30, 48_000 * 30);
+        insert_audio_file(&handler, start, &a).await;
+        insert_audio_file(&handler, start + 30_000, &b).await;
+        let Response::PreparePlaybackRange {
+            ok: true,
+            range: Some(r),
+            ..
+        } = prepare_range(&handler, start)
+        else {
+            panic!("expected a range");
+        };
+        assert_eq!(r.to_ms, start + 60_000);
+        let x = wav_samples(&r.path);
+        let edge = 30_000 * 48;
+        let max_step = x[edge - 4_800..edge + 4_800]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_step < 0.05, "step {max_step} at the boundary");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ranges_prepared_apart_fade_on_both_sides_of_the_handoff() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        for k in 0..3 {
+            let p = write_tone(dir.path(), &format!("t{k}.opus"), 30, 48_000 * 30 * k);
+            insert_audio_file(&handler, start + 30_000 * k as i64, &p).await;
+        }
+        let Response::PreparePlaybackRange {
+            range: Some(r1), ..
+        } = prepare_range(&handler, start)
+        else {
+            panic!("expected range 1");
+        };
+        let Response::PreparePlaybackRange {
+            range: Some(r2), ..
+        } = prepare_range(&handler, start + 60_000)
+        else {
+            panic!("expected range 2");
+        };
+        assert_eq!(r1.to_ms, start + 60_000);
+        let (x1, x2) = (wav_samples(&r1.path), wav_samples(&r2.path));
+        let step = |x: &[f32]| {
+            x.windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert!(
+            x1.last().unwrap().abs() < 0.01,
+            "range 1 ends in the faded hole"
+        );
+        assert!(x2[0].abs() < 0.01, "range 2 fades in");
+        assert!(step(&x1[x1.len() - 4_800..]) < 0.05);
+        assert!(step(&x2[..4_800]) < 0.05);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_range_soft_speech_through_opus_does_not_stop() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let speech = chronicle_storage::playback_timeline::synth::soft_speech(120, -62.0, -45.0, 7);
+        for (i, chunk) in speech.chunks(48_000 * 30).enumerate() {
+            let p = write_samples(dir.path(), &format!("s{i}.opus"), chunk);
+            insert_audio_file(&handler, start + i as i64 * 30_000, &p).await;
+        }
+        let Response::PreparePlaybackRange {
+            range: Some(r),
+            stop,
+            ..
+        } = prepare_range(&handler, start)
+        else {
+            panic!("expected a range");
+        };
+        assert_eq!(r.to_ms, start + 60_000);
+        assert_eq!(stop, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_range_with_no_audio_is_an_end_stop() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let Response::PreparePlaybackRange {
+            ok: true,
+            range: None,
+            run: None,
+            stop: Some(stop),
+        } = prepare_range(&handler, 1_700_000_000_000)
+        else {
+            panic!("expected an end stop");
+        };
+        assert_eq!(stop.kind, chronicle_ipc::PlaybackStopKind::End);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_range_before_a_later_run_is_a_gap_stop_with_no_range() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let a = write_tone(dir.path(), "a.opus", 30, 0);
+        insert_audio_file(&handler, start + 600_000, &a).await;
+        let Response::PreparePlaybackRange {
+            ok: true,
+            range: None,
+            run: None,
+            stop: Some(stop),
+        } = prepare_range(&handler, start)
+        else {
+            panic!("expected a gap stop with no range");
+        };
+        assert_eq!(stop.kind, chronicle_ipc::PlaybackStopKind::Gap);
+        assert_eq!(stop.resume_at_ms, Some(start + 600_000));
+        assert!(stop.resume_found);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_prepare_playback_range_returns_the_same_reply() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let a = write_tone(dir.path(), "a.opus", 30, 0);
+        insert_audio_file(&handler, start, &a).await;
+        assert_eq!(
+            prepare_range(&handler, start),
+            prepare_range(&handler, start)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_range_error_is_fixed_and_names_no_path() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let start = 1_700_000_000_000;
+        let bad = dir.path().join("audio").join("bad.opus");
+        std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        std::fs::write(&bad, b"not opus").unwrap();
+        insert_audio_file(&handler, start, bad.to_str().unwrap()).await;
+        let message = prepare_error(prepare_range(&handler, start));
+        assert_eq!(message, "audio could not be prepared");
+        assert!(!message.contains(bad.to_str().unwrap()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_range_waits_for_a_requested_refresh() {
+        let (handler, _id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        prepare_range(&handler, start);
+        handler.on_connect();
+        let target = handler.ui_refresh.target();
+        let ui = Arc::clone(&handler.ui_refresh);
+        let started = Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ui.complete_through(target);
+        });
+        prepare_range(&handler, start);
+        let elapsed = started.elapsed();
+        assert!(
+            (Duration::from_millis(100)..UI_REFRESH_WAIT).contains(&elapsed),
+            "{elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn range_reply_carries_every_field_and_stop_kind() {
+        use chronicle_ipc::{PlaybackRange, PlaybackRun, PlaybackStop, PlaybackStopKind as W};
+        use chronicle_storage::playback_timeline::{Run, Stop, StopKind as K};
+        for (kind, wire) in [(K::Gap, W::Gap), (K::Silence, W::Silence), (K::End, W::End)] {
+            let reply = range_reply(chronicle_storage::PreparedRange {
+                range: Some(chronicle_storage::RangeFile {
+                    path: "/c/r.wav".into(),
+                    from_ms: 10,
+                    to_ms: 20,
+                }),
+                run: Some(Run {
+                    start: 5,
+                    end: 30,
+                    start_capped: false,
+                    end_capped: true,
+                }),
+                stop: Some(Stop {
+                    kind,
+                    resume_at: Some(40),
+                    resume_found: false,
+                }),
+            });
+            assert_eq!(
+                reply,
+                Response::PreparePlaybackRange {
+                    ok: true,
+                    range: Some(PlaybackRange {
+                        path: "/c/r.wav".into(),
+                        from_ms: 10,
+                        to_ms: 20,
+                    }),
+                    run: Some(PlaybackRun {
+                        start_ms: 5,
+                        end_ms: 30,
+                    }),
+                    stop: Some(PlaybackStop {
+                        kind: wire,
+                        resume_at_ms: Some(40),
+                        resume_found: false,
+                    }),
+                }
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_playback_range_outside_the_clock_is_the_fixed_error() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        for from_ms in [-1, CLOCK_MS.end, i64::MIN, i64::MAX] {
+            assert_eq!(
+                prepare_error(prepare_range(&handler, from_ms)),
+                "audio could not be prepared"
+            );
+        }
+        assert!(matches!(
+            prepare_range(&handler, CLOCK_MS.end - 1),
+            Response::PreparePlaybackRange { ok: true, .. }
+        ));
     }
 
     #[tokio::test]
