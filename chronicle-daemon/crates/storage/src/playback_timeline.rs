@@ -157,8 +157,8 @@ pub struct RangePlan {
     pub scan_end: i64,
 }
 
-/// The range from `from` inside `run`. `rows` holds every row that overlaps
-/// `[from, from + RANGE_MS + SILENCE_MS)`.
+/// The range from `from` inside `run`. `rows` holds at least every row that
+/// overlaps `[from, from + RANGE_MS + SILENCE_MS)`.
 pub fn plan_range(rows: &[Row], run: Run, from: i64) -> RangePlan {
     debug_assert!(
         run.start <= from && from < run.end,
