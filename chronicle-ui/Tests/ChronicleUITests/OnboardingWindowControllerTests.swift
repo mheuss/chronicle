@@ -97,6 +97,7 @@ final class OnboardingWindowControllerTests {
         let (controller, presenter, _) = make(
             state: state, read: read, daemon: daemon, backgroundEnabled: backgroundEnabled,
             now: { clock.now },
+            // Never yields, so the model's own Tasks don't run during the wait.
             sleep: { asked in
                 log.events.append("sleep")
                 log.sleeps.append(asked)
@@ -197,12 +198,40 @@ final class OnboardingWindowControllerTests {
 
     // T19
     @Test func aResumeWhileVisiblePresentsAtOnce() async {
-        let (controller, presenter, _, log) = makeTimed(ready: { _ in true })
+        let (controller, presenter, _, log) = makeTimed(ready: { _ in false })
         await controller.resume()
         #expect(presenter.presents == 1)
+        let before = log.events.count
         await controller.resume()
         #expect(presenter.presents == 2)
-        #expect(log.sleeps.isEmpty)
+        #expect(Array(log.events.dropFirst(before)) == ["present"], "a visible open waited again")
+        controller.model.stop()
+    }
+
+    @Test func aLaunchAtTheMicStepWaits() async {
+        let (controller, _, clock, log) = makeTimed(ready: { $0 >= .milliseconds(100) })
+        await controller.launchCheck()
+        #expect(log.nudgeTimes == [.zero])
+        #expect(clock.offset == .milliseconds(100))
+        #expect(log.events.last == "present")
+        controller.model.stop()
+    }
+
+    @Test func withNoInjectedReadinessTheModelDecides() async {
+        let clock = FakeClock()
+        var sleeps = 0
+        let (controller, presenter, _) = make(
+            state: .started, read: "authorized",
+            now: { clock.now },
+            sleep: { asked in
+                sleeps += 1
+                clock.offset += asked
+                try? await Task.sleep(for: .milliseconds(5))
+            })
+        await controller.resume()
+        #expect(sleeps > 0, "presented before the model's opening mic work finished")
+        #expect(presenter.presents == 1)
+        #expect(controller.model.readyToShowMicStep)
         controller.model.stop()
     }
 

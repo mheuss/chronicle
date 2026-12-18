@@ -103,8 +103,8 @@ final class OnboardingWindowController {
 
     private func isReady() -> Bool { readiness?() ?? model.readyToShowMicStep }
 
-    /// Ends when the step is ready or at the first pass at or after the
-    /// deadline. Each sleep is cut to the time left.
+    /// Ends when the step is ready, when the Task is cancelled, or at the
+    /// first pass at or after the deadline. Each sleep is cut to the time left.
     private func awaitMicStepReady() async {
         let end = now() + Self.waitDeadline
         var lastNudge: ContinuousClock.Instant?
