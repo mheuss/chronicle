@@ -18,6 +18,14 @@ final class FakeOnboardingDaemon: OnboardingDaemon {
     }
 
     func release() { hold = false; gate?.resume(); gate = nil }
+
+    var nudges = 0
+    var onNudge: (@MainActor () -> Void)?
+
+    func nudgeReconnect() {
+        nudges += 1
+        onNudge?()
+    }
 }
 
 @MainActor

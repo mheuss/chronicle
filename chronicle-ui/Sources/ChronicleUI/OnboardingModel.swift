@@ -6,12 +6,20 @@ import Observation
 protocol OnboardingDaemon: AnyObject {
     var isConnected: Bool { get }
     func requestStatus() async throws -> StatusResponse
+    /// Skip the reconnect backoff if the connection is waiting in it.
+    func nudgeReconnect()
 }
 
 extension DaemonConnection: OnboardingDaemon {
     /// A connection whose replies are overdue counts as down, as it does for
     /// `currentStatus`.
     var isConnected: Bool { state == .connected && !replyOverdue }
+
+    /// Acts only in backoff. A nudge during an attempt would cancel its
+    /// handshake, which can't be interrupted, and throw that attempt away.
+    func nudgeReconnect() {
+        if state == .disconnected { reconnectNow() }
+    }
 }
 
 /// The onboarding window's state (CHR-94 design §3). stop() keeps Skip, a
