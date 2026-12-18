@@ -477,11 +477,12 @@ final class OnboardingWindowControllerTests {
     }
 
     @Test func aTurnOnThatBringsTheWindowBackDoesNotRefocus() async {
-        let (controller, _, _) = make(read: "authorized")
+        let (controller, presenter, _) = make(read: "authorized")
         controller.show(.microphone)
         controller.windowBecameKey()
         #expect(await waitUntil { controller.model.micStep == .ready })
         await controller.turnOnMic()
+        #expect(presenter.presents == 2)
         controller.windowBecameKey()
         #expect(controller.model.focusRequest == 1)
         controller.close()
