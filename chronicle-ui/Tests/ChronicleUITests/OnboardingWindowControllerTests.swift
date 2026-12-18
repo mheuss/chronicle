@@ -230,6 +230,7 @@ final class OnboardingWindowControllerTests {
             })
         await controller.resume()
         #expect(sleeps > 0, "presented before the model's opening mic work finished")
+        #expect(clock.offset < OnboardingWindowController.waitDeadline, "waited out the deadline")
         #expect(presenter.presents == 1)
         #expect(controller.model.readyToShowMicStep)
         controller.model.stop()
