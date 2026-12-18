@@ -2851,4 +2851,208 @@ mod tests {
             CapturePhase::Held
         );
     }
+
+    fn reset_phase(s: &CaptureSupervisor<'_, dyn AppMetadataProvider>) {
+        s.phase_mirror
+            .store(CapturePhase::Unset as u8, Ordering::Release);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pause_and_resume_publish_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        reset_phase(&s);
+        s.mark_user_paused(true);
+        assert_eq!(phase(&s), CapturePhase::Paused);
+        reset_phase(&s);
+        s.mark_user_paused(false);
+        assert_eq!(
+            phase(&s),
+            CapturePhase::Recovering,
+            "a resume waits for a fresh read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sleep_and_wake_publish_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        reset_phase(&s);
+        s.mark_system_asleep(true);
+        assert_eq!(phase(&s), CapturePhase::Suspended);
+        reset_phase(&s);
+        s.mark_system_asleep(false);
+        assert_eq!(
+            phase(&s),
+            CapturePhase::Recovering,
+            "the false branch publishes too"
+        );
+        s.mark_system_asleep(true);
+        reset_phase(&s);
+        s.mark_system_awake();
+        assert_eq!(
+            phase(&s),
+            CapturePhase::Recovering,
+            "a wake waits for a fresh read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lock_and_unlock_publish_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let (lock, reader) = lock_cell(LockReading::Unlocked);
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_lock_reader(reader);
+        *lock.lock().unwrap() = LockReading::Locked;
+        reset_phase(&s);
+        assert!(s.refresh_lock());
+        assert_eq!(phase(&s), CapturePhase::Suspended);
+        *lock.lock().unwrap() = LockReading::Unlocked;
+        reset_phase(&s);
+        assert!(s.refresh_lock());
+        assert_eq!(phase(&s), CapturePhase::Recovering);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn screen_recording_reads_publish_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        reset_phase(&s);
+        s.apply_sr_read(true);
+        assert_eq!(phase(&s), CapturePhase::PermissionDenied);
+        reset_phase(&s);
+        s.apply_sr_read(false);
+        assert_eq!(phase(&s), CapturePhase::Recovering);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failures_publish_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        reset_phase(&s);
+        s.record_failure(StopCause::Other, Instant::now());
+        assert_eq!(
+            phase(&s),
+            CapturePhase::Recovering,
+            "a single death restarts by itself"
+        );
+        for _ in 1..DeathBudget::MAX_DEATHS - 1 {
+            s.record_failure(StopCause::Other, Instant::now());
+        }
+        reset_phase(&s);
+        s.record_failure(StopCause::Other, Instant::now());
+        assert_eq!(phase(&s), CapturePhase::Held);
+        reset_phase(&s);
+        s.clear_failure();
+        assert_eq!(phase(&s), CapturePhase::Recovering);
+        reset_phase(&s);
+        s.record_failure(StopCause::UserStopped, Instant::now());
+        assert_eq!(phase(&s), CapturePhase::Paused);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detaching_the_runtime_publishes_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        s.phase_mirror
+            .store(CapturePhase::Live as u8, Ordering::Release);
+        assert!(s.detach_runtime().is_none());
+        assert_eq!(phase(&s), CapturePhase::Recovering);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_publishes_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mirror = Arc::new(AtomicU8::new(CapturePhase::Unset as u8));
+        let s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_phase_mirror(Arc::clone(&mirror));
+        mirror.store(CapturePhase::Live as u8, Ordering::Release);
+        assert!(!s.shutdown().await);
+        assert_eq!(
+            CapturePhase::from_u8(mirror.load(Ordering::Acquire)),
+            CapturePhase::Recovering
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_capture_publishes_the_phase() {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        s.phase_mirror
+            .store(CapturePhase::Live as u8, Ordering::Release);
+        assert_eq!(s.stop_capture(&audio).await, ReconcileOutcome::Stopped);
+        assert_eq!(phase(&s), CapturePhase::Recovering);
+    }
 }
