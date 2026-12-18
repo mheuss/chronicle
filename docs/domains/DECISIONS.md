@@ -1202,3 +1202,15 @@ what was true during the walk, not of the tree today.
   and transcription. The transcription domain calls it around model checks,
   and around model loads after startup. It sets how the daemon's own work is
   scheduled. It belongs with the process and not with any one kind of work.
+
+- **[2026-12-18] Check 8's stray-source sweep skips what git ignores.** The
+  sweep walks the whole tree with find. Locally it counted ignored files as
+  source outside every root: the probes under `docs/plans/chr-212-evidence/`
+  and every nested worktree under `.claude/worktrees/`. CI has neither, so
+  check 8 failed locally and passed in CI. In a git checkout the sweep now
+  drops every path `git check-ignore` reports. That trusts the local ignore
+  rules, `.git/info/exclude` included, and it makes the local result match
+  CI. Tracked files are never reported as ignored, so a committed stray still
+  fails. Outside a git checkout the sweep works as before. Three falsify cases
+  cover it on a git fixture that reads no global git config. The harness is at
+  77 cases, 76 bit, one no-op control.

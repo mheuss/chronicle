@@ -601,12 +601,16 @@ run_synth "a .swift beside Sources rather than inside it" check8_coverage.sh \
     'mkdir -p repo/chronicle-ui/Widgets && echo "struct X {}" > repo/chronicle-ui/Widgets/Stray.swift' \
     'check8: source files outside every known root'
 # In a git checkout the sweep skips what git ignores, so local scratch files
-# match what CI sees. The first case passes only with the filter in place. The
-# other two keep the sweep honest when git ignores some paths and when it
-# ignores none, which is CI's clean checkout.
+# match what CI sees. The first case passes only with the filter in place, and
+# its second file needs check-ignore's -z, which leaves non-ASCII names
+# unquoted. The other two keep the sweep honest when git ignores some paths
+# and when it ignores none, which is CI's clean checkout. The fixture's git
+# reads no global or system config, so a user's own excludes can't change it.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 run_synth "an ignored stray in a git repo is skipped" check8_coverage.sh \
     'git init -q repo && printf "scratch/\n" > repo/.gitignore &&
-     mkdir -p repo/scratch && echo "fn main(){}" > repo/scratch/probe.rs' \
+     mkdir -p repo/scratch && echo "fn main(){}" > repo/scratch/probe.rs &&
+     echo "fn main(){}" > repo/scratch/pröbe.rs' \
     'check8: 2 inventory paths' 0
 run_synth "an unignored stray beside an ignored one" check8_coverage.sh \
     'git init -q repo && printf "scratch/\n" > repo/.gitignore &&
@@ -616,6 +620,7 @@ run_synth "an unignored stray beside an ignored one" check8_coverage.sh \
 run_synth "a stray in a git repo that ignores nothing" check8_coverage.sh \
     'git init -q repo && mkdir -p repo/extra && echo "fn main(){}" > repo/extra/stray.rs' \
     '  extra/stray.rs'
+unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
 # Four siblings report a short register row by name. check8 did not, and read the
 # missing cells as a domain that owns nothing.
 run_synth "a truncated register row is named, not inferred" check8_coverage.sh \

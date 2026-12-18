@@ -83,13 +83,18 @@ STRAY=$(cd "$REPO_ABS" && /usr/bin/find . \
 
 # In a git checkout, drop what git ignores. Local scratch files and nested
 # worktrees are ignored, and CI has neither, so without this the check fails
-# locally and passes in CI. check-ignore exits 1 when it finds nothing ignored.
+# locally and passes in CI. check-ignore exits 1 when it finds nothing ignored,
+# and grep exits 1 when it filters out every line. Without -z, check-ignore
+# quotes non-ASCII names and the grep below never matches them.
 if [ -n "$STRAY" ] && git -C "$REPO_ABS" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    IGNORED=$(cd "$REPO_ABS" && printf '%s\n' "$STRAY" | git check-ignore --stdin)
+    IGNORED=$(cd "$REPO_ABS" && printf '%s\n' "$STRAY" | tr '\n' '\0' \
+        | git check-ignore -z --stdin | tr '\0' '\n')
     rc=$?
     [ "$rc" -le 1 ] || { echo "check8: git check-ignore failed (exit $rc)"; exit 1; }
     if [ -n "$IGNORED" ]; then
         STRAY=$(printf '%s\n' "$STRAY" | grep -vxF -f <(printf '%s\n' "$IGNORED"))
+        rc=$?
+        [ "$rc" -le 1 ] || { echo "check8: filtering out ignored paths failed (grep exit $rc)"; exit 1; }
     fi
 fi
 if [ -n "$STRAY" ]; then
