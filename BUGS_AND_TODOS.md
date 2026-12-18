@@ -60,6 +60,30 @@ mutation that shows it.
   survive: return `None` for `"mic"` in `from_column`, or swap
   `start_capped` and `end_capped` in a one-sided case.
 
+- **`Track.source` is never read.** Review ledger row 16, branch
+  `mrheuss/chr-227-daemon-range-api`. Each `Track` is one source, and
+  `window_levels` only iterates them, so the label is never consulted. Fix:
+  drop the field and the `source` argument of the test helper `track`, or read
+  it in a per-source log line if one is ever added.
+
+- **The `synth` fixtures ship in the storage crate's public API.** Review
+  ledger row 18, branch `mrheuss/chr-227-daemon-range-api`. The daemon's
+  handler tests import them, and the crate has no `test-support` feature.
+  Fix: gate `pub mod synth` behind `#[cfg(any(test, feature = "test-support"))]`
+  and enable that feature from the daemon's dev-dependencies.
+
+- **A row that covers part of a window has its level diluted.** Review ledger
+  row 19, branch `mrheuss/chr-227-daemon-range-api`. `window_levels` takes the
+  RMS over the whole second, so 200 ms of speech at -50 dBFS in an otherwise
+  empty window measures about -57 dBFS and reads `Silent`. It only affects
+  row edges, since gaps of 10 s or less join a run. Fix if it shows up: take
+  the RMS over the covered part only.
+
+- **`Level::Uncovered`'s doc says "shorter than 1 s".** Review ledger row 21,
+  branch `mrheuss/chr-227-daemon-range-api`. A window cut only by the run end
+  still reads a full second of samples. Fix: "a quiet window cut short by the
+  scan end or the run's end", as the `window_levels` doc says.
+
 ## UI tests
 
 - **`runHelperGivesUpAtTheTimeout` can't tell whether the child was killed.**
