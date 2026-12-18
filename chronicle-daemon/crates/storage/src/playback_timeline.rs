@@ -297,6 +297,58 @@ pub fn first_audible(levels: &[Level]) -> Option<usize> {
     levels.iter().position(|l| *l == Level::Audible)
 }
 
+/// Length of each fade at a segment-boundary hole: 2 ms.
+pub const FADE_SAMPLES: usize = 96;
+
+/// One source's decoded segments placed on a buffer of `len` samples that
+/// starts at `from`. Each segment is clipped to its own `[start, end)`. Where a
+/// segment's audio stops short of its `end`, its last samples fade out, and a
+/// segment that starts at that `end` fades in.
+pub fn place_track(from: i64, len: usize, segments: &[(Row, Vec<f32>)]) -> Vec<f32> {
+    let mut out = vec![0.0f32; len];
+    let mut ordered: Vec<&(Row, Vec<f32>)> = segments.iter().collect();
+    ordered.sort_by_key(|(r, _)| (r.start, r.id));
+    let mut short_end: Option<i64> = None;
+    for (row, decoded) in ordered {
+        let want = ((row.end - row.start) * SAMPLES_PER_MS) as usize;
+        let mut samples = decoded[..decoded.len().min(want)].to_vec();
+        if short_end == Some(row.start) {
+            let n = FADE_SAMPLES.min(samples.len());
+            for (k, s) in samples.iter_mut().take(n).enumerate() {
+                *s *= k as f32 / n as f32;
+            }
+        }
+        short_end = None;
+        if samples.len() < want {
+            let n = FADE_SAMPLES.min(samples.len());
+            let last = samples.len();
+            for k in 0..n {
+                samples[last - 1 - k] *= k as f32 / n as f32;
+            }
+            short_end = Some(row.end);
+        }
+        let offset = (row.start - from) * SAMPLES_PER_MS;
+        for (k, s) in samples.iter().enumerate() {
+            let at = offset + k as i64;
+            if at >= 0 && (at as usize) < len {
+                out[at as usize] += s;
+            }
+        }
+    }
+    out
+}
+
+/// The sum of each track's first `len` samples. The WAV writer clamps.
+pub fn mix(tracks: &[Vec<f32>], len: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; len];
+    for t in tracks {
+        for (o, s) in out.iter_mut().zip(t.iter()) {
+            *o += s;
+        }
+    }
+    out
+}
+
 /// Synthetic test signals for the silence rule. No recorded audio is used.
 pub mod synth {
     use super::rms;
@@ -754,5 +806,76 @@ mod tests {
         assert_eq!(window_levels(0, 1_500, 1_500, &t)[1], Level::Audible);
         let t = [track(Source::System, 0, vec![0.5; 2_000 * 48])];
         assert_eq!(window_levels(0, 2_000, 1_500, &t)[1], Level::Audible);
+    }
+
+    #[test]
+    fn place_track_puts_a_segment_at_its_start_offset() {
+        let row = sys(1, 1_000, 2_000);
+        let out = place_track(0, 3_000 * 48, &[(row, vec![0.5; 48_000])]);
+        assert_eq!(out[1_000 * 48 - 1], 0.0);
+        assert_eq!(out[1_500 * 48], 0.5);
+        assert_eq!(out[2_000 * 48], 0.0);
+    }
+
+    #[test]
+    fn place_track_trims_a_head_before_from() {
+        let row = sys(1, 0, 2_000);
+        let mut decoded = vec![0.1; 48_000];
+        decoded.extend(vec![0.7; 48_000]);
+        let out = place_track(1_000, 1_000 * 48, &[(row, decoded)]);
+        assert_eq!(out[0], 0.7);
+    }
+
+    #[test]
+    fn place_track_clips_padding_past_a_segments_end() {
+        let row = sys(1, 0, 1_000);
+        let out = place_track(0, 2_000 * 48, &[(row, vec![0.5; 2 * 48_000])]);
+        assert_eq!(out[1_000 * 48], 0.0);
+    }
+
+    #[test]
+    fn a_short_segment_fades_out_and_its_follower_fades_in() {
+        let a = sys(1, 0, 1_000);
+        let b = sys(2, 1_000, 2_000);
+        let short = vec![0.5; 48_000 - 312];
+        let out = place_track(0, 2_000 * 48, &[(a, short), (b, vec![0.5; 48_000])]);
+        let hole_start = 48_000 - 312;
+        assert!(out[hole_start - 1].abs() < 0.01);
+        assert_eq!(out[hole_start], 0.0);
+        assert!(out[48_000].abs() < 0.01);
+        assert_eq!(out[48_000 + FADE_SAMPLES], 0.5);
+        let max_step = out
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_step <= 0.5 / FADE_SAMPLES as f32 + 1e-6, "{max_step}");
+    }
+
+    #[test]
+    fn a_full_length_segment_is_not_faded() {
+        let a = sys(1, 0, 1_000);
+        let b = sys(2, 1_000, 2_000);
+        let out = place_track(
+            0,
+            2_000 * 48,
+            &[(a, vec![0.5; 48_000]), (b, vec![0.5; 48_000])],
+        );
+        assert!(out.iter().all(|s| *s == 0.5));
+    }
+
+    #[test]
+    fn mix_sums_sources_and_opposite_polarity_cancels() {
+        let m = mix(&[vec![0.25; 4], vec![0.5; 4]], 4);
+        assert_eq!(m, vec![0.75; 4]);
+        let m = mix(&[vec![0.5; 4], vec![-0.5; 4]], 4);
+        assert!(m.iter().all(|s| s.abs() < 1e-6));
+    }
+
+    #[test]
+    fn two_loud_sources_clamp_in_the_wav_without_wrapping() {
+        let m = mix(&[vec![0.9; 4], vec![0.9; 4]], 4);
+        let wav = crate::playback_cache::wav_bytes(&m);
+        let first = i16::from_le_bytes([wav[44], wav[45]]);
+        assert_eq!(first, 32_767);
     }
 }
