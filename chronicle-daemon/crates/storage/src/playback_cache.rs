@@ -1537,9 +1537,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_row_that_starts_before_from_counts_toward_the_fingerprint() {
         let (_d, s) = storage(2).await;
-        let a = insert_row(&s, 50_000, 80_000, "system").await;
-        let b = insert_row(&s, 80_000, 110_000, "system").await;
-        let name = write_range(&s, &[(a, 50_000), (b, 80_000)], 60_000, 110_000, 110_000);
+        let a = insert_row(&s, 30_001, 60_001, "system").await;
+        let b = insert_row(&s, 60_001, 90_001, "system").await;
+        let name = write_range(&s, &[(a, 30_001), (b, 60_001)], 60_000, 90_001, 90_001);
         s.playback.reconcile(&s.pool, None).unwrap();
         assert_eq!(cache_files(&s), vec![name]);
         direct(&s)
