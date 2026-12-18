@@ -47,13 +47,6 @@ mutation that shows it.
   hand-built `Run`. Fix: start its second row at 40_000, so the fixture is a
   run `joined_runs` could produce.
 
-- **`joined_runs` trusts `start <= end`.** Review ledger row 6, branch
-  `mrheuss/chr-227-daemon-range-api`. `audio_segments` has no CHECK that
-  `end_timestamp >= start_timestamp`. A zero-length row past a run's end
-  stretches the run by up to 10 s. A later row can then join across a gap of up
-  to 20 s. Capture never writes such a row. Fix if one ever appears: skip rows
-  with `end <= start` in `joined_runs`.
-
 - **A few small timeline paths have no test.** Review ledger row 8, branch
   `mrheuss/chr-227-daemon-range-api`. `Source::from_column`, an error from
   `walk_run`'s `rows_in`, and a walk capped on one side only. Mutations that

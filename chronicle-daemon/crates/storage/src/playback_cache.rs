@@ -129,8 +129,21 @@ pub(crate) fn parse_any(name: &str) -> Option<CacheName> {
         .or_else(|| RangeName::parse(name).map(CacheName::Range))
 }
 
-/// Rows up to `MAX_SEGMENT_MS` long that overlap `[lo, hi)`, with their audio
-/// paths, oldest first.
+/// A stored row the timeline can use: longer than zero and at most
+/// `MAX_SEGMENT_MS`. Capture never writes any other, but the schema allows it.
+const VALID_ROW_SQL: &str =
+    "end_timestamp > start_timestamp AND end_timestamp - start_timestamp <= 30000";
+
+fn warn_invalid_row(id: i64) {
+    static SEEN: std::sync::OnceLock<Mutex<HashSet<i64>>> = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    if seen.lock().map(|mut s| s.insert(id)).unwrap_or(false) {
+        log::warn!("playback: segment {id} has an invalid span and is skipped");
+    }
+}
+
+/// Valid rows that overlap `[lo, hi)`, with their audio paths, oldest first.
+/// A row outside `VALID_ROW_SQL` is skipped with one warning by id.
 pub(crate) fn rows_overlapping(conn: &Connection, lo: i64, hi: i64) -> Result<Vec<(Row, String)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, start_timestamp, end_timestamp, source, audio_path FROM audio_segments \
@@ -149,6 +162,13 @@ pub(crate) fn rows_overlapping(conn: &Connection, lo: i64, hi: i64) -> Result<Ve
     let mut out = Vec::new();
     for row in rows {
         let (id, start, end, source, path) = row?;
+        if !end
+            .checked_sub(start)
+            .is_some_and(|len| len > 0 && len <= MAX_SEGMENT_MS)
+        {
+            warn_invalid_row(id);
+            continue;
+        }
         if let Some(source) = Source::from_column(&source) {
             out.push((
                 Row {
@@ -197,9 +217,12 @@ fn tracks_of(from: i64, len: usize, decoded: &[(Row, Vec<f32>)]) -> Vec<Track> {
 /// then joins the run past `run_end`, the live run is longer, so the stop is
 /// `End` and the caller's retry plans against the grown run.
 fn stop_after_run(conn: &Connection, run_end: i64) -> Result<Stop> {
-    let grew: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM audio_segments WHERE start_timestamp > ?1 \
-         AND start_timestamp <= ?2 AND end_timestamp > ?3)",
+    let read = conn.unchecked_transaction()?;
+    let grew: bool = read.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM audio_segments WHERE start_timestamp > ?1 \
+             AND start_timestamp <= ?2 AND end_timestamp > ?3 AND {VALID_ROW_SQL})"
+        ),
         rusqlite::params![
             run_end.saturating_sub(MAX_SEGMENT_MS),
             run_end.saturating_add(GAP_MS),
@@ -207,20 +230,26 @@ fn stop_after_run(conn: &Connection, run_end: i64) -> Result<Stop> {
         ],
         |r| r.get(0),
     )?;
-    if grew {
-        return Ok(Stop {
+    let stop = if grew {
+        Stop {
             kind: StopKind::End,
             resume_at: None,
             resume_found: false,
-        });
-    }
-    stop_after(conn, run_end)
+        }
+    } else {
+        stop_after(&read, run_end)?
+    };
+    read.commit()?;
+    Ok(stop)
 }
 
 /// The first start at or after `at`: a gap stop, or the end when none exists.
 fn stop_after(conn: &Connection, at: i64) -> Result<Stop> {
     let next: Option<i64> = conn.query_row(
-        "SELECT MIN(start_timestamp) FROM audio_segments WHERE start_timestamp >= ?1",
+        &format!(
+            "SELECT MIN(start_timestamp) FROM audio_segments \
+             WHERE start_timestamp >= ?1 AND {VALID_ROW_SQL}"
+        ),
         [at],
         |r| r.get(0),
     )?;
@@ -2203,15 +2232,8 @@ mod tests {
         let c = Arc::new(AtomicUsize::new(0));
         seg(&s, "loud", T, 30_000, "system").await;
         let db = s.base_dir().join("chronicle.db");
-        *s.playback.after_walk.lock().unwrap() = Some(Box::new(move || {
-            rusqlite::Connection::open(&db)
-                .unwrap()
-                .execute(
-                    "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?2, 'system', 'audio/loud-30000-late.opus')",
-                    rusqlite::params![T + 30_000, T + 60_000],
-                )
-                .unwrap();
-        }));
+        *s.playback.after_walk.lock().unwrap() =
+            Some(insert_late(db, "system", "loud", T + 30_000, T + 60_000));
         let first = prep(&s, T, &c).await;
         *s.playback.after_walk.lock().unwrap() = None;
         assert_eq!(first.range.unwrap().to_ms, T + 30_000);
@@ -2671,15 +2693,8 @@ mod tests {
         seg(&s, "quiet", T + 20_000, 30_000, "system").await;
         seg(&s, "quiet", T + 50_000, 30_000, "system").await;
         let db = s.base_dir().join("chronicle.db");
-        *s.playback.after_walk.lock().unwrap() = Some(Box::new(move || {
-            rusqlite::Connection::open(&db)
-                .unwrap()
-                .execute(
-                    "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?2, 'system', 'audio/loud-30000-late.opus')",
-                    rusqlite::params![T + 80_000, T + 110_000],
-                )
-                .unwrap();
-        }));
+        *s.playback.after_walk.lock().unwrap() =
+            Some(insert_late(db, "system", "loud", T + 80_000, T + 110_000));
         let p = prep(&s, T, &c).await;
         *s.playback.after_walk.lock().unwrap() = None;
         assert_eq!(p.range.unwrap().to_ms, T + 20_000);
@@ -2754,5 +2769,28 @@ mod tests {
         assert_eq!(stop.kind, StopKind::Silence);
         assert_eq!(stop.resume_at, Some(T + 80_000));
         assert!(stop.resume_found);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_with_an_invalid_span_is_skipped_without_a_panic() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        let conn = rusqlite::Connection::open(s.base_dir().join("chronicle.db")).unwrap();
+        for (start, end) in [
+            (T, i64::MAX),
+            (T + 5_000, T + 4_000),
+            (T + 6_000, T + 6_000),
+        ] {
+            conn.execute(
+                "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?2, 'system', 'audio/loud-30000-bad.opus')",
+                rusqlite::params![start, end],
+            )
+            .unwrap();
+        }
+        let p = prep(&s, T + 1_000, &c).await;
+        assert!(p.range.is_none());
+        assert!(p.run.is_none());
+        assert_eq!(p.stop.unwrap().kind, StopKind::End);
+        assert_eq!(c.load(Ordering::SeqCst), 0);
     }
 }
