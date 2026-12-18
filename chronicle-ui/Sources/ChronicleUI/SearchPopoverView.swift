@@ -23,6 +23,10 @@ struct SearchPopoverView: View {
     /// else would ever tell the user the click did nothing.
     @State private var provisionRejection: String?
 
+    enum SearchFocus: Hashable { case field, results }
+    @FocusState private var focus: SearchFocus?
+    @State private var selection: RowKey?
+
     /// Which message the search area should render. A pure function of the
     /// inputs so it can be unit-tested without driving the SwiftUI view — the
     /// CHR-68 error-vs-no-match disambiguation lives here.
@@ -60,6 +64,47 @@ struct SearchPopoverView: View {
         if !isLoading && searchError { return .searchFailed }
         if !isLoading && !hasResults { return .noMatches }
         return .results
+    }
+
+    /// Where a result row opens.
+    enum OpenTarget: Equatable {
+        case screenshot(Int64)
+        case transcript(TranscriptRef)
+    }
+
+    nonisolated static func openTarget(for hit: SearchHit) -> OpenTarget? {
+        switch hit.source {
+        case .screen: .screenshot(hit.id)
+        case .audio: .transcript(TranscriptRef(id: hit.id, startTimestampMs: hit.timestampMs))
+        case .unknown: nil
+        }
+    }
+
+    /// The first row the list can select. Unknown rows can't be selected.
+    nonisolated static func firstKey(_ results: [SearchHit]) -> RowKey? {
+        results.first { $0.source != .unknown }?.rowKey
+    }
+
+    nonisolated static func isFirst(_ key: RowKey?, in results: [SearchHit]) -> Bool {
+        guard let key else { return false }
+        return key == firstKey(results)
+    }
+
+    nonisolated static func hit(for key: RowKey?, in results: [SearchHit]) -> SearchHit? {
+        guard let key else { return nil }
+        return results.first { $0.rowKey == key }
+    }
+
+    nonisolated static func retained(_ key: RowKey?, in results: [SearchHit]) -> RowKey? {
+        hit(for: key, in: results)?.rowKey
+    }
+
+    /// The selection once new results land. Only a focused list keeps one.
+    nonisolated static func selectionAfterResultsChange(
+        _ key: RowKey?, in results: [SearchHit], listFocused: Bool
+    ) -> RowKey? {
+        guard listFocused else { return nil }
+        return retained(key, in: results) ?? firstKey(results)
     }
 
     var body: some View {
@@ -138,6 +183,13 @@ struct SearchPopoverView: View {
             .font(.callout)
         }
         .frame(width: 420, height: 520)
+        .background(WindowObserver(onOpen: popoverOpened))
+        .onChange(of: focus) { _, new in
+            if new == .results, selection == nil { selection = Self.firstKey(results) }
+        }
+        .onChange(of: results) { _, new in
+            selection = Self.selectionAfterResultsChange(selection, in: new, listFocused: focus == .results)
+        }
         .task {
             connection.connect()
         }
@@ -229,6 +281,17 @@ struct SearchPopoverView: View {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField("Search what you've seen", text: $query)
                         .textFieldStyle(.plain)
+                        .focused($focus, equals: .field)
+                        .onKeyPress(.downArrow, phases: .down) { press in
+                            // Shift-Down and the like stay with the field for text selection.
+                            guard press.modifiers.isDisjoint(with: [.shift, .command, .option, .control]) else {
+                                return .ignored
+                            }
+                            guard let first = Self.firstKey(results) else { return .ignored }
+                            selection = first
+                            focus = .results
+                            return .handled
+                        }
                     if isLoading {
                         ProgressView().controlSize(.small)
                     }
@@ -286,33 +349,35 @@ struct SearchPopoverView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .results:
-            List(results, id: \.rowKey) { hit in
+            List(results, id: \.rowKey, selection: $selection) { hit in
                 switch hit.source {
-                case .screen:
-                    // [A11y] Button row. Keyboard opening doesn't work yet (CHR-201).
-                    Button {
-                        NSApp.activate(ignoringOtherApps: true)
-                        openWindow(id: "screenshot", value: hit.id)
-                    } label: {
-                        ResultRow(hit: hit)
-                    }
-                    .buttonStyle(.plain)
-                case .audio:
-                    Button {
-                        NSApp.activate(ignoringOtherApps: true)
-                        let ref = TranscriptRef(id: hit.id, startTimestampMs: hit.timestampMs)
-                        autoplay.request(ref)
-                        openWindow(id: "transcript", value: ref)
-                    } label: {
-                        ResultRow(hit: hit)
-                    }
-                    .buttonStyle(.plain)
+                case .screen, .audio:
+                    // Not a Button: in a selectable List a row Button's click only selects.
+                    ResultRow(hit: hit)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(TapGesture().onEnded { open(hit) })
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { open(hit) }
                 case .unknown:
                     ResultRow(hit: hit)
                         .accessibilityElement(children: .combine)
+                        .selectionDisabled()
                 }
             }
             .listStyle(.plain)
+            .focused($focus, equals: .results)
+            .onKeyPress(.return, phases: .down) { _ in
+                guard let hit = Self.hit(for: selection, in: results) else { return .ignored }
+                open(hit)
+                return .handled
+            }
+            .onKeyPress(.upArrow, phases: .down) { _ in
+                guard Self.isFirst(selection, in: results) else { return .ignored }
+                focus = .field
+                return .handled
+            }
         }
     }
 
@@ -358,12 +423,79 @@ struct SearchPopoverView: View {
         }
     }
 
+    /// Each open starts in the field with the query selected, so typing replaces it.
+    private func popoverOpened(_ window: NSWindow) {
+        selection = nil
+        focus = .field
+        // A field that already had focus doesn't re-select its text, so select it after focus lands.
+        DispatchQueue.main.async {
+            (window.firstResponder as? NSTextView)?.selectAll(nil)
+        }
+    }
+
     private func resumeCapture() {
         // Do NOT pre-dismiss the banner. `connection.resumeCapture` refreshes
         // status on success, which calls `StartupAlertState.evaluate(status:)`
         // and auto-dismisses via the resume edge. Pre-dismissing here would
         // hide the warning even when the daemon failed to resume.
         Task { _ = try? await connection.resumeCapture() }
+    }
+
+    private func open(_ hit: SearchHit) {
+        guard let target = Self.openTarget(for: hit) else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        switch target {
+        case .screenshot(let id):
+            openWindow(id: "screenshot", value: id)
+        case .transcript(let ref):
+            autoplay.request(ref)
+            openWindow(id: "transcript", value: ref)
+        }
+    }
+}
+
+/// Calls `onOpen` each time the window holding this view turns visible,
+/// including when it is already visible as the view arrives.
+private struct WindowObserver: NSViewRepresentable {
+    let onOpen: (NSWindow) -> Void
+
+    final class ObservingView: NSView {
+        var onOpen: (NSWindow) -> Void = { _ in }
+
+        // A selector observer is dropped by NotificationCenter when the view is freed.
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+            guard let window else { return }
+            center.addObserver(
+                self, selector: #selector(occlusionChanged(_:)),
+                name: NSWindow.didChangeOcclusionStateNotification, object: window
+            )
+            // Deferred: this can run inside a SwiftUI update, which must not write state.
+            DispatchQueue.main.async { [weak self] in self?.reportIfVisible() }
+        }
+
+        @objc private func occlusionChanged(_ note: Notification) {
+            reportIfVisible()
+        }
+
+        private func reportIfVisible() {
+            guard let window, window.occlusionState.contains(.visible) else { return }
+            onOpen(window)
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> ObservingView {
+        let view = ObservingView()
+        view.onOpen = onOpen
+        return view
+    }
+
+    func updateNSView(_ nsView: ObservingView, context: Context) {
+        nsView.onOpen = onOpen
     }
 }
 
