@@ -51,6 +51,15 @@ struct CaptureAvailabilityTests {
         #expect(classify(.connected, statusWithCapture(state: state, paused: false)) == .notCapturing)
     }
 
+    @Test func recoveringHeldAndSuspended() {
+        #expect(classify(.connected, statusWithCapture(state: "recovering", paused: false)) == .recovering)
+        #expect(classify(.connected, statusWithCapture(state: "suspended", paused: false)) == .recovering)
+        #expect(classify(.connected, statusWithCapture(state: "held", paused: false)) == .held)
+        #expect(classify(.connected, statusWithCapture(state: "held", paused: true)) == .paused)
+        #expect(classify(.connected, statusWithCapture(state: "held", paused: false),
+                         losing: [.screenshotSave]) == .held, "loss refines only capturing")
+    }
+
     @Test func losingDataOnlyReplacesCapturing() {
         let loss: Set<LossPipeline> = [.screenshotSave]
         #expect(classify(.connected, statusWithCapture(state: "running", paused: false), losing: loss)
@@ -145,6 +154,8 @@ struct CaptureAvailabilityTests {
             case .paused: expected = "Paused"
             case .capturing: expected = "Active"
             case .losingData: expected = "Active, but losing data"
+            case .recovering: expected = "Recovering… capture will resume on its own."
+            case .held: expected = "Stopped after repeated failures"
             case .notCapturing: expected = "Not capturing"
             }
             #expect(CaptureAvailabilityCopy.settingsText(a) == expected)

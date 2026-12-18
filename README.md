@@ -179,13 +179,15 @@ template image. Each state has its own shape:
 - `ellipsis.circle`: Chronicle is starting.
 - `questionmark.circle`: Chronicle can't check Screen Recording right now.
 - `exclamationmark.triangle.fill`: capture is running but losing screenshots or their text.
+- `arrow.clockwise.circle`: capture is down, and Chronicle is bringing it back.
+- `stop.circle`: capture stopped after repeated failures. Pause, then resume to try again.
 - `lock.circle`: Chronicle needs Screen Recording.
 - `xmark.circle`: Chronicle isn't running.
 - `exclamationmark.circle`: the daemon is up but capture is not running.
 
 The Status row in Settings shows the same states in color. Running is green.
 Paused and background capture off are orange. Starting, can't check Screen
-Recording, and losing data are yellow. The other three are red.
+Recording, recovering, and losing data are yellow. The other four are red.
 
 Left-click the icon to open the search popover, or use `Cmd+,` for Settings.
 

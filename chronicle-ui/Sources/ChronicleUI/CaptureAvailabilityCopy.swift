@@ -14,6 +14,8 @@ enum CaptureAvailabilityCopy {
         case .paused: "Paused"
         case .capturing: "Active"
         case .losingData: "Active, but losing data"
+        case .recovering: "Recovering… capture will resume on its own."
+        case .held: "Stopped after repeated failures"
         case .notCapturing: "Not capturing"
         }
     }
@@ -28,6 +30,8 @@ enum CaptureAvailabilityCopy {
         case .paused: "Chronicle capture paused"
         case .capturing: "Chronicle capture active"
         case .losingData: "Chronicle capture active, but losing data"
+        case .recovering: "Chronicle capture recovering"
+        case .held: "Chronicle capture stopped after repeated failures"
         case .notCapturing: "Chronicle capture stopped"
         }
     }
