@@ -94,7 +94,7 @@ final class DaemonConnection {
     private var reconnectTask: Task<Void, Never>?
     private var requestQueue: Task<Void, Never>?
 
-    private var sessionAnswered = false
+    @ObservationIgnored private var sessionAnswered = false
 
     /// Establishes a connection and returns a connected descriptor.
     ///

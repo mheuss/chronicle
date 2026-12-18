@@ -108,10 +108,12 @@ struct DaemonConnectionReconnectTests {
 
     @MainActor final class Attempts { var count = 0 }
 
-    enum Peer: Equatable { case drop, answerThenClose, answerThenStall, refuse }
+    enum Peer: Equatable { case drop, answerThenClose, answerThenStall, malformed, refuse }
 
     static let statusLine =
         #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"0.0.1"}}"# + "\n"
+
+    static let malformedLine = #"{"unexpected":"shape"}"# + "\n"
 
     /// A factory whose attempts, counted from 0, behave as `peer` says.
     func scriptedFactory(
@@ -125,12 +127,12 @@ struct DaemonConnectionReconnectTests {
             let fd = try log.make()
             #expect(setNoSigPipe(fd))
             let serverFD = log.pairs.last!.serverFD
-            let line = Self.statusLine
+            let line = behavior == .malformed ? Self.malformedLine : Self.statusLine
             log.track(blockingServer {
                 defer { Darwin.close(serverFD) }
                 guard behavior != .drop, readLineSync(from: serverFD) != nil else { return }
                 guard writeAll(line, to: serverFD) else { return }
-                guard behavior == .answerThenStall else { return }
+                guard behavior == .answerThenStall || behavior == .malformed else { return }
                 while readLineSync(from: serverFD) != nil {}
             })
             return fd
@@ -158,7 +160,7 @@ struct DaemonConnectionReconnectTests {
     func cancelledBackoffWaitThrows() async throws {
         let recorder = BackoffRecorder()
         let wait = Task { try await recorder.sleep(.seconds(1)) }
-        await waitUntil { recorder.waits.count == 1 }
+        #expect(await waitUntil { recorder.waits.count == 1 })
         wait.cancel()
         await #expect(throws: CancellationError.self) { try await wait.value }
     }
@@ -201,6 +203,20 @@ struct DaemonConnectionReconnectTests {
         conn.connect()
         let waits = await steppedWaits(recorder, count: 4)
         #expect(waits == [.seconds(1), .seconds(2), .seconds(4), .seconds(1)])
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
+    @Test("a Status reply the UI can't decode backs off like no answer (CHR-6 shape)")
+    func undecodableStatusBacksOffLikeNoAnswer() async throws {
+        let log = FactoryLog()
+        let recorder = BackoffRecorder()
+        let conn = DaemonConnection(
+            connectionFactory: scriptedFactory(log) { _ in .malformed },
+            backoffSleep: { try await recorder.sleep($0) })
+        conn.connect()
+        let waits = await steppedWaits(recorder, count: 3)
+        #expect(waits == [.seconds(1), .seconds(2), .seconds(4)])
         conn.disconnect()
         await log.awaitServers()
     }
