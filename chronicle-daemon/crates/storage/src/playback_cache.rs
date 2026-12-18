@@ -3,7 +3,7 @@
 //! Lock order: take `PlaybackCache::lock` first, then a pooled connection.
 //! No caller holds a pooled connection while it waits for the lock.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -215,8 +215,9 @@ fn stop_after(conn: &Connection, at: i64) -> Result<Stop> {
 }
 
 /// Where playback resumes after a silence that starts at `silent_from`. Scans
-/// up to `SCAN_MS` of the run, one range at a time. A failed decode plays as
-/// silence here.
+/// up to `SCAN_MS` of the run, one range at a time, and decodes each row once:
+/// a row that runs into the next range carries its samples over. A failed
+/// decode plays as silence here.
 fn resume_after_silence<D>(
     conn: &Connection,
     silent_from: i64,
@@ -228,18 +229,27 @@ where
 {
     let limit = (silent_from + SCAN_MS).min(run.end);
     let mut at = silent_from;
+    let mut carried: HashMap<i64, Option<Vec<f32>>> = HashMap::new();
     while at < limit {
         let end = (at + RANGE_MS).min(limit);
-        let decoded: Vec<(Row, Vec<f32>)> = rows_overlapping(conn, at, end)?
-            .into_iter()
-            .filter_map(|(row, path)| match decode(Path::new(&path)) {
-                Ok(samples) => Some((row, samples)),
-                Err(msg) => {
-                    log::warn!("playback scan: segment {} plays as silence: {msg}", row.id);
-                    None
-                }
-            })
-            .collect();
+        let mut decoded: Vec<(Row, Vec<f32>)> = Vec::new();
+        let mut failed: Vec<Row> = Vec::new();
+        for (row, path) in rows_overlapping(conn, at, end)? {
+            let samples = match carried.remove(&row.id) {
+                Some(samples) => samples,
+                None => match decode(Path::new(&path)) {
+                    Ok(samples) => Some(samples),
+                    Err(msg) => {
+                        log::warn!("playback scan: segment {} plays as silence: {msg}", row.id);
+                        None
+                    }
+                },
+            };
+            match samples {
+                Some(samples) => decoded.push((row, samples)),
+                None => failed.push(row),
+            }
+        }
         let tracks = tracks_of(at, ((end - at) * SAMPLES_PER_MS) as usize, &decoded);
         if let Some(i) = first_audible(&window_levels(at, end, end, &tracks)) {
             return Ok(Stop {
@@ -248,6 +258,17 @@ where
                 resume_found: true,
             });
         }
+        carried = decoded
+            .into_iter()
+            .filter(|(row, _)| row.end > end)
+            .map(|(row, samples)| (row.id, Some(samples)))
+            .chain(
+                failed
+                    .into_iter()
+                    .filter(|row| row.end > end)
+                    .map(|row| (row.id, None)),
+            )
+            .collect();
         at = end;
     }
     if limit == run.end && !run.end_capped {
@@ -2563,5 +2584,41 @@ mod tests {
         assert_eq!((late.range, late.stop.unwrap().kind), (None, StopKind::End));
         let early = prep(&s, i64::MIN, &c).await;
         assert_eq!(early.stop.unwrap().resume_at, Some(T));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_resume_scan_decodes_each_row_once() {
+        let (_d, s) = storage(2).await;
+        seg(&s, "loud", T, 20_000, "system").await;
+        for i in 0..24 {
+            seg(&s, "quiet", T + 20_000 + i * 30_000, 30_000, "system").await;
+        }
+        let counts: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let seen = Arc::clone(&counts);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = by_path(&calls);
+        let decode = move |p: &Path| {
+            *seen
+                .lock()
+                .unwrap()
+                .entry(p.to_str().unwrap().to_string())
+                .or_default() += 1;
+            inner(p)
+        };
+        let stop = s
+            .prepare_playback_range(T + 500, decode)
+            .await
+            .unwrap()
+            .stop
+            .unwrap();
+        assert_eq!((stop.kind, stop.resume_found), (StopKind::Silence, false));
+        let counts = counts.lock().unwrap();
+        for i in 4..24 {
+            let path = format!("audio/quiet-30000-{}.opus", T + 20_000 + i * 30_000);
+            assert!(
+                counts.get(&path).copied().unwrap_or(0) <= 1,
+                "{path} decoded twice"
+            );
+        }
     }
 }
