@@ -130,20 +130,22 @@ pub(crate) fn parse_any(name: &str) -> Option<CacheName> {
 }
 
 /// A stored row the timeline can use: longer than zero and at most
-/// `MAX_SEGMENT_MS`. Capture never writes any other, but the schema allows it.
+/// `MAX_SEGMENT_MS`. Capture writes none longer. A stop flush under 1 ms can
+/// write an empty row, which holds no audio.
 const VALID_ROW_SQL: &str =
     "end_timestamp > start_timestamp AND end_timestamp - start_timestamp <= 30000";
+const _: () = assert!(MAX_SEGMENT_MS == 30_000, "VALID_ROW_SQL hardcodes 30000");
 
-fn warn_invalid_row(id: i64) {
+fn log_invalid_row(id: i64) {
     static SEEN: std::sync::OnceLock<Mutex<HashSet<i64>>> = std::sync::OnceLock::new();
     let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
     if seen.lock().map(|mut s| s.insert(id)).unwrap_or(false) {
-        log::warn!("playback: segment {id} has an invalid span and is skipped");
+        log::debug!("playback: segment {id} has an invalid span and is skipped");
     }
 }
 
 /// Valid rows that overlap `[lo, hi)`, with their audio paths, oldest first.
-/// A row outside `VALID_ROW_SQL` is skipped with one warning by id.
+/// A row outside `VALID_ROW_SQL` is skipped with one debug line by id.
 pub(crate) fn rows_overlapping(conn: &Connection, lo: i64, hi: i64) -> Result<Vec<(Row, String)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, start_timestamp, end_timestamp, source, audio_path FROM audio_segments \
@@ -166,7 +168,7 @@ pub(crate) fn rows_overlapping(conn: &Connection, lo: i64, hi: i64) -> Result<Ve
             .checked_sub(start)
             .is_some_and(|len| len > 0 && len <= MAX_SEGMENT_MS)
         {
-            warn_invalid_row(id);
+            log_invalid_row(id);
             continue;
         }
         if let Some(source) = Source::from_column(&source) {
@@ -2427,15 +2429,8 @@ mod tests {
         let c = Arc::new(AtomicUsize::new(0));
         seg(&s, "loud", T, 30_000, "system").await;
         let db = s.base_dir().join("chronicle.db");
-        *s.playback.after_walk.lock().unwrap() = Some(Box::new(move || {
-            rusqlite::Connection::open(&db)
-                .unwrap()
-                .execute(
-                    "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?2, 'mic', 'audio/loud-10000-mid.opus')",
-                    rusqlite::params![T + 10_000, T + 20_000],
-                )
-                .unwrap();
-        }));
+        *s.playback.after_walk.lock().unwrap() =
+            Some(insert_late(db, "mic", "loud", T + 10_000, T + 20_000));
         let first = prep(&s, T, &c).await;
         *s.playback.after_walk.lock().unwrap() = None;
         assert!((samples(&first.range.unwrap().path)[15_000 * 48] - 0.1).abs() < 0.001);
@@ -2792,5 +2787,25 @@ mod tests {
         assert!(p.run.is_none());
         assert_eq!(p.stop.unwrap().kind, StopKind::End);
         assert_eq!(c.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_row_past_the_run_end_neither_joins_nor_ends_it() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        seg(&s, "loud", T + 45_000, 30_000, "system").await;
+        rusqlite::Connection::open(s.base_dir().join("chronicle.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?1, 'mic', 'audio/loud-0-empty.opus')",
+                rusqlite::params![T + 35_000],
+            )
+            .unwrap();
+        let p = prep(&s, T, &c).await;
+        assert_eq!(p.run.unwrap().end, T + 30_000);
+        let stop = p.stop.unwrap();
+        assert_eq!(stop.kind, StopKind::Gap);
+        assert_eq!(stop.resume_at, Some(T + 45_000));
     }
 }
