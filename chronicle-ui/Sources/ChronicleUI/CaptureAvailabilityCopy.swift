@@ -13,6 +13,7 @@ enum CaptureAvailabilityCopy {
         case .permissionUnverified: "Chronicle can't check Screen Recording right now."
         case .paused: "Paused"
         case .capturing: "Active"
+        case .losingData: "Active, but losing data"
         case .notCapturing: "Not capturing"
         }
     }
@@ -26,6 +27,7 @@ enum CaptureAvailabilityCopy {
         case .permissionUnverified: "Chronicle can't check Screen Recording"
         case .paused: "Chronicle capture paused"
         case .capturing: "Chronicle capture active"
+        case .losingData: "Chronicle capture active, but losing data"
         case .notCapturing: "Chronicle capture stopped"
         }
     }
@@ -50,5 +52,33 @@ enum TranscriptionRowFallback {
 
     static func text(hasCurrentStatus: Bool, availability: CaptureAvailability) -> String {
         hasCurrentStatus ? requiresDaemonUpdate : CaptureAvailabilityCopy.settingsText(availability)
+    }
+}
+
+/// The Settings lines under Status for each pipeline that is losing data
+/// (CHR-213).
+enum PipelineLossCopy {
+    static var windowMinutes: UInt64 {
+        PipelineLossTracker.windowBuckets * PipelineLossTracker.bucketSecs / 60
+    }
+
+    static func lines(_ losing: [LossPipeline: UInt64]) -> [String] {
+        LossPipeline.allCases.compactMap { pipeline in
+            losing[pipeline].map { line(pipeline, count: $0) }
+        }
+    }
+
+    private static func line(_ pipeline: LossPipeline, count n: UInt64) -> String {
+        let window = "in the last \(windowMinutes) minutes"
+        switch pipeline {
+        case .screenshotSave:
+            return n == 1
+                ? "1 screenshot couldn't be saved \(window)."
+                : "\(n) screenshots couldn't be saved \(window)."
+        case .screenshotText:
+            return n == 1
+                ? "1 screenshot was saved without searchable text \(window)."
+                : "\(n) screenshots were saved without searchable text \(window)."
+        }
     }
 }

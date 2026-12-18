@@ -4,19 +4,33 @@ import Foundation
 /// Settings and the popover share this one classifier (CHR-96/97 AD11).
 enum CaptureAvailability: Equatable, Hashable, CaseIterable {
     case backgroundOff, starting, notRunning, needsScreenRecording, permissionUnverified
-    case paused, capturing, notCapturing
+    case paused, capturing, losingData, notCapturing
 
     /// `status` must be `DaemonConnection.currentStatus`: nil until this
     /// connection's first Status. `startingWindowOpen` is
     /// `BackgroundService.startingWindowOpen`. `replyOverdue` is
     /// `DaemonConnection.replyOverdue`: a daemon that stopped answering reads
-    /// as not running, connected or not.
+    /// as not running, connected or not. `losing` is the set of raised
+    /// pipelines.
+    ///
+    /// Precedence, highest first. Steps 6 to 9 all sit inside one switch on
+    /// the capture state, so only one of them can match.
+    /// 1. backgroundOff: not connected, and background capture is off.
+    /// 2. starting or notRunning: not connected.
+    /// 3. starting or notRunning: connected, with no current Status.
+    /// 4. notCapturing: the Status has no capture block.
+    /// 5. paused.
+    /// 6. needsScreenRecording or permissionUnverified: `permission_denied`.
+    /// 7. notCapturing: any other state that is not `running`.
+    /// 8. losingData: `running`, and a pipeline is raised.
+    /// 9. capturing.
     static func classify(
         connection: DaemonConnection.ConnectionState,
         status: StatusResponse?,
         backgroundEnabled: Bool,
         startingWindowOpen: Bool,
-        replyOverdue: Bool
+        replyOverdue: Bool,
+        losing: Set<LossPipeline>
     ) -> CaptureAvailability {
         guard connection == .connected else {
             guard backgroundEnabled else { return .backgroundOff }
@@ -27,7 +41,7 @@ enum CaptureAvailability: Equatable, Hashable, CaseIterable {
         if capture.paused { return .paused }
         switch capture.state {
         case "running":
-            return .capturing
+            return losing.isEmpty ? .capturing : .losingData
         case "permission_denied":
             return status.data.permissions?.screenRecording == .unavailable
                 ? .permissionUnverified : .needsScreenRecording
@@ -46,6 +60,7 @@ enum CaptureAvailability: Equatable, Hashable, CaseIterable {
         case .permissionUnverified: "questionmark.circle"
         case .paused: "pause.circle.fill"
         case .capturing: "record.circle.fill"
+        case .losingData: "exclamationmark.triangle.fill"
         case .notCapturing: "exclamationmark.circle"
         }
     }
@@ -60,6 +75,7 @@ enum CaptureAvailability: Equatable, Hashable, CaseIterable {
         case .permissionUnverified: "questionmark.circle.fill"
         case .paused: "pause.circle.fill"
         case .capturing: "record.circle.fill"
+        case .losingData: "exclamationmark.triangle.fill"
         case .notCapturing: "exclamationmark.circle.fill"
         }
     }
@@ -67,7 +83,7 @@ enum CaptureAvailability: Equatable, Hashable, CaseIterable {
     var tint: MenuBarDisplay.Tint {
         switch self {
         case .backgroundOff, .paused: .orange
-        case .starting, .permissionUnverified: .yellow
+        case .starting, .permissionUnverified, .losingData: .yellow
         case .notRunning, .needsScreenRecording, .notCapturing: .red
         case .capturing: .green
         }
@@ -81,6 +97,6 @@ extension DaemonConnection {
             connection: state, status: currentStatus,
             backgroundEnabled: background.isEnabled,
             startingWindowOpen: background.startingWindowOpen,
-            replyOverdue: replyOverdue)
+            replyOverdue: replyOverdue, losing: Set(pipelineLoss.losing.keys))
     }
 }
