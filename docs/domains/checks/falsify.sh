@@ -600,6 +600,22 @@ run_synth "a source file outside every known root" check8_coverage.sh \
 run_synth "a .swift beside Sources rather than inside it" check8_coverage.sh \
     'mkdir -p repo/chronicle-ui/Widgets && echo "struct X {}" > repo/chronicle-ui/Widgets/Stray.swift' \
     'check8: source files outside every known root'
+# In a git checkout the sweep skips what git ignores, so local scratch files
+# match what CI sees. The first case passes only with the filter in place. The
+# other two keep the sweep honest when git ignores some paths and when it
+# ignores none, which is CI's clean checkout.
+run_synth "an ignored stray in a git repo is skipped" check8_coverage.sh \
+    'git init -q repo && printf "scratch/\n" > repo/.gitignore &&
+     mkdir -p repo/scratch && echo "fn main(){}" > repo/scratch/probe.rs' \
+    'check8: 2 inventory paths' 0
+run_synth "an unignored stray beside an ignored one" check8_coverage.sh \
+    'git init -q repo && printf "scratch/\n" > repo/.gitignore &&
+     mkdir -p repo/scratch repo/extra && echo "fn main(){}" > repo/scratch/probe.rs &&
+     echo "fn main(){}" > repo/extra/stray.rs' \
+    '  extra/stray.rs'
+run_synth "a stray in a git repo that ignores nothing" check8_coverage.sh \
+    'git init -q repo && mkdir -p repo/extra && echo "fn main(){}" > repo/extra/stray.rs' \
+    '  extra/stray.rs'
 # Four siblings report a short register row by name. check8 did not, and read the
 # missing cells as a domain that owns nothing.
 run_synth "a truncated register row is named, not inferred" check8_coverage.sh \
