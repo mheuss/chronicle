@@ -31,6 +31,35 @@ mutation that shows it.
   `.claude/worktrees/`, as one directory entry, so the files inside it would
   no longer match and would be reported as strays (PR #95 review).
 
+## Playback timeline
+
+- **The walk's `<=` edge rule is pinned only with 5 s of slack.** Review
+  ledger row 9, branch `mrheuss/chr-227-daemon-range-api`. Mutation that
+  survives: change `hi - end <= GAP_MS` to `<` in `walk_run` (or the matching
+  `start - lo` line). Fix: add a case where a row ends exactly `GAP_MS` before
+  the window edge and the next row starts at the edge, such as rows
+  `[-30_000, 3_590_000)` and `[3_600_000, 3_630_000)` from `at = 0`, with the
+  mirror case below.
+
+- **The lookahead test builds a run the join rule would split.** Review
+  ledger row 10, branch `mrheuss/chr-227-daemon-range-api`.
+  `lookahead_excludes_a_row_that_crosses_planned_to` has a 15 s gap inside its
+  hand-built `Run`. Fix: start its second row at 40_000, so the fixture is a
+  run `joined_runs` could produce.
+
+- **`joined_runs` trusts `start <= end`.** Review ledger row 6, branch
+  `mrheuss/chr-227-daemon-range-api`. `audio_segments` has no CHECK that
+  `end_timestamp >= start_timestamp`. A zero-length row past a run's end
+  stretches the run by up to 10 s, so a later row can join across a gap of up
+  to 20 s. Capture never writes such a row. Fix if one ever appears: skip rows
+  with `end <= start` in `joined_runs`.
+
+- **A few small timeline paths have no test.** Review ledger row 8, branch
+  `mrheuss/chr-227-daemon-range-api`. `Source::from_column`, an error from
+  `walk_run`'s `rows_in`, and a walk capped on one side only. Mutations that
+  survive: return `None` for `"mic"` in `from_column`, or swap
+  `start_capped` and `end_capped` in a one-sided case.
+
 ## UI tests
 
 - **`runHelperGivesUpAtTheTimeout` can't tell whether the child was killed.**
