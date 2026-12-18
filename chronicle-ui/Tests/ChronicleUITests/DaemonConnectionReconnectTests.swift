@@ -96,7 +96,7 @@ final class BackoffRecorder {
 @MainActor
 func steppedWaits(_ recorder: BackoffRecorder, count: Int) async -> [Duration] {
     for n in 1...count {
-        guard await waitUntil(ticks: 500, { recorder.waits.count >= n }) else { break }
+        guard await waitUntil({ recorder.waits.count >= n }) else { break }
         if n < count { recorder.release() }
     }
     return recorder.waits
@@ -541,7 +541,7 @@ struct DaemonConnectionReconnectTests {
         #expect(first != nil, "never observed a live session to watch")
         gates.releaseAll()   // now let the malformed reply through
 
-        await waitUntil(ticks: 300) { log.count >= 2 }
+        await waitUntil { log.count >= 2 }
         #expect(log.count >= 2, "heartbeat failure did not reconnect: \(log.count) attempts")
 
         // This session never EOFs on its own — its peer stays open — so
@@ -603,7 +603,7 @@ struct DaemonConnectionReconnectTests {
         #expect(first != nil)
 
         Darwin.close(log.pairs[0].serverFD)
-        await waitUntil(ticks: 300) { first?.state == .finished && conn.sessionForTesting !== first }
+        await waitUntil { first?.state == .finished && conn.sessionForTesting !== first }
         #expect(first?.state == .finished)
         #expect(conn.sessionForTesting !== first)
 

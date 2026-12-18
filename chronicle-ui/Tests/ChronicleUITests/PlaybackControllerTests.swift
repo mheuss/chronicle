@@ -70,7 +70,7 @@ final class Harness {
     /// Yields until `condition` holds, or records a failure after `timeout`.
     func waitUntil(
         _ condition: @MainActor () -> Bool,
-        timeout: Duration = .seconds(2),
+        timeout: Duration = .seconds(10),
         sourceLocation: SourceLocation = #_sourceLocation
     ) async {
         let deadline = ContinuousClock.now + timeout

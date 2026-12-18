@@ -45,7 +45,7 @@ struct DaemonConnectionLossTests {
             return fd
         }, heartbeatInterval: .milliseconds(20))
         conn.connect()
-        await waitUntil(ticks: 500) { conn.availability(background: background) == .losingData }
+        await waitUntil { conn.availability(background: background) == .losingData }
         #expect(conn.availability(background: background) == .losingData)
         let expected: LossPipeline = counter == .framesFailed ? .screenshotSave : .screenshotText
         #expect(Set(conn.pipelineLoss.losing.keys) == [expected])
@@ -78,7 +78,7 @@ struct DaemonConnectionLossTests {
             return fd
         }, heartbeatInterval: .milliseconds(20))
         conn.connect()
-        let reached = await waitUntil(ticks: 500) { (conn.currentStatus?.data.uptimeSecs ?? 0) >= 180 }
+        let reached = await waitUntil { (conn.currentStatus?.data.uptimeSecs ?? 0) >= 180 }
         #expect(reached)
         #expect(conn.pipelineLoss.losing.isEmpty)
         conn.disconnect()
@@ -114,13 +114,13 @@ struct DaemonConnectionLossTests {
             return fd
         }, heartbeatInterval: .milliseconds(20))
         conn.connect()
-        await waitUntil(ticks: 500) { conn.availability(background: background) == .losingData }
+        await waitUntil { conn.availability(background: background) == .losingData }
         #expect(conn.availability(background: background) == .losingData)
         dropFirst.turnOn()
-        let closed = await waitUntil(ticks: 500) { conn.state != .connected }
+        let closed = await waitUntil { conn.state != .connected }
         #expect(closed)
         #expect(conn.pipelineLoss.losing.isEmpty)
-        let reconnected = await waitUntil(ticks: 500) {
+        let reconnected = await waitUntil {
             log.count == 2 && (conn.currentStatus?.data.uptimeSecs ?? 0) >= 6_000
         }
         #expect(reconnected)
