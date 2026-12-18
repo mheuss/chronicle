@@ -136,10 +136,11 @@ final class OnboardingWindowController {
     }
 
     /// The mic consent prompt hands focus back to the app that was in front,
-    /// so the window comes forward again once the step finishes.
+    /// so the window comes forward again once the step finishes. A waiting
+    /// open presents on its own, so this leaves it alone.
     func turnOnMic() async {
         await model.turnOnMic()
-        if isOpen { presenter.present(self) }
+        if isOpen && pendingOpen == nil { presenter.present(self) }
     }
 
     func finish() {

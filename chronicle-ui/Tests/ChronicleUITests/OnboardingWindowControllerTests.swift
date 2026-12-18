@@ -586,6 +586,34 @@ final class OnboardingWindowControllerTests {
         controller.close()
     }
 
+    // A turn-on that outlives a close must not show the window while a new
+    // open waits for the mic step.
+    @Test func aTurnOnFinishingDuringAWaitDoesNotPresent() async {
+        let micDaemon = FakeMicDaemon()
+        micDaemon.holdSet = true
+        let clock = FakeClock()
+        let sleeper = SteppedSleep(clock: clock)
+        let ready = Ready()
+        let (controller, presenter, _) = make(
+            state: .started, read: "authorized", micDaemon: micDaemon,
+            now: { clock.now }, sleep: { await sleeper.sleep($0) }, readiness: { ready.value })
+        controller.show(.microphone)
+        #expect(await waitUntil { controller.model.micStep == .ready })
+        let turnOn = Task { await controller.turnOnMic() }
+        #expect(await waitUntil { micDaemon.log.contains("set(true)") })
+        controller.close()
+        let opening = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        micDaemon.release()
+        await turnOn.value
+        #expect(presenter.presents == 1, "the turn-on presented during the wait")
+        ready.value = true
+        sleeper.step()
+        await opening.value
+        #expect(presenter.presents == 2)
+        controller.model.stop()
+    }
+
     @Test func turnOnMicAfterCloseLeavesTheWindowClosed() async {
         let (controller, presenter, _) = make(read: "authorized")
         controller.show(.microphone)

@@ -43,16 +43,3 @@ mutation that shows it.
   `kill(pid, 0)` to fail with `ESRCH`. Don't check once right after
   `runHelper` returns: a killed child stays a zombie until `Process` reaps it,
   and `kill(pid, 0)` still succeeds on a zombie.
-
-## Onboarding
-
-- **`turnOnMic()` can show the onboarding window early during a new wait.**
-  Review ledger row 38, branch
-  `mrheuss/chr-186-onboarding-mic-step-keyboard-focus-lands-on`.
-  `OnboardingWindowController.turnOnMic()` presents when `isOpen` is true, and
-  `model.stop()` doesn't cancel it. Say a turn-on is in flight when the user
-  closes the window, and a resume then starts a new wait at the mic step. When
-  the turn-on returns, it presents during that wait, so the window shows
-  before the mic step is ready. The wait presents again later, which only
-  brings the window forward. The race is narrow and the cost is one early
-  show. Fix: present in `turnOnMic()` only when `pendingOpen == nil`.
