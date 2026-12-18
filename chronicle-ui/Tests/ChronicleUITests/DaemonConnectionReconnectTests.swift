@@ -91,8 +91,8 @@ final class BackoffRecorder {
     }
 }
 
-/// Lets the loop through `count` backoff waits, holds it in the last one, and
-/// returns the waits it asked for.
+/// Lets the loop through its first `count - 1` backoff waits, holds it in
+/// wait `count`, and returns the waits it asked for.
 @MainActor
 func steppedWaits(_ recorder: BackoffRecorder, count: Int) async -> [Duration] {
     for n in 1...count {
