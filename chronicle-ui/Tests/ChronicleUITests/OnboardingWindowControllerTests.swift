@@ -39,6 +39,46 @@ final class WaitLog {
     var presentCount: Int { events.filter { $0 == "present" }.count }
 }
 
+/// A sleep that parks until the test steps it, so a test can act during the
+/// wait. Each step releases the oldest parked sleep and moves the clock.
+@MainActor
+final class SteppedSleep {
+    let clock: FakeClock
+    private(set) var parked = 0
+    private var conts: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(count: Int, cont: CheckedContinuation<Void, Never>)] = []
+
+    init(clock: FakeClock) { self.clock = clock }
+
+    func sleep(_ duration: Duration) async {
+        parked += 1
+        let due = waiters.filter { $0.count <= parked }
+        waiters.removeAll { $0.count <= parked }
+        for waiter in due { waiter.cont.resume() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in conts.append(cont) }
+        } onCancel: {
+            Task { @MainActor in self.step() }
+        }
+        clock.offset += duration
+    }
+
+    /// Returns once `sleep` has been entered `count` times.
+    func untilParked(_ count: Int) async {
+        if parked >= count { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            waiters.append((count: count, cont: cont))
+        }
+    }
+
+    func step() {
+        guard !conts.isEmpty else { return }
+        conts.removeFirst().resume()
+    }
+}
+
+@MainActor final class Ready { var value = false }
+
 // One defaults domain, cleared before and after each test. The tests run one
 // at a time so they don't share it.
 @Suite(.serialized, .watchdog)
@@ -233,6 +273,115 @@ final class OnboardingWindowControllerTests {
         #expect(clock.offset < OnboardingWindowController.waitDeadline, "waited out the deadline")
         #expect(presenter.presents == 1)
         #expect(controller.model.readyToShowMicStep)
+        controller.model.stop()
+    }
+
+    private func makeHeld(ready: Ready)
+        -> (OnboardingWindowController, FakePresenter, SteppedSleep, FakeOnboardingDaemon) {
+        let clock = FakeClock()
+        let sleeper = SteppedSleep(clock: clock)
+        let daemon = FakeOnboardingDaemon()
+        let (controller, presenter, _) = make(
+            state: .started, read: "authorized", daemon: daemon,
+            now: { clock.now }, sleep: { await sleeper.sleep($0) }, readiness: { ready.value })
+        return (controller, presenter, sleeper, daemon)
+    }
+
+    // T9
+    @Test func aFixDuringTheWaitPresentsOnceAndVoidsTheWait() async {
+        let ready = Ready()
+        let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
+        let opening = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        controller.show(.screenRecording)
+        #expect(presenter.presents == 1)
+        ready.value = true
+        sleeper.step()
+        await opening.value
+        #expect(presenter.presents == 1, "the voided wait presented a second time")
+        controller.model.stop()
+    }
+
+    // T14
+    @Test func closeThenReopenDead() async {
+        let ready = Ready()
+        let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
+        let opening = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        controller.show(.screenRecording)
+        presenter.close()
+        #expect(!controller.isOpen)
+        ready.value = true
+        sleeper.step()
+        await opening.value
+        #expect(presenter.presents == 1, "the wait reopened a window whose model had stopped")
+        #expect(!controller.isOpen)
+    }
+
+    // T15
+    @Test func finishAfterAFixDuringTheWaitKeepsTheWindowShut() async {
+        let ready = Ready()
+        let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
+        let opening = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        controller.show(.screenRecording)
+        controller.finish()
+        #expect(!controller.isOpen)
+        ready.value = true
+        sleeper.step()
+        await opening.value
+        #expect(presenter.presents == 1, "the wait presented after finish()")
+        #expect(!controller.isOpen)
+        #expect(controller.state == .done)
+    }
+
+    // T16
+    @Test func aSecondResumeJoinsThePendingWait() async {
+        let ready = Ready()
+        let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
+        let first = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        await controller.resume()
+        #expect(presenter.presents == 0, "the second resume skipped the wait")
+        ready.value = true
+        sleeper.step()
+        await first.value
+        #expect(presenter.presents == 1)
+        controller.model.stop()
+    }
+
+    // T17
+    @Test func aCancelledOpenStillPresentsOnce() async {
+        let ready = Ready()
+        let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
+        let opening = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        opening.cancel()
+        await opening.value
+        #expect(presenter.presents == 1)
+        #expect(sleeper.parked == 1, "the loop slept again after the cancel")
+        controller.model.stop()
+    }
+
+    // T20
+    @Test func aVoidedWaitStops() async {
+        let ready = Ready()
+        let (controller, presenter, sleeper, daemon) = makeHeld(ready: ready)
+        let first = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        controller.show(.screenRecording)
+        presenter.close()
+        let second = Task { await controller.resume() }
+        await sleeper.untilParked(2)
+        #expect(daemon.nudges == 2)
+        sleeper.step()
+        await first.value
+        #expect(daemon.nudges == 2, "the voided wait nudged again")
+        #expect(sleeper.parked == 2, "the voided wait slept again")
+        ready.value = true
+        sleeper.step()
+        await second.value
+        #expect(presenter.presents == 2)
         controller.model.stop()
     }
 

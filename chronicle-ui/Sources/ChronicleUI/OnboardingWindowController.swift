@@ -25,6 +25,10 @@ final class OnboardingWindowController {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let presenter: OnboardingPresenter
     @ObservationIgnored private var launchChecked = false
+    /// The open that is waiting to present, if any. `isOpen` turns true before
+    /// the window is visible, so it can't tell a waiting open from a shown one.
+    @ObservationIgnored private var pendingOpen: Int?
+    @ObservationIgnored private var openCount = 0
     @ObservationIgnored private let now: @MainActor () -> ContinuousClock.Instant
     @ObservationIgnored private let sleep: @MainActor (Duration) async -> Void
     @ObservationIgnored private let readiness: (@MainActor () -> Bool)?
@@ -75,6 +79,7 @@ final class OnboardingWindowController {
     }
 
     func show(_ step: OnboardingStep, read: HelperPermission? = nil) {
+        pendingOpen = nil
         prepare(step, read: read)
         presenter.present(self)
     }
@@ -93,22 +98,33 @@ final class OnboardingWindowController {
 
     /// The launch and resume opens. One that starts the window at the mic step
     /// waits for that step to be ready, so its first render matches a warm open.
+    /// A mic step open during that wait joins it.
     private func open(_ step: OnboardingStep, read: HelperPermission?) async {
+        if pendingOpen != nil && step == .microphone { return }
+        pendingOpen = nil
         let fresh = prepare(step, read: read)
-        if fresh && step == .microphone && model.waitsForDaemon {
-            await awaitMicStepReady()
+        guard fresh && step == .microphone && model.waitsForDaemon else {
+            presenter.present(self)
+            return
         }
+        openCount += 1
+        let token = openCount
+        pendingOpen = token
+        await awaitMicStepReady(token: token)
+        guard pendingOpen == token else { return }
+        pendingOpen = nil
         presenter.present(self)
     }
 
     private func isReady() -> Bool { readiness?() ?? model.readyToShowMicStep }
 
-    /// Ends when the step is ready, when the Task is cancelled, or at the
-    /// first pass at or after the deadline. Each sleep is cut to the time left.
-    private func awaitMicStepReady() async {
+    /// Ends when the step is ready, when the Task is cancelled, once `token`
+    /// is no longer the pending open, or at the first pass at or after the
+    /// deadline. Each sleep is cut to the time left.
+    private func awaitMicStepReady(token: Int) async {
         let end = now() + Self.waitDeadline
         var lastNudge: ContinuousClock.Instant?
-        while !Task.isCancelled && !isReady() {
+        while !Task.isCancelled && pendingOpen == token && !isReady() {
             let t = now()
             if t >= end { return }
             if lastNudge.map({ t - $0 >= Self.nudgeSpacing }) ?? true {
@@ -127,6 +143,7 @@ final class OnboardingWindowController {
     }
 
     func finish() {
+        pendingOpen = nil
         save(.done)
         presenter.close()
     }
@@ -137,6 +154,7 @@ final class OnboardingWindowController {
     }
 
     func didClose() {
+        pendingOpen = nil
         isOpen = false
         model.stop()
     }
