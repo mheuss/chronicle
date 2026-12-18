@@ -108,6 +108,35 @@ struct DaemonConnectionReconnectTests {
 
     @MainActor final class Attempts { var count = 0 }
 
+    enum Peer: Equatable { case drop, answerThenClose, answerThenStall, refuse }
+
+    static let statusLine =
+        #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"0.0.1"}}"# + "\n"
+
+    /// A factory whose attempts, counted from 0, behave as `peer` says.
+    func scriptedFactory(
+        _ log: FactoryLog, _ peer: @escaping @MainActor @Sendable (Int) -> Peer
+    ) -> @MainActor @Sendable () async throws -> Int32 {
+        let attempts = Attempts()
+        return {
+            let behavior = peer(attempts.count)
+            attempts.count += 1
+            if behavior == .refuse { throw IPCError.connectionFailed(errno: ECONNREFUSED) }
+            let fd = try log.make()
+            #expect(setNoSigPipe(fd))
+            let serverFD = log.pairs.last!.serverFD
+            let line = Self.statusLine
+            log.track(blockingServer {
+                defer { Darwin.close(serverFD) }
+                guard behavior != .drop, readLineSync(from: serverFD) != nil else { return }
+                guard writeAll(line, to: serverFD) else { return }
+                guard behavior == .answerThenStall else { return }
+                while readLineSync(from: serverFD) != nil {}
+            })
+            return fd
+        }
+    }
+
     @Test("reconnectNow skips the backoff wait")
     func reconnectNowSkipsTheBackoff() async throws {
         let attempts = Attempts()
@@ -145,6 +174,67 @@ struct DaemonConnectionReconnectTests {
         #expect(waits == [.seconds(1), .seconds(2), .seconds(4), .seconds(8),
                           .seconds(16), .seconds(30), .seconds(30)])
         conn.disconnect()
+    }
+
+    @Test("sessions that never answer back off to the ceiling")
+    func unansweredSessionsBackOffToTheCeiling() async throws {
+        let log = FactoryLog()
+        let recorder = BackoffRecorder()
+        let conn = DaemonConnection(
+            connectionFactory: scriptedFactory(log) { _ in .drop },
+            backoffSleep: { try await recorder.sleep($0) })
+        conn.connect()
+        let waits = await steppedWaits(recorder, count: 7)
+        #expect(waits == [.seconds(1), .seconds(2), .seconds(4), .seconds(8),
+                          .seconds(16), .seconds(30), .seconds(30)])
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
+    @Test("an answered session resets the backoff to the floor")
+    func answeredSessionResetsTheBackoff() async throws {
+        let log = FactoryLog()
+        let recorder = BackoffRecorder()
+        let conn = DaemonConnection(
+            connectionFactory: scriptedFactory(log) { $0 == 3 ? .answerThenClose : .drop },
+            backoffSleep: { try await recorder.sleep($0) })
+        conn.connect()
+        let waits = await steppedWaits(recorder, count: 4)
+        #expect(waits == [.seconds(1), .seconds(2), .seconds(4), .seconds(1)])
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
+    @Test("a refused attempt after an answered session still backs off")
+    func refusedAttemptAfterAnAnswerStillBacksOff() async throws {
+        let log = FactoryLog()
+        let recorder = BackoffRecorder()
+        let conn = DaemonConnection(
+            connectionFactory: scriptedFactory(log) { $0 == 0 ? .answerThenClose : .refuse },
+            backoffSleep: { try await recorder.sleep($0) })
+        conn.connect()
+        let waits = await steppedWaits(recorder, count: 3)
+        #expect(waits == [.seconds(1), .seconds(2), .seconds(4)])
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
+    @Test("a reply timeout after an answer still resets the backoff")
+    func replyTimeoutAfterAnAnswerResetsTheBackoff() async throws {
+        let log = FactoryLog()
+        let recorder = BackoffRecorder()
+        let conn = DaemonConnection(
+            connectionFactory: scriptedFactory(log) { $0 == 3 ? .answerThenStall : .drop },
+            heartbeatInterval: .milliseconds(50),
+            replyTimeout: .seconds(2),
+            backoffSleep: { try await recorder.sleep($0) })
+        conn.connect()
+        let waits = await steppedWaits(recorder, count: 4)
+        #expect(waits == [.seconds(1), .seconds(2), .seconds(4), .seconds(1)])
+        #expect(conn.lastStatus != nil)
+        #expect(conn.replyOverdue)
+        conn.disconnect()
+        await log.awaitServers()
     }
 
     @Test("reconnectNow is a no-op while connected")

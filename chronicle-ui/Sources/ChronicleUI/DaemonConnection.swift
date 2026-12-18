@@ -94,6 +94,8 @@ final class DaemonConnection {
     private var reconnectTask: Task<Void, Never>?
     private var requestQueue: Task<Void, Never>?
 
+    private var sessionAnswered = false
+
     /// Establishes a connection and returns a connected descriptor.
     ///
     /// Injected because the production path resolves `Self.socketPath`, a
@@ -194,10 +196,10 @@ final class DaemonConnection {
                     }
                     newSession.start()
                     statusIsCurrent = false
+                    sessionAnswered = false
                     resetLoss()
                     session = newSession
                     state = .connected
-                    delay = Self.backoffFloor
                     await raceHeartbeatAgainstSession(newSession)
                 } catch is CancellationError {
                     break
@@ -212,6 +214,7 @@ final class DaemonConnection {
                 // the time it reaches here a newer `connect()` may have
                 // published a session of its own.
                 guard !Task.isCancelled else { break }
+                if sessionAnswered { delay = Self.backoffFloor }
                 closeSocket()
                 state = .disconnected
                 try? await backoffSleep(delay)
@@ -252,6 +255,7 @@ final class DaemonConnection {
         }
         lastStatus = response
         statusIsCurrent = true
+        sessionAnswered = true
         recordLoss(response.data)
         onStatusReply?(response.data.audio?.micState)
         return response
@@ -767,6 +771,7 @@ final class DaemonConnection {
         session?.close()
         session = nil
         statusIsCurrent = false
+        sessionAnswered = false
         resetLoss()
         requestQueue = nil
     }
