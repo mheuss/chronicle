@@ -55,6 +55,53 @@ final class GateBox {
     func releaseAll() { for g in gates { g.signal() } }
 }
 
+/// Records each backoff wait the reconnect loop asks for, and holds the loop
+/// in that wait until the test releases it or the task is cancelled.
+@MainActor
+final class BackoffRecorder {
+    private(set) var waits: [Duration] = []
+    private var parked: [(id: Int, cont: CheckedContinuation<Void, any Error>)] = []
+    private var nextID = 0
+
+    func sleep(_ duration: Duration) async throws {
+        waits.append(duration)
+        let id = nextID
+        nextID += 1
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                } else {
+                    parked.append((id: id, cont: cont))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.cancel(id) }
+        }
+    }
+
+    func release() {
+        guard !parked.isEmpty else { return }
+        parked.removeFirst().cont.resume()
+    }
+
+    private func cancel(_ id: Int) {
+        guard let index = parked.firstIndex(where: { $0.id == id }) else { return }
+        parked.remove(at: index).cont.resume(throwing: CancellationError())
+    }
+}
+
+/// Lets the loop through `count` backoff waits, holds it in the last one, and
+/// returns the waits it asked for.
+@MainActor
+func steppedWaits(_ recorder: BackoffRecorder, count: Int) async -> [Duration] {
+    for n in 1...count {
+        guard await waitUntil(ticks: 500, { recorder.waits.count >= n }) else { break }
+        if n < count { recorder.release() }
+    }
+    return recorder.waits
+}
+
 @Suite("DaemonConnection reconnect", .timeLimit(.minutes(1)), .watchdog)
 @MainActor
 struct DaemonConnectionReconnectTests {
@@ -75,6 +122,28 @@ struct DaemonConnectionReconnectTests {
         conn.reconnectNow()
         await waitUntil(ticks: 50) { attempts.count > before }
         #expect(attempts.count > before, "a new attempt starts within 0.5 s, not after the 4 s wait")
+        conn.disconnect()
+    }
+
+    @Test("a cancelled backoff wait throws")
+    func cancelledBackoffWaitThrows() async throws {
+        let recorder = BackoffRecorder()
+        let wait = Task { try await recorder.sleep(.seconds(1)) }
+        await waitUntil { recorder.waits.count == 1 }
+        wait.cancel()
+        await #expect(throws: CancellationError.self) { try await wait.value }
+    }
+
+    @Test("a refused daemon backs off to the ceiling")
+    func refusedAttemptsBackOffToTheCeiling() async throws {
+        let recorder = BackoffRecorder()
+        let conn = DaemonConnection(
+            connectionFactory: { throw IPCError.connectionFailed(errno: ECONNREFUSED) },
+            backoffSleep: { try await recorder.sleep($0) })
+        conn.connect()
+        let waits = await steppedWaits(recorder, count: 7)
+        #expect(waits == [.seconds(1), .seconds(2), .seconds(4), .seconds(8),
+                          .seconds(16), .seconds(30), .seconds(30)])
         conn.disconnect()
     }
 

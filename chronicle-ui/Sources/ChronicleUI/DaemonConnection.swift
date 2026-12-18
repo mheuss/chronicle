@@ -82,6 +82,11 @@ final class DaemonConnection {
 
     private static let maxResponseSize = 64 * 1024
     static let defaultHeartbeatInterval: Duration = .seconds(5)
+    static let backoffFloor: Duration = .seconds(1)
+    static let backoffCeiling: Duration = .seconds(30)
+    static let defaultBackoffSleep: @MainActor @Sendable (Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    }
 
     // MARK: - Private
 
@@ -95,6 +100,9 @@ final class DaemonConnection {
     /// static that resolves the real socket — without this seam the reconnect
     /// and teardown requirements cannot be tested.
     private let connectionFactory: @MainActor @Sendable () async throws -> Int32
+
+    /// Waits out one reconnect backoff step.
+    private let backoffSleep: @MainActor @Sendable (Duration) async throws -> Void
 
     let heartbeatInterval: Duration
 
@@ -115,6 +123,7 @@ final class DaemonConnection {
         self.connectionFactory = { try await Self.connectToDaemonSocket() }
         self.heartbeatInterval = Self.defaultHeartbeatInterval
         self.replyTimeout = Self.defaultReplyTimeout
+        self.backoffSleep = Self.defaultBackoffSleep
     }
 
     /// Builds a connection whose descriptors come from `connectionFactory`
@@ -122,11 +131,14 @@ final class DaemonConnection {
     internal init(
         connectionFactory: @escaping @MainActor @Sendable () async throws -> Int32,
         heartbeatInterval: Duration = DaemonConnection.defaultHeartbeatInterval,
-        replyTimeout: Duration = DaemonConnection.defaultReplyTimeout
+        replyTimeout: Duration = DaemonConnection.defaultReplyTimeout,
+        backoffSleep: @escaping @MainActor @Sendable (Duration) async throws -> Void =
+            DaemonConnection.defaultBackoffSleep
     ) {
         self.connectionFactory = connectionFactory
         self.heartbeatInterval = heartbeatInterval
         self.replyTimeout = replyTimeout
+        self.backoffSleep = backoffSleep
     }
 
     /// **Test-only.** Not for production use. Wires `DaemonConnection` to a
@@ -154,6 +166,7 @@ final class DaemonConnection {
         self.connectionFactory = { preconditionFailure("testing connections do not reconnect") }
         self.heartbeatInterval = Self.defaultHeartbeatInterval
         self.replyTimeout = replyTimeout
+        self.backoffSleep = Self.defaultBackoffSleep
         let session = ConnectionSession(fd: fd, maxResponseSize: Self.maxResponseSize)
         session.start()
         self.session = session
@@ -166,7 +179,7 @@ final class DaemonConnection {
     func connect() {
         guard reconnectTask == nil else { return }
         reconnectTask = Task {
-            var delay: Duration = .seconds(1)
+            var delay = Self.backoffFloor
             while !Task.isCancelled {
                 state = .connecting
                 do {
@@ -184,7 +197,7 @@ final class DaemonConnection {
                     resetLoss()
                     session = newSession
                     state = .connected
-                    delay = .seconds(1)
+                    delay = Self.backoffFloor
                     await raceHeartbeatAgainstSession(newSession)
                 } catch is CancellationError {
                     break
@@ -201,8 +214,8 @@ final class DaemonConnection {
                 guard !Task.isCancelled else { break }
                 closeSocket()
                 state = .disconnected
-                try? await Task.sleep(for: delay)
-                delay = min(delay * 2, .seconds(30))
+                try? await backoffSleep(delay)
+                delay = min(delay * 2, Self.backoffCeiling)
             }
         }
     }
