@@ -293,6 +293,37 @@ struct OnboardingModelTests {
         model.stop()
     }
 
+    @Test func notReadyRightAfterStartBeforeAnyMicWork() {
+        let model = onboardingModel()
+        model.start(seed: .authorized)
+        #expect(model.micStep == .ready)
+        #expect(!model.readyToShowMicStep, "ready before the opening's mic work ran")
+        model.stop()
+    }
+
+    @Test func micWorkAfterTheOpeningMakesTheStepNotReady() async {
+        let micDaemon = FakeMicDaemon()
+        let model = onboardingModel(micDaemon: micDaemon)
+        model.start(seed: .authorized)
+        #expect(await waitUntil { model.openingRecheckDone })
+        micDaemon.holdSet = true
+        Task { await model.mic.setEnabled(true) }
+        #expect(await waitUntil { micDaemon.sets.count == 1 })
+        #expect(model.micStep == .working(turningOn: false))
+        #expect(!model.readyToShowMicStep)
+        micDaemon.release()
+        model.stop()
+    }
+
+    @Test func aSettledStepIsReady() async {
+        let model = onboardingModel(micReads: ["denied"])
+        model.start(seed: .authorized)
+        #expect(await waitUntil { model.openingRecheckDone })
+        #expect(model.micStep == .noAccess(restricted: false))
+        #expect(model.readyToShowMicStep)
+        model.stop()
+    }
+
     @Test func aHungRecheckKeepsTheStepNotReady() async {
         let micDaemon = FakeMicDaemon()
         micDaemon.holdStatus = true
