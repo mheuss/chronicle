@@ -40,6 +40,11 @@ final class OnboardingModel {
     /// True once the mic work queued by this open has finished.
     @ObservationIgnored private(set) var openingRecheckDone = false
     var focus: OnboardingStep = .screenRecording
+    /// Goes up once for each fresh open that reached a key window. The view
+    /// moves keyboard focus to `focus` on each change.
+    private(set) var focusRequest = 0
+
+    func requestFocus() { focusRequest += 1 }
 
     let mic: MicController
     @ObservationIgnored private let reader: ScreenRecordingPermission

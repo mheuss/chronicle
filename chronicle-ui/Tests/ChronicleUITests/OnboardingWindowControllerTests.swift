@@ -421,6 +421,57 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
+    // T21
+    @Test func aFreshOpenRefocusesOnceWhenTheWindowBecomesKey() {
+        let (controller, _, _) = make(read: "authorized")
+        controller.show(.microphone)
+        #expect(controller.model.focusRequest == 0, "refocused before the window was key")
+        controller.windowBecameKey()
+        #expect(controller.model.focusRequest == 1)
+        controller.windowBecameKey()
+        #expect(controller.model.focusRequest == 1, "refocused on a later key change")
+        controller.close()
+    }
+
+    // T21, the waiting path
+    @Test func aWaitedOpenRefocusesWhenTheWindowBecomesKey() async {
+        let (controller, _, _, _) = makeTimed(ready: { _ in true })
+        await controller.resume()
+        controller.windowBecameKey()
+        #expect(controller.model.focusRequest == 1)
+        controller.model.stop()
+    }
+
+    // T21, the open that presents at once
+    @Test func anOpenThatDoesNotWaitRefocusesWhenTheWindowBecomesKey() async {
+        let (controller, _, _, _) = makeTimed(backgroundEnabled: false, ready: { _ in false })
+        await controller.resume()
+        controller.windowBecameKey()
+        #expect(controller.model.focusRequest == 1)
+        controller.model.stop()
+    }
+
+    // T22
+    @Test func anOpenOnAShownWindowDoesNotRefocus() async {
+        let (controller, _, _) = make(state: .started, read: "authorized")
+        controller.show(.microphone)
+        controller.windowBecameKey()
+        controller.show(.screenRecording)
+        controller.windowBecameKey()
+        await controller.resume()
+        controller.windowBecameKey()
+        #expect(controller.model.focusRequest == 1)
+        controller.close()
+    }
+
+    @Test func aCloseClearsThePendingRefocus() {
+        let (controller, _, _) = make(read: "authorized")
+        controller.show(.microphone)
+        controller.close()
+        controller.windowBecameKey()
+        #expect(controller.model.focusRequest == 0)
+    }
+
     // BR6: the synchronous Fix… path never waits.
     @Test func showNeverWaits() {
         let (controller, presenter, _, log) = makeTimed(ready: { _ in false })

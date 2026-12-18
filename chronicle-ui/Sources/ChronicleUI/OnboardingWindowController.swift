@@ -29,6 +29,7 @@ final class OnboardingWindowController {
     /// the window is visible, so it can't tell a waiting open from a shown one.
     @ObservationIgnored private var pendingOpen: Int?
     @ObservationIgnored private var openCount = 0
+    @ObservationIgnored private var refocusOnKey = false
     @ObservationIgnored private let now: @MainActor () -> ContinuousClock.Instant
     @ObservationIgnored private let sleep: @MainActor (Duration) async -> Void
     @ObservationIgnored private let readiness: (@MainActor () -> Bool)?
@@ -80,7 +81,7 @@ final class OnboardingWindowController {
 
     func show(_ step: OnboardingStep, read: HelperPermission? = nil) {
         pendingOpen = nil
-        prepare(step, read: read)
+        if prepare(step, read: read) { refocusOnKey = true }
         presenter.present(self)
     }
 
@@ -104,6 +105,7 @@ final class OnboardingWindowController {
         pendingOpen = nil
         let fresh = prepare(step, read: read)
         guard fresh && step == .microphone && model.waitsForDaemon else {
+            if fresh { refocusOnKey = true }
             presenter.present(self)
             return
         }
@@ -113,6 +115,7 @@ final class OnboardingWindowController {
         await awaitMicStepReady(token: token)
         guard pendingOpen == token else { return }
         pendingOpen = nil
+        refocusOnKey = true
         presenter.present(self)
     }
 
@@ -154,8 +157,17 @@ final class OnboardingWindowController {
         presenter.close()
     }
 
+    /// A fresh open moves focus to its step once the window is key. AppKit
+    /// restores the window's saved first responder before this runs.
+    func windowBecameKey() {
+        guard refocusOnKey else { return }
+        refocusOnKey = false
+        model.requestFocus()
+    }
+
     func didClose() {
         pendingOpen = nil
+        refocusOnKey = false
         isOpen = false
         model.stop()
     }
