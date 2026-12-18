@@ -487,10 +487,10 @@ struct DaemonConnectionReconnectTests {
         try #require(await waitUntil { conn.lastStatus != nil },
                      "the heartbeat never completed; the wait below proves nothing")
 
-        // Headroom, not a derived bound: anything that ends a healthy session
-        // in this window reaches the backoff and shows up in both checks. The
-        // 30 second stall is a different failure, caught by the recorder check
-        // below.
+        // Headroom, not a derived bound. A session that ends in this window
+        // parks in the recorder, so the recorder check catches it. The attempt
+        // count catches a reconnect that skips the backoff. The 30 second stall
+        // is a different failure, caught by the recorder check below.
         try await Task.sleep(for: .milliseconds(2500))
         #expect(log.count == 1, "a healthy connection must not reconnect")
         #expect(recorder.waits.isEmpty, "a healthy connection must not reach the backoff")
