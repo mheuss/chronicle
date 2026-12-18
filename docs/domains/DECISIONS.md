@@ -1207,10 +1207,13 @@ what was true during the walk, not of the tree today.
   sweep walks the whole tree with find. Locally it counted ignored files as
   source outside every root: the probes under `docs/plans/chr-212-evidence/`
   and every nested worktree under `.claude/worktrees/`. CI has neither, so
-  check 8 failed locally and passed in CI. In a git checkout the sweep now
-  drops every path `git check-ignore` reports. That trusts the local ignore
-  rules, `.git/info/exclude` included, and it makes the local result match
-  CI. Tracked files are never reported as ignored, so a committed stray still
-  fails. Outside a git checkout the sweep works as before. Three falsify cases
-  cover it on a git fixture that reads none of the user's git config or ignore
-  files. The harness is at 77 cases, 76 bit, one no-op control.
+  check 8 failed locally and passed in CI. When the repo root is the top of a
+  git checkout, the sweep now drops every path `git check-ignore` reports.
+  That trusts the local ignore rules, `.git/info/exclude` included, and it
+  makes the local result match CI. Tracked files are never reported as
+  ignored, so a committed stray still fails. A repo root below a checkout's
+  top is not filtered, since it would take an outer repo's rules. A swept
+  source file whose name holds a newline fails the check, because the filter
+  reads one name per line. Otherwise the sweep works as before. Five falsify cases
+  cover it on git fixtures that read none of the user's git config, ignore
+  files or templates. The harness is at 79 cases, 78 bit, one no-op control.

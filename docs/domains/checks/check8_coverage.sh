@@ -44,7 +44,8 @@ for root in chronicle-daemon chronicle-ui/Sources chronicle-daemon/crates/storag
 done
 
 FRESH=$(mktemp) || { echo "check8: mktemp failed"; exit 1; }
-trap 'rm -f "$FRESH"' EXIT
+STRAY_Z=$(mktemp) || { rm -f "$FRESH"; echo "check8: mktemp failed"; exit 1; }
+trap 'rm -f "$FRESH" "$STRAY_Z"' EXIT
 
 # Each find guards itself. A ( a; b; c; d ) group exits with d's status, so a
 # guard on the group alone sees only the last glob -- the first three could fail
@@ -69,7 +70,7 @@ trap 'rm -f "$FRESH"' EXIT
 # would leave a .swift in a sibling directory invisible to both. The three
 # entries pruned under it are the ones whose content does not ship -- tests, the
 # build directory, and the package manifest.
-STRAY=$(cd "$REPO_ABS" && /usr/bin/find . \
+( cd "$REPO_ABS" && /usr/bin/find . \
     -path './.git' -prune -o \
     -path './.sop-tmp' -prune -o \
     -path './chronicle-daemon' -prune -o \
@@ -78,15 +79,22 @@ STRAY=$(cd "$REPO_ABS" && /usr/bin/find . \
     -path './chronicle-ui/.build' -prune -o \
     -path './chronicle-ui/Package.swift' -prune -o \
     -path '*/target' -prune -o -path '*/.build' -prune -o \
-    \( -name '*.rs' -o -name '*.swift' \) -print) \
+    \( -name '*.rs' -o -name '*.swift' \) -print0 ) > "$STRAY_Z" \
   || { echo "check8: stray-source sweep failed"; exit 1; }
+# The list below is one name per line. A newline inside a name would split it
+# in two, and the ignore filter could then drop a file that is not ignored.
+nl=$(LC_ALL=C tr -cd '\n' < "$STRAY_Z" | wc -c | tr -d ' ')
+[ "$nl" = 0 ] || { echo "check8: a file name holds a newline, which this check cannot read:"; tr '\0' '\n' < "$STRAY_Z" | sed 's|^\./|  |'; exit 1; }
+STRAY=$(tr '\0' '\n' < "$STRAY_Z")
 
-# In a git checkout, drop what git ignores. Local scratch files and nested
-# worktrees are ignored, and CI has neither, so without this the check fails
-# locally and passes in CI. check-ignore exits 1 when it finds nothing ignored,
-# and grep exits 1 when it filters out every line. Without -z, check-ignore
-# quotes non-ASCII names and the grep below never matches them.
-if [ -n "$STRAY" ] && git -C "$REPO_ABS" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+# At the top of a git checkout, drop what git ignores. Local scratch files and
+# nested worktrees are ignored, and CI has neither, so without this the check
+# fails locally and passes in CI. A repo root below the top would take an outer
+# repo's ignore rules, so it is not filtered. check-ignore exits 1 when it finds
+# nothing ignored, and grep exits 1 when it filters out every line. Without -z,
+# check-ignore quotes non-ASCII names and the grep below never matches them.
+TOP=$(git -C "$REPO_ABS" rev-parse --show-toplevel 2>/dev/null)
+if [ -n "$STRAY" ] && [ -n "$TOP" ] && [ "$TOP" = "$(cd "$REPO_ABS" && pwd -P)" ]; then
     IGNORED=$(cd "$REPO_ABS" && printf '%s\n' "$STRAY" | tr '\n' '\0' \
         | git check-ignore -z --stdin | tr '\0' '\n')
     rc=$?

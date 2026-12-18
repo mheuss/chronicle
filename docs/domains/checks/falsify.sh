@@ -609,6 +609,7 @@ run_synth "a .swift beside Sources rather than inside it" check8_coverage.sh \
 # git's default per-user ignore file, so a user's own ignore rules can't change
 # these cases. The settings last only for each call.
 run_synth_git() {
+    GIT_CONFIG_PARAMETERS= GIT_TEMPLATE_DIR= \
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 \
     GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0=/dev/null \
         run_synth "$@"
@@ -626,6 +627,18 @@ run_synth_git "an unignored stray beside an ignored one" check8_coverage.sh \
 run_synth_git "a stray in a git repo that ignores nothing" check8_coverage.sh \
     'git init -q repo && mkdir -p repo/extra && echo "fn main(){}" > repo/extra/stray.rs' \
     '  extra/stray.rs'
+# A newline in a name would split it into two check-ignore queries. If both
+# halves match ignore rules, an unignored file would be filtered out.
+run_synth_git "a stray whose name holds a newline" check8_coverage.sh \
+    'git init -q repo && printf "extra/a\nb.rs\n" > repo/.gitignore &&
+     mkdir -p repo/extra && f=$(printf "repo/extra/a\nb.rs") && echo "fn main(){}" > "$f"' \
+    'check8: a file name holds a newline'
+# The repo root is not a git checkout's top. It sits in an ignored directory of
+# an outer repo, and the filter must not borrow that repo's ignore rules.
+run_synth_git "a repo root inside another repo's ignored dir" check8_coverage.sh \
+    'git init -q . && printf "repo/\n" > .gitignore &&
+     mkdir -p repo/extra && echo "fn main(){}" > repo/extra/stray.rs' \
+    'check8: source files outside every known root'
 # Four siblings report a short register row by name. check8 did not, and read the
 # missing cells as a domain that owns nothing.
 run_synth "a truncated register row is named, not inferred" check8_coverage.sh \
