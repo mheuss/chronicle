@@ -6,7 +6,7 @@ import Observation
 protocol OnboardingDaemon: AnyObject {
     var isConnected: Bool { get }
     func requestStatus() async throws -> StatusResponse
-    /// Skip the reconnect backoff if the connection is waiting in it.
+    /// Try to connect now, unless connected or an attempt is running.
     func nudgeReconnect()
 }
 
@@ -15,7 +15,8 @@ extension DaemonConnection: OnboardingDaemon {
     /// `currentStatus`.
     var isConnected: Bool { state == .connected && !replyOverdue }
 
-    /// Acts only in backoff. A nudge during an attempt would cancel its
+    /// Acts only in `.disconnected`: in backoff, before the first `connect()`,
+    /// or after `disconnect()`. A nudge during an attempt would cancel its
     /// handshake, which can't be interrupted, and throw that attempt away.
     func nudgeReconnect() {
         if state == .disconnected { reconnectNow() }
