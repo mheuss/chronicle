@@ -2979,7 +2979,7 @@ mod tests {
         assert_eq!(
             phase(&s),
             CapturePhase::Recovering,
-            "a single death restarts by itself"
+            "a single death waits for a fresh read, not a hold"
         );
         for _ in 1..DeathBudget::MAX_DEATHS - 1 {
             s.record_failure(StopCause::Other, Instant::now());
