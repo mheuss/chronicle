@@ -605,22 +605,27 @@ run_synth "a .swift beside Sources rather than inside it" check8_coverage.sh \
 # its second file needs check-ignore's -z, which leaves non-ASCII names
 # unquoted. The other two keep the sweep honest when git ignores some paths
 # and when it ignores none, which is CI's clean checkout. The fixture's git
-# reads no global or system config, so a user's own excludes can't change it.
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-run_synth "an ignored stray in a git repo is skipped" check8_coverage.sh \
+# reads no global or system config. Its excludes file is /dev/null in place of
+# git's default per-user ignore file, so a user's own ignore rules can't change
+# these cases. The settings last only for each call.
+run_synth_git() {
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0=/dev/null \
+        run_synth "$@"
+}
+run_synth_git "an ignored stray in a git repo is skipped" check8_coverage.sh \
     'git init -q repo && printf "scratch/\n" > repo/.gitignore &&
      mkdir -p repo/scratch && echo "fn main(){}" > repo/scratch/probe.rs &&
      echo "fn main(){}" > repo/scratch/pröbe.rs' \
     'check8: 2 inventory paths' 0
-run_synth "an unignored stray beside an ignored one" check8_coverage.sh \
+run_synth_git "an unignored stray beside an ignored one" check8_coverage.sh \
     'git init -q repo && printf "scratch/\n" > repo/.gitignore &&
      mkdir -p repo/scratch repo/extra && echo "fn main(){}" > repo/scratch/probe.rs &&
      echo "fn main(){}" > repo/extra/stray.rs' \
     '  extra/stray.rs'
-run_synth "a stray in a git repo that ignores nothing" check8_coverage.sh \
+run_synth_git "a stray in a git repo that ignores nothing" check8_coverage.sh \
     'git init -q repo && mkdir -p repo/extra && echo "fn main(){}" > repo/extra/stray.rs' \
     '  extra/stray.rs'
-unset GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
 # Four siblings report a short register row by name. check8 did not, and read the
 # missing cells as a domain that owns nothing.
 run_synth "a truncated register row is named, not inferred" check8_coverage.sh \
