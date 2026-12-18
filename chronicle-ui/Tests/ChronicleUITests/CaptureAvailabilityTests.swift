@@ -84,7 +84,7 @@ struct CaptureAvailabilityTests {
             #expect(!SearchPopoverView.heldBannerShows(a, dismissed: false), "\(a)")
         }
         #expect(CaptureAvailabilityCopy.heldBanner
-            == "Capture stopped after repeated failures. Pause, then resume to try again.")
+            == "Capture stopped after repeated failures. In Settings, pause, then resume to try again.")
     }
 
     @Test func losingDataOnlyReplacesCapturing() {
