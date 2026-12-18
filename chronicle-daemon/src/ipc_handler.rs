@@ -198,7 +198,7 @@ pub struct DaemonHandler {
     ui_refresh: Arc<UiRefresh>,
 }
 
-/// Storage's range result as a wire reply (ADR-018: storage keeps its own types).
+/// Storage's range result as a wire reply (ADR-018: no third shared type).
 fn range_reply(p: chronicle_storage::PreparedRange) -> Response {
     use chronicle_storage::playback_timeline::StopKind;
     Response::PreparePlaybackRange {
@@ -2285,6 +2285,11 @@ mod tests {
             .map(|w| (w[1] - w[0]).abs())
             .fold(0.0f32, f32::max);
         assert!(max_step < 0.05, "step {max_step} at the boundary");
+        assert!(rms(&x[edge - 4_800..edge - 480]) > 0.1, "the tone plays");
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2322,6 +2327,8 @@ mod tests {
         assert!(x2[0].abs() < 0.01, "range 2 fades in");
         assert!(step(&x1[x1.len() - 4_800..]) < 0.05);
         assert!(step(&x2[..4_800]) < 0.05);
+        assert!(rms(&x1[x1.len() - 4_800..x1.len() - 480]) > 0.1);
+        assert!(rms(&x2[480..4_800]) > 0.1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2390,10 +2397,16 @@ mod tests {
         let start = 1_700_000_000_000;
         let a = write_tone(dir.path(), "a.opus", 30, 0);
         insert_audio_file(&handler, start, &a).await;
-        assert_eq!(
-            prepare_range(&handler, start),
-            prepare_range(&handler, start)
-        );
+        let first = prepare_range(&handler, start);
+        assert!(matches!(
+            first,
+            Response::PreparePlaybackRange {
+                ok: true,
+                range: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(first, prepare_range(&handler, start));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2422,8 +2435,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             ui.complete_through(target);
         });
-        prepare_range(&handler, start);
+        let resp = prepare_range(&handler, start);
         let elapsed = started.elapsed();
+        assert!(matches!(
+            resp,
+            Response::PreparePlaybackRange { ok: true, .. }
+        ));
         assert!(
             (Duration::from_millis(100)..UI_REFRESH_WAIT).contains(&elapsed),
             "{elapsed:?}"

@@ -147,6 +147,19 @@ mutation that shows it.
   that file's own prepare: "Range files from a prepare where any decode
   failed."
 
+- **Nothing pins that the range bounds check runs before the exclusion
+  wait.** Review ledger row 72, branch `mrheuss/chr-227-daemon-range-api`.
+  Mutation that survives: move the `CLOCK_MS` check below
+  `wait_for_ui_exclusion()` in the `PreparePlaybackRange` arm. A bad request
+  would then ask for a refresh and wait up to 500 ms. Fix: with a refresh
+  pending and no runner, assert an out-of-clock request returns in under
+  100 ms.
+
+- **`write_tone` repeats `write_samples`.** Review ledger row 73, branch
+  `mrheuss/chr-227-daemon-range-api`. Both test helpers in `ipc_handler.rs`
+  create the folder and run the encoder. Fix: build the tone's samples and
+  call `write_samples`.
+
 ## UI tests
 
 - **`runHelperGivesUpAtTheTimeout` can't tell whether the child was killed.**

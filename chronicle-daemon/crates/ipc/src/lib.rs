@@ -112,7 +112,8 @@ pub enum ErrorCode {
     /// malformed JSON, unknown `type`, or schema mismatch. Also sent when a
     /// valid request could not be carried out, such as `get_audio_segment` or
     /// `prepare_playback` failing in storage. Most messages name the request.
-    /// `prepare_playback` sends a fixed message and logs the cause.
+    /// `prepare_playback` and `prepare_playback_range` send a fixed message and
+    /// log the cause.
     InvalidRequest,
 }
 
@@ -503,8 +504,9 @@ pub enum PlaybackStopKind {
     End,
 }
 
-/// Where playback stops. `resume_found` is false only when `resume_at_ms` is
-/// the end of a resume scan that found nothing audible.
+/// Where playback stops. `resume_found` is false on an `end` stop, and on a
+/// `silence` stop whose resume scan found nothing audible, where `resume_at_ms`
+/// is the scan's end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaybackStop {
     pub kind: PlaybackStopKind,

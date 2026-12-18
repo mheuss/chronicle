@@ -69,8 +69,9 @@ pub enum StopKind {
     End,
 }
 
-/// Where playback stops. `resume_found` is false only when the resume scan found
-/// nothing audible, so `resume_at` is the scan's end.
+/// Where playback stops. `resume_found` is false on an `End` stop, and on a
+/// `Silence` stop whose resume scan found nothing audible, where `resume_at` is
+/// the scan's end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stop {
     pub kind: StopKind,
