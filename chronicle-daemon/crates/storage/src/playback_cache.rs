@@ -17,6 +17,7 @@ use rusqlite::{Connection, params, params_from_iter};
 
 use crate::error::{Result, StorageError};
 use crate::media::MediaManager;
+use crate::playback_timeline::{MAX_SEGMENT_MS, Row, Source, dependency_interval, fingerprint};
 
 pub(crate) const SUBDIR: &str = "playback-cache";
 const CAP_BYTES: u64 = 64 * 1024 * 1024;
@@ -43,6 +44,107 @@ pub(crate) fn parse_cache_name(name: &str) -> Option<(i64, i64)> {
     }
     let key = (id.parse().ok()?, start.parse().ok()?);
     (cache_name(key.0, key.1) == name).then_some(key)
+}
+
+/// The parts of a cached range file's name:
+/// `r-<min_start>-<from>-<planned_to>-<to>-<fp>.wav`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RangeName {
+    pub(crate) min_start: i64,
+    pub(crate) from: i64,
+    pub(crate) planned_to: i64,
+    pub(crate) to: i64,
+    pub(crate) fp: u64,
+}
+
+impl RangeName {
+    pub(crate) fn file_name(&self) -> String {
+        format!(
+            "r-{}-{}-{}-{}-{:016x}.wav",
+            self.min_start, self.from, self.planned_to, self.to, self.fp
+        )
+    }
+
+    /// `None` for any name this would not write.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        let body = name.strip_prefix("r-")?.strip_suffix(".wav")?;
+        let parts: Vec<&str> = body.split('-').collect();
+        let &[min_start, from, planned_to, to, fp] = parts.as_slice() else {
+            return None;
+        };
+        let num = |s: &str| -> Option<i64> {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse().ok()
+        };
+        if fp.len() != 16 || !fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        let n = Self {
+            min_start: num(min_start)?,
+            from: num(from)?,
+            planned_to: num(planned_to)?,
+            to: num(to)?,
+            fp: u64::from_str_radix(fp, 16).ok()?,
+        };
+        (n.file_name() == name && n.from < n.to && n.to <= n.planned_to).then_some(n)
+    }
+}
+
+pub(crate) enum CacheName {
+    Segment { id: i64, start: i64 },
+    Range(RangeName),
+}
+
+pub(crate) fn parse_any(name: &str) -> Option<CacheName> {
+    parse_cache_name(name)
+        .map(|(id, start)| CacheName::Segment { id, start })
+        .or_else(|| RangeName::parse(name).map(CacheName::Range))
+}
+
+/// Rows that overlap `[lo, hi)`, with their audio paths, oldest first.
+pub(crate) fn rows_overlapping(conn: &Connection, lo: i64, hi: i64) -> Result<Vec<(Row, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, start_timestamp, end_timestamp, source, audio_path FROM audio_segments \
+         WHERE start_timestamp > ?1 AND start_timestamp < ?2 AND end_timestamp > ?3 \
+         ORDER BY start_timestamp, id",
+    )?;
+    let rows = stmt.query_map(params![lo - MAX_SEGMENT_MS, hi, lo], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, start, end, source, path) = row?;
+        if let Some(source) = Source::from_column(&source) {
+            out.push((
+                Row {
+                    id,
+                    start,
+                    end,
+                    source,
+                },
+                path,
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The fingerprint of the rows a range file from `from` depends on.
+pub(crate) fn range_fingerprint(conn: &Connection, from: i64, planned_to: i64) -> Result<u64> {
+    let (lo, hi) = dependency_interval(from, planned_to);
+    Ok(fingerprint(
+        rows_overlapping(conn, lo, hi)?
+            .iter()
+            .map(|(r, _)| (r.id, r.start)),
+    ))
 }
 
 fn duration_ms_from_samples(samples: u64) -> i64 {
@@ -203,8 +305,9 @@ impl PlaybackCache {
         Ok(())
     }
 
-    /// Deletes cached files whose row is gone, whose start is below `cutoff`,
-    /// or whose name does not parse.
+    /// Deletes a segment file whose row is gone, a range file whose rows
+    /// changed in its dependency interval, a file whose start is below
+    /// `cutoff`, and any name that does not parse.
     pub(crate) fn reconcile(
         &self,
         pool: &Pool<SqliteConnectionManager>,
@@ -212,21 +315,26 @@ impl PlaybackCache {
     ) -> Result<()> {
         #[cfg(test)]
         if self.fail_row_lookup.load(Ordering::SeqCst) {
-            return self.reconcile_with(pool, cutoff, |_, _| {
-                Err(StorageError::Other("injected row lookup failure".into()))
-            });
+            return self.reconcile_with(
+                pool,
+                cutoff,
+                |_, _| Err(StorageError::Other("injected row lookup failure".into())),
+                |_, _, _| Err(StorageError::Other("injected row lookup failure".into())),
+            );
         }
-        self.reconcile_with(pool, cutoff, live_keys)
+        self.reconcile_with(pool, cutoff, live_keys, range_fingerprint)
     }
 
-    pub(crate) fn reconcile_with<F>(
+    pub(crate) fn reconcile_with<F, G>(
         &self,
         pool: &Pool<SqliteConnectionManager>,
         cutoff: Option<i64>,
         lookup: F,
+        range_fp: G,
     ) -> Result<()>
     where
         F: FnOnce(&Connection, &[i64]) -> Result<HashSet<(i64, i64)>>,
+        G: Fn(&Connection, i64, i64) -> Result<u64>,
     {
         let _held = self.guard();
         // `read_dir` follows a symlink, and an unparseable name is deleted, so a
@@ -243,13 +351,15 @@ impl PlaybackCache {
         }
         let entries = std::fs::read_dir(&self.dir)?;
         let mut keyed = Vec::new();
+        let mut ranges: Vec<(RangeName, PathBuf)> = Vec::new();
         for entry in entries {
             let entry = entry?;
             if !entry.file_type()?.is_file() {
                 continue;
             }
-            match entry.file_name().to_str().and_then(parse_cache_name) {
-                Some(key) => keyed.push((key, entry.path())),
+            match entry.file_name().to_str().and_then(parse_any) {
+                Some(CacheName::Segment { id, start }) => keyed.push(((id, start), entry.path())),
+                Some(CacheName::Range(name)) => ranges.push((name, entry.path())),
                 None => remove_logged(&self.media, &entry.path()),
             }
         }
@@ -262,14 +372,28 @@ impl PlaybackCache {
             }
             !expired
         });
-        if keyed.is_empty() {
+        ranges.retain(|(name, path)| {
+            let expired = cutoff.is_some_and(|c| name.min_start < c);
+            if expired {
+                remove_logged(&self.media, path);
+            }
+            !expired
+        });
+        if keyed.is_empty() && ranges.is_empty() {
             return Ok(());
         }
         let conn = pool.get()?;
-        let ids: Vec<i64> = keyed.iter().map(|((id, _), _)| *id).collect();
-        let live = lookup(&conn, &ids)?;
-        for ((id, start), path) in keyed {
-            if !live.contains(&(id, start)) {
+        if !keyed.is_empty() {
+            let ids: Vec<i64> = keyed.iter().map(|((id, _), _)| *id).collect();
+            let live = lookup(&conn, &ids)?;
+            for ((id, start), path) in keyed {
+                if !live.contains(&(id, start)) {
+                    remove_logged(&self.media, &path);
+                }
+            }
+        }
+        for (name, path) in ranges {
+            if range_fp(&conn, name.from, name.planned_to)? != name.fp {
                 remove_logged(&self.media, &path);
             }
         }
@@ -289,12 +413,7 @@ impl PlaybackCache {
             if !entry.file_type().is_ok_and(|t| t.is_file()) {
                 continue;
             }
-            if entry
-                .file_name()
-                .to_str()
-                .and_then(parse_cache_name)
-                .is_none()
-            {
+            if entry.file_name().to_str().and_then(parse_any).is_none() {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -357,6 +476,7 @@ fn remove_logged(media: &MediaManager, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::playback_timeline::{SILENCE_MS, fingerprint};
     use crate::{AudioSegmentMetadata, Storage, StorageConfig};
     use std::os::unix::fs::MetadataExt;
     use std::sync::Arc;
@@ -672,6 +792,18 @@ mod tests {
                 "notes.txt".to_string()
             ]
         );
+        let c = insert(&s, 3_000, "audio/c.opus").await;
+        s.prepare_playback(c, 3_000, one_second(&calls))
+            .await
+            .unwrap();
+        assert_eq!(
+            cache_files(&s),
+            vec![
+                cache_name(b, 2_000),
+                cache_name(c, 3_000),
+                "notes.txt".to_string()
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -947,6 +1079,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("notes.txt"), b"x").unwrap();
         std::fs::write(dir.join(".1-1.wav.tmp-1-0"), b"x").unwrap();
+        std::fs::write(dir.join("r-1-2-3-4-00000000deadbeef.wav"), b"x").unwrap();
         s.playback.reconcile(&s.pool, None).unwrap();
         assert!(cache_files(&s).is_empty());
     }
@@ -1229,5 +1362,151 @@ mod tests {
             .await
             .expect("prepare and cleanup deadlocked");
         assert!(cache_files(&s).is_empty());
+    }
+
+    fn range(min_start: i64, from: i64, planned_to: i64, to: i64, fp: u64) -> RangeName {
+        RangeName {
+            min_start,
+            from,
+            planned_to,
+            to,
+            fp,
+        }
+    }
+
+    #[test]
+    fn range_names_round_trip() {
+        let n = range(1, 2, 60_002, 30_002, 0xdead_beef);
+        assert_eq!(n.file_name(), "r-1-2-60002-30002-00000000deadbeef.wav");
+        assert_eq!(RangeName::parse(&n.file_name()), Some(n));
+    }
+
+    #[test]
+    fn range_parse_rejects_names_it_would_not_write() {
+        for name in [
+            "r-1-2-3-3-00000000deadbeef",
+            "r-1-2-3-3-00000000DEADBEEF.wav",
+            "r-1-2-3-3-deadbeef.wav",
+            "r-1-2-3-4-00000000deadbeef.wav",
+            "r-1-3-3-3-00000000deadbeef.wav",
+            "r-01-2-3-3-00000000deadbeef.wav",
+            "r--1-2-3-3-00000000deadbeef.wav",
+            "r-1-2-3-00000000deadbeef.wav",
+            ".r-1-2-3-3-00000000deadbeef.wav.tmp-1-0",
+        ] {
+            assert_eq!(RangeName::parse(name), None, "{name}");
+        }
+    }
+
+    async fn insert_row(s: &Storage, start: i64, end: i64, source: &str) -> i64 {
+        s.insert_audio_segment(AudioSegmentMetadata {
+            start_timestamp: start,
+            end_timestamp: end,
+            source: source.into(),
+            audio_path: format!("audio/{source}-{start}.opus"),
+            transcript: None,
+            whisper_model: None,
+            language: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A range file written by hand, fingerprinted over the rows that overlap
+    /// its dependency interval.
+    fn write_range(
+        s: &Storage,
+        keys: &[(i64, i64)],
+        from: i64,
+        planned_to: i64,
+        to: i64,
+    ) -> String {
+        let dir = s.base_dir().join(SUBDIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let min_start = keys.iter().map(|k| k.1).min().unwrap();
+        let name = range(
+            min_start,
+            from,
+            planned_to,
+            to,
+            fingerprint(keys.iter().copied()),
+        )
+        .file_name();
+        std::fs::write(dir.join(&name), wav_bytes(&[0.0; 48])).unwrap();
+        name
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_keeps_a_range_whose_rows_are_unchanged() {
+        let (_d, s) = storage(2).await;
+        let a = insert_row(&s, 1_000, 31_000, "system").await;
+        let name = write_range(&s, &[(a, 1_000)], 1_000, 31_000, 31_000);
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert_eq!(cache_files(&s), vec![name]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_deletes_a_range_after_a_row_in_it_is_purged() {
+        let (_d, s) = storage(2).await;
+        let a = insert_row(&s, 1_000, 31_000, "system").await;
+        write_range(&s, &[(a, 1_000)], 1_000, 31_000, 31_000);
+        direct(&s)
+            .execute("DELETE FROM audio_segments WHERE id = ?1", [a])
+            .unwrap();
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_deletes_a_range_after_a_row_lands_in_its_interval() {
+        let (_d, s) = storage(2).await;
+        let a = insert_row(&s, 1_000, 31_000, "system").await;
+        write_range(&s, &[(a, 1_000)], 1_000, 31_000, 31_000);
+        insert_row(
+            &s,
+            31_000 + SILENCE_MS - 1_000,
+            31_000 + SILENCE_MS + 29_000,
+            "mic",
+        )
+        .await;
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_ignores_a_row_past_the_interval() {
+        let (_d, s) = storage(2).await;
+        let a = insert_row(&s, 1_000, 31_000, "system").await;
+        let name = write_range(&s, &[(a, 1_000)], 1_000, 31_000, 31_000);
+        insert_row(&s, 31_000 + SILENCE_MS, 61_000 + SILENCE_MS, "mic").await;
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert_eq!(cache_files(&s), vec![name]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_cutoff_deletes_an_expired_range_when_the_row_query_fails() {
+        let (_d, s) = storage(2).await;
+        let a = insert_row(&s, 1_000, 31_000, "system").await;
+        let b = insert_row(&s, 900_000, 930_000, "system").await;
+        write_range(&s, &[(a, 1_000)], 1_000, 31_000, 31_000);
+        let kept = write_range(&s, &[(b, 900_000)], 900_000, 930_000, 930_000);
+        s.playback.fail_row_lookup.store(true, Ordering::SeqCst);
+        assert!(s.playback.reconcile(&s.pool, Some(500_000)).is_err());
+        s.playback.fail_row_lookup.store(false, Ordering::SeqCst);
+        assert_eq!(cache_files(&s), vec![kept]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_byte_cap_counts_range_files() {
+        let (_d, s) = storage(2).await;
+        let a = insert_row(&s, 1_000, 31_000, "system").await;
+        write_range(&s, &[(a, 1_000)], 1_000, 31_000, 31_000);
+        cap_files(&s, 1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let id = insert(&s, 100_000, "audio/x.opus").await;
+        s.prepare_playback(id, 100_000, one_second(&calls))
+            .await
+            .unwrap();
+        assert_eq!(cache_files(&s), vec![cache_name(id, 100_000)]);
     }
 }
