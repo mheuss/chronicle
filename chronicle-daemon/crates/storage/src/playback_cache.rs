@@ -1930,6 +1930,10 @@ mod tests {
             .unwrap()
     }
 
+    fn inode(path: &Path) -> u64 {
+        std::fs::metadata(path).unwrap().ino()
+    }
+
     fn samples(path: &Path) -> Vec<f32> {
         std::fs::read(path).unwrap()[44..]
             .chunks(2)
@@ -2187,9 +2191,13 @@ mod tests {
         for i in 0..6 {
             seg(&s, "quiet", T + 20_000 + i * 30_000, 30_000, "system").await;
         }
-        assert_eq!(prep(&s, T, &c).await.stop.unwrap().kind, StopKind::End);
+        let first = prep(&s, T, &c).await;
+        assert_eq!(first.stop.unwrap().kind, StopKind::End);
+        let ino = inode(&first.range.unwrap().path);
         seg(&s, "loud", T + 200_000, 30_000, "system").await;
-        let stop = prep(&s, T, &c).await.stop.unwrap();
+        let second = prep(&s, T, &c).await;
+        assert_eq!(inode(&second.range.unwrap().path), ino, "a hit");
+        let stop = second.stop.unwrap();
         assert_eq!(
             (stop.kind, stop.resume_at, stop.resume_found),
             (StopKind::Silence, Some(T + 200_000), true)
@@ -2207,10 +2215,12 @@ mod tests {
             Some(T + 500_000)
         );
         seg(&s, "loud", T + 300_000, 30_000, "mic").await;
+        let decoded = c.load(Ordering::SeqCst);
         assert_eq!(
             prep(&s, T, &c).await.stop.unwrap().resume_at,
             Some(T + 300_000)
         );
+        assert_eq!(c.load(Ordering::SeqCst), decoded, "a hit");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2398,5 +2408,73 @@ mod tests {
         assert_eq!(before.len(), 1);
         s.playback.reconcile(&s.pool, None).unwrap();
         assert_eq!(cache_files(&s), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_one_replan_a_vanished_row_plays_as_silence() {
+        let (_d, s) = storage(2).await;
+        seg(&s, "loud", T, 30_000, "system").await;
+        seg(&s, "bad", T + 30_000, 30_000, "mic").await;
+        let db = s.base_dir().join("chronicle.db");
+        let decode = move |p: &Path| {
+            if p.to_str().unwrap().contains("bad-") {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                let old: i64 = conn
+                    .query_row(
+                        "SELECT MAX(id) FROM audio_segments WHERE source = 'mic'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?2, 'mic', 'audio/bad-30000-again.opus')",
+                    rusqlite::params![T + 30_000, T + 60_000],
+                )
+                .unwrap();
+                conn.execute("DELETE FROM audio_segments WHERE id = ?1", [old])
+                    .unwrap();
+                return Err("gone".to_string());
+            }
+            Ok(vec![0.1; 30_000 * 48])
+        };
+        let p = s.prepare_playback_range(T, decode).await.unwrap();
+        assert_eq!(p.range.unwrap().to_ms, T + 60_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_seek_into_a_row_plays_it_once() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        seg(&s, "loud", T + 30_000, 30_000, "system").await;
+        let x = samples(&prep(&s, T + 10_000, &c).await.range.unwrap().path);
+        assert!((x[5_000 * 48] - 0.1).abs() < 0.001);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hit_touches_the_range_file_mtime() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        let r = prep(&s, T, &c).await.range.unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&r.path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        prep(&s, T, &c).await;
+        assert!(std::fs::metadata(&r.path).unwrap().modified().unwrap() > old);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_lookahead_row_is_not_a_failed_placement() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        seg(&s, "bad", T + 30_000, 30_000, "system").await;
+        seg(&s, "bad", T + 60_000, 30_000, "system").await;
+        assert!(s.prepare_playback_range(T, by_path(&c)).await.is_ok());
     }
 }
