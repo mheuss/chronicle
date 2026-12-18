@@ -215,7 +215,7 @@ struct SettingsView: View {
                         .accessibilityLabel(CaptureAvailabilityCopy.fixButtonAccessibilityLabel)
                 }
             }
-            ForEach(PipelineLossCopy.lines(connection.pipelineLoss.losing), id: \.self) { line in
+            ForEach(Self.statusCaptions(availability, losing: connection.pipelineLoss.losing), id: \.self) { line in
                 Text(line).font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -512,6 +512,12 @@ struct SettingsView: View {
         inFlight: Bool, connected: Bool, hasCurrentStatus: Bool
     ) -> Bool {
         inFlight || !connected || !hasCurrentStatus
+    }
+
+    nonisolated static func statusCaptions(
+        _ a: CaptureAvailability, losing: [LossPipeline: UInt64]
+    ) -> [String] {
+        (a == .held ? [CaptureAvailabilityCopy.heldHint] : []) + PipelineLossCopy.lines(losing)
     }
 
     /// Whether rows sit below the scroll view's visible edge. The 1-point

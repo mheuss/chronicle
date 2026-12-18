@@ -60,6 +60,15 @@ struct CaptureAvailabilityTests {
                          losing: [.screenshotSave]) == .held, "loss refines only capturing")
     }
 
+    @Test func heldAddsTheRecoveryHintAboveTheLossLines() {
+        let loss: [LossPipeline: UInt64] = [.screenshotSave: 2]
+        #expect(SettingsView.statusCaptions(.held, losing: [:]) == ["Pause, then resume to try again."])
+        #expect(SettingsView.statusCaptions(.held, losing: loss)
+                == ["Pause, then resume to try again."] + PipelineLossCopy.lines(loss))
+        #expect(SettingsView.statusCaptions(.losingData, losing: loss) == PipelineLossCopy.lines(loss))
+        #expect(SettingsView.statusCaptions(.recovering, losing: [:]).isEmpty)
+    }
+
     @Test func losingDataOnlyReplacesCapturing() {
         let loss: Set<LossPipeline> = [.screenshotSave]
         #expect(classify(.connected, statusWithCapture(state: "running", paused: false), losing: loss)

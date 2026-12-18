@@ -41,6 +41,9 @@ enum CaptureAvailabilityCopy {
     /// there is no daemon to search.
     static let popoverBackgroundOff = "Background capture is off. Turn it on in Settings to search."
 
+    /// Resume alone doesn't clear a hold. Only a pause, sleep, lock or denial does.
+    static let heldHint = "Pause, then resume to try again."
+
     static let fixButton = "Fix…"
     /// What VoiceOver says for the Fix… button, which reads alone out of context.
     static let fixButtonAccessibilityLabel = "Fix Screen Recording"
