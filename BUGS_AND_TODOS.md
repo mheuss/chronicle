@@ -128,6 +128,14 @@ mutation that shows it.
   about twice the decoded audio. It fits ADR-026's time budget. Fix if a
   profile shows it: pass references into `tracks_of`.
 
+- **A range miss decodes the scan's first rows twice.** Review ledger row 84,
+  branch `mrheuss/chr-227-daemon-range-api`. Range prep decodes
+  `[from, planned_to + SILENCE_MS)`, and the resume scan then starts at `to`
+  and decodes its first chunk again, about 8 rows on the worst-case timing
+  test, so roughly 150 to 250 ms. A hit skips range prep. The worst case
+  still lands about 250 ms under the 1.5 s target. Fix if that headroom
+  shrinks: hand range prep's decoded rows to the scan.
+
 - **The playback cache's `uncached` set never shrinks on its own.** Review
   ledger row 60, branch `mrheuss/chr-227-daemon-range-api`. When eviction or
   the reconcile deletes a range file written after a decode failed, its path

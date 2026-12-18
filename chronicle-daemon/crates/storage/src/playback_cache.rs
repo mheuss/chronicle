@@ -1954,6 +1954,9 @@ mod tests {
             match kind {
                 "loud" => Ok(vec![0.1; ms * 48]),
                 "quiet" => Ok(vec![0.0; ms * 48]),
+                "rise" => Ok((0..ms * 48)
+                    .map(|i| if i < ms * 24 { 0.0 } else { 0.1 })
+                    .collect()),
                 _ => Err(format!("cannot decode {stem}")),
             }
         }
@@ -2591,7 +2594,8 @@ mod tests {
         let (_d, s) = storage(2).await;
         seg(&s, "loud", T, 20_000, "system").await;
         for i in 0..24 {
-            seg(&s, "quiet", T + 20_000 + i * 30_000, 30_000, "system").await;
+            let kind = if i == 4 { "bad" } else { "quiet" };
+            seg(&s, kind, T + 20_000 + i * 30_000, 30_000, "system").await;
         }
         let counts: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
         let seen = Arc::clone(&counts);
@@ -2614,11 +2618,28 @@ mod tests {
         assert_eq!((stop.kind, stop.resume_found), (StopKind::Silence, false));
         let counts = counts.lock().unwrap();
         for i in 4..24 {
-            let path = format!("audio/quiet-30000-{}.opus", T + 20_000 + i * 30_000);
+            let kind = if i == 4 { "bad" } else { "quiet" };
+            let path = format!("audio/{kind}-30000-{}.opus", T + 20_000 + i * 30_000);
             assert!(
                 counts.get(&path).copied().unwrap_or(0) <= 1,
                 "{path} decoded twice"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_resume_scan_hears_a_carried_row_in_the_next_chunk() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 20_000, "system").await;
+        for i in 0..24 {
+            let kind = if i == 2 { "rise" } else { "quiet" };
+            seg(&s, kind, T + 20_000 + i * 30_000, 30_000, "system").await;
+        }
+        let stop = prep(&s, T + 500, &c).await.stop.unwrap();
+        assert_eq!(
+            (stop.kind, stop.resume_at, stop.resume_found),
+            (StopKind::Silence, Some(T + 94_500), true)
+        );
     }
 }
