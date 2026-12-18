@@ -18,9 +18,9 @@ use rusqlite::{Connection, params, params_from_iter};
 use crate::error::{Result, StorageError};
 use crate::media::MediaManager;
 use crate::playback_timeline::{
-    MAX_SEGMENT_MS, RANGE_MS, Row, Run, SAMPLES_PER_MS, SCAN_MS, SILENCE_MS, Source, Stop,
-    StopKind, Track, WINDOW_MS, dependency_interval, fingerprint, first_audible, mix, place_track,
-    plan_range, silence_cut, walk_run, window_levels,
+    MAX_SEGMENT_MS, RANGE_MS, Row, Run, SAMPLES_PER_MS, SCAN_MS, Source, Stop, StopKind, Track,
+    WINDOW_MS, dependency_interval, fingerprint, first_audible, mix, place_track, plan_range,
+    silence_cut, walk_run, window_levels,
 };
 
 pub(crate) const SUBDIR: &str = "playback-cache";
@@ -137,7 +137,7 @@ pub(crate) fn rows_overlapping(conn: &Connection, lo: i64, hi: i64) -> Result<Ve
          WHERE start_timestamp > ?1 AND start_timestamp < ?2 AND end_timestamp > ?3 \
          ORDER BY start_timestamp, id",
     )?;
-    let rows = stmt.query_map(params![lo - MAX_SEGMENT_MS, hi, lo], |r| {
+    let rows = stmt.query_map(params![lo.saturating_sub(MAX_SEGMENT_MS), hi, lo], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
@@ -303,6 +303,10 @@ pub(crate) struct PlaybackCache {
     lock: Mutex<()>,
     seq: AtomicU64,
     cap_bytes: AtomicU64,
+    /// Range files written while a live row failed to decode. A hit skips them,
+    /// so the next request decodes again. The startup wipe clears the folder,
+    /// so the set can start empty.
+    uncached: Mutex<HashSet<PathBuf>>,
     #[cfg(test)]
     pub(crate) fail_row_lookup: AtomicBool,
     #[cfg(test)]
@@ -316,6 +320,7 @@ impl PlaybackCache {
             media,
             lock: Mutex::new(()),
             seq: AtomicU64::new(0),
+            uncached: Mutex::new(HashSet::new()),
             cap_bytes: AtomicU64::new(CAP_BYTES),
             #[cfg(test)]
             fail_row_lookup: AtomicBool::new(false),
@@ -467,11 +472,13 @@ impl PlaybackCache {
                 stop: Some(stop),
             }));
         };
-        let rows = rows_overlapping(&snapshot, from, from + RANGE_MS + SILENCE_MS)?;
-        let lookbehind: Vec<(Row, String)> = rows_overlapping(&snapshot, from - 1, from)?
-            .into_iter()
-            .filter(|(r, _)| r.end == from)
-            .collect();
+        let (_, reach) = dependency_interval(from, from.saturating_add(RANGE_MS));
+        let rows = rows_overlapping(&snapshot, from, reach)?;
+        let lookbehind: Vec<(Row, String)> =
+            rows_overlapping(&snapshot, from.saturating_sub(1), from)?
+                .into_iter()
+                .filter(|(r, _)| r.end == from)
+                .collect();
         snapshot.commit()?;
         let bare: Vec<Row> = rows.iter().map(|(r, _)| *r).collect();
         let plan = plan_range(&bare, run, from);
@@ -496,6 +503,7 @@ impl PlaybackCache {
                     .collect();
                 let mut decoded: Vec<(Row, Vec<f32>)> = Vec::new();
                 let mut failed_placements = 0;
+                let mut any_failed = false;
                 for (row, audio_path) in planned.iter().copied() {
                     match decode(Path::new(audio_path)) {
                         Ok(samples) => decoded.push((*row, samples)),
@@ -507,6 +515,7 @@ impl PlaybackCache {
                                 "playback range: segment {} plays as silence: {msg}",
                                 row.id
                             );
+                            any_failed = true;
                             if plan.placements.contains(row) {
                                 failed_placements += 1;
                             }
@@ -521,8 +530,9 @@ impl PlaybackCache {
                 // A row that ends at `from` decides whether the first segment
                 // fades in. Its audio is not in the file, so it is not in `fp`.
                 for (row, audio_path) in &lookbehind {
-                    if let Ok(samples) = decode(Path::new(audio_path)) {
-                        decoded.push((*row, samples));
+                    match decode(Path::new(audio_path)) {
+                        Ok(samples) => decoded.push((*row, samples)),
+                        Err(_) => any_failed = true,
                     }
                 }
                 let scan_len = ((plan.scan_end - from) * SAMPLES_PER_MS) as usize;
@@ -546,6 +556,13 @@ impl PlaybackCache {
                     let path = self.dir.join(name.file_name());
                     self.media.validate_path(&path)?;
                     self.write_atomically(&path, &wav_bytes(&mix(&samples, len)))?;
+                    let mut uncached = self.uncached.lock().unwrap_or_else(|e| e.into_inner());
+                    if any_failed {
+                        uncached.insert(path.clone());
+                    } else {
+                        uncached.remove(&path);
+                    }
+                    drop(uncached);
                     self.evict_to_cap(&path);
                     (to, Some(path))
                 }
@@ -573,10 +590,12 @@ impl PlaybackCache {
 
     /// A cached range file for this start, plan, and fingerprint.
     fn find_range(&self, from: i64, planned_to: i64, fp: u64) -> Option<(RangeName, PathBuf)> {
+        let uncached = self.uncached.lock().unwrap_or_else(|e| e.into_inner());
         std::fs::read_dir(&self.dir)
             .ok()?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter(|e| !uncached.contains(&e.path()))
             .find_map(|e| {
                 let name = RangeName::parse(e.file_name().to_str()?)?;
                 (name.from == from && name.planned_to == planned_to && name.fp == fp)
@@ -1758,8 +1777,8 @@ mod tests {
         write_range(&s, &[(a, 1_000)], 1_000, 31_000, 31_000);
         insert_row(
             &s,
-            31_000 + SILENCE_MS - 1_000,
-            31_000 + SILENCE_MS + 29_000,
+            31_000 + SILENCE_MS + GAP_MS - 1_000,
+            31_000 + SILENCE_MS + GAP_MS + 29_000,
             "mic",
         )
         .await;
@@ -1772,7 +1791,13 @@ mod tests {
         let (_d, s) = storage(2).await;
         let a = insert_row(&s, 1_000, 31_000, "system").await;
         let name = write_range(&s, &[(a, 1_000)], 1_000, 31_000, 31_000);
-        insert_row(&s, 31_000 + SILENCE_MS, 61_000 + SILENCE_MS, "mic").await;
+        insert_row(
+            &s,
+            31_000 + SILENCE_MS + GAP_MS,
+            61_000 + SILENCE_MS + GAP_MS,
+            "mic",
+        )
+        .await;
         s.playback.reconcile(&s.pool, None).unwrap();
         assert_eq!(cache_files(&s), vec![name]);
     }
@@ -2476,5 +2501,65 @@ mod tests {
         seg(&s, "bad", T + 30_000, 30_000, "system").await;
         seg(&s, "bad", T + 60_000, 30_000, "system").await;
         assert!(s.prepare_playback_range(T, by_path(&c)).await.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_with_a_failed_live_row_is_decoded_again_next_time() {
+        let (_d, s) = storage(2).await;
+        seg(&s, "loud", T, 30_000, "system").await;
+        seg(&s, "flaky", T + 30_000, 30_000, "system").await;
+        let tries = Arc::new(AtomicUsize::new(0));
+        let decoder = |tries: &Arc<AtomicUsize>| {
+            let tries = Arc::clone(tries);
+            move |p: &Path| {
+                if p.to_str().unwrap().contains("flaky-")
+                    && tries.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    return Err("busy".to_string());
+                }
+                Ok(vec![0.1; 30_000 * 48])
+            }
+        };
+        let first = s.prepare_playback_range(T, decoder(&tries)).await.unwrap();
+        assert_eq!(samples(&first.range.unwrap().path)[40_000 * 48], 0.0);
+        let second = s.prepare_playback_range(T, decoder(&tries)).await.unwrap();
+        assert!((samples(&second.range.unwrap().path)[40_000 * 48] - 0.1).abs() < 0.001);
+        let decoded = tries.load(Ordering::SeqCst);
+        s.prepare_playback_range(T, decoder(&tries)).await.unwrap();
+        assert_eq!(
+            tries.load(Ordering::SeqCst),
+            decoded,
+            "a clean file is a hit"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_that_moves_the_run_end_past_the_scan_makes_a_miss() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        seg(&s, "loud", T + 30_000, 27_000, "system").await;
+        seg(&s, "quiet", T + 57_000, 30_000, "system").await;
+        seg(&s, "quiet", T + 87_000, 28_000, "system").await;
+        let first = prep(&s, T, &c).await;
+        assert_eq!((first.range.unwrap().to_ms, first.stop), (T + 60_000, None));
+        seg(&s, "loud", T + 121_000, 30_000, "system").await;
+        s.playback.reconcile(&s.pool, None).unwrap();
+        let again = prep(&s, T, &c).await;
+        s.playback.wipe().unwrap();
+        let fresh = prep(&s, T, &c).await;
+        assert_eq!(again, fresh, "a hit matches a miss");
+        assert_eq!(fresh.range.unwrap().to_ms, T + 57_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_at_either_end_of_time_does_not_panic() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        let late = prep(&s, i64::MAX, &c).await;
+        assert_eq!((late.range, late.stop.unwrap().kind), (None, StopKind::End));
+        let early = prep(&s, i64::MIN, &c).await;
+        assert_eq!(early.stop.unwrap().resume_at, Some(T));
     }
 }

@@ -106,8 +106,8 @@ pub fn walk_run<E>(
     at: i64,
     mut rows_in: impl FnMut(i64, i64) -> Result<Vec<Row>, E>,
 ) -> Result<Option<Run>, E> {
-    let mut lo = at - WALK_CHUNK_MS;
-    let mut hi = at + WALK_CHUNK_MS;
+    let mut lo = at.saturating_sub(WALK_CHUNK_MS);
+    let mut hi = at.saturating_add(WALK_CHUNK_MS);
     let mut rows = rows_in(lo, hi)?;
     loop {
         let Some((start, end)) = run_containing(&rows, at) else {
@@ -115,8 +115,8 @@ pub fn walk_run<E>(
         };
         let reaches_lo = start - lo <= GAP_MS;
         let reaches_hi = hi - end <= GAP_MS;
-        let grow_lo = reaches_lo && at - lo < WALK_CAP_MS;
-        let grow_hi = reaches_hi && hi - at < WALK_CAP_MS;
+        let grow_lo = reaches_lo && lo > i64::MIN && at - lo < WALK_CAP_MS;
+        let grow_hi = reaches_hi && hi < i64::MAX && hi - at < WALK_CAP_MS;
         if !grow_lo && !grow_hi {
             return Ok(Some(Run {
                 start,
@@ -126,12 +126,14 @@ pub fn walk_run<E>(
             }));
         }
         if grow_lo {
-            rows.extend(rows_in(lo - WALK_CHUNK_MS, lo)?);
-            lo -= WALK_CHUNK_MS;
+            let next = lo.saturating_sub(WALK_CHUNK_MS);
+            rows.extend(rows_in(next, lo)?);
+            lo = next;
         }
         if grow_hi {
-            rows.extend(rows_in(hi, hi + WALK_CHUNK_MS)?);
-            hi += WALK_CHUNK_MS;
+            let next = hi.saturating_add(WALK_CHUNK_MS);
+            rows.extend(rows_in(hi, next)?);
+            hi = next;
         }
         rows.sort_by_key(|r| (r.start, r.id));
         rows.dedup_by_key(|r| r.id);
@@ -186,9 +188,11 @@ pub fn plan_range(rows: &[Row], run: Run, from: i64) -> RangePlan {
 }
 
 /// The span whose rows a range file depends on. Prepare, the hit check, and the
-/// reconcile all fingerprint the rows that overlap it.
+/// reconcile all fingerprint the rows that overlap it. The extra `GAP_MS` covers
+/// a row that joins the run past the silence scan and so moves the run end the
+/// scan reads.
 pub fn dependency_interval(from: i64, planned_to: i64) -> (i64, i64) {
-    (from, planned_to + SILENCE_MS)
+    (from, planned_to.saturating_add(SILENCE_MS + GAP_MS))
 }
 
 /// FNV-1a 64. Written here because `std`'s hasher output can change between
@@ -659,10 +663,10 @@ mod tests {
     }
 
     #[test]
-    fn the_dependency_interval_ends_silence_ms_past_planned_to() {
+    fn the_dependency_interval_ends_silence_and_gap_past_planned_to() {
         assert_eq!(
             dependency_interval(1_000, 61_000),
-            (1_000, 61_000 + SILENCE_MS)
+            (1_000, 61_000 + SILENCE_MS + GAP_MS)
         );
     }
 
