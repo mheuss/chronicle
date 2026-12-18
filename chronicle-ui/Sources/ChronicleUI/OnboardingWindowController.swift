@@ -25,13 +25,26 @@ final class OnboardingWindowController {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let presenter: OnboardingPresenter
     @ObservationIgnored private var launchChecked = false
+    @ObservationIgnored private let now: @MainActor () -> ContinuousClock.Instant
+    @ObservationIgnored private let sleep: @MainActor (Duration) async -> Void
+    @ObservationIgnored private let readiness: (@MainActor () -> Bool)?
+
+    static let waitDeadline: Duration = .seconds(2)
+    static let waitTick: Duration = .milliseconds(50)
+    static let nudgeSpacing: Duration = .milliseconds(250)
 
     init(model: OnboardingModel, reader: ScreenRecordingPermission,
-         defaults: UserDefaults = .standard, presenter: OnboardingPresenter) {
+         defaults: UserDefaults = .standard, presenter: OnboardingPresenter,
+         now: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now },
+         sleep: @escaping @MainActor (Duration) async -> Void = { try? await Task.sleep(for: $0) },
+         readiness: (@MainActor () -> Bool)? = nil) {
         self.model = model
         self.reader = reader
         self.defaults = defaults
         self.presenter = presenter
+        self.now = now
+        self.sleep = sleep
+        self.readiness = readiness
         state = Self.savedState(in: defaults)
     }
 
@@ -50,7 +63,7 @@ final class OnboardingWindowController {
         switch OnboardingLaunch.decide(state: saved, read: read) {
         case .stay: break
         case .markDone: save(.done)
-        case .open: show(.firstUnsettled(screenRecordingDone: read == .authorized), read: read)
+        case .open: await open(.firstUnsettled(screenRecordingDone: read == .authorized), read: read)
         }
     }
 
@@ -58,17 +71,52 @@ final class OnboardingWindowController {
     /// window is closed, so this takes a fresh one.
     func resume() async {
         let read = await reader.read()
-        show(.firstUnsettled(screenRecordingDone: read == .authorized), read: read)
+        await open(.firstUnsettled(screenRecordingDone: read == .authorized), read: read)
     }
 
     func show(_ step: OnboardingStep, read: HelperPermission? = nil) {
+        prepare(step, read: read)
+        presenter.present(self)
+    }
+
+    /// Saves `started`, sets the focus and starts the model if the window was
+    /// closed. Returns whether this open started it.
+    @discardableResult
+    private func prepare(_ step: OnboardingStep, read: HelperPermission?) -> Bool {
         if Self.savedState(in: defaults) == nil { save(.started) }
         model.focus = step
-        if !isOpen {
-            isOpen = true
-            model.start(seed: read)
+        guard !isOpen else { return false }
+        isOpen = true
+        model.start(seed: read)
+        return true
+    }
+
+    /// The launch and resume opens. One that starts the window at the mic step
+    /// waits for that step to be ready, so its first render matches a warm open.
+    private func open(_ step: OnboardingStep, read: HelperPermission?) async {
+        let fresh = prepare(step, read: read)
+        if fresh && step == .microphone && model.waitsForDaemon {
+            await awaitMicStepReady()
         }
         presenter.present(self)
+    }
+
+    private func isReady() -> Bool { readiness?() ?? model.readyToShowMicStep }
+
+    /// Ends when the step is ready or at the first pass at or after the
+    /// deadline. Each sleep is cut to the time left.
+    private func awaitMicStepReady() async {
+        let end = now() + Self.waitDeadline
+        var lastNudge: ContinuousClock.Instant?
+        while !Task.isCancelled && !isReady() {
+            let t = now()
+            if t >= end { return }
+            if lastNudge.map({ t - $0 >= Self.nudgeSpacing }) ?? true {
+                model.nudgeReconnect()
+                lastNudge = t
+            }
+            await sleep(min(Self.waitTick, t.duration(to: end)))
+        }
     }
 
     /// The mic consent prompt hands focus back to the app that was in front,

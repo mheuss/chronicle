@@ -8,15 +8,35 @@ final class FakePresenter: OnboardingPresenter {
     var closes = 0
     weak var controller: OnboardingWindowController?
 
+    var onPresent: (() -> Void)?
+
     func present(_ controller: OnboardingWindowController) {
         presents += 1
         self.controller = controller
+        onPresent?()
     }
 
     func close() {
         closes += 1
         controller?.didClose()
     }
+}
+
+/// A clock that moves only when a test moves it.
+@MainActor
+final class FakeClock {
+    let base = ContinuousClock.now
+    var offset: Duration = .zero
+    var now: ContinuousClock.Instant { base + offset }
+}
+
+/// What the wait did, in order: "nudge", "sleep" or "present".
+@MainActor
+final class WaitLog {
+    var events: [String] = []
+    var nudgeTimes: [Duration] = []
+    var sleeps: [Duration] = []
+    var presentCount: Int { events.filter { $0 == "present" }.count }
 }
 
 // One defaults domain, cleared before and after each test. The tests run one
@@ -37,7 +57,11 @@ final class OnboardingWindowControllerTests {
     private func make(state: OnboardingState? = nil, read: String? = "denied",
                       spawns: ReadCount = ReadCount(), held: HeldRead? = nil,
                       daemon: FakeOnboardingDaemon = FakeOnboardingDaemon(),
-                      micDaemon: FakeMicDaemon = FakeMicDaemon())
+                      micDaemon: FakeMicDaemon = FakeMicDaemon(),
+                      backgroundEnabled: Bool = true,
+                      now: (@MainActor () -> ContinuousClock.Instant)? = nil,
+                      sleep: (@MainActor (Duration) async -> Void)? = nil,
+                      readiness: (@MainActor () -> Bool)? = nil)
         -> (OnboardingWindowController, FakePresenter, UserDefaults) {
         let defaults = UserDefaults(suiteName: suite)!
         if let state { defaults.set(state.rawValue, forKey: OnboardingState.key) }
@@ -49,12 +73,146 @@ final class OnboardingWindowControllerTests {
         let model = OnboardingModel(
             mic: MicController(daemon: micDaemon,
                                permission: MicrophonePermission(readHelper: { "authorized" }, requestAccess: { true })),
-            reader: reader, daemon: daemon, backgroundEnabled: { true },
+            reader: reader, daemon: daemon, backgroundEnabled: { backgroundEnabled },
             interval: .milliseconds(10))
         let presenter = FakePresenter()
-        let controller = OnboardingWindowController(model: model, reader: reader, defaults: defaults,
-                                                    presenter: presenter)
+        let controller = OnboardingWindowController(
+            model: model, reader: reader, defaults: defaults, presenter: presenter,
+            now: now ?? { ContinuousClock.now },
+            sleep: sleep ?? { try? await Task.sleep(for: $0) },
+            readiness: readiness)
         return (controller, presenter, defaults)
+    }
+
+    private func makeTimed(read: String = "authorized", state: OnboardingState? = .started,
+                           backgroundEnabled: Bool = true, connected: Bool = true,
+                           advance: @escaping @MainActor (Duration, Duration) -> Duration = { asked, _ in asked },
+                           ready: @escaping @MainActor (Duration) -> Bool)
+        -> (OnboardingWindowController, FakePresenter, FakeClock, WaitLog) {
+        let clock = FakeClock()
+        let log = WaitLog()
+        let daemon = FakeOnboardingDaemon()
+        daemon.isConnected = connected
+        daemon.onNudge = { log.events.append("nudge"); log.nudgeTimes.append(clock.offset) }
+        let (controller, presenter, _) = make(
+            state: state, read: read, daemon: daemon, backgroundEnabled: backgroundEnabled,
+            now: { clock.now },
+            sleep: { asked in
+                log.events.append("sleep")
+                log.sleeps.append(asked)
+                clock.offset += advance(asked, clock.offset)
+            },
+            readiness: { ready(clock.offset) })
+        presenter.onPresent = { log.events.append("present") }
+        return (controller, presenter, clock, log)
+    }
+
+    // T1
+    @Test func readyOnTheFirstPassPresentsWithNoSleepOrNudge() async {
+        let (controller, _, _, log) = makeTimed(ready: { _ in true })
+        await controller.resume()
+        #expect(log.events == ["present"])
+        controller.model.stop()
+    }
+
+    // T2
+    @Test func readyAt300MillisecondsPresentsAfterTwoNudges() async {
+        let (controller, _, clock, log) = makeTimed(ready: { $0 >= .milliseconds(300) })
+        await controller.resume()
+        #expect(log.nudgeTimes == [.zero, .milliseconds(250)])
+        #expect(log.events.last == "present")
+        #expect(log.presentCount == 1)
+        #expect(clock.offset == .milliseconds(300))
+        controller.model.stop()
+    }
+
+    // T3: the first sleep is cut to 30 ms, so the last one has to be clamped to 20 ms.
+    @Test func neverReadyPresentsAtTwoSecondsWithTheLastSleepClamped() async {
+        let (controller, _, clock, log) = makeTimed(
+            connected: false,
+            advance: { asked, at in at == .zero ? .milliseconds(30) : asked },
+            ready: { _ in false })
+        await controller.resume()
+        #expect(log.nudgeTimes.count == 8)
+        #expect(log.sleeps.last == .milliseconds(20))
+        #expect(clock.offset == .seconds(2))
+        #expect(log.presentCount == 1)
+        #expect(controller.model.micStep == .noDaemon(backgroundOff: false))
+        controller.model.stop()
+    }
+
+    // T4
+    @Test func oneSlowFirstTickPresentsWithNoSecondSleep() async {
+        let (controller, _, _, log) = makeTimed(advance: { _, _ in .seconds(3) }, ready: { _ in false })
+        await controller.resume()
+        #expect(log.events == ["nudge", "sleep", "present"])
+        controller.model.stop()
+    }
+
+    // T5
+    @Test func anOvershootNearTheEndPresentsOnTheNextPass() async {
+        let (controller, _, clock, log) = makeTimed(
+            advance: { asked, at in at == .milliseconds(1800) ? .milliseconds(700) : asked },
+            ready: { _ in false })
+        await controller.resume()
+        #expect(clock.offset == .milliseconds(2500))
+        #expect(log.events.last == "present")
+        #expect(log.events.dropLast().last == "sleep")
+        controller.model.stop()
+    }
+
+    // T6: readiness held false while connected, as a hung recheck holds it.
+    @Test func readinessHeldFalseWhileConnectedPresentsAtTheDeadline() async {
+        let (controller, _, clock, log) = makeTimed(ready: { _ in false })
+        await controller.resume()
+        #expect(clock.offset == .seconds(2))
+        #expect(log.presentCount == 1)
+        controller.model.stop()
+    }
+
+    // T7
+    @Test func nudgesAreAtLeast250MillisecondsApart() async {
+        let (controller, _, _, log) = makeTimed(
+            advance: { _, _ in .milliseconds(100) }, ready: { $0 >= .milliseconds(700) })
+        await controller.resume()
+        #expect(log.nudgeTimes == [.zero, .milliseconds(300), .milliseconds(600)])
+        controller.model.stop()
+    }
+
+    // T8
+    @Test func aScreenRecordingOpenDoesNotWait() async {
+        let (controller, _, _, log) = makeTimed(read: "denied", state: nil, ready: { _ in false })
+        await controller.launchCheck()
+        #expect(log.events == ["present"])
+        controller.model.stop()
+    }
+
+    // T8
+    @Test func backgroundOffDoesNotWait() async {
+        let (controller, _, _, log) = makeTimed(backgroundEnabled: false, ready: { _ in false })
+        await controller.resume()
+        #expect(log.events == ["present"])
+        controller.model.stop()
+    }
+
+    // T19
+    @Test func aResumeWhileVisiblePresentsAtOnce() async {
+        let (controller, presenter, _, log) = makeTimed(ready: { _ in true })
+        await controller.resume()
+        #expect(presenter.presents == 1)
+        await controller.resume()
+        #expect(presenter.presents == 2)
+        #expect(log.sleeps.isEmpty)
+        controller.model.stop()
+    }
+
+    // BR6: the synchronous Fix… path never waits.
+    @Test func showNeverWaits() {
+        let (controller, presenter, _, log) = makeTimed(ready: { _ in false })
+        controller.show(.screenRecording)
+        #expect(presenter.presents == 1)
+        #expect(log.sleeps.isEmpty)
+        controller.model.stop()
     }
 
     @Test func existingInstallIsMarkedDoneQuietly() async {
