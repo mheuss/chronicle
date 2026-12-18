@@ -25,7 +25,7 @@ mod settings;
 mod stall_watch;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -35,7 +35,9 @@ use chronicle_ipc::{CancellationToken, IpcServer};
 use chronicle_storage::{APP_GROUP_ID, Storage, StorageConfig};
 use objc2_foundation::{NSFileManager, NSString};
 
-use crate::capture_supervisor::{CaptureSupervisor, ReconcileOutcome, RetryStep, StartRetry};
+use crate::capture_supervisor::{
+    CaptureSupervisor, Gates, ReconcileOutcome, RetryStep, StartRetry, capture_phase,
+};
 use crate::loop_watchdog::LoopArm;
 use crate::stall_watch::StallCheck;
 
@@ -684,12 +686,6 @@ fn run_main() -> Result<u8> {
 async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> Result<u8> {
     // --- Permission preflight ---
     let boot = permissions::preflight();
-    // Seeded from the boot read, so a `Status` served before the supervisor
-    // exists agrees with the snapshot.
-    let sr_denied_mirror = Arc::new(AtomicBool::new(
-        boot.screen == permissions::ScreenRecordingStatus::Denied,
-    ));
-    let capture_failed_mirror = Arc::new(AtomicBool::new(false));
     let permissions_snapshot = Arc::new(ArcSwap::from_pointee(boot_permissions_snapshot(
         &boot,
         permission_monitor::unix_ms(),
@@ -773,6 +769,16 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<ipc_handler::CaptureCommand>(8);
     let initial_capture_paused = settings::read_capture_paused(storage.base_dir());
     let capture_paused = Arc::new(AtomicBool::new(initial_capture_paused));
+    // Seeded from the persisted pause and the boot read, because the IPC
+    // server answers Status before the supervisor exists.
+    let capture_phase_mirror = Arc::new(AtomicU8::new(capture_phase(
+        Gates {
+            user_paused: initial_capture_paused,
+            sr_denied: boot.screen == permissions::ScreenRecordingStatus::Denied,
+            ..Gates::default()
+        },
+        false,
+    ) as u8));
     // Model-switch control channel (CHR-71). The handler forwards
     // SetWhisperModel here; the event loop decides accept/reject and spawns
     // the provision.
@@ -858,11 +864,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::clone(&transcription_status),
         model_tx,
     )
-    .with_permissions(
-        Arc::clone(&permissions_snapshot),
-        Arc::clone(&sr_denied_mirror),
-    )
-    .with_capture_failed(Arc::clone(&capture_failed_mirror))
+    .with_permissions(Arc::clone(&permissions_snapshot))
+    .with_capture_phase(Arc::clone(&capture_phase_mirror))
     .with_ui_refresh(Arc::clone(&ui_refresh));
     // Next to the socket, so the secret shares the socket's data root (§6).
     let secret_path = socket_path
@@ -928,13 +931,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::clone(&capture_drops),
     )
     .with_on_stop_poisoned(|| spawn_poison_exit_watchdog(POISON_EXIT_GRACE))
-    .with_screen_recording_gate(
-        boot.screen == permissions::ScreenRecordingStatus::Denied,
-        Arc::clone(&sr_denied_mirror),
-    )
+    .with_screen_recording_gate(boot.screen == permissions::ScreenRecordingStatus::Denied)
     .with_stop_notices(stop_tx)
-    .with_failed_mirror(Arc::clone(&capture_failed_mirror))
-    .with_lock_reader(Box::new(session_lock::read));
+    .with_lock_reader(Box::new(session_lock::read))
+    .with_phase_mirror(Arc::clone(&capture_phase_mirror));
 
     if initial_capture_paused {
         log::info!("Capture is paused (persisted setting); skipping runtime start");
@@ -2104,7 +2104,6 @@ mod tests {
     #[test]
     fn a_stream_failure_tail_publishes_then_routes() {
         let gates = crate::capture_supervisor::Gates {
-            failed: true,
             sr_stale: true,
             idle_epoch: 1,
             ..Default::default()
