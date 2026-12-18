@@ -70,7 +70,8 @@ chronicle-daemon/crates/storage/src/
 ├── search.rs          Unified FTS5 search across screenshots and audio
 ├── media.rs           Path allocation, canonicalization, recursive walk, delete
 ├── retention.rs       Batch cleanup, orphan file sweep
-├── playback_cache.rs  Decoded WAV cache for playback: prepare, evict to a cap, wipe, reconcile
+├── playback_cache.rs  Decoded WAV cache for playback: segments and mixed ranges, a 64 MB cap, wipe, reconcile
+├── playback_timeline.rs  Pure playback rules: runs, range plans, silence, mixing, fingerprints (ADR-026)
 └── migrations/
     ├── 001_initial_schema.sql
     ├── 002_path_indexes.sql
@@ -80,9 +81,13 @@ chronicle-daemon/crates/storage/src/
 
 `lib.rs` is the public API surface. Every public method is `async` and uses
 `tokio::task::spawn_blocking` to run synchronous rusqlite calls on the blocking
-thread pool. The inner modules (`screenshots`, `audio`, `search`, `retention`,
-`files`, `schema`, `playback_cache`) are all `pub(crate)` — callers only
-interact through the `Storage` struct.
+thread pool.
+
+The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`,
+`schema`, `playback_cache`) are all `pub(crate)`. Callers interact through the
+`Storage` struct. Beside `error`, `media`, and `models`, one more module is
+public: `playback_timeline`, which holds pure playback rules and no I/O. The
+daemon reads its `StopKind` when it converts a prepared range to a wire reply.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs
 `setup_connection()` on every new connection to set PRAGMAs: `journal_mode=WAL`,

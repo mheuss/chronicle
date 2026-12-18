@@ -23,7 +23,7 @@
 - outside: the status shape that crosses the wire — `chronicle-daemon/crates/ipc/src/lib.rs` — `StorageStats`
 
 **Placement test:** Does the file put a capture on disk, get it back, or define the shape it is stored in? Deciding *when* to do that, and showing the user what came back, belong elsewhere.
-**Document comparison:** deliberately matches — `docs/guides/storage-engine.md:83` already draws this line. It states that the inner modules are `pub(crate)` and "callers only interact through the `Storage` struct". Measured 2026-09-17 and re-measured 2026-09-21: all seven importers reach the crate through `Storage` or a `models` type. None names a `pub(crate)` module.
+**Document comparison:** deliberately matches — `docs/guides/storage-engine.md:86` already draws this line. It states that the inner modules (`screenshots`, `audio`, `search`, `retention`, `files`, `schema`, `playback_cache`) are `pub(crate)` and "Callers interact through the `Storage` struct". It names `playback_timeline` as the one added public module, with no I/O, which `src/ipc_handler.rs` reads for `StopKind`. Measured 2026-09-17 and re-measured 2026-09-21: all seven importers reach the crate through `Storage` or a `models` type. Re-measured 2026-12-18: ten files import the crate, `src/ipc_handler.rs` also reads `playback_timeline`, and none names a `pub(crate)` module.
 
 ## Owned Files
 
@@ -65,7 +65,7 @@
 
 | Document | Said | Verdict |
 |---|---|---|
-| `docs/guides/storage-engine.md:83` | "The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`, `schema`, `playback_cache`) are all `pub(crate)` — callers only interact through the `Storage` struct" | accurate — verified against `lib.rs:14-25`, and against all seven importers |
+| `docs/guides/storage-engine.md:86` | "The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`, `schema`, `playback_cache`) are all `pub(crate)`. Callers interact through the `Storage` struct." It adds `playback_timeline` as a public module with no I/O, read by `src/ipc_handler.rs` for `StopKind` | accurate — verified against `lib.rs:14-26`, and against all ten importers on 2026-12-18 |
 | `docs/guides/storage-engine.md:64-68` | Its `migrations/` listing shows `001_initial_schema.sql` through `004_transcribe_attempts.sql` | accurate (was stale: the CHR-38 omission of `003_null_marker_transcripts.sql`, which is 123 lines and embedded at `schema.rs:8`). CHR-15 added `004_transcribe_attempts.sql` and listed 001 to 004 |
 | `docs/guides/storage-engine.md:144-145` | "Retention cleanup and orphan sweeping are two independent operations in `retention.rs`, with different callers. They are not two phases of one pass." | accurate |
 | `docs/use-cases/storage.md` | Nine solutions, located in `migrations/001`, `schema.rs`, `media.rs`, `search.rs`, `lib.rs`, and the daemon's `main.rs` | accurate — including its `search.rs` entry, which the sitting-10 merge confirmed belongs here. The `main.rs` entry, on creating the app group container, was added for CHR-169 |
