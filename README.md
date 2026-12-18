@@ -170,16 +170,22 @@ export CHRONICLE_DATA_DIR="$HOME/chronicle-dev"
 open dist/Chronicle.app
 ```
 
-An icon should appear in the menu bar. Each state has its own shape:
+An icon should appear in the menu bar. The menu bar draws it as a plain
+template image. Each state has its own shape:
 
-- Green `record.circle.fill`: capture is running.
-- Orange `pause.circle.fill`: capture is paused.
-- Orange `power.circle`: background capture is off.
-- Yellow `ellipsis.circle`: Chronicle is starting.
-- Yellow `questionmark.circle`: Chronicle can't check Screen Recording right now.
-- Red `lock.circle`: Chronicle needs Screen Recording.
-- Red `xmark.circle`: Chronicle isn't running.
-- Red `exclamationmark.circle`: the daemon is up but capture is not running.
+- `record.circle.fill`: capture is running.
+- `pause.circle.fill`: capture is paused.
+- `power.circle`: background capture is off.
+- `ellipsis.circle`: Chronicle is starting.
+- `questionmark.circle`: Chronicle can't check Screen Recording right now.
+- `exclamationmark.triangle.fill`: capture is running but losing screenshots or their text.
+- `lock.circle`: Chronicle needs Screen Recording.
+- `xmark.circle`: Chronicle isn't running.
+- `exclamationmark.circle`: the daemon is up but capture is not running.
+
+The Status row in Settings shows the same states in color. Running is green.
+Paused and background capture off are orange. Starting, can't check Screen
+Recording, and losing data are yellow. The other three are red.
 
 Left-click the icon to open the search popover, or use `Cmd+,` for Settings.
 

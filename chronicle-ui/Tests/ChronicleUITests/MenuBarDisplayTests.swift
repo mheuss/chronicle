@@ -18,12 +18,19 @@ struct MenuBarDisplayTests {
         #expect(Set(all.map(CaptureAvailabilityCopy.menuBarLabel)).count == all.count)
     }
 
+    @Test func losingDataHasTriangleSymbolAndLabel() {
+        let d = MenuBarDisplay.from(.losingData)
+        #expect(d.symbol == "exclamationmark.triangle.fill")
+        #expect(d.tint == .yellow)
+        #expect(d.label == "Chronicle capture active, but losing data")
+    }
+
     @Test func tintsMatchTheReadmeTable() {
         let expected: [CaptureAvailability: MenuBarDisplay.Tint] = [
             .backgroundOff: .orange, .paused: .orange,
             .starting: .yellow, .permissionUnverified: .yellow,
             .notRunning: .red, .needsScreenRecording: .red, .notCapturing: .red,
-            .capturing: .green,
+            .capturing: .green, .losingData: .yellow,
         ]
         for a in CaptureAvailability.allCases {
             #expect(a.tint == expected[a], "\(a)")
