@@ -80,8 +80,9 @@ final class OnboardingWindowController {
     }
 
     func show(_ step: OnboardingStep, read: HelperPermission? = nil) {
+        let waiting = pendingOpen != nil
         pendingOpen = nil
-        if prepare(step, read: read) { refocusOnKey = true }
+        if prepare(step, read: read) || waiting { refocusOnKey = true }
         presenter.present(self)
     }
 
@@ -102,10 +103,11 @@ final class OnboardingWindowController {
     /// A mic step open during that wait joins it.
     private func open(_ step: OnboardingStep, read: HelperPermission?) async {
         if pendingOpen != nil && step == .microphone { return }
+        let waiting = pendingOpen != nil
         pendingOpen = nil
         let fresh = prepare(step, read: read)
         guard fresh && step == .microphone && model.waitsForDaemon else {
-            if fresh { refocusOnKey = true }
+            if fresh || waiting { refocusOnKey = true }
             presenter.present(self)
             return
         }

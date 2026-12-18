@@ -104,6 +104,7 @@ final class OnboardingWindowControllerTests {
     }
 
     private func make(state: OnboardingState? = nil, read: String? = "denied",
+                      reads: [String?]? = nil,
                       spawns: ReadCount = ReadCount(), held: HeldRead? = nil,
                       daemon: FakeOnboardingDaemon = FakeOnboardingDaemon(),
                       micDaemon: FakeMicDaemon = FakeMicDaemon(),
@@ -117,6 +118,7 @@ final class OnboardingWindowControllerTests {
         let reader = ScreenRecordingPermission(readHelper: {
             spawns.bump()
             if let held { await held.wait() }
+            if let reads { return reads[min(spawns.count, reads.count) - 1] }
             return read
         })
         let model = OnboardingModel(
@@ -486,6 +488,40 @@ final class OnboardingWindowControllerTests {
         controller.windowBecameKey()
         #expect(controller.model.focusRequest == 1)
         controller.close()
+    }
+
+    // Row 51: an open that replaces a pending wait is the window's first
+    // present, so it refocuses once the window is key.
+    @Test func aFixDuringTheWaitRefocusesWhenTheWindowBecomesKey() async {
+        let ready = Ready()
+        let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
+        let opening = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        controller.show(.screenRecording)
+        #expect(presenter.presents == 1)
+        controller.windowBecameKey()
+        #expect(controller.model.focusRequest == 1)
+        sleeper.step()
+        await opening.value
+        controller.model.stop()
+    }
+
+    @Test func aScreenRecordingResumeDuringTheWaitRefocusesWhenTheWindowBecomesKey() async {
+        let clock = FakeClock()
+        let sleeper = SteppedSleep(clock: clock)
+        let (controller, presenter, _) = make(
+            state: .started, reads: ["authorized", "denied"],
+            now: { clock.now }, sleep: { await sleeper.sleep($0) }, readiness: { false })
+        let opening = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        await controller.resume()
+        #expect(presenter.presents == 1)
+        #expect(controller.model.focus == .screenRecording)
+        controller.windowBecameKey()
+        #expect(controller.model.focusRequest == 1)
+        sleeper.step()
+        await opening.value
+        controller.model.stop()
     }
 
     @Test func aCloseClearsThePendingRefocus() {
