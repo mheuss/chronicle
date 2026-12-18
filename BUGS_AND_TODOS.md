@@ -130,6 +130,13 @@ mutation that shows it.
   fit ADR-026's time budget. Fix if a profile shows it: pass references into
   `tracks_of`, and carry a straddling row's samples into the next chunk.
 
+- **The playback cache's `uncached` set never shrinks on its own.** Review
+  ledger row 60, branch `mrheuss/chr-227-daemon-range-api`. When eviction or
+  the reconcile deletes a range file written after a decode failed, its path
+  stays in the set until a clean rewrite of the same name or the next daemon
+  start. Growth needs a decode failure each time, so it stays tiny. Fix:
+  drop the path from the set wherever a range file is deleted.
+
 ## UI tests
 
 - **`runHelperGivesUpAtTheTimeout` can't tell whether the child was killed.**

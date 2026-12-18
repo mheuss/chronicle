@@ -303,7 +303,7 @@ pub(crate) struct PlaybackCache {
     lock: Mutex<()>,
     seq: AtomicU64,
     cap_bytes: AtomicU64,
-    /// Range files written while a live row failed to decode. A hit skips them,
+    /// Range files written after any decode failed. A hit skips them,
     /// so the next request decodes again. The startup wipe clears the folder,
     /// so the set can start empty.
     uncached: Mutex<HashSet<PathBuf>>,
@@ -532,7 +532,10 @@ impl PlaybackCache {
                 for (row, audio_path) in &lookbehind {
                     match decode(Path::new(audio_path)) {
                         Ok(samples) => decoded.push((*row, samples)),
-                        Err(_) => any_failed = true,
+                        Err(msg) => {
+                            log::warn!("playback range: segment {} fades in unseen: {msg}", row.id);
+                            any_failed = true;
+                        }
                     }
                 }
                 let scan_len = ((plan.scan_end - from) * SAMPLES_PER_MS) as usize;
@@ -2544,7 +2547,6 @@ mod tests {
         let first = prep(&s, T, &c).await;
         assert_eq!((first.range.unwrap().to_ms, first.stop), (T + 60_000, None));
         seg(&s, "loud", T + 121_000, 30_000, "system").await;
-        s.playback.reconcile(&s.pool, None).unwrap();
         let again = prep(&s, T, &c).await;
         s.playback.wipe().unwrap();
         let fresh = prep(&s, T, &c).await;
