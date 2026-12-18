@@ -429,12 +429,14 @@ struct DaemonConnectionReconnectTests {
         // Releases the connect task, which a throw before `open()` below would
         // otherwise leave parked on the gate holding the client descriptor.
         defer { Task { await gate.open() } }
+        let entered = Attempts()
         let conn = DaemonConnection(connectionFactory: {
+            entered.count = 1
             await gate.wait()                 // hold establishment open
             return pair.clientFD
         })
         conn.connect()
-        try await Task.sleep(for: .milliseconds(50))
+        #expect(await waitUntil { entered.count == 1 })
 
         conn.disconnect()                     // lands mid-establishment
         await gate.open()

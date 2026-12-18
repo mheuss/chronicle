@@ -77,9 +77,8 @@ struct ConnectionSessionLifecycleTests {
     func resumesOnFinish() async throws {
         try await withSession { session, _ in
             let waiter = Task { await session.waitUntilFinished() }
-            try await Task.sleep(for: .milliseconds(20))
-            #expect(session.finishedWaiterCountForTesting == 1,
-                    "without a registered waiter this passes on the latch instead")
+            try #require(await waitUntil { session.finishedWaiterCountForTesting == 1 },
+                         "without a registered waiter this passes on the latch instead")
             session.close()
             await waiter.value
         }
@@ -89,7 +88,7 @@ struct ConnectionSessionLifecycleTests {
     func resumesOnCancellation() async throws {
         try await withSession { session, _ in
             let waiter = Task { await session.waitUntilFinished() }
-            try await Task.sleep(for: .milliseconds(20))
+            try #require(await waitUntil { session.finishedWaiterCountForTesting == 1 })
             waiter.cancel()
             await waiter.value
         }
@@ -99,7 +98,7 @@ struct ConnectionSessionLifecycleTests {
     func cancelledWaiterIsNotDoubleResumed() async throws {
         try await withSession { session, _ in
             let waiter = Task { await session.waitUntilFinished() }
-            try await Task.sleep(for: .milliseconds(20))
+            try #require(await waitUntil { session.finishedWaiterCountForTesting == 1 })
             waiter.cancel()
             await waiter.value
             session.close()          // a double resume traps here
@@ -406,8 +405,7 @@ struct ConnectionSessionWriteTests {
         // macOS, so the write cannot complete while the peer is never read.
         let big = String(repeating: "x", count: 4_000_000) + "\n"
         let sendTask = Task { try await session.send(big) }
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(session.writesInFlightForTesting == 1)
+        #expect(await waitUntil { session.writesInFlightForTesting == 1 })
 
         // Checked synchronously, with no suspension after close(). Darwin's
         // shutdown() aborts the blocked write at once, so the window where a
@@ -438,8 +436,7 @@ struct ConnectionSessionWriteTests {
         // The peer never answers, so this caller is parked in `send` with its
         // waiter registered. Only teardown can resume it.
         let caller = Task { try await session.send("{\"type\":\"status\"}\n") }
-        try await Task.sleep(for: .milliseconds(50))
-        #expect(session.waiterCountForTesting == 1)
+        #expect(await waitUntil { session.waiterCountForTesting == 1 })
 
         session.close()
         do {
@@ -498,8 +495,7 @@ struct ConnectionSessionWriteTests {
         let big = String(repeating: "y", count: 4_000_000) + "\n"
         let first = Task { try await session.send(big) }
         let second = Task { try await session.send(big) }
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(session.writesInFlightForTesting == 2,
+        #expect(await waitUntil { session.writesInFlightForTesting == 2 },
                 "a flag instead of a count would read 1 here and close too early")
 
         session.close()
