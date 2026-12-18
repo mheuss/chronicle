@@ -137,6 +137,16 @@ mutation that shows it.
   start. Growth needs a decode failure each time, so it stays tiny. Fix:
   drop the path from the set wherever a range file is deleted.
 
+- **Two range-prepare messages say slightly the wrong thing.** Review ledger
+  rows 63 and 64, branch `mrheuss/chr-227-daemon-range-api`. The lookbehind
+  warn reads "segment {id} fades in unseen", but the failed segment is the
+  one before the range. Its failure only means the range's first segment
+  faded in without it. Suggested text: "segment {id} before the range failed
+  to decode, so the fade-in skipped it". The `uncached` doc's "written after
+  any decode failed" can read as any earlier failure. It means a failure in
+  that file's own prepare: "Range files from a prepare where any decode
+  failed."
+
 ## UI tests
 
 - **`runHelperGivesUpAtTheTimeout` can't tell whether the child was killed.**
