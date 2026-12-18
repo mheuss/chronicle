@@ -464,6 +464,29 @@ final class OnboardingWindowControllerTests {
         controller.close()
     }
 
+    // BR8: the window is reused, so each fresh open has to refocus.
+    @Test func aReopenAfterACloseRefocusesAgain() async {
+        let (controller, _, _) = make(state: .started, read: "authorized", backgroundEnabled: false)
+        controller.show(.microphone)
+        controller.windowBecameKey()
+        controller.close()
+        await controller.resume()
+        controller.windowBecameKey()
+        #expect(controller.model.focusRequest == 2)
+        controller.close()
+    }
+
+    @Test func aTurnOnThatBringsTheWindowBackDoesNotRefocus() async {
+        let (controller, _, _) = make(read: "authorized")
+        controller.show(.microphone)
+        controller.windowBecameKey()
+        #expect(await waitUntil { controller.model.micStep == .ready })
+        await controller.turnOnMic()
+        controller.windowBecameKey()
+        #expect(controller.model.focusRequest == 1)
+        controller.close()
+    }
+
     @Test func aCloseClearsThePendingRefocus() {
         let (controller, _, _) = make(read: "authorized")
         controller.show(.microphone)

@@ -157,8 +157,8 @@ final class OnboardingWindowController {
         presenter.close()
     }
 
-    /// A fresh open moves focus to its step once the window is key. AppKit
-    /// restores the window's saved first responder before this runs.
+    /// The window keeps its first responder across a close, so a fresh open
+    /// sets the focus again once the window is key.
     func windowBecameKey() {
         guard refocusOnKey else { return }
         refocusOnKey = false
