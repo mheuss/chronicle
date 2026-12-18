@@ -37,6 +37,8 @@ final class OnboardingModel {
     /// A later send from anywhere makes the success out of date.
     private var micTurnOnSendCount: Int?
     private(set) var turningOn = false
+    /// True once the mic work queued by this open has finished.
+    @ObservationIgnored private(set) var openingRecheckDone = false
     var focus: OnboardingStep = .screenRecording
 
     let mic: MicController
@@ -87,6 +89,19 @@ final class OnboardingModel {
             && OnboardingProgress.canFinish(screenRecording: screenRecordingRead, mic: micStep)
     }
 
+    /// The mic step will render with Turn on in its final state.
+    var readyToShowMicStep: Bool {
+        guard openingRecheckDone else { return false }
+        switch micStep {
+        case .noDaemon, .working: return false
+        default: return true
+        }
+    }
+
+    var waitsForDaemon: Bool { backgroundEnabled() }
+
+    func nudgeReconnect() { daemon.nudgeReconnect() }
+
     /// `seed` is a read the caller just took, so the window opens on it.
     func start(seed: HelperPermission? = nil) {
         stop()
@@ -109,13 +124,21 @@ final class OnboardingModel {
                 try? await Task.sleep(for: self.interval)
             }
         }
-        Task { await mic.recheck() }
+        openingRecheckDone = false
+        let opened = generation
+        Task { [weak self] in
+            guard let self else { return }
+            await self.mic.recheck()
+            await self.mic.waitUntilIdle()
+            if opened == self.generation { self.openingRecheckDone = true }
+        }
     }
 
     /// Clears both reads, so a reopen shows nothing old. A helper read still
     /// running finishes within its 1 s timeout, and its result is dropped.
     func stop() {
         generation += 1
+        openingRecheckDone = false
         screenRecordingRead = nil
         lastStatus = nil
         helperLoop?.cancel()
