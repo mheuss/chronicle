@@ -2499,7 +2499,9 @@ mod tests {
         let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
             handler_with_full_channels(8, true).await;
         let tone = write_tone(dir.path(), "tone.opus", 30, 0);
-        let quiet = write_samples(dir.path(), "quiet.opus", &vec![0.0; 48_000 * 30]);
+        let room = chronicle_storage::playback_timeline::synth::room;
+        let quiet = write_samples(dir.path(), "quiet.opus", &room(30, -62.0, 1));
+        let quiet_mic = write_samples(dir.path(), "quiet-mic.opus", &room(30, -62.0, 2));
         let day = 86_400_000i64;
         let t = 1_700_000_000_000i64;
         let db = handler.storage_for_test().base_dir().join("chronicle.db");
@@ -2514,10 +2516,13 @@ mod tests {
                 rusqlite::params![start, start + 30_000, path],
             )
             .unwrap();
-            if (15 * day..16 * day).contains(&(start - t)) {
+            let mic_day = (15 * day..16 * day).contains(&(start - t))
+                || (19 * day..21 * day).contains(&(start - t));
+            if mic_day {
+                let mic_path = if quiet_stretch { &quiet_mic } else { &tone };
                 tx.execute(
                     "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?2, 'mic', ?3)",
-                    rusqlite::params![start + 7_000, start + 37_000, &tone],
+                    rusqlite::params![start + 7_000, start + 37_000, mic_path],
                 )
                 .unwrap();
             }
@@ -2533,19 +2538,26 @@ mod tests {
             println!("range miss {k}: {} ms", started.elapsed().as_millis());
         }
         let started = Instant::now();
-        let resp = prepare_range(&handler, t + 20 * day - 20_000);
+        let resp = prepare_range(&handler, t + 20 * day - 20_500);
         println!(
             "silence stop with resume scan: {} ms",
             started.elapsed().as_millis()
         );
         let Response::PreparePlaybackRange {
-            stop: Some(stop), ..
+            range: Some(range),
+            stop: Some(stop),
+            ..
         } = resp
         else {
-            panic!("expected a stop");
+            panic!("expected a range and a stop");
         };
         assert_eq!(stop.kind, chronicle_ipc::PlaybackStopKind::Silence);
-        assert!(!stop.resume_found, "the scan ran its full length");
+        assert!(!stop.resume_found);
+        assert_eq!(
+            stop.resume_at_ms,
+            Some(range.to_ms + 600_000),
+            "a full scan"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
