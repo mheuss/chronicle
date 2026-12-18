@@ -65,9 +65,8 @@ final class MicController {
         }
     }
 
-    /// Returns once no operation is running or queued. `recheck()` can return
-    /// at once when a re-check is already queued, so its return says nothing
-    /// about the work.
+    /// Returns once no operation is running or queued. Operations must not
+    /// call this, or they wait on themselves.
     func waitUntilIdle() async {
         while let current = tail {
             await current.value
