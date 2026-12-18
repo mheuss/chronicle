@@ -193,22 +193,31 @@ fn tracks_of(from: i64, len: usize, decoded: &[(Row, Vec<f32>)]) -> Vec<Track> {
         .collect()
 }
 
-/// The first start at or after `at`: a gap stop, or the end when none exists.
-/// The stop where a run ends. A row that starts within `GAP_MS` of `run_end`
-/// was stored after the run was read and joins it, so the run is still
-/// growing and the stop is `End`.
+/// The stop where a run read from the snapshot ends. If a row stored since
+/// then joins the run past `run_end`, the live run is longer, so the stop is
+/// `End` and the caller's retry plans against the grown run.
 fn stop_after_run(conn: &Connection, run_end: i64) -> Result<Stop> {
-    let stop = stop_after(conn, run_end)?;
-    Ok(match stop.resume_at {
-        Some(start) if start <= run_end.saturating_add(GAP_MS) => Stop {
+    let grew: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM audio_segments WHERE start_timestamp > ?1 \
+         AND start_timestamp <= ?2 AND end_timestamp > ?3)",
+        rusqlite::params![
+            run_end.saturating_sub(MAX_SEGMENT_MS),
+            run_end.saturating_add(GAP_MS),
+            run_end
+        ],
+        |r| r.get(0),
+    )?;
+    if grew {
+        return Ok(Stop {
             kind: StopKind::End,
             resume_at: None,
             resume_found: false,
-        },
-        _ => stop,
-    })
+        });
+    }
+    stop_after(conn, run_end)
 }
 
+/// The first start at or after `at`: a gap stop, or the end when none exists.
 fn stop_after(conn: &Connection, at: i64) -> Result<Stop> {
     let next: Option<i64> = conn.query_row(
         "SELECT MIN(start_timestamp) FROM audio_segments WHERE start_timestamp >= ?1",
@@ -242,11 +251,11 @@ fn resume_after_silence<D>(
 where
     D: Fn(&Path) -> std::result::Result<Vec<f32>, String>,
 {
-    let limit = (silent_from + SCAN_MS).min(run.end);
+    let limit = silent_from.saturating_add(SCAN_MS).min(run.end);
     let mut at = silent_from;
     let mut carried: HashMap<i64, Option<Vec<f32>>> = HashMap::new();
     while at < limit {
-        let end = (at + RANGE_MS).min(limit);
+        let end = at.saturating_add(RANGE_MS).min(limit);
         let mut decoded: Vec<(Row, Vec<f32>)> = Vec::new();
         let mut failed: Vec<Row> = Vec::new();
         for (row, path) in rows_overlapping(conn, at, end)? {
@@ -2189,7 +2198,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_row_stored_during_a_prepare_is_not_half_seen() {
+    async fn a_row_stored_at_the_run_end_during_a_prepare_gives_end() {
         let (_d, s) = storage(2).await;
         let c = Arc::new(AtomicUsize::new(0));
         seg(&s, "loud", T, 30_000, "system").await;
@@ -2675,5 +2684,75 @@ mod tests {
         *s.playback.after_walk.lock().unwrap() = None;
         assert_eq!(p.range.unwrap().to_ms, T + 20_000);
         assert_eq!(p.stop.unwrap().kind, StopKind::End);
+    }
+
+    fn insert_late(
+        db: std::path::PathBuf,
+        source: &'static str,
+        kind: &'static str,
+        start: i64,
+        end: i64,
+    ) -> Box<dyn FnMut() + Send> {
+        Box::new(move || {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![start, end, source, format!("audio/{kind}-{}-late.opus", end - start)],
+                )
+                .unwrap();
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_row_across_the_run_end_gives_end() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        seg(&s, "loud", T + 42_000, 8_000, "system").await;
+        let db = s.base_dir().join("chronicle.db");
+        *s.playback.after_walk.lock().unwrap() =
+            Some(insert_late(db, "mic", "loud", T + 25_000, T + 55_000));
+        let p = prep(&s, T, &c).await;
+        *s.playback.after_walk.lock().unwrap() = None;
+        assert_eq!(p.range.unwrap().to_ms, T + 30_000);
+        assert_eq!(p.stop.unwrap().kind, StopKind::End);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_row_across_the_run_end_during_a_resume_scan_gives_end() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 20_000, "system").await;
+        seg(&s, "quiet", T + 20_000, 30_000, "system").await;
+        seg(&s, "quiet", T + 50_000, 30_000, "system").await;
+        seg(&s, "loud", T + 100_000, 30_000, "system").await;
+        let db = s.base_dir().join("chronicle.db");
+        *s.playback.after_walk.lock().unwrap() =
+            Some(insert_late(db, "mic", "quiet", T + 75_000, T + 90_000));
+        let p = prep(&s, T, &c).await;
+        *s.playback.after_walk.lock().unwrap() = None;
+        assert_eq!(p.range.unwrap().to_ms, T + 20_000);
+        assert_eq!(p.stop.unwrap().kind, StopKind::End);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_row_does_not_change_a_resume_inside_the_run() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 20_000, "system").await;
+        seg(&s, "quiet", T + 20_000, 30_000, "system").await;
+        seg(&s, "quiet", T + 50_000, 30_000, "system").await;
+        seg(&s, "loud", T + 80_000, 30_000, "system").await;
+        let db = s.base_dir().join("chronicle.db");
+        *s.playback.after_walk.lock().unwrap() =
+            Some(insert_late(db, "system", "loud", T + 110_000, T + 140_000));
+        let p = prep(&s, T, &c).await;
+        *s.playback.after_walk.lock().unwrap() = None;
+        assert_eq!(p.range.unwrap().to_ms, T + 20_000);
+        let stop = p.stop.unwrap();
+        assert_eq!(stop.kind, StopKind::Silence);
+        assert_eq!(stop.resume_at, Some(T + 80_000));
+        assert!(stop.resume_found);
     }
 }

@@ -164,7 +164,7 @@ pub fn plan_range(rows: &[Row], run: Run, from: i64) -> RangePlan {
         run.start <= from && from < run.end,
         "from lies outside the run"
     );
-    let planned_to = (from + RANGE_MS).min(run.end);
+    let planned_to = from.saturating_add(RANGE_MS).min(run.end);
     let scan_end = (planned_to + SILENCE_MS).min(run.end);
     let mut placements: Vec<Row> = rows
         .iter()
