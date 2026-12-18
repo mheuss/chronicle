@@ -103,7 +103,8 @@ pub(crate) fn parse_any(name: &str) -> Option<CacheName> {
         .or_else(|| RangeName::parse(name).map(CacheName::Range))
 }
 
-/// Rows that overlap `[lo, hi)`, with their audio paths, oldest first.
+/// Rows up to `MAX_SEGMENT_MS` long that overlap `[lo, hi)`, with their audio
+/// paths, oldest first.
 pub(crate) fn rows_overlapping(conn: &Connection, lo: i64, hi: i64) -> Result<Vec<(Row, String)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, start_timestamp, end_timestamp, source, audio_path FROM audio_segments \
@@ -1508,5 +1509,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cache_files(&s), vec![cache_name(id, 100_000)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silence_cut_range_keeps_its_fingerprint_through_planned_to() {
+        let (_d, s) = storage(2).await;
+        let a = insert_row(&s, 1_000, 31_000, "system").await;
+        let b = insert_row(&s, 31_000, 61_000, "system").await;
+        let c = insert_row(&s, 100_000, 130_000, "mic").await;
+        let keys = [(a, 1_000), (b, 31_000), (c, 100_000)];
+        let name = write_range(&s, &keys, 1_000, 61_000, 20_000);
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert_eq!(cache_files(&s), vec![name]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silence_cut_range_goes_when_a_row_lands_before_planned_to_plus_60_s() {
+        let (_d, s) = storage(2).await;
+        let a = insert_row(&s, 1_000, 31_000, "system").await;
+        let b = insert_row(&s, 31_000, 61_000, "system").await;
+        write_range(&s, &[(a, 1_000), (b, 31_000)], 1_000, 61_000, 20_000);
+        insert_row(&s, 100_000, 130_000, "mic").await;
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_that_starts_before_from_counts_toward_the_fingerprint() {
+        let (_d, s) = storage(2).await;
+        let a = insert_row(&s, 50_000, 80_000, "system").await;
+        let b = insert_row(&s, 80_000, 110_000, "system").await;
+        let name = write_range(&s, &[(a, 50_000), (b, 80_000)], 60_000, 110_000, 110_000);
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert_eq!(cache_files(&s), vec![name]);
+        direct(&s)
+            .execute("DELETE FROM audio_segments WHERE id = ?1", [a])
+            .unwrap();
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_that_ends_at_from_does_not_count() {
+        let (_d, s) = storage(2).await;
+        let b = insert_row(&s, 60_000, 90_000, "system").await;
+        let name = write_range(&s, &[(b, 60_000)], 60_000, 90_000, 90_000);
+        insert_row(&s, 40_000, 60_000, "mic").await;
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert_eq!(cache_files(&s), vec![name]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_range_cutoff_uses_min_start_not_from() {
+        let (_d, s) = storage(2).await;
+        let a = insert_row(&s, 50_000, 80_000, "system").await;
+        let b = insert_row(&s, 80_000, 110_000, "system").await;
+        write_range(&s, &[(a, 50_000), (b, 80_000)], 60_000, 110_000, 110_000);
+        s.playback.fail_row_lookup.store(true, Ordering::SeqCst);
+        assert!(s.playback.reconcile(&s.pool, Some(55_000)).is_ok());
+        s.playback.fail_row_lookup.store(false, Ordering::SeqCst);
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_whose_min_start_equals_the_cutoff_stays() {
+        let (_d, s) = storage(2).await;
+        let a = insert_row(&s, 50_000, 80_000, "system").await;
+        let name = write_range(&s, &[(a, 50_000)], 50_000, 80_000, 80_000);
+        s.playback.reconcile(&s.pool, Some(50_000)).unwrap();
+        assert_eq!(cache_files(&s), vec![name]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ranges_that_share_or_overlap_an_interval_all_stay() {
+        let (_d, s) = storage(2).await;
+        let a = insert_row(&s, 1_000, 31_000, "system").await;
+        let b = insert_row(&s, 31_000, 61_000, "system").await;
+        let c = insert_row(&s, 61_000, 91_000, "system").await;
+        let all = [(a, 1_000), (b, 31_000), (c, 61_000)];
+        let mut names = vec![
+            write_range(&s, &all, 1_000, 61_000, 61_000),
+            write_range(&s, &all, 1_000, 61_000, 40_000),
+            write_range(&s, &[(b, 31_000), (c, 61_000)], 31_000, 91_000, 91_000),
+        ];
+        names.sort();
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert_eq!(cache_files(&s), names);
     }
 }
