@@ -18,8 +18,8 @@ use rusqlite::{Connection, params, params_from_iter};
 use crate::error::{Result, StorageError};
 use crate::media::MediaManager;
 use crate::playback_timeline::{
-    MAX_SEGMENT_MS, RANGE_MS, Row, Run, SAMPLES_PER_MS, SCAN_MS, Source, Stop, StopKind, Track,
-    WINDOW_MS, dependency_interval, fingerprint, first_audible, mix, place_track, plan_range,
+    GAP_MS, MAX_SEGMENT_MS, RANGE_MS, Row, Run, SAMPLES_PER_MS, SCAN_MS, Source, Stop, StopKind,
+    Track, WINDOW_MS, dependency_interval, first_audible, mix, place_track, plan_range, range_fp,
     silence_cut, walk_run, window_levels,
 };
 
@@ -167,11 +167,11 @@ pub(crate) fn rows_overlapping(conn: &Connection, lo: i64, hi: i64) -> Result<Ve
 /// The fingerprint of the rows a range file from `from` depends on.
 pub(crate) fn range_fingerprint(conn: &Connection, from: i64, planned_to: i64) -> Result<u64> {
     let (lo, hi) = dependency_interval(from, planned_to);
-    Ok(fingerprint(
-        rows_overlapping(conn, lo, hi)?
-            .iter()
-            .map(|(r, _)| (r.id, r.start)),
-    ))
+    let rows: Vec<Row> = rows_overlapping(conn, lo, hi)?
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect();
+    Ok(range_fp(&rows, from, planned_to))
 }
 
 /// Each source's decoded rows placed on a buffer of `len` samples from `from`.
@@ -194,6 +194,21 @@ fn tracks_of(from: i64, len: usize, decoded: &[(Row, Vec<f32>)]) -> Vec<Track> {
 }
 
 /// The first start at or after `at`: a gap stop, or the end when none exists.
+/// The stop where a run ends. A row that starts within `GAP_MS` of `run_end`
+/// was stored after the run was read and joins it, so the run is still
+/// growing and the stop is `End`.
+fn stop_after_run(conn: &Connection, run_end: i64) -> Result<Stop> {
+    let stop = stop_after(conn, run_end)?;
+    Ok(match stop.resume_at {
+        Some(start) if start <= run_end.saturating_add(GAP_MS) => Stop {
+            kind: StopKind::End,
+            resume_at: None,
+            resume_found: false,
+        },
+        _ => stop,
+    })
+}
+
 fn stop_after(conn: &Connection, at: i64) -> Result<Stop> {
     let next: Option<i64> = conn.query_row(
         "SELECT MIN(start_timestamp) FROM audio_segments WHERE start_timestamp >= ?1",
@@ -272,7 +287,7 @@ where
         at = end;
     }
     if limit == run.end && !run.end_capped {
-        let after = stop_after(conn, run.end)?;
+        let after = stop_after_run(conn, run.end)?;
         return Ok(match after.kind {
             StopKind::Gap => Stop {
                 kind: StopKind::Silence,
@@ -503,12 +518,7 @@ impl PlaybackCache {
         snapshot.commit()?;
         let bare: Vec<Row> = rows.iter().map(|(r, _)| *r).collect();
         let plan = plan_range(&bare, run, from);
-        let (lo, hi) = dependency_interval(from, plan.planned_to);
-        let fp = fingerprint(
-            bare.iter()
-                .filter(|r| r.overlaps(lo, hi))
-                .map(|r| (r.id, r.start)),
-        );
+        let fp = range_fp(&bare, from, plan.planned_to);
 
         let (to, path) = match self.find_range(from, plan.planned_to, fp) {
             Some((name, path)) => {
@@ -596,7 +606,7 @@ impl PlaybackCache {
         let stop = if to < plan.planned_to {
             Some(resume_after_silence(conn, to, run, decode)?)
         } else if plan.at_run_end {
-            Some(stop_after(conn, run.end)?)
+            Some(stop_after_run(conn, run.end)?)
         } else {
             None
         };
@@ -2195,10 +2205,11 @@ mod tests {
         }));
         let first = prep(&s, T, &c).await;
         *s.playback.after_walk.lock().unwrap() = None;
+        assert_eq!(first.range.unwrap().to_ms, T + 30_000);
         assert_eq!(
-            first.range.unwrap().to_ms,
-            T + 30_000,
-            "the snapshot did not see the row"
+            first.stop.unwrap().kind,
+            StopKind::End,
+            "a row that joins the run ends it in End, not a 0 ms gap"
         );
         let decoded = c.load(Ordering::SeqCst);
         let second = prep(&s, T, &c).await;
@@ -2641,5 +2652,28 @@ mod tests {
             (stop.kind, stop.resume_at, stop.resume_found),
             (StopKind::Silence, Some(T + 94_500), true)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_stored_during_a_resume_scan_at_the_run_end_gives_end() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 20_000, "system").await;
+        seg(&s, "quiet", T + 20_000, 30_000, "system").await;
+        seg(&s, "quiet", T + 50_000, 30_000, "system").await;
+        let db = s.base_dir().join("chronicle.db");
+        *s.playback.after_walk.lock().unwrap() = Some(Box::new(move || {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?2, 'system', 'audio/loud-30000-late.opus')",
+                    rusqlite::params![T + 80_000, T + 110_000],
+                )
+                .unwrap();
+        }));
+        let p = prep(&s, T, &c).await;
+        *s.playback.after_walk.lock().unwrap() = None;
+        assert_eq!(p.range.unwrap().to_ms, T + 20_000);
+        assert_eq!(p.stop.unwrap().kind, StopKind::End);
     }
 }

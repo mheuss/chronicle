@@ -196,6 +196,17 @@ pub fn dependency_interval(from: i64, planned_to: i64) -> (i64, i64) {
     (from, planned_to.saturating_add(SILENCE_MS + GAP_MS))
 }
 
+/// The fingerprint of a range file from `from`: every row in `rows` that
+/// overlaps its dependency interval. The writer and the reconcile both use it.
+pub fn range_fp(rows: &[Row], from: i64, planned_to: i64) -> u64 {
+    let (lo, hi) = dependency_interval(from, planned_to);
+    fingerprint(
+        rows.iter()
+            .filter(|r| r.overlaps(lo, hi))
+            .map(|r| (r.id, r.start)),
+    )
+}
+
 /// FNV-1a 64. Written here because `std`'s hasher output can change between
 /// Rust releases, and file names must not.
 pub fn fnv1a(bytes: &[u8]) -> u64 {

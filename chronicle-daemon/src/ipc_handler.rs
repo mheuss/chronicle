@@ -198,6 +198,20 @@ pub struct DaemonHandler {
     ui_refresh: Arc<UiRefresh>,
 }
 
+fn decode_for_playback(path: &std::path::Path) -> Result<Vec<f32>, String> {
+    chronicle_transcription::decode_opus_mono(path, 48_000).map_err(|e| e.to_string())
+}
+
+/// The one reply for any failed playback prepare. It names no path; the cause
+/// goes to the log.
+fn playback_failed() -> Response {
+    Response::Error {
+        ok: false,
+        code: chronicle_ipc::ErrorCode::InvalidRequest,
+        message: "audio could not be prepared".into(),
+    }
+}
+
 /// Storage's range result as a wire reply (ADR-018: no third shared type).
 fn range_reply(p: chronicle_storage::PreparedRange) -> Response {
     use chronicle_storage::playback_timeline::StopKind;
@@ -741,10 +755,7 @@ impl RequestHandler for DaemonHandler {
                 let result = tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(async {
                         storage
-                            .prepare_playback(id, start_timestamp_ms, |path| {
-                                chronicle_transcription::decode_opus_mono(path, 48_000)
-                                    .map_err(|e| e.to_string())
-                            })
+                            .prepare_playback(id, start_timestamp_ms, decode_for_playback)
                             .await
                     })
                 });
@@ -759,32 +770,21 @@ impl RequestHandler for DaemonHandler {
                     },
                     Err(e) => {
                         log::warn!("prepare_playback {id}/{start_timestamp_ms} failed: {e}");
-                        Response::Error {
-                            ok: false,
-                            code: chronicle_ipc::ErrorCode::InvalidRequest,
-                            message: "audio could not be prepared".into(),
-                        }
+                        playback_failed()
                     }
                 }
             }
             Request::PreparePlaybackRange { from_ms } => {
                 if !CLOCK_MS.contains(&from_ms) {
                     log::warn!("prepare_playback_range {from_ms} is outside the clock");
-                    return Response::Error {
-                        ok: false,
-                        code: chronicle_ipc::ErrorCode::InvalidRequest,
-                        message: "audio could not be prepared".into(),
-                    };
+                    return playback_failed();
                 }
                 self.wait_for_ui_exclusion();
                 let storage = Arc::clone(&self.storage);
                 let result = tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(async {
                         storage
-                            .prepare_playback_range(from_ms, |path| {
-                                chronicle_transcription::decode_opus_mono(path, 48_000)
-                                    .map_err(|e| e.to_string())
-                            })
+                            .prepare_playback_range(from_ms, decode_for_playback)
                             .await
                     })
                 });
@@ -792,11 +792,7 @@ impl RequestHandler for DaemonHandler {
                     Ok(p) => range_reply(p),
                     Err(e) => {
                         log::warn!("prepare_playback_range {from_ms} failed: {e}");
-                        Response::Error {
-                            ok: false,
-                            code: chronicle_ipc::ErrorCode::InvalidRequest,
-                            message: "audio could not be prepared".into(),
-                        }
+                        playback_failed()
                     }
                 }
             }

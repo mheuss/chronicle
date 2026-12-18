@@ -197,8 +197,9 @@ in flight. A run ends within one batch of `cancel.cancel()`, plus at most one
 connection checkout and at most one `busy_timeout`, plus the reconcile. Those
 terms are small in the ordinary case, but a run blocked in `pool.get()` waits
 r2d2's 30 second default. The reconcile waits for the playback cache lock. A
-prepare holds that lock through its decode. The reconcile then walks the cache
-folder.
+prepare holds that lock through its decode. A range prepare also holds it
+through its resume scan, which can take over a second. The reconcile then walks
+the cache folder.
 `CLEANUP_GRACE` in the daemon is derived from a measured batch of 500 rows.
 Changing the batch size means re-measuring it.
 
