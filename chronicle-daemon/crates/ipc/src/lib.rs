@@ -254,9 +254,11 @@ pub struct StatusData {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureStats {
-    /// Engine state: "running" | "stopping" | "idle" | "poisoned" | "failed" |
-    /// "paused" | "permission_denied" | "unknown". "paused" wins over
-    /// "permission_denied", which wins over "failed".
+    /// Capture state: "running" | "stopping" | "idle" | "poisoned" | "failed" |
+    /// "paused" | "permission_denied" | "held" | "suspended" | "recovering" |
+    /// "unknown". Precedence: "paused", "permission_denied", "held",
+    /// "suspended", "recovering", then the engine's state, then "unknown".
+    /// A client shows any value it doesn't know as not capturing.
     pub state: String,
     pub active_displays: usize,
     /// Total frames delivered by SCK (from CaptureEngine::status()).
