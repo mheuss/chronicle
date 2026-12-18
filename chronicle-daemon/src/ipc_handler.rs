@@ -169,7 +169,8 @@ pub struct DaemonHandler {
     mic_reply_timeout: Duration,
     /// Control channel to the `run()` event loop for capture pause/resume.
     capture_tx: mpsc::Sender<CaptureCommand>,
-    /// Latest capture-paused state, read by `Status`.
+    /// Latest capture-paused state. The pause and resume fallback replies read
+    /// it, and `Status` reads it only when no phase mirror is wired.
     capture_paused: Arc<AtomicBool>,
     /// The permission reads `Status` reports (design §3 Step 3).
     permissions: Arc<ArcSwap<chronicle_ipc::PermissionsStats>>,
@@ -467,7 +468,7 @@ impl RequestHandler for DaemonHandler {
                 let storage = self.storage_status.load();
                 // `paused` comes from the phase load. The supervisor stores the
                 // pause flag and the phase one after the other, and two loads
-                // could straddle them.
+                // could straddle them. `Unset` means no phase mirror is wired.
                 let paused = match phase {
                     CapturePhase::Paused => true,
                     CapturePhase::Unset => self.capture_paused.load(Ordering::Acquire),
