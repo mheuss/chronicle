@@ -68,7 +68,7 @@ pub enum ReconcileOutcome {
     StopPoisoned,
 }
 
-/// A copy of the supervisor's stop flags, plus the failure flag Status reports.
+/// A copy of the supervisor's stop flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Gates {
     pub user_paused: bool,
@@ -80,11 +80,56 @@ pub struct Gates {
     /// The death budget is spent. Only a pause, a sleep, a lock or a Screen
     /// Recording denial clears it.
     pub hold: bool,
-    /// A stream stop took capture down. Cleared on the next start, a pause, a
-    /// sleep, a lock or a Screen Recording denial.
-    pub failed: bool,
     /// The supervisor's idle epoch (design §1.2).
     pub idle_epoch: u64,
+}
+
+/// What `Status` reports as the capture state.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturePhase {
+    Unset = 0,
+    Live,
+    Paused,
+    PermissionDenied,
+    Held,
+    Suspended,
+    Recovering,
+}
+
+impl CapturePhase {
+    pub fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Live,
+            2 => Self::Paused,
+            3 => Self::PermissionDenied,
+            4 => Self::Held,
+            5 => Self::Suspended,
+            6 => Self::Recovering,
+            _ => Self::Unset,
+        }
+    }
+}
+
+/// The first match wins. With no gate set and no runtime, capture waits on a
+/// fresh read, a restart or a start retry.
+pub fn capture_phase(g: Gates, running: bool) -> CapturePhase {
+    if g.user_paused {
+        return CapturePhase::Paused;
+    }
+    if g.sr_denied {
+        return CapturePhase::PermissionDenied;
+    }
+    if g.hold {
+        return CapturePhase::Held;
+    }
+    if g.system_asleep || g.screen_locked {
+        return CapturePhase::Suspended;
+    }
+    if running {
+        return CapturePhase::Live;
+    }
+    CapturePhase::Recovering
 }
 
 /// Retry schedule for failed capture starts at boot, wake, unlock or resume.
@@ -242,8 +287,8 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// restarts. Cleared only by an Authorized read.
     /// A resume, wake or restart therefore never starts on a read taken before it.
     sr_stale: bool,
-    /// IPC-visible mirror of `sr_denied`.
-    sr_denied_mirror: Arc<AtomicBool>,
+    /// IPC-visible mirror of the phase. Written by `publish_phase`.
+    phase_mirror: Arc<AtomicU8>,
     /// Adds 1 on a pause, a sleep, a lock and a failure that restarts,
     /// so a read taken before it can be told apart.
     idle_epoch: u64,
@@ -276,11 +321,6 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// When the last runtime started. A failure measures its run from here.
     started_at: Option<Instant>,
     deaths: DeathBudget,
-    /// Set when a stream stop takes capture down. Cleared on the next start,
-    /// a pause, a sleep, a lock or a Screen Recording denial.
-    failed: bool,
-    /// IPC-visible mirror of `failed`.
-    failed_mirror: Arc<AtomicBool>,
     /// Set when the death budget is spent. Only a pause, a sleep, a lock or a
     /// Screen Recording denial clears it.
     hold: bool,
@@ -318,7 +358,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             sr_denied: false,
             // A boot with capture paused starts stale.
             sr_stale: user_paused,
-            sr_denied_mirror: Arc::new(AtomicBool::new(false)),
+            phase_mirror: Arc::new(AtomicU8::new(CapturePhase::Unset as u8)),
             idle_epoch: 0,
             runtime: None,
             storage,
@@ -336,8 +376,6 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             stop_notices: mpsc::channel(1).0,
             started_at: None,
             deaths: DeathBudget::default(),
-            failed: false,
-            failed_mirror: Arc::new(AtomicBool::new(false)),
             hold: false,
             frame_interval_secs,
             stall: StallWatch::new(stall_watch::stall_timing(frame_interval_secs).0),
@@ -351,17 +389,16 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self
     }
 
-    /// Set the boot Screen Recording read and the IPC-visible mirror.
-    pub fn with_screen_recording_gate(mut self, denied: bool, mirror: Arc<AtomicBool>) -> Self {
-        mirror.store(denied, Ordering::Release);
+    pub fn with_screen_recording_gate(mut self, denied: bool) -> Self {
         self.sr_denied = denied;
-        self.sr_denied_mirror = mirror;
         self
     }
 
-    pub fn with_failed_mirror(mut self, mirror: Arc<AtomicBool>) -> Self {
-        mirror.store(self.failed, Ordering::Release);
-        self.failed_mirror = mirror;
+    /// Share `mirror` with `Status` and publish the current phase into it.
+    /// Attach it after the other builders, so it starts at the boot gates.
+    pub fn with_phase_mirror(mut self, mirror: Arc<AtomicU8>) -> Self {
+        self.phase_mirror = mirror;
+        self.publish_phase();
         self
     }
 
@@ -402,7 +439,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         true
     }
 
-    /// Read the lock state and apply a change. A lock clears the failure and
+    /// Read the lock state and apply a change. A lock clears the hold and
     /// bumps the idle epoch, as a sleep does, but leaves the Screen Recording
     /// read fresh (design AD4). Returns true on a transition.
     pub fn refresh_lock(&mut self) -> bool {
@@ -421,6 +458,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             self.idle_epoch += 1;
             self.clear_failure();
         }
+        self.publish_phase();
         log::info!("screen lock: locked={locked}");
         true
     }
@@ -483,7 +521,6 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             sr_denied: self.sr_denied,
             sr_stale: self.sr_stale,
             hold: self.hold,
-            failed: self.failed,
             idle_epoch: self.idle_epoch,
         }
     }
@@ -491,6 +528,21 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// True when a capture runtime exists.
     pub fn is_running(&self) -> bool {
         self.runtime.is_some()
+    }
+
+    fn publish_phase(&self) {
+        self.phase_mirror.store(
+            capture_phase(self.gates(), self.is_running()) as u8,
+            Ordering::Release,
+        );
+    }
+
+    /// Take the runtime and publish the phase. Call it before any teardown await.
+    fn detach_runtime(&mut self) -> Option<CaptureRuntime<'a, M>> {
+        self.stall.clear();
+        let runtime = self.runtime.take();
+        self.publish_phase();
+        runtime
     }
 
     /// Refreshes the running engine's ChronicleUI exclusion. Returns at once
@@ -567,6 +619,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
                 self.stall.reset(now, stall_watch::buffer_counts(&probe));
                 *self.probe_holder.lock().unwrap() = Some(probe);
                 self.runtime = Some(rt);
+                self.publish_phase();
                 self.note_started(now);
                 log::info!("capture runtime started (audio on primary display)");
 
@@ -608,6 +661,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             self.clear_failure();
         }
         self.capture_paused.store(paused, Ordering::Release);
+        self.publish_phase();
         settings::write_capture_paused(&self.base_dir, paused);
         log::info!("mark_user_paused: paused={paused}");
     }
@@ -620,11 +674,13 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             self.idle_epoch += 1;
             self.clear_failure();
         }
+        self.publish_phase();
         log::info!("mark_system_asleep: asleep={asleep}");
     }
 
     pub fn mark_system_awake(&mut self) {
         self.system_asleep = false;
+        self.publish_phase();
         log::info!("mark_system_awake: cleared system_asleep");
     }
 
@@ -642,7 +698,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     }
 
     /// The gate half of `set_sr_denied`, without the reconcile. A denial
-    /// clears the failure and the hold and resets the death budget. A grant
+    /// clears the hold and resets the death budget. A grant
     /// leaves the hold in place.
     fn apply_sr_read(&mut self, denied: bool) {
         self.sr_denied = denied;
@@ -651,7 +707,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         } else {
             self.sr_stale = false;
         }
-        self.sr_denied_mirror.store(denied, Ordering::Release);
+        self.publish_phase();
         log::info!("set_sr_denied: denied={denied}");
     }
 
@@ -661,7 +717,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     }
 
     /// Book a stream stop, then stop the runtime. Booking first persists a
-    /// user pause, or sets the failed mirror for any other stop. The run's
+    /// user pause, or counts a death for any other stop. The run's
     /// length is measured up to `ended_at`, so the caller decides when the
     /// run stopped being healthy. A notice that doesn't act changes nothing.
     pub async fn on_stream_failed(
@@ -701,8 +757,6 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             self.mark_user_paused(true);
             return;
         }
-        self.failed = true;
-        self.failed_mirror.store(true, Ordering::Release);
         let ran_for = self
             .started_at
             .map_or(Duration::ZERO, |t| ended_at.saturating_duration_since(t));
@@ -720,22 +774,20 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
                 );
             }
         }
+        self.publish_phase();
     }
 
-    /// Record a successful start: the run clock starts and the failure clears.
+    /// Record a successful start: the run clock starts.
     fn note_started(&mut self, now: Instant) {
         self.started_at = Some(now);
-        self.failed = false;
-        self.failed_mirror.store(false, Ordering::Release);
     }
 
-    /// Clear the failure, the hold and the death budget on a pause, a sleep,
-    /// a lock or a Screen Recording denial.
+    /// Clear the hold and the death budget on a pause, a sleep, a lock or a
+    /// Screen Recording denial.
     fn clear_failure(&mut self) {
         self.hold = false;
-        self.failed = false;
-        self.failed_mirror.store(false, Ordering::Release);
         self.deaths.reset();
+        self.publish_phase();
     }
 
     /// Stop the runtime deterministically for daemon shutdown. Consumes
@@ -747,7 +799,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// Returns `true` if teardown poisoned the engine; `run` escalates this to
     /// `exit(3)`.
     pub async fn shutdown(mut self) -> bool {
-        let Some(rt) = self.runtime.take() else {
+        let Some(rt) = self.detach_runtime() else {
             return false;
         };
         match rt.stop(self.on_stop_poisoned).await {
@@ -784,9 +836,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// Persisted `capture_paused` is NOT written here. `mark_user_paused`
     /// writes it, for the IPC pause path and a -3817 user stop.
     async fn stop_capture(&mut self, audio: &'a AudioPipeline) -> ReconcileOutcome {
-        self.stall.clear();
         let mut poisoned = false;
-        if let Some(rt) = self.runtime.take()
+        if let Some(rt) = self.detach_runtime()
             && let Err(e) = rt.stop(self.on_stop_poisoned).await
         {
             log::error!("CaptureRuntime stop failed: {e}");
@@ -833,6 +884,112 @@ mod tests {
 
     fn no_ocr() -> Arc<dyn OcrSink> {
         Arc::new(TokioOcrSink(mpsc::channel(1).0))
+    }
+
+    #[test]
+    fn capture_phase_follows_the_gate_precedence() {
+        use CapturePhase as P;
+        let clear = Gates::default();
+        assert_eq!(
+            capture_phase(clear, false),
+            P::Recovering,
+            "no gate, no runtime"
+        );
+        assert_eq!(capture_phase(clear, true), P::Live);
+        let cases: [(Gates, P); 7] = [
+            (
+                Gates {
+                    user_paused: true,
+                    sr_denied: true,
+                    hold: true,
+                    system_asleep: true,
+                    ..clear
+                },
+                P::Paused,
+            ),
+            (
+                Gates {
+                    sr_denied: true,
+                    hold: true,
+                    system_asleep: true,
+                    ..clear
+                },
+                P::PermissionDenied,
+            ),
+            (
+                Gates {
+                    hold: true,
+                    system_asleep: true,
+                    screen_locked: true,
+                    ..clear
+                },
+                P::Held,
+            ),
+            (
+                Gates {
+                    system_asleep: true,
+                    ..clear
+                },
+                P::Suspended,
+            ),
+            (
+                Gates {
+                    screen_locked: true,
+                    ..clear
+                },
+                P::Suspended,
+            ),
+            (
+                Gates {
+                    user_paused: true,
+                    ..clear
+                },
+                P::Paused,
+            ),
+            (
+                Gates {
+                    hold: true,
+                    ..clear
+                },
+                P::Held,
+            ),
+        ];
+        for (g, expected) in cases {
+            assert_eq!(capture_phase(g, false), expected, "{g:?}");
+            assert_eq!(
+                capture_phase(g, true),
+                expected,
+                "a gate outranks a live runtime: {g:?}"
+            );
+        }
+        let stale = Gates {
+            sr_stale: true,
+            ..clear
+        };
+        assert_eq!(capture_phase(stale, false), P::Recovering, "a pending read");
+        assert_eq!(
+            capture_phase(stale, true),
+            P::Live,
+            "a death before the runtime is taken"
+        );
+    }
+
+    #[test]
+    fn capture_phase_round_trips_through_its_byte() {
+        use CapturePhase as P;
+        for p in [
+            P::Unset,
+            P::Live,
+            P::Paused,
+            P::PermissionDenied,
+            P::Held,
+            P::Suspended,
+            P::Recovering,
+        ] {
+            assert_eq!(CapturePhase::from_u8(p as u8), p);
+        }
+        assert_eq!(CapturePhase::from_u8(7), P::Unset);
+        assert_eq!(CapturePhase::from_u8(255), P::Unset);
     }
 
     #[test]
@@ -1148,7 +1305,7 @@ mod tests {
     async fn gated_reconcile_starts_nothing() {
         let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;
-        let mirror = Arc::new(AtomicBool::new(false));
+        let phase_mirror = Arc::new(AtomicU8::new(CapturePhase::Unset as u8));
         let mut supervisor = CaptureSupervisor::new(
             false,
             storage,
@@ -1161,10 +1318,12 @@ mod tests {
             dir.path().to_path_buf(),
             Arc::new(chronicle_capture::CaptureDropCounters::default()),
         )
-        .with_screen_recording_gate(true, Arc::clone(&mirror));
+        .with_screen_recording_gate(true)
+        .with_phase_mirror(Arc::clone(&phase_mirror));
 
-        assert!(
-            mirror.load(Ordering::Acquire),
+        assert_eq!(
+            CapturePhase::from_u8(phase_mirror.load(Ordering::Acquire)),
+            CapturePhase::PermissionDenied,
             "the mirror starts at the boot read"
         );
         assert!(!supervisor.should_run());
@@ -1191,7 +1350,7 @@ mod tests {
             dir.path().to_path_buf(),
             Arc::new(chronicle_capture::CaptureDropCounters::default()),
         )
-        .with_screen_recording_gate(false, Arc::new(AtomicBool::new(false)));
+        .with_screen_recording_gate(false);
 
         assert_eq!(
             {
@@ -1346,7 +1505,7 @@ mod tests {
             dir.path().to_path_buf(),
             Arc::new(chronicle_capture::CaptureDropCounters::default()),
         )
-        .with_screen_recording_gate(false, Arc::new(AtomicBool::new(false)));
+        .with_screen_recording_gate(false);
 
         assert!(
             supervisor.gates().sr_stale,
@@ -1363,10 +1522,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn clearing_the_gate_clears_stale_and_the_mirror() {
+    async fn clearing_the_gate_clears_stale() {
         let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;
-        let mirror = Arc::new(AtomicBool::new(false));
         let mut supervisor = CaptureSupervisor::new(
             true,
             storage,
@@ -1379,7 +1537,7 @@ mod tests {
             dir.path().to_path_buf(),
             Arc::new(chronicle_capture::CaptureDropCounters::default()),
         )
-        .with_screen_recording_gate(true, Arc::clone(&mirror));
+        .with_screen_recording_gate(true);
         // user_paused stays true, so no call below reaches ScreenCaptureKit.
         assert_eq!(
             {
@@ -1395,13 +1553,11 @@ mod tests {
         );
         let g = supervisor.gates();
         assert!(!g.sr_denied && !g.sr_stale);
-        assert!(!mirror.load(Ordering::Acquire));
 
         assert_eq!(
             supervisor.set_sr_denied(true, &audio).await,
             ReconcileOutcome::NoChange
         );
-        assert!(mirror.load(Ordering::Acquire));
         assert_eq!(
             supervisor.gates(),
             Gates {
@@ -1629,7 +1785,11 @@ mod tests {
             dir.path().to_path_buf(),
             Arc::new(chronicle_capture::CaptureDropCounters::default()),
         )
-        .with_screen_recording_gate(false, Arc::new(AtomicBool::new(false)))
+        .with_screen_recording_gate(false)
+    }
+
+    fn phase(s: &CaptureSupervisor<'_, dyn AppMetadataProvider>) -> CapturePhase {
+        CapturePhase::from_u8(s.phase_mirror.load(Ordering::Acquire))
     }
 
     fn spend_the_budget(s: &mut CaptureSupervisor<'_, dyn AppMetadataProvider>) {
@@ -1752,7 +1912,7 @@ mod tests {
         assert!(supervisor.gates().hold);
         *lock.lock().unwrap() = LockReading::Locked;
         supervisor.refresh_lock();
-        assert!(!supervisor.gates().hold && !supervisor.gates().failed);
+        assert!(!supervisor.gates().hold);
 
         for _ in 0..6 {
             *lock.lock().unwrap() = LockReading::Unlocked;
@@ -1867,8 +2027,8 @@ mod tests {
         locked.refresh_lock();
         asleep.mark_system_asleep(true);
 
-        assert_eq!(locked.gates().failed, asleep.gates().failed);
-        assert!(!locked.gates().failed);
+        assert_eq!(phase(&locked), phase(&asleep));
+        assert_eq!(phase(&locked), CapturePhase::Suspended);
         assert_eq!(locked.is_running(), asleep.is_running());
     }
 
@@ -2327,12 +2487,11 @@ mod tests {
             supervisor.gates(),
             Gates {
                 sr_stale: true,
-                failed: true,
                 idle_epoch: 1,
                 ..Gates::default()
             }
         );
-        assert!(supervisor.failed_mirror.load(Ordering::Acquire));
+        assert_eq!(phase(&supervisor), CapturePhase::Recovering);
         assert!(!supervisor.should_run(), "no start before a fresh read");
         // The gate half of set_sr_denied(false). The full call reconciles,
         // which would start real capture here.
@@ -2366,12 +2525,11 @@ mod tests {
             supervisor.gates(),
             Gates {
                 sr_stale: true,
-                failed: true,
                 idle_epoch: 1,
                 ..Gates::default()
             }
         );
-        assert!(supervisor.failed_mirror.load(Ordering::Acquire));
+        assert_eq!(phase(&supervisor), CapturePhase::Recovering);
         assert!(!supervisor.should_run());
     }
 
@@ -2469,7 +2627,8 @@ mod tests {
         supervisor.record_failure(StopCause::Other, Instant::now());
 
         let g = supervisor.gates();
-        assert!(g.hold && g.failed && !g.sr_stale);
+        assert!(g.hold && !g.sr_stale);
+        assert_eq!(phase(&supervisor), CapturePhase::Held);
         assert!(!supervisor.should_run());
         assert_eq!(
             crate::permission_gate::mode_for(supervisor.gates()),
@@ -2485,8 +2644,8 @@ mod tests {
 
         supervisor.mark_user_paused(true);
         let g = supervisor.gates();
-        assert!(!g.hold && !g.failed);
-        assert!(!supervisor.failed_mirror.load(Ordering::Acquire));
+        assert!(!g.hold);
+        assert_eq!(phase(&supervisor), CapturePhase::Paused);
         assert_eq!(supervisor.deaths.deaths, 0);
         supervisor.mark_user_paused(false);
         supervisor.apply_sr_read(false);
@@ -2510,7 +2669,8 @@ mod tests {
         spend_the_budget(&mut supervisor);
         assert!(supervisor.gates().hold);
         supervisor.mark_system_asleep(true);
-        assert!(!supervisor.gates().hold && !supervisor.gates().failed);
+        assert!(!supervisor.gates().hold);
+        assert_eq!(phase(&supervisor), CapturePhase::Suspended);
         supervisor.mark_system_awake();
 
         spend_the_budget(&mut supervisor);
@@ -2519,7 +2679,8 @@ mod tests {
             supervisor.set_sr_denied(true, &audio).await,
             ReconcileOutcome::NoChange
         );
-        assert!(!supervisor.gates().hold && !supervisor.gates().failed);
+        assert!(!supervisor.gates().hold);
+        assert_eq!(phase(&supervisor), CapturePhase::PermissionDenied);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2548,7 +2709,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_start_clears_the_failure() {
+    async fn a_start_starts_the_run_clock() {
         let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;
         let mut supervisor = clear_supervisor(
@@ -2564,8 +2725,6 @@ mod tests {
 
         supervisor.note_started(Instant::now());
 
-        assert!(!supervisor.gates().failed);
-        assert!(!supervisor.failed_mirror.load(Ordering::Acquire));
         assert!(supervisor.started_at.is_some());
     }
 
@@ -2594,14 +2753,14 @@ mod tests {
                 idle_epoch: 2,
                 ..Gates::default()
             },
-            "paused like Pause Capture, with failed and hold clear"
+            "paused like Pause Capture, with the hold clear"
         );
         assert!(
             settings::read_capture_paused(dir.path()),
             "the pause file lands in the temp dir"
         );
         assert!(capture_paused.load(Ordering::Acquire));
-        assert!(!supervisor.failed_mirror.load(Ordering::Acquire));
+        assert_eq!(phase(&supervisor), CapturePhase::Paused);
         assert_eq!(
             supervisor.deaths.deaths, 0,
             "a user stop is not a death, and the pause resets the budget"
@@ -2636,7 +2795,8 @@ mod tests {
             ReconcileOutcome::Stopped
         );
         let g = supervisor.gates();
-        assert!(g.failed && g.sr_stale && !g.hold);
+        assert!(g.sr_stale && !g.hold);
+        assert_eq!(phase(&supervisor), CapturePhase::Recovering);
         assert!(!supervisor.is_running());
 
         supervisor.apply_sr_read(false);
@@ -2644,7 +2804,11 @@ mod tests {
             supervisor.reconcile(&audio).await,
             ReconcileOutcome::Started
         );
-        assert!(!supervisor.gates().failed, "a start clears the failure");
+        assert_eq!(
+            phase(&supervisor),
+            CapturePhase::Live,
+            "a start publishes Live"
+        );
         assert_eq!(supervisor.run, run + 1);
 
         assert_eq!(
@@ -2654,15 +2818,16 @@ mod tests {
             ReconcileOutcome::Stopped
         );
         assert!(supervisor.gates().user_paused);
+        assert_eq!(phase(&supervisor), CapturePhase::Paused);
         assert!(settings::read_capture_paused(dir.path()));
         assert!(!supervisor.is_running());
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_failure_shows_in_the_mirror_handed_in() {
+    async fn the_phase_mirror_handed_in_follows_the_supervisor() {
         let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;
-        let mirror = Arc::new(AtomicBool::new(true));
+        let mirror = Arc::new(AtomicU8::new(u8::MAX));
         let mut supervisor = clear_supervisor(
             &dir,
             capture_paused,
@@ -2672,14 +2837,222 @@ mod tests {
             probe_holder,
             mic_atom,
         )
-        .with_failed_mirror(Arc::clone(&mirror));
-        assert!(
-            !mirror.load(Ordering::Acquire),
-            "the mirror starts at the supervisor's value"
+        .with_phase_mirror(Arc::clone(&mirror));
+        assert_eq!(
+            CapturePhase::from_u8(mirror.load(Ordering::Acquire)),
+            CapturePhase::Recovering,
+            "the mirror starts at the supervisor's phase"
         );
 
-        supervisor.record_failure(StopCause::Other, Instant::now());
+        spend_the_budget(&mut supervisor);
 
-        assert!(mirror.load(Ordering::Acquire));
+        assert_eq!(
+            CapturePhase::from_u8(mirror.load(Ordering::Acquire)),
+            CapturePhase::Held
+        );
+    }
+
+    fn reset_phase(s: &CaptureSupervisor<'_, dyn AppMetadataProvider>) {
+        s.phase_mirror
+            .store(CapturePhase::Unset as u8, Ordering::Release);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pause_and_resume_publish_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        reset_phase(&s);
+        s.mark_user_paused(true);
+        assert_eq!(phase(&s), CapturePhase::Paused);
+        reset_phase(&s);
+        s.mark_user_paused(false);
+        assert_eq!(
+            phase(&s),
+            CapturePhase::Recovering,
+            "a resume waits for a fresh read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sleep_and_wake_publish_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        reset_phase(&s);
+        s.mark_system_asleep(true);
+        assert_eq!(phase(&s), CapturePhase::Suspended);
+        reset_phase(&s);
+        s.mark_system_asleep(false);
+        assert_eq!(
+            phase(&s),
+            CapturePhase::Recovering,
+            "the false branch publishes too"
+        );
+        s.mark_system_asleep(true);
+        reset_phase(&s);
+        s.mark_system_awake();
+        assert_eq!(
+            phase(&s),
+            CapturePhase::Recovering,
+            "a wake waits for a fresh read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lock_and_unlock_publish_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let (lock, reader) = lock_cell(LockReading::Unlocked);
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_lock_reader(reader);
+        *lock.lock().unwrap() = LockReading::Locked;
+        reset_phase(&s);
+        assert!(s.refresh_lock());
+        assert_eq!(phase(&s), CapturePhase::Suspended);
+        *lock.lock().unwrap() = LockReading::Unlocked;
+        reset_phase(&s);
+        assert!(s.refresh_lock());
+        assert_eq!(phase(&s), CapturePhase::Recovering);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn screen_recording_reads_publish_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        reset_phase(&s);
+        s.apply_sr_read(true);
+        assert_eq!(phase(&s), CapturePhase::PermissionDenied);
+        reset_phase(&s);
+        s.apply_sr_read(false);
+        assert_eq!(phase(&s), CapturePhase::Recovering);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failures_publish_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        reset_phase(&s);
+        s.record_failure(StopCause::Other, Instant::now());
+        assert_eq!(
+            phase(&s),
+            CapturePhase::Recovering,
+            "a single death waits for a fresh read, not a hold"
+        );
+        for _ in 1..DeathBudget::MAX_DEATHS - 1 {
+            s.record_failure(StopCause::Other, Instant::now());
+        }
+        reset_phase(&s);
+        s.record_failure(StopCause::Other, Instant::now());
+        assert_eq!(phase(&s), CapturePhase::Held);
+        reset_phase(&s);
+        s.clear_failure();
+        assert_eq!(phase(&s), CapturePhase::Recovering);
+        reset_phase(&s);
+        s.record_failure(StopCause::UserStopped, Instant::now());
+        assert_eq!(phase(&s), CapturePhase::Paused);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detaching_the_runtime_publishes_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        s.phase_mirror
+            .store(CapturePhase::Live as u8, Ordering::Release);
+        assert!(s.detach_runtime().is_none());
+        assert_eq!(phase(&s), CapturePhase::Recovering);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_publishes_the_phase() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mirror = Arc::new(AtomicU8::new(CapturePhase::Unset as u8));
+        let s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_phase_mirror(Arc::clone(&mirror));
+        mirror.store(CapturePhase::Live as u8, Ordering::Release);
+        assert!(!s.shutdown().await);
+        assert_eq!(
+            CapturePhase::from_u8(mirror.load(Ordering::Acquire)),
+            CapturePhase::Recovering
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_capture_publishes_the_phase() {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        s.phase_mirror
+            .store(CapturePhase::Live as u8, Ordering::Release);
+        assert_eq!(s.stop_capture(&audio).await, ReconcileOutcome::Stopped);
+        assert_eq!(phase(&s), CapturePhase::Recovering);
     }
 }

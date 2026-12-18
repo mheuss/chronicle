@@ -11,6 +11,7 @@ use chronicle_ipc::{
 };
 use tokio::sync::mpsc;
 
+use crate::capture_supervisor::CapturePhase;
 use crate::pipeline::counters::PipelineCounters;
 use crate::provisioning::TranscriptionStatusCell;
 
@@ -168,14 +169,12 @@ pub struct DaemonHandler {
     mic_reply_timeout: Duration,
     /// Control channel to the `run()` event loop for capture pause/resume.
     capture_tx: mpsc::Sender<CaptureCommand>,
-    /// Latest capture-paused state, read by `Status`.
+    /// Latest capture-paused state. The pause and resume fallback replies read
+    /// it, and `Status` reads it only when no phase mirror is wired.
     capture_paused: Arc<AtomicBool>,
     /// The permission reads `Status` reports (design §3 Step 3).
     permissions: Arc<ArcSwap<chronicle_ipc::PermissionsStats>>,
-    /// The Screen Recording gate `Status` reports as `permission_denied`.
-    sr_denied: Arc<AtomicBool>,
-    /// The supervisor's failure mirror, which `Status` reports as `failed`.
-    capture_failed: Arc<AtomicBool>,
+    capture_phase: Arc<AtomicU8>,
     /// Gate that opens once the main loop starts draining `capture_tx` — and
     /// `model_tx`, which deliberately shares this flag rather than carrying a
     /// third always-equal one. The event loop opens every gate at the same
@@ -382,8 +381,7 @@ impl DaemonHandler {
             permissions: Arc::new(ArcSwap::from_pointee(
                 chronicle_ipc::PermissionsStats::default(),
             )),
-            sr_denied: Arc::new(AtomicBool::new(false)),
-            capture_failed: Arc::new(AtomicBool::new(false)),
+            capture_phase: Arc::new(AtomicU8::new(CapturePhase::Unset as u8)),
             capture_ready,
             capture_reply_timeout: Duration::from_secs(20),
             transcription_status,
@@ -400,47 +398,39 @@ impl DaemonHandler {
         self
     }
 
-    /// Read `Status` permissions from a shared snapshot and Screen Recording
-    /// mirror instead of the handler's own defaults.
+    /// Read `Status` permissions from a shared snapshot instead of the
+    /// handler's own default.
     pub fn with_permissions(
         mut self,
         permissions: Arc<ArcSwap<chronicle_ipc::PermissionsStats>>,
-        sr_denied: Arc<AtomicBool>,
     ) -> Self {
         self.permissions = permissions;
-        self.sr_denied = sr_denied;
         self
     }
 
-    pub fn with_capture_failed(mut self, failed: Arc<AtomicBool>) -> Self {
-        self.capture_failed = failed;
+    pub fn with_capture_phase(mut self, phase: Arc<AtomicU8>) -> Self {
+        self.capture_phase = phase;
         self
     }
 }
 
-/// "paused" wins, then "permission_denied", then "failed", then the engine.
-fn engine_state_str(
-    state: Option<EngineState>,
-    paused: bool,
-    sr_denied: bool,
-    failed: bool,
-) -> &'static str {
-    if paused {
-        return "paused";
-    }
-    if sr_denied {
-        return "permission_denied";
-    }
-    if failed {
-        return "failed";
-    }
-    match state {
-        Some(EngineState::Running) => "running",
-        Some(EngineState::Stopping) => "stopping",
-        Some(EngineState::Idle) => "idle",
-        Some(EngineState::Poisoned) => "poisoned",
-        Some(EngineState::Failed) => "failed",
-        None => "unknown",
+/// The supervisor's phase wins. `Live`, and `Unset` before the first publish,
+/// read the engine.
+fn engine_state_str(phase: CapturePhase, state: Option<EngineState>) -> &'static str {
+    match phase {
+        CapturePhase::Paused => "paused",
+        CapturePhase::PermissionDenied => "permission_denied",
+        CapturePhase::Held => "held",
+        CapturePhase::Suspended => "suspended",
+        CapturePhase::Recovering => "recovering",
+        CapturePhase::Live | CapturePhase::Unset => match state {
+            Some(EngineState::Running) => "running",
+            Some(EngineState::Stopping) => "stopping",
+            Some(EngineState::Idle) => "idle",
+            Some(EngineState::Poisoned) => "poisoned",
+            Some(EngineState::Failed) => "failed",
+            None => "unknown",
+        },
     }
 }
 
@@ -467,6 +457,7 @@ impl RequestHandler for DaemonHandler {
     fn handle(&self, req: Request) -> Response {
         match req {
             Request::Status => {
+                let phase = CapturePhase::from_u8(self.capture_phase.load(Ordering::Acquire));
                 let c = self.counters.snapshot();
                 let engine = self
                     .capture_probe
@@ -475,20 +466,21 @@ impl RequestHandler for DaemonHandler {
                     .as_ref()
                     .map(|probe| probe.snapshot());
                 let storage = self.storage_status.load();
-                let paused = self.capture_paused.load(Ordering::Acquire);
+                // `paused` comes from the phase load. The supervisor stores the
+                // pause flag and the phase one after the other, and two loads
+                // could straddle them. `Unset` means no phase mirror is wired.
+                let paused = match phase {
+                    CapturePhase::Paused => true,
+                    CapturePhase::Unset => self.capture_paused.load(Ordering::Acquire),
+                    _ => false,
+                };
                 Response::Status {
                     ok: true,
                     data: StatusData {
                         uptime_secs: self.started_at.elapsed().as_secs(),
                         version: env!("CARGO_PKG_VERSION").to_string(),
                         capture: CaptureStats {
-                            state: engine_state_str(
-                                engine.map(|e| e.state),
-                                paused,
-                                self.sr_denied.load(Ordering::Acquire),
-                                self.capture_failed.load(Ordering::Acquire),
-                            )
-                            .to_string(),
+                            state: engine_state_str(phase, engine.map(|e| e.state)).to_string(),
                             active_displays: engine.map_or(0, |e| e.active_displays),
                             frames_captured: engine.map_or(0, |e| e.frames_captured),
                             frames_dropped: engine.map_or(0, |e| e.frames_dropped),
@@ -880,47 +872,31 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn engine_state_str_precedence() {
-        use chronicle_capture::EngineState;
-        assert_eq!(
-            engine_state_str(Some(EngineState::Running), true, true, true),
-            "paused"
-        );
-        assert_eq!(
-            engine_state_str(None, false, true, false),
-            "permission_denied"
-        );
-        assert_eq!(
-            engine_state_str(Some(EngineState::Running), false, true, false),
-            "permission_denied"
-        );
-        assert_eq!(
-            engine_state_str(Some(EngineState::Stopping), false, true, false),
-            "permission_denied"
-        );
-        assert_eq!(
-            engine_state_str(Some(EngineState::Running), false, false, false),
-            "running"
-        );
-        assert_eq!(engine_state_str(None, false, false, false), "unknown");
-        assert_eq!(
-            engine_state_str(Some(EngineState::Failed), false, false, false),
-            "failed"
-        );
-        assert_eq!(engine_state_str(None, false, false, true), "failed");
-        assert_eq!(
-            engine_state_str(Some(EngineState::Running), false, false, true),
-            "failed"
-        );
-        assert_eq!(engine_state_str(None, true, false, true), "paused");
-        assert_eq!(
-            engine_state_str(None, false, true, true),
-            "permission_denied"
-        );
-        assert_eq!(
-            engine_state_str(Some(EngineState::Failed), false, true, false),
-            "permission_denied"
-        );
+    fn engine_state_str_follows_the_phase() {
+        use CapturePhase as P;
+        use chronicle_capture::EngineState as E;
+        for (phase, expected) in [
+            (P::Paused, "paused"),
+            (P::PermissionDenied, "permission_denied"),
+            (P::Held, "held"),
+            (P::Suspended, "suspended"),
+            (P::Recovering, "recovering"),
+        ] {
+            assert_eq!(
+                engine_state_str(phase, Some(E::Running)),
+                expected,
+                "{phase:?}"
+            );
+            assert_eq!(engine_state_str(phase, None), expected, "{phase:?}");
+        }
+        for phase in [P::Live, P::Unset] {
+            assert_eq!(engine_state_str(phase, Some(E::Running)), "running");
+            assert_eq!(engine_state_str(phase, Some(E::Stopping)), "stopping");
+            assert_eq!(engine_state_str(phase, Some(E::Idle)), "idle");
+            assert_eq!(engine_state_str(phase, Some(E::Poisoned)), "poisoned");
+            assert_eq!(engine_state_str(phase, Some(E::Failed)), "failed");
+            assert_eq!(engine_state_str(phase, None), "unknown");
+        }
     }
 
     #[test]
@@ -944,8 +920,10 @@ mod tests {
             microphone: chronicle_ipc::PermissionState::Authorized,
             microphone_checked_at_ms: Some(10),
         }));
-        let denied = Arc::new(AtomicBool::new(true));
-        let handler = handler.with_permissions(Arc::clone(&snapshot), Arc::clone(&denied));
+        let phase = Arc::new(AtomicU8::new(CapturePhase::PermissionDenied as u8));
+        let handler = handler
+            .with_permissions(Arc::clone(&snapshot))
+            .with_capture_phase(Arc::clone(&phase));
 
         let Response::Status { data, .. } = handler.handle(Request::Status) else {
             panic!("expected Status");
@@ -957,13 +935,13 @@ mod tests {
             screen_recording: chronicle_ipc::PermissionState::Authorized,
             ..**snapshot.load()
         }));
-        denied.store(false, Ordering::Release);
+        phase.store(CapturePhase::Recovering as u8, Ordering::Release);
         let Response::Status { data, .. } = handler.handle(Request::Status) else {
             panic!("expected Status");
         };
         assert_ne!(
             data.capture.state, "permission_denied",
-            "reads the shared gate"
+            "reads the shared phase"
         );
         assert_eq!(
             data.permissions.screen_recording,
@@ -973,18 +951,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn status_reports_failed_from_the_supervisor_mirror() {
+    async fn status_reports_the_supervisor_phase() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let phase = Arc::new(AtomicU8::new(CapturePhase::Held as u8));
+        let handler = handler.with_capture_phase(Arc::clone(&phase));
+
+        for (p, expected) in [
+            (CapturePhase::Held, "held"),
+            (CapturePhase::Recovering, "recovering"),
+            (CapturePhase::Suspended, "suspended"),
+            (CapturePhase::Paused, "paused"),
+            (CapturePhase::Unset, "unknown"),
+        ] {
+            phase.store(p as u8, Ordering::Release);
+            assert_eq!(capture_stats(&handler).state, expected, "{p:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn status_paused_follows_the_phase_it_reports() {
         let (handler, _mic_rx, _mic_atom, _cap_rx, cap_paused, _ss, _tcell, _dir) =
             handler_with_full_channels(8, true).await;
-        let failed = Arc::new(AtomicBool::new(true));
-        let handler = handler.with_capture_failed(Arc::clone(&failed));
+        let phase = Arc::new(AtomicU8::new(CapturePhase::Unset as u8));
+        let handler = handler.with_capture_phase(Arc::clone(&phase));
 
-        assert_eq!(capture_stats(&handler).state, "failed");
-        cap_paused.store(true, Ordering::Release);
-        assert_eq!(capture_stats(&handler).state, "paused");
-        cap_paused.store(false, Ordering::Release);
-        failed.store(false, Ordering::Release);
-        assert_eq!(capture_stats(&handler).state, "unknown");
+        for (p, flag, expected) in [
+            (CapturePhase::Paused, false, true),
+            (CapturePhase::Recovering, true, false),
+            (CapturePhase::Held, true, false),
+            (CapturePhase::Unset, true, true),
+            (CapturePhase::Unset, false, false),
+        ] {
+            phase.store(p as u8, Ordering::Release);
+            cap_paused.store(flag, Ordering::Release);
+            let stats = capture_stats(&handler);
+            assert_eq!(stats.paused, expected, "{p:?} with capture_paused={flag}");
+        }
     }
 
     #[test]
@@ -1377,7 +1380,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn status_probe_absent_zeroes_engine_fields_only() {
-        let (handler, _mic_rx, _mic_atom, _cap_rx, cap_paused, _ss, _tcell, _dir) =
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
             handler_with_full_channels(8, true).await;
         handler
             .counters
@@ -1385,8 +1388,11 @@ mod tests {
             .store(7, Ordering::Relaxed);
         handler.counters.frames_failed.store(1, Ordering::Relaxed);
 
-        for (paused, expected) in [(false, "unknown"), (true, "paused")] {
-            cap_paused.store(paused, Ordering::Release);
+        for (phase, expected) in [
+            (CapturePhase::Unset, "unknown"),
+            (CapturePhase::Paused, "paused"),
+        ] {
+            handler.capture_phase.store(phase as u8, Ordering::Release);
             let cap = capture_stats(&handler);
             assert_eq!(cap.state, expected);
             assert_eq!(cap.active_displays, 0);
@@ -1428,10 +1434,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn status_probe_user_pause_outranks_running() {
-        let (handler, _mic_rx, _mic_atom, _cap_rx, cap_paused, _ss, _tcell, _dir) =
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
             handler_with_full_channels(8, true).await;
         *handler.capture_probe.lock().unwrap() = Some(probe_in(EngineState::Running));
-        cap_paused.store(true, Ordering::Release);
+        handler
+            .capture_phase
+            .store(CapturePhase::Paused as u8, Ordering::Release);
 
         assert_eq!(capture_stats(&handler).state, "paused");
     }
@@ -2680,6 +2688,10 @@ mod tests {
             retention: Some(chronicle_ipc::Retention::Days { value: 14 }),
         }));
         capture_paused.store(true, std::sync::atomic::Ordering::Release);
+        handler.capture_phase.store(
+            CapturePhase::Paused as u8,
+            std::sync::atomic::Ordering::Release,
+        );
 
         let resp = handler.handle(Request::Status);
         let data = match resp {

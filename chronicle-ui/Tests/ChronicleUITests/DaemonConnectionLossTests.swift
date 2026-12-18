@@ -130,3 +130,69 @@ struct DaemonConnectionLossTests {
         await log.awaitServers()
     }
 }
+
+@MainActor
+@Suite("DaemonConnection held banner", .serialized, .timeLimit(.minutes(1)), .watchdog)
+struct DaemonConnectionHeldBannerTests {
+    final class Script: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _state = "held"
+        private var _served = 0
+        var state: String {
+            get { lock.withLock { _state } }
+            set { lock.withLock { _state = newValue } }
+        }
+        var served: Int { lock.withLock { _served } }
+        func next() -> String { lock.withLock { _served += 1; return _state } }
+    }
+
+    nonisolated static func reply(_ state: String) -> String {
+        #"{"type":"status","ok":true,"data":{"uptime_secs":0,"version":"0.0.1","capture":{"state":"\#(state)","active_displays":0,"frames_captured":0,"frames_dropped":0,"frames_processed":0,"frames_failed":0,"paused":false}}}"#
+    }
+
+    func connect(_ script: Script, _ log: FactoryLog) -> DaemonConnection {
+        DaemonConnection(connectionFactory: {
+            let fd = try log.make()
+            #expect(setNoSigPipe(fd))
+            let serverFD = log.pairs.last!.serverFD
+            log.track(blockingServer {
+                defer { Darwin.close(serverFD) }
+                while readLineSync(from: serverFD) != nil {
+                    guard writeAll(Self.reply(script.next()) + "\n", to: serverFD) else { return }
+                }
+            })
+            return fd
+        }, heartbeatInterval: .milliseconds(20))
+    }
+
+    @Test func aDismissalLastsUntilCaptureLeavesHeld() async throws {
+        let script = Script()
+        let log = FactoryLog()
+        let conn = connect(script, log)
+        conn.connect()
+        #expect(await waitUntil(ticks: 500) { conn.currentStatus?.data.capture?.state == "held" })
+        conn.dismissHeldBanner()
+        let seen = script.served
+        #expect(await waitUntil(ticks: 500) { script.served >= seen + 3 })
+        #expect(conn.heldBannerDismissed, "another held Status keeps the dismissal")
+        script.state = "running"
+        #expect(await waitUntil(ticks: 500) { conn.currentStatus?.data.capture?.state == "running" })
+        #expect(conn.state == .connected)
+        #expect(!conn.heldBannerDismissed, "a Status that isn't held clears it, with no popover open")
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
+    @Test func aDisconnectClearsTheDismissal() async throws {
+        let script = Script()
+        let log = FactoryLog()
+        let conn = connect(script, log)
+        conn.connect()
+        #expect(await waitUntil(ticks: 500) { conn.currentStatus?.data.capture?.state == "held" })
+        conn.dismissHeldBanner()
+        #expect(conn.heldBannerDismissed)
+        conn.disconnect()
+        #expect(!conn.heldBannerDismissed)
+        await log.awaitServers()
+    }
+}
