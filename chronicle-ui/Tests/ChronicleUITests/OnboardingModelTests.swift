@@ -307,11 +307,12 @@ struct OnboardingModelTests {
         model.start(seed: .authorized)
         #expect(await waitUntil { model.openingRecheckDone })
         micDaemon.holdSet = true
-        Task { await model.mic.setEnabled(true) }
+        let toggle = Task { await model.mic.setEnabled(true) }
         #expect(await waitUntil { micDaemon.sets.count == 1 })
         #expect(model.micStep == .working(turningOn: false))
         #expect(!model.readyToShowMicStep)
         micDaemon.release()
+        await toggle.value
         model.stop()
     }
 
