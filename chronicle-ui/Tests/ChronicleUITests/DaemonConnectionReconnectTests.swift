@@ -113,7 +113,7 @@ struct DaemonConnectionReconnectTests {
     static let statusLine =
         #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"0.0.1"}}"# + "\n"
 
-    static let malformedLine = #"{"unexpected":"shape"}"# + "\n"
+    static let malformedLine = #"{"type":"status","ok":true,"data":{"version":"0.0.1"}}"# + "\n"
 
     /// A factory whose attempts, counted from 0, behave as `peer` says.
     func scriptedFactory(
