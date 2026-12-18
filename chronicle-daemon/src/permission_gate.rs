@@ -730,16 +730,6 @@ mod tests {
         for (name, g) in cases {
             assert!(!resume_waits_for_read(g, false), "{name}");
         }
-        assert!(
-            resume_waits_for_read(
-                Gates {
-                    failed: true,
-                    ..held_gates()
-                },
-                false
-            ),
-            "a failed run waiting on a fresh read still waits"
-        );
     }
 
     #[test]

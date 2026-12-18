@@ -4,7 +4,7 @@ import Foundation
 /// Settings and the popover share this one classifier (CHR-96/97 AD11).
 enum CaptureAvailability: Equatable, Hashable, CaseIterable {
     case backgroundOff, starting, notRunning, needsScreenRecording, permissionUnverified
-    case paused, capturing, losingData, notCapturing
+    case paused, capturing, losingData, recovering, held, notCapturing
 
     /// `status` must be `DaemonConnection.currentStatus`: nil until this
     /// connection's first Status. `startingWindowOpen` is
@@ -21,7 +21,9 @@ enum CaptureAvailability: Equatable, Hashable, CaseIterable {
     /// 4. notCapturing: the Status has no capture block.
     /// 5. paused.
     /// 6. needsScreenRecording or permissionUnverified: `permission_denied`.
-    /// 7. notCapturing: any other state that is not `running`.
+    /// 7a. held: `held`.
+    /// 7b. recovering: `recovering` or `suspended`.
+    /// 7c. notCapturing: any other state that is not `running`.
     /// 8. losingData: `running`, and a pipeline is raised.
     /// 9. capturing.
     static func classify(
@@ -45,6 +47,10 @@ enum CaptureAvailability: Equatable, Hashable, CaseIterable {
         case "permission_denied":
             return status.data.permissions?.screenRecording == .unavailable
                 ? .permissionUnverified : .needsScreenRecording
+        case "held":
+            return .held
+        case "recovering", "suspended":
+            return .recovering
         default:
             return .notCapturing
         }
@@ -61,6 +67,8 @@ enum CaptureAvailability: Equatable, Hashable, CaseIterable {
         case .paused: "pause.circle.fill"
         case .capturing: "record.circle.fill"
         case .losingData: "exclamationmark.triangle.fill"
+        case .recovering: "arrow.clockwise.circle"
+        case .held: "stop.circle"
         case .notCapturing: "exclamationmark.circle"
         }
     }
@@ -76,6 +84,8 @@ enum CaptureAvailability: Equatable, Hashable, CaseIterable {
         case .paused: "pause.circle.fill"
         case .capturing: "record.circle.fill"
         case .losingData: "exclamationmark.triangle.fill"
+        case .recovering: "arrow.clockwise.circle.fill"
+        case .held: "stop.circle.fill"
         case .notCapturing: "exclamationmark.circle.fill"
         }
     }
@@ -83,8 +93,8 @@ enum CaptureAvailability: Equatable, Hashable, CaseIterable {
     var tint: MenuBarDisplay.Tint {
         switch self {
         case .backgroundOff, .paused: .orange
-        case .starting, .permissionUnverified, .losingData: .yellow
-        case .notRunning, .needsScreenRecording, .notCapturing: .red
+        case .starting, .permissionUnverified, .losingData, .recovering: .yellow
+        case .notRunning, .needsScreenRecording, .notCapturing, .held: .red
         case .capturing: .green
         }
     }
