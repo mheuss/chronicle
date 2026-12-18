@@ -626,6 +626,55 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn one_miss_evicts_as_many_files_as_the_cap_needs() {
+        let (_d, s) = storage(2).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        for i in 0..4 {
+            let start = 1_000 * (i + 1);
+            let id = insert(&s, start, &format!("audio/{i}.opus")).await;
+            s.prepare_playback(id, start, one_second(&calls))
+                .await
+                .unwrap();
+        }
+        cap_files(&s, 1);
+        let id = insert(&s, 9_000, "audio/new.opus").await;
+        s.prepare_playback(id, 9_000, one_second(&calls))
+            .await
+            .unwrap();
+        assert_eq!(cache_files(&s), vec![cache_name(id, 9_000)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_foreign_file_neither_counts_nor_is_evicted() {
+        let (_d, s) = storage(2).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dir = s.base_dir().join(SUBDIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("notes.txt"),
+            vec![0u8; 4 * ONE_SECOND_WAV as usize],
+        )
+        .unwrap();
+        cap_files(&s, 2);
+        let a = insert(&s, 1_000, "audio/a.opus").await;
+        s.prepare_playback(a, 1_000, one_second(&calls))
+            .await
+            .unwrap();
+        let b = insert(&s, 2_000, "audio/b.opus").await;
+        s.prepare_playback(b, 2_000, one_second(&calls))
+            .await
+            .unwrap();
+        assert_eq!(
+            cache_files(&s),
+            vec![
+                cache_name(a, 1_000),
+                cache_name(b, 2_000),
+                "notes.txt".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_default_cap_is_64_mb() {
         let (_d, s) = storage(2).await;
         assert_eq!(
