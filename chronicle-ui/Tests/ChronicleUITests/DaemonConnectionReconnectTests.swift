@@ -510,7 +510,7 @@ struct DaemonConnectionReconnectTests {
             let fd = try log.make()
             #expect(setNoSigPipe(fd))
             let serverFD = log.pairs.last!.serverFD
-            setReceiveTimeout(serverFD, seconds: 60)
+            #expect(setReceiveTimeout(serverFD, seconds: 60))
             // Held until the test has captured the session below. Without it
             // the reply lands, the monitor throws and the backoff tail closes
             // the session inside a few milliseconds — faster than waitUntil's
