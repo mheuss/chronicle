@@ -103,7 +103,6 @@ final class DaemonConnection {
     /// and teardown requirements cannot be tested.
     private let connectionFactory: @MainActor @Sendable () async throws -> Int32
 
-    /// Waits out one reconnect backoff step.
     private let backoffSleep: @MainActor @Sendable (Duration) async throws -> Void
 
     let heartbeatInterval: Duration
