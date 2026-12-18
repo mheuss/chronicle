@@ -65,6 +65,15 @@ final class MicController {
         }
     }
 
+    /// Returns once no operation is running or queued. Operations must not
+    /// call this, or they wait on themselves.
+    func waitUntilIdle() async {
+        while let current = tail {
+            await current.value
+            if tail == current { return }
+        }
+    }
+
     /// Operations must not call this, or they wait on themselves.
     private func enqueue(_ operation: @escaping @MainActor () async -> Void) async {
         let previous = tail

@@ -6,12 +6,21 @@ import Observation
 protocol OnboardingDaemon: AnyObject {
     var isConnected: Bool { get }
     func requestStatus() async throws -> StatusResponse
+    /// Try to connect now, unless connected or an attempt is running.
+    func nudgeReconnect()
 }
 
 extension DaemonConnection: OnboardingDaemon {
     /// A connection whose replies are overdue counts as down, as it does for
     /// `currentStatus`.
     var isConnected: Bool { state == .connected && !replyOverdue }
+
+    /// Acts only in `.disconnected`: in backoff, before the first `connect()`,
+    /// or after `disconnect()`. A nudge during an attempt would cancel its
+    /// handshake, which can't be interrupted, and throw that attempt away.
+    func nudgeReconnect() {
+        if state == .disconnected { reconnectNow() }
+    }
 }
 
 /// The onboarding window's state (CHR-94 design §3). stop() keeps Skip, a
@@ -28,7 +37,14 @@ final class OnboardingModel {
     /// A later send from anywhere makes the success out of date.
     private var micTurnOnSendCount: Int?
     private(set) var turningOn = false
+    /// True once the mic work queued by this open has finished.
+    @ObservationIgnored private(set) var openingRecheckDone = false
     var focus: OnboardingStep = .screenRecording
+    /// Goes up once for each first present after a close, once the window is
+    /// key. The view moves keyboard focus to `focus` on each change.
+    private(set) var focusRequest = 0
+
+    func requestFocus() { focusRequest += 1 }
 
     let mic: MicController
     @ObservationIgnored private let reader: ScreenRecordingPermission
@@ -78,6 +94,20 @@ final class OnboardingModel {
             && OnboardingProgress.canFinish(screenRecording: screenRecordingRead, mic: micStep)
     }
 
+    /// True once the opening's mic work is done, while `micStep` is neither
+    /// `.noDaemon` nor `.working`.
+    var readyToShowMicStep: Bool {
+        guard openingRecheckDone else { return false }
+        switch micStep {
+        case .noDaemon, .working: return false
+        default: return true
+        }
+    }
+
+    var waitsForDaemon: Bool { backgroundEnabled() }
+
+    func nudgeReconnect() { daemon.nudgeReconnect() }
+
     /// `seed` is a read the caller just took, so the window opens on it.
     func start(seed: HelperPermission? = nil) {
         stop()
@@ -100,13 +130,21 @@ final class OnboardingModel {
                 try? await Task.sleep(for: self.interval)
             }
         }
-        Task { await mic.recheck() }
+        openingRecheckDone = false
+        let opened = generation
+        Task { [weak self] in
+            guard let self else { return }
+            await self.mic.recheck()
+            await self.mic.waitUntilIdle()
+            if opened == self.generation { self.openingRecheckDone = true }
+        }
     }
 
     /// Clears both reads, so a reopen shows nothing old. A helper read still
     /// running finishes within its 1 s timeout, and its result is dropped.
     func stop() {
         generation += 1
+        openingRecheckDone = false
         screenRecordingRead = nil
         lastStatus = nil
         helperLoop?.cancel()

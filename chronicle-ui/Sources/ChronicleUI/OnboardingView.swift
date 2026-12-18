@@ -28,6 +28,7 @@ struct OnboardingView: View {
         .frame(width: 480)
         .onAppear { focused = model.focus }
         .onChange(of: model.focus) { _, step in focused = step }
+        .onChange(of: model.focusRequest) { focused = model.focus }
     }
 
     private func header(_ title: String, done: Bool) -> some View {
