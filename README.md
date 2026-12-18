@@ -179,7 +179,7 @@ template image. Each state has its own shape:
 - `ellipsis.circle`: Chronicle is starting.
 - `questionmark.circle`: Chronicle can't check Screen Recording right now.
 - `exclamationmark.triangle.fill`: capture is running but losing screenshots or their text.
-- `arrow.clockwise.circle`: capture is down, and Chronicle is bringing it back.
+- `arrow.clockwise.circle`: capture is down. Chronicle is bringing it back.
 - `stop.circle`: capture stopped after repeated failures. Pause, then resume to try again.
 - `lock.circle`: Chronicle needs Screen Recording.
 - `xmark.circle`: Chronicle isn't running.
