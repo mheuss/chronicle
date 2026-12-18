@@ -465,7 +465,14 @@ impl RequestHandler for DaemonHandler {
                     .as_ref()
                     .map(|probe| probe.snapshot());
                 let storage = self.storage_status.load();
-                let paused = self.capture_paused.load(Ordering::Acquire);
+                // `paused` comes from the phase load. The supervisor stores the
+                // pause flag and the phase one after the other, and two loads
+                // could straddle them.
+                let paused = match phase {
+                    CapturePhase::Paused => true,
+                    CapturePhase::Unset => self.capture_paused.load(Ordering::Acquire),
+                    _ => false,
+                };
                 Response::Status {
                     ok: true,
                     data: StatusData {
@@ -958,6 +965,27 @@ mod tests {
         ] {
             phase.store(p as u8, Ordering::Release);
             assert_eq!(capture_stats(&handler).state, expected, "{p:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn status_paused_follows_the_phase_it_reports() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let phase = Arc::new(AtomicU8::new(CapturePhase::Unset as u8));
+        let handler = handler.with_capture_phase(Arc::clone(&phase));
+
+        for (p, flag, expected) in [
+            (CapturePhase::Paused, false, true),
+            (CapturePhase::Recovering, true, false),
+            (CapturePhase::Held, true, false),
+            (CapturePhase::Unset, true, true),
+            (CapturePhase::Unset, false, false),
+        ] {
+            phase.store(p as u8, Ordering::Release);
+            cap_paused.store(flag, Ordering::Release);
+            let stats = capture_stats(&handler);
+            assert_eq!(stats.paused, expected, "{p:?} with capture_paused={flag}");
         }
     }
 

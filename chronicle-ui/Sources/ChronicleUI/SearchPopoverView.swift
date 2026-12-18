@@ -515,6 +515,7 @@ private struct HeldBanner: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "stop.circle.fill").foregroundStyle(.red)
+                .accessibilityHidden(true)
             Text(CaptureAvailabilityCopy.heldBanner)
                 .font(.callout)
             Spacer()
@@ -522,7 +523,7 @@ private struct HeldBanner: View {
                 Image(systemName: "xmark").foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Dismiss")
+            .accessibilityLabel("Dismiss held notice")
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(Color.red.opacity(0.12))
