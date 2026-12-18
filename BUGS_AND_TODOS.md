@@ -84,6 +84,38 @@ mutation that shows it.
   still reads a full second of samples. Fix: "a quiet window cut short by the
   scan end or the run's end", as the `window_levels` doc says.
 
+- **`place_track`'s sort has no unit test.** Review ledger row 23, branch
+  `mrheuss/chr-227-daemon-range-api`. Mutation that survives: delete the
+  `sort_by_key` in `place_track`. The range prepare passes its lookbehind row
+  after the planned rows, so without the sort a range boundary would click.
+  Only the Opus handoff test in the handler covers it. Fix: pass
+  `[(b, …), (a_short, …)]` with `from = 1_000` and assert `out[0] == 0.0`.
+
+- **The fade-in's adjacency check has no test.** Review ledger row 24, branch
+  `mrheuss/chr-227-daemon-range-api`. Mutation that survives:
+  `short_end == Some(row.start)` to `short_end.is_some()`. The effect is an
+  extra fade-in after a gap. Fix: a short segment followed by a segment that
+  starts later, asserting the follower's first sample is untouched.
+
+- **The fade guards for very short decodes have no test.** Review ledger row
+  25, branch `mrheuss/chr-227-daemon-range-api`. Mutation that survives:
+  drop either `.min(samples.len())` in `place_track`. A decode under 96
+  samples, such as a short final flush, would then panic. Fix: a 10-sample
+  decode followed by an adjacent segment.
+
+- **The clamp test can't tell a clamp from a saturating cast.** Review ledger
+  row 26, branch `mrheuss/chr-227-daemon-range-api`. `f32 as i16` saturates,
+  so `+1.8` writes 32767 either way. Fix: add a `-1.8` case, which writes
+  -32767 with the clamp and -32768 without it.
+
+- **`FADE_SAMPLES` is the literal 96.** Review ledger row 27, branch
+  `mrheuss/chr-227-daemon-range-api`. Fix: `2 * SAMPLES_PER_MS as usize`, so
+  the "2 ms" doc stays true if the rate changes.
+
+- **`place_track` copies each whole decode.** Review ledger row 28, branch
+  `mrheuss/chr-227-daemon-range-api`. About 5.8 MB per 30 s segment, a few per
+  range. Fix if it shows in a profile: copy only the clipped, in-buffer part.
+
 ## UI tests
 
 - **`runHelperGivesUpAtTheTimeout` can't tell whether the child was killed.**
