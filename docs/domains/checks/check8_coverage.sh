@@ -84,8 +84,10 @@ trap 'rm -f "$FRESH" "$STRAY_Z"' EXIT
 # The list below is one name per line. A newline inside a name would split it
 # in two, and the ignore filter could then drop a file that is not ignored.
 nl=$(LC_ALL=C tr -cd '\n' < "$STRAY_Z" | wc -c | tr -d ' ')
-[ "$nl" = 0 ] || { echo "check8: a file name holds a newline, which this check cannot read:"; tr '\0' '\n' < "$STRAY_Z" | sed 's|^\./|  |'; exit 1; }
-STRAY=$(tr '\0' '\n' < "$STRAY_Z")
+[ "$nl" = 0 ] || { echo "check8: a file name holds a newline, which this check cannot read:"; LC_ALL=C tr '\0' '\n' < "$STRAY_Z" | LC_ALL=C sed 's|^\./|  |'; exit 1; }
+# tr and grep run byte-wise. In a UTF-8 locale, BSD tr stops at a byte that is
+# not valid UTF-8, and GNU grep hides such a line, so a stray could drop out.
+STRAY=$(LC_ALL=C tr '\0' '\n' < "$STRAY_Z") || { echo "check8: reading the stray-source list failed"; exit 1; }
 
 # At the top of a git checkout, drop what git ignores. Local scratch files and
 # nested worktrees are ignored, and CI has neither, so without this the check
@@ -95,12 +97,12 @@ STRAY=$(tr '\0' '\n' < "$STRAY_Z")
 # check-ignore quotes non-ASCII names and the grep below never matches them.
 TOP=$(git -C "$REPO_ABS" rev-parse --show-toplevel 2>/dev/null)
 if [ -n "$STRAY" ] && [ -n "$TOP" ] && [ "$TOP" = "$(cd "$REPO_ABS" && pwd -P)" ]; then
-    IGNORED=$(cd "$REPO_ABS" && printf '%s\n' "$STRAY" | tr '\n' '\0' \
-        | git check-ignore -z --stdin | tr '\0' '\n')
+    IGNORED=$(cd "$REPO_ABS" && printf '%s\n' "$STRAY" | LC_ALL=C tr '\n' '\0' \
+        | git check-ignore -z --stdin | LC_ALL=C tr '\0' '\n')
     rc=$?
     [ "$rc" -le 1 ] || { echo "check8: git check-ignore failed (exit $rc)"; exit 1; }
     if [ -n "$IGNORED" ]; then
-        STRAY=$(printf '%s\n' "$STRAY" | grep -vxF -f <(printf '%s\n' "$IGNORED"))
+        STRAY=$(printf '%s\n' "$STRAY" | LC_ALL=C grep -vxF -f <(printf '%s\n' "$IGNORED"))
         rc=$?
         [ "$rc" -le 1 ] || { echo "check8: filtering out ignored paths failed (grep exit $rc)"; exit 1; }
     fi
