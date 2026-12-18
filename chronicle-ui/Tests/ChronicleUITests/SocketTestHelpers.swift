@@ -140,19 +140,19 @@ func acceptOne(_ listener: Int32) -> Int32 {
     Darwin.accept(listener, nil, nil)
 }
 
-/// Polls until `condition` holds, or gives up after `ticks` 10 ms waits.
-/// Returns whether it held, so a caller can write `#expect(await waitUntil { … })`.
+/// Polls every 10 ms until `condition` holds, the task is cancelled, or
+/// `ticks` × 10 ms of wall time has passed. Returns whether it held, so a
+/// caller can write `#expect(await waitUntil { … })`.
 ///
 /// A fixed sleep is a guess about how fast the reader drains under a loaded
 /// parallel suite, and it guesses wrong often enough to flake. This converts
 /// that into a bounded wait, so a genuine regression still fails the caller's
 /// assertion rather than passing on a lucky schedule.
 @MainActor @discardableResult
-func waitUntil(ticks: Int = 200, _ condition: @MainActor () -> Bool) async -> Bool {
-    var n = 0
-    while !condition() && n < ticks {
+func waitUntil(ticks: Int = 1_000, _ condition: @MainActor () -> Bool) async -> Bool {
+    let deadline = ContinuousClock.now + .milliseconds(10 * ticks)
+    while !condition() && ContinuousClock.now < deadline && !Task.isCancelled {
         try? await Task.sleep(for: .milliseconds(10))
-        n += 1
     }
     return condition()
 }
