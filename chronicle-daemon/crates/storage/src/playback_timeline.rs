@@ -214,6 +214,158 @@ pub fn fingerprint(keys: impl IntoIterator<Item = (i64, i64)>) -> u64 {
     fnv1a(&bytes)
 }
 
+/// Level-scan window.
+pub const WINDOW_MS: i64 = 1_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Silent,
+    Audible,
+    /// Past the run's end.
+    Uncovered,
+}
+
+/// One source's samples from a start time, at 48 kHz, and the spans its rows
+/// cover.
+#[derive(Debug, Clone)]
+pub struct Track {
+    pub source: Source,
+    pub samples: Vec<f32>,
+    pub covered: Vec<(i64, i64)>,
+}
+
+pub fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+fn silence_threshold() -> f32 {
+    10f32.powf(SILENCE_DBFS / 20.0)
+}
+
+/// Levels of the 1 s windows of `[from, end)`. A window is audible when any
+/// source with a row in it is at or above `SILENCE_DBFS`. Windows at or past
+/// `covered_end`, and a quiet window cut short by `end` or `covered_end`, are
+/// `Uncovered`.
+pub fn window_levels(from: i64, end: i64, covered_end: i64, tracks: &[Track]) -> Vec<Level> {
+    let threshold = silence_threshold();
+    let count = (end - from + WINDOW_MS - 1) / WINDOW_MS;
+    (0..count)
+        .map(|w| {
+            let ws = from + w * WINDOW_MS;
+            if ws >= covered_end {
+                return Level::Uncovered;
+            }
+            let we = (ws + WINDOW_MS).min(end);
+            let audible = tracks.iter().any(|t| {
+                let has_row = t.covered.iter().any(|&(s, e)| s < we && e > ws);
+                let a = ((ws - from) * SAMPLES_PER_MS) as usize;
+                let b = (((we - from) * SAMPLES_PER_MS) as usize).min(t.samples.len());
+                has_row && a < b && rms(&t.samples[a..b]) >= threshold
+            });
+            if audible {
+                Level::Audible
+            } else if ws + WINDOW_MS > end.min(covered_end) {
+                Level::Uncovered
+            } else {
+                Level::Silent
+            }
+        })
+        .collect()
+}
+
+/// The first window before `limit` that starts `SILENCE_MS` of silent windows.
+pub fn silence_cut(levels: &[Level], limit: usize) -> Option<usize> {
+    let need = (SILENCE_MS / WINDOW_MS) as usize;
+    let mut i = 0;
+    while i < limit.min(levels.len()) {
+        let silent = levels[i..]
+            .iter()
+            .take_while(|l| **l == Level::Silent)
+            .count();
+        if silent >= need {
+            return Some(i);
+        }
+        i += silent.max(1);
+    }
+    None
+}
+
+pub fn first_audible(levels: &[Level]) -> Option<usize> {
+    levels.iter().position(|l| *l == Level::Audible)
+}
+
+/// Synthetic test signals for the silence rule. No recorded audio is used.
+pub mod synth {
+    use super::rms;
+
+    struct Noise(u64);
+
+    impl Noise {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+        /// Xorshift64 white noise in [-1, 1].
+        fn next(&mut self) -> f32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            ((x >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        }
+    }
+
+    fn scale_to(samples: &mut [f32], dbfs: f32) {
+        let now = rms(samples);
+        if now > 0.0 {
+            let k = 10f32.powf(dbfs / 20.0) / now;
+            samples.iter_mut().for_each(|s| *s *= k);
+        }
+    }
+
+    /// White noise at `floor_db` RMS: a quiet room.
+    pub fn room(seconds: usize, floor_db: f32, seed: u64) -> Vec<f32> {
+        let mut noise = Noise::new(seed);
+        let mut out: Vec<f32> = (0..seconds * 48_000).map(|_| noise.next()).collect();
+        scale_to(&mut out, floor_db);
+        out
+    }
+
+    /// A quiet room plus soft speech. Speech is noise band-passed to about
+    /// 300 to 3,000 Hz, at `speech_db` RMS, gated into 200 ms bursts every
+    /// 250 ms, with a 2 s pause every 10 s.
+    pub fn soft_speech(seconds: usize, floor_db: f32, speech_db: f32, seed: u64) -> Vec<f32> {
+        let n = seconds * 48_000;
+        let mut noise = Noise::new(seed ^ 0x9e37_79b9_7f4a_7c15);
+        let hp = (-2.0 * std::f32::consts::PI * 300.0 / 48_000.0).exp();
+        let lp = (-2.0 * std::f32::consts::PI * 3_000.0 / 48_000.0).exp();
+        let (mut x_prev, mut hp_prev, mut lp_prev) = (0.0f32, 0.0f32, 0.0f32);
+        let mut band: Vec<f32> = (0..n)
+            .map(|_| {
+                let x = noise.next();
+                let h = hp * (hp_prev + x - x_prev);
+                x_prev = x;
+                hp_prev = h;
+                lp_prev = (1.0 - lp) * h + lp * lp_prev;
+                lp_prev
+            })
+            .collect();
+        scale_to(&mut band, speech_db);
+        let mut out = room(seconds, floor_db, seed);
+        for (i, b) in band.iter().enumerate() {
+            let paused = (i / 48_000) % 10 >= 8;
+            let burst = i % 12_000 < 9_600;
+            if !paused && burst {
+                out[i] += b;
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,5 +626,125 @@ mod tests {
         assert_eq!(a, fingerprint([(2, 20), (1, 10)]));
         assert_ne!(a, fingerprint([(1, 10)]));
         assert_ne!(a, fingerprint([(1, 10), (2, 21)]));
+    }
+
+    use super::synth::{room, soft_speech};
+
+    fn track(source: Source, from: i64, samples: Vec<f32>) -> Track {
+        let end = from + samples.len() as i64 / SAMPLES_PER_MS;
+        Track {
+            source,
+            samples,
+            covered: vec![(from, end)],
+        }
+    }
+
+    fn levels_of(tracks: &[Track], seconds: i64) -> Vec<Level> {
+        window_levels(0, seconds * 1_000, seconds * 1_000, tracks)
+    }
+
+    #[test]
+    fn fixture_i_a_quiet_room_for_70_s_stops() {
+        let t = [track(Source::Mic, 0, room(70, -62.0, 1))];
+        assert_eq!(silence_cut(&levels_of(&t, 70), 70), Some(0));
+    }
+
+    #[test]
+    fn fixture_ii_soft_speech_at_minus_45_never_stops() {
+        let t = [track(Source::Mic, 0, soft_speech(120, -62.0, -45.0, 2))];
+        assert_eq!(silence_cut(&levels_of(&t, 120), 120), None);
+    }
+
+    #[test]
+    fn fixture_iii_soft_speech_at_minus_50_never_stops() {
+        let t = [track(Source::Mic, 0, soft_speech(120, -62.0, -50.0, 3))];
+        assert_eq!(silence_cut(&levels_of(&t, 120), 120), None);
+    }
+
+    #[test]
+    fn fixture_iv_two_quiet_floors_each_below_the_threshold_stop() {
+        let t = [
+            track(Source::Mic, 0, room(70, -58.0, 4)),
+            track(Source::System, 0, room(70, -58.0, 5)),
+        ];
+        assert_eq!(silence_cut(&levels_of(&t, 70), 70), Some(0));
+    }
+
+    #[test]
+    fn fixture_v_one_silent_source_and_one_speaking_never_stops() {
+        let t = [
+            track(Source::Mic, 0, vec![0.0; 120 * 48_000]),
+            track(Source::System, 0, soft_speech(120, -62.0, -45.0, 6)),
+        ];
+        assert_eq!(silence_cut(&levels_of(&t, 120), 120), None);
+    }
+
+    #[test]
+    fn fifty_nine_silent_windows_do_not_cut_and_sixty_do() {
+        let mut l = vec![Level::Audible; 5];
+        l.extend(vec![Level::Silent; 59]);
+        l.push(Level::Audible);
+        assert_eq!(silence_cut(&l, l.len()), None);
+        let mut l = vec![Level::Audible; 5];
+        l.extend(vec![Level::Silent; 60]);
+        assert_eq!(silence_cut(&l, l.len()), Some(5));
+    }
+
+    #[test]
+    fn uncovered_windows_end_a_silent_stretch() {
+        let mut l = vec![Level::Silent; 30];
+        l.extend(vec![Level::Uncovered; 40]);
+        assert_eq!(silence_cut(&l, 30), None);
+    }
+
+    #[test]
+    fn a_cut_must_start_before_the_limit() {
+        let l = vec![Level::Silent; 120];
+        assert_eq!(silence_cut(&l, 0), None);
+        assert_eq!(silence_cut(&l, 1), Some(0));
+    }
+
+    #[test]
+    fn windows_at_or_past_covered_end_are_uncovered() {
+        let t = [track(Source::System, 0, vec![0.5; 10 * 48_000])];
+        let l = window_levels(0, 10_000, 5_000, &t);
+        assert_eq!(l[4], Level::Audible);
+        assert_eq!(l[5], Level::Uncovered);
+    }
+
+    #[test]
+    fn a_source_with_no_row_in_a_window_is_silent_there() {
+        let mut t = track(Source::System, 0, vec![0.5; 10 * 48_000]);
+        t.covered = vec![(0, 3_000)];
+        let l = window_levels(0, 10_000, 10_000, &[t]);
+        assert_eq!(l[2], Level::Audible);
+        assert_eq!(l[3], Level::Silent);
+    }
+
+    #[test]
+    fn a_quiet_partial_last_second_does_not_count_toward_60_s() {
+        let t = [track(Source::System, 0, vec![0.0; 59_999 * 48])];
+        let l = window_levels(0, 59_999, 59_999, &t);
+        assert_eq!(l[59], Level::Uncovered);
+        assert_eq!(silence_cut(&l, l.len()), None);
+        let t = [track(Source::System, 0, vec![0.0; 60_000 * 48])];
+        assert_eq!(
+            silence_cut(&window_levels(0, 60_000, 60_000, &t), 60),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_seek_with_a_fractional_last_second_needs_60_full_seconds() {
+        let t = [track(Source::System, 500, vec![0.0; 60_000 * 48])];
+        let l = window_levels(500, 60_500, 60_000, &t);
+        assert_eq!(silence_cut(&l, l.len()), None);
+    }
+
+    #[test]
+    fn first_audible_finds_the_first_audible_window() {
+        let l = [Level::Silent, Level::Silent, Level::Audible];
+        assert_eq!(first_audible(&l), Some(2));
+        assert_eq!(first_audible(&[Level::Silent]), None);
     }
 }
