@@ -113,6 +113,7 @@ final class OnboardingWindowControllerTests {
                       sleep: (@MainActor (Duration) async -> Void)? = nil,
                       readiness: (@MainActor () -> Bool)? = nil)
         -> (OnboardingWindowController, FakePresenter, UserDefaults) {
+        precondition(reads.map { !$0.isEmpty } ?? true, "reads needs at least one value")
         let defaults = UserDefaults(suiteName: suite)!
         if let state { defaults.set(state.rawValue, forKey: OnboardingState.key) }
         let reader = ScreenRecordingPermission(readHelper: {
