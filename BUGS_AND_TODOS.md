@@ -37,9 +37,9 @@ mutation that shows it.
   ledger row 9, branch `mrheuss/chr-227-daemon-range-api`. Mutation that
   survives: change `hi - end <= GAP_MS` to `<` in `walk_run` (or the matching
   `start - lo` line). Fix: add a case where a row ends exactly `GAP_MS` before
-  the window edge and the next row starts at the edge, such as rows
-  `[-30_000, 3_590_000)` and `[3_600_000, 3_630_000)` from `at = 0`, with the
-  mirror case below.
+  the window edge and the next row starts at the edge. For example, use rows
+  `[-30_000, 3_590_000)` and `[3_600_000, 3_630_000)` from `at = 0`. Add the
+  mirror case on the lower edge.
 
 - **The lookahead test builds a run the join rule would split.** Review
   ledger row 10, branch `mrheuss/chr-227-daemon-range-api`.
@@ -50,7 +50,7 @@ mutation that shows it.
 - **`joined_runs` trusts `start <= end`.** Review ledger row 6, branch
   `mrheuss/chr-227-daemon-range-api`. `audio_segments` has no CHECK that
   `end_timestamp >= start_timestamp`. A zero-length row past a run's end
-  stretches the run by up to 10 s, so a later row can join across a gap of up
+  stretches the run by up to 10 s. A later row can then join across a gap of up
   to 20 s. Capture never writes such a row. Fix if one ever appears: skip rows
   with `end <= start` in `joined_runs`.
 
@@ -63,8 +63,8 @@ mutation that shows it.
 - **`Track.source` is never read.** Review ledger row 16, branch
   `mrheuss/chr-227-daemon-range-api`. Each `Track` is one source, and
   `window_levels` only iterates them, so the label is never consulted. Fix:
-  drop the field and the `source` argument of the test helper `track`, or read
-  it in a per-source log line if one is ever added.
+  drop the field and the `source` argument of the test helper `track`. Or read
+  it in a per-source log line, if one is ever added.
 
 - **The `synth` fixtures ship in the storage crate's public API.** Review
   ledger row 18, branch `mrheuss/chr-227-daemon-range-api`. The daemon's
@@ -74,10 +74,10 @@ mutation that shows it.
 
 - **A row that covers part of a window has its level diluted.** Review ledger
   row 19, branch `mrheuss/chr-227-daemon-range-api`. `window_levels` takes the
-  RMS over the whole second, so 200 ms of speech at -50 dBFS in an otherwise
-  empty window measures about -57 dBFS and reads `Silent`. It only affects
-  row edges, since gaps of 10 s or less join a run. Fix if it shows up: take
-  the RMS over the covered part only.
+  RMS over the whole second. So 200 ms of speech at -50 dBFS in an otherwise
+  empty window measures about -57 dBFS. It reads `Silent`. It only affects row
+  edges, since gaps of 10 s or less join a run. Fix if it shows up: take the
+  RMS over the covered part only.
 
 - **`Level::Uncovered`'s doc says "shorter than 1 s".** Review ledger row 21,
   branch `mrheuss/chr-227-daemon-range-api`. A window cut only by the run end
@@ -117,30 +117,30 @@ mutation that shows it.
   range. Fix if it shows in a profile: copy only the clipped, in-buffer part.
 
 - **A failed delete still lowers the cache total.** Review ledger row 33,
-  branch `mrheuss/chr-227-daemon-range-api`. In `evict_to_cap`,
-  `total -= len` runs even when `remove_logged` fails, so the folder can stay
-  over the cap until the next miss. CHR-50's count cap behaved the same way,
-  and the failure is logged. Fix: lower `total` only when the delete succeeds.
+  branch `mrheuss/chr-227-daemon-range-api`. In `evict_to_cap`, `total -= len`
+  runs even when `remove_logged` fails. The folder can then stay over the cap
+  until the next miss. CHR-50's count cap behaved the same way, and the failure
+  is logged. Fix: lower `total` only when the delete succeeds.
 
 - **A range miss copies decoded audio more than it needs to.** Review ledger
   row 53, branch `mrheuss/chr-227-daemon-range-api`. `tracks_of` clones each
-  decoded sample vector before `place_track` copies it again, so a miss holds
+  decoded sample vector before `place_track` copies it again. A miss then holds
   about twice the decoded audio. It fits ADR-026's time budget. Fix if a
   profile shows it: pass references into `tracks_of`.
 
 - **A range miss decodes the scan's first rows twice.** Review ledger row 84,
-  branch `mrheuss/chr-227-daemon-range-api`. Range prep decodes
-  `[from, planned_to + SILENCE_MS)`, and the resume scan then starts at `to`
-  and decodes its first chunk again, about 8 rows on the worst-case timing
-  test, so roughly 150 to 250 ms. A hit skips range prep. The worst case
-  still lands about 250 ms under the 1.5 s target. Fix if that headroom
-  shrinks: hand range prep's decoded rows to the scan.
+  branch `mrheuss/chr-227-daemon-range-api`. Range prep decodes `[from,
+  planned_to + SILENCE_MS)`. The resume scan then starts at `to` and decodes
+  its first chunk again. That is about 8 rows on the worst-case timing test, or
+  roughly 150 to 250 ms. A hit skips range prep. The worst case still lands
+  about 250 ms under the 1.5 s target. Fix if that headroom shrinks: hand range
+  prep's decoded rows to the scan.
 
 - **The playback cache's `uncached` set never shrinks on its own.** Review
-  ledger row 60, branch `mrheuss/chr-227-daemon-range-api`. When eviction or
-  the reconcile deletes a range file written after a decode failed, its path
-  stays in the set until a clean rewrite of the same name or the next daemon
-  start. Growth needs a decode failure each time, so it stays tiny. Fix:
+  ledger row 60, branch `mrheuss/chr-227-daemon-range-api`. Eviction or the
+  reconcile can delete a range file that was written after a decode failed. Its
+  path then stays in the set until a clean rewrite of the same name or the next
+  daemon start. Growth needs a decode failure each time, so it stays tiny. Fix:
   drop the path from the set wherever a range file is deleted.
 
 - **Two range-prepare messages say slightly the wrong thing.** Review ledger
