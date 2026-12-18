@@ -31,7 +31,7 @@ pub use models::{
     PendingTranscription, Screenshot, ScreenshotMetadata, SearchFilter, SearchResult, SearchSource,
     StorageConfig, StorageStatus, data_root,
 };
-pub use playback_cache::PreparedPlayback;
+pub use playback_cache::{PreparedPlayback, PreparedRange, RangeFile};
 /// Largest accepted `retention_days`. Exposed so a caller can validate or
 /// render the limit without hardcoding the number or scraping an error string —
 /// `set_config` rejects anything above it.
@@ -450,6 +450,18 @@ impl Storage {
         let pool = self.pool.clone();
         let cache = Arc::clone(&self.playback);
         tokio::task::spawn_blocking(move || cache.prepare(&pool, id, start_ts, decode)).await?
+    }
+
+    /// Mix the stored audio from `from_ms` into a cached WAV of up to 60 s, or
+    /// reuse the cached one. Also returns the run around it and where playback
+    /// stops (ADR-026).
+    pub async fn prepare_playback_range<D>(&self, from_ms: i64, decode: D) -> Result<PreparedRange>
+    where
+        D: Fn(&Path) -> std::result::Result<Vec<f32>, String> + Send + 'static,
+    {
+        let pool = self.pool.clone();
+        let cache = Arc::clone(&self.playback);
+        tokio::task::spawn_blocking(move || cache.prepare_range(&pool, from_ms, decode)).await?
     }
 
     /// Delete every regular file in the playback cache folder, creating the
