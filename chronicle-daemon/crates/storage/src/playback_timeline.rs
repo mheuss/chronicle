@@ -221,12 +221,12 @@ pub const WINDOW_MS: i64 = 1_000;
 pub enum Level {
     Silent,
     Audible,
-    /// Past the run's end.
+    /// Past the run's end, or a quiet window shorter than 1 s.
     Uncovered,
 }
 
-/// One source's samples from a start time, at 48 kHz, and the spans its rows
-/// cover.
+/// One source's samples at 48 kHz, with `samples[0]` at the `from` passed to
+/// `window_levels`, and the spans its rows cover.
 #[derive(Debug, Clone)]
 pub struct Track {
     pub source: Source,
@@ -234,7 +234,7 @@ pub struct Track {
     pub covered: Vec<(i64, i64)>,
 }
 
-pub fn rms(samples: &[f32]) -> f32 {
+fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
@@ -743,8 +743,16 @@ mod tests {
 
     #[test]
     fn first_audible_finds_the_first_audible_window() {
-        let l = [Level::Silent, Level::Silent, Level::Audible];
-        assert_eq!(first_audible(&l), Some(2));
+        let l = [Level::Silent, Level::Audible, Level::Silent, Level::Audible];
+        assert_eq!(first_audible(&l), Some(1));
         assert_eq!(first_audible(&[Level::Silent]), None);
+    }
+
+    #[test]
+    fn an_audible_partial_window_stays_audible() {
+        let t = [track(Source::System, 0, vec![0.5; 1_500 * 48])];
+        assert_eq!(window_levels(0, 1_500, 1_500, &t)[1], Level::Audible);
+        let t = [track(Source::System, 0, vec![0.5; 2_000 * 48])];
+        assert_eq!(window_levels(0, 2_000, 1_500, &t)[1], Level::Audible);
     }
 }
