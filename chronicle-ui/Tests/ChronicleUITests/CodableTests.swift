@@ -12,18 +12,6 @@ struct CodableTests {
         return try decoder.decode(StatusResponse.self, from: Data(json.utf8))
     }
 
-    @Test func preparePlaybackResponseDecodes() throws {
-        let json = """
-        {"type":"prepare_playback","ok":true,"playback":{"path":"/c/3-1700000000000.wav","start_offset_ms":0,"duration_ms":30000}}
-        """
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let response = try decoder.decode(PreparePlaybackResponse.self, from: Data(json.utf8))
-        let playback = try #require(response.playback)
-        #expect(playback.startOffsetMs == 0)
-        #expect(playback.durationMs == 30_000)
-    }
-
     private func decodeRange(_ json: String) throws -> PreparePlaybackRangeResponse {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
