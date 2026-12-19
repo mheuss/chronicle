@@ -294,20 +294,21 @@ final class PlaybackController {
     }
 
     /// Asks for the range after the queue. The player and its queue stay.
-    private func startPrefetch(from ms: Int64) {
+    /// `reask` marks the one silent ask before an end stop applies.
+    private func startPrefetch(from ms: Int64, reask: Bool = false) {
         prefetchPending = true
         let gen = generation
         Task {
             let result = await ask(from: ms)
             guard gen == generation else { return }
             prefetchPending = false
-            applyPrefetch(result, from: ms)
+            applyPrefetch(result, from: ms, reask: reask)
         }
     }
 
     /// A failed prefetch gets one more ask from the same point, whether it
     /// fails before or after the item ends.
-    private func applyPrefetch(_ result: Result<PlaybackRangeReply, any Error>, from ms: Int64) {
+    private func applyPrefetch(_ result: Result<PlaybackRangeReply, any Error>, from ms: Int64, reask: Bool) {
         let reply: PlaybackRangeReply
         switch result {
         case .success(let success):
@@ -318,7 +319,7 @@ final class PlaybackController {
             failedAskFrom = ms
             guard items.isEmpty else { return }
             if firstFailure {
-                startPrefetch(from: ms)
+                startPrefetch(from: ms, reask: reask)
             } else {
                 generation += 1
                 releasePlayer()
@@ -339,7 +340,9 @@ final class PlaybackController {
                 }
             }
         } else if let stop = reply.stop {
-            if waiting {
+            if waiting && stop.kind == .end && !reask {
+                startPrefetch(from: positionMs, reask: true)
+            } else if waiting {
                 applyStop(stop)
             } else {
                 heldStop = (items[items.count - 1].id, stop)
@@ -354,7 +357,11 @@ final class PlaybackController {
         let held = heldStop
         heldStop = nil
         if let held, held.itemId == ended.id {
-            applyStop(held.stop)
+            if held.stop.kind == .end {
+                startPrefetch(from: positionMs, reask: true)
+            } else {
+                applyStop(held.stop)
+            }
         } else if !prefetchPending {
             startPrefetch(from: ended.range.toMs)
         }

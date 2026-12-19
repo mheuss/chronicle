@@ -642,6 +642,103 @@ struct PlaybackControllerTests {
         #expect(h.controller.state == .stopped(Self.skipStop))
     }
 
+    // MARK: End stop (design 5.3, BR 4)
+
+    static let endStop = PlaybackStop(kind: .end, resumeAtMs: nil, resumeFound: false)
+
+    /// Plays the first range with an `end` stop held behind it, and ends it.
+    func endFirstRange(_ h: Harness, secondAsk: Result<PlaybackRangeReply, any Error>) async throws -> FakePlayer {
+        h.replies = [Harness.reply(Harness.first, stop: Self.endStop)]
+        h.controller.play()
+        await h.waitUntil { h.controller.state == .ready }
+        let player = try #require(h.players.last)
+        h.replies = [secondAsk]
+        player.send(.ended)
+        return player
+    }
+
+    @Test func aHeldEndStopAsksOnceMoreAndPlaysOnWhenTheRunGrew() async throws {
+        let h = Harness()
+        let player = try await endFirstRange(h, secondAsk: Harness.reply(Harness.second))
+        #expect(h.controller.state == .ready)
+        await h.waitUntil { player.queue.count == 1 }
+        #expect(h.requests == [Harness.start, Harness.first.toMs])
+        #expect(h.controller.positionMs == Harness.second.fromMs)
+        #expect(h.controller.isPlaying)
+    }
+
+    @Test func anEndStopThatArrivesAfterTheLastItemEndedGetsItsReAsk() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        let held = HeldRead()
+        h.held = held
+        h.replies = [Harness.reply(nil, stop: Self.endStop), Harness.reply(Harness.second)]
+        player.send(.progressed(41))
+        await h.waitUntil { h.prepareCalls == 2 }
+        player.send(.ended)
+        await held.release()
+        await h.waitUntil { player.queue.count == 1 }
+        #expect(h.requests == [Harness.start, Harness.first.toMs, Harness.first.toMs])
+        #expect(h.controller.isPlaying)
+    }
+
+    @Test func aSeekPastTheAudioThenPlayAsksFromTheSeekTarget() async throws {
+        let h = Harness()
+        _ = try await h.playToReady()
+        let target = Harness.run.endMs + 60_000
+        h.replies = [Harness.reply(nil, stop: Self.endStop)]
+        h.controller.seek(toMs: target)
+        await h.waitUntil { h.controller.state == .stopped(Self.endStop) }
+        h.replies = [Harness.reply(nil, stop: Self.endStop)]
+        h.controller.play()
+        await h.waitUntil { h.prepareCalls == 3 && h.controller.state != .preparing }
+        #expect(h.requests == [Harness.start, target, target])
+    }
+
+    @Test func aHeldEndStopShowsWhenTheSecondAskAlsoEnds() async throws {
+        let h = Harness()
+        _ = try await endFirstRange(h, secondAsk: Harness.reply(nil, stop: Self.endStop))
+        await h.waitUntil { h.controller.state != .ready }
+        #expect(h.controller.state == .stopped(Self.endStop))
+        #expect(h.prepareCalls == 2)
+        #expect(h.controller.positionMs == Harness.first.toMs)
+    }
+
+    @Test func aFailedReAskIsRetriedOnceAndItsEndStopShows() async throws {
+        let h = Harness()
+        _ = try await endFirstRange(
+            h, secondAsk: .failure(IPCError.daemonError("audio could not be prepared", code: .invalidRequest))
+        )
+        h.replies.append(Harness.reply(nil, stop: Self.endStop))
+        await h.waitUntil { h.controller.state != .ready }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.controller.state == .stopped(Self.endStop))
+        #expect(h.requests == [Harness.start, Harness.first.toMs, Harness.first.toMs])
+    }
+
+    @Test func playAtAnEndStopAsksAgainAndPlaysAudioStoredSince() async throws {
+        let h = Harness()
+        _ = try await endFirstRange(h, secondAsk: Harness.reply(nil, stop: Self.endStop))
+        await h.waitUntil { h.controller.state != .ready }
+        h.replies = [Harness.reply(Harness.second)]
+        h.controller.play()
+        await h.waitUntil { h.controller.state == .ready }
+        #expect(h.requests == [Harness.start, Harness.first.toMs, Harness.first.toMs])
+        #expect(h.players.last?.loadedURL == URL(fileURLWithPath: Harness.second.path))
+        #expect(h.controller.isPlaying)
+    }
+
+    @Test func playAtAnEndStopWithNothingNewStaysStopped() async throws {
+        let h = Harness()
+        _ = try await endFirstRange(h, secondAsk: Harness.reply(nil, stop: Self.endStop))
+        await h.waitUntil { h.controller.state != .ready }
+        h.replies = [Harness.reply(nil, stop: Self.endStop)]
+        h.controller.play()
+        await h.waitUntil { h.prepareCalls == 3 && h.controller.state != .preparing }
+        #expect(h.controller.state == .stopped(Self.endStop))
+        #expect(!h.controller.isPlaying)
+    }
+
     // MARK: Recovery
 
     static let otherFile = PlaybackRange(path: "/c/r-other.wav", fromMs: Harness.start + 7_000, toMs: Harness.start + 67_000)
