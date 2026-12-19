@@ -219,7 +219,7 @@ final class PlaybackController {
             if let run = reply.run { self.run = run }
             if let range = reply.range {
                 load(range)
-                if let stop = reply.stop { heldStop = (items[0].id, stop) }
+                if let stop = reply.stop { heldStop = (items[items.count - 1].id, stop) }
             } else if first && reply.run == nil {
                 state = .removed
             } else if let stop = reply.stop {
@@ -351,8 +351,9 @@ final class PlaybackController {
         let ended = items.removeFirst()
         positionMs = items.first?.range.fromMs ?? ended.range.toMs
         guard items.isEmpty else { return }
-        if let held = heldStop, held.itemId == ended.id {
-            heldStop = nil
+        let held = heldStop
+        heldStop = nil
+        if let held, held.itemId == ended.id {
             applyStop(held.stop)
         } else if !prefetchPending {
             startPrefetch(from: ended.range.toMs)

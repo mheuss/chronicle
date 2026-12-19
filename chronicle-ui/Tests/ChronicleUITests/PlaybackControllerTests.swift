@@ -548,7 +548,6 @@ struct PlaybackControllerTests {
         h.replies = [Harness.reply(nil, stop: Self.silenceStop)]
         player.send(.progressed(41))
         await h.waitUntil { h.prepareCalls == 2 && h.replies.isEmpty }
-        await Task.yield()
         #expect(h.controller.state == .ready)
         player.send(.ended)
         #expect(h.controller.state == .stopped(Self.silenceStop))
@@ -569,6 +568,23 @@ struct PlaybackControllerTests {
         player.send(.progressed(41))
         await h.waitUntil { player.queue.count == 2 }
         #expect(h.requests.last == Harness.second.toMs)
+    }
+
+    @Test func aSeekOutsideTheQueueDropsAHeldStop() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(Harness.second, stop: Self.gapStop)]
+        player.send(.progressed(41))
+        await h.waitUntil { player.queue.count == 2 }
+        let target = Harness.start + 300_000
+        h.replies = [Harness.reply(Harness.range(target, target + 60_000))]
+        h.controller.seek(toMs: target)
+        await h.waitUntil { h.players.count == 2 && h.controller.state == .ready }
+        let next = try #require(h.players.last)
+        h.replies = [Harness.reply(Harness.range(target + 60_000, target + 120_000))]
+        next.send(.progressed(41))
+        await h.waitUntil { next.queue.count == 2 }
+        #expect(h.requests.last == target + 60_000)
     }
 
     @Test func aStopReplyAfterTheLastItemEndedAppliesAtOnce() async throws {
