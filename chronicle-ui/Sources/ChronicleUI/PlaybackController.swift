@@ -22,7 +22,7 @@ protocol AudioPlaying: AnyObject {
     func seek(id: Int, to seconds: Double)
     /// Makes the next item current if item `id` is still current.
     func advance(past id: Int)
-    /// Drops an item queued behind the current one.
+    /// Drops item `id`. If it has become current, the player moves on.
     func remove(id: Int)
     func stop()
 }
@@ -293,10 +293,10 @@ final class AVQueuePlayback: AudioPlaying {
         let center = NotificationCenter.default
         let tokens = [
             center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { _ in
-                Task { @MainActor in events(id, .failed) }
+                MainActor.assumeIsolated { events(id, .failed) }
             },
             center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     self?.forget(item)
                     events(id, .ended)
                 }

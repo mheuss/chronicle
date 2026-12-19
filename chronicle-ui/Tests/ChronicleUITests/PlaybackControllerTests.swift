@@ -55,6 +55,7 @@ final class FakePlayer: AudioPlaying {
     }
 
     func remove(id: Int) {
+        guard queue.contains(where: { $0.id == id }) else { return }
         removed.append(id)
         queue.removeAll { $0.id == id }
     }
