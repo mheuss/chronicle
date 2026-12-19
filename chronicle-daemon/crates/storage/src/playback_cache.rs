@@ -189,7 +189,7 @@ pub(crate) fn rows_overlapping(conn: &Connection, lo: i64, hi: i64) -> Result<Ve
 /// The fingerprint of the rows a range file from `from` depends on.
 pub(crate) fn range_fingerprint(conn: &Connection, from: i64, planned_to: i64) -> Result<u64> {
     let (lo, hi) = dependency_interval(from, planned_to);
-    let rows: Vec<Row> = rows_overlapping(conn, lo, hi)?
+    let rows: Vec<Row> = rows_overlapping(conn, lo.saturating_sub(1), hi)?
         .into_iter()
         .map(|(r, _)| r)
         .collect();
@@ -558,7 +558,12 @@ impl PlaybackCache {
         snapshot.commit()?;
         let bare: Vec<Row> = rows.iter().map(|(r, _)| *r).collect();
         let plan = plan_range(&bare, run, from);
-        let fp = range_fp(&bare, from, plan.planned_to);
+        let with_lookbehind: Vec<Row> = bare
+            .iter()
+            .copied()
+            .chain(lookbehind.iter().map(|(r, _)| *r))
+            .collect();
+        let fp = range_fp(&with_lookbehind, from, plan.planned_to);
 
         let (to, path) = match self.find_range(from, plan.planned_to, fp) {
             Some((name, path)) => {
@@ -599,7 +604,7 @@ impl PlaybackCache {
                     ));
                 }
                 // A row that ends at `from` decides whether the first segment
-                // fades in. Its audio is not in the file, so it is not in `fp`.
+                // fades in. Its audio is not in the file.
                 for (row, audio_path) in &lookbehind {
                     match decode(Path::new(audio_path)) {
                         Ok(samples) => decoded.push((*row, samples)),
@@ -2555,6 +2560,86 @@ mod tests {
         let x = samples(&prep(&s, T + 30_000, &c).await.range.unwrap().path);
         assert!(x[0].abs() < 0.001, "the first sample starts the fade-in");
         assert!((x[FADE_SAMPLES] - 0.1).abs() < 0.001);
+    }
+
+    /// A system row `[T - 30_000, T)` whose audio decodes 10 ms short.
+    fn short_predecessor(s: &Storage) {
+        direct(s)
+            .execute(
+                "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?2, 'system', 'audio/loud-29990-short.opus')",
+                rusqlite::params![T - 30_000, T],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_predecessor_turns_a_range_hit_into_a_miss() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        let first = samples(&prep(&s, T, &c).await.range.unwrap().path);
+        assert!((first[0] - 0.1).abs() < 0.001, "no predecessor, no fade");
+        short_predecessor(&s);
+        let decoded = c.load(Ordering::SeqCst);
+        let second = samples(&prep(&s, T, &c).await.range.unwrap().path);
+        assert!(c.load(Ordering::SeqCst) > decoded, "a miss decodes again");
+        assert!(second[0].abs() < 0.001, "the new predecessor fades it in");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unchanged_predecessor_still_hits() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        short_predecessor(&s);
+        seg(&s, "loud", T, 30_000, "system").await;
+        let first = prep(&s, T, &c).await;
+        let decoded = c.load(Ordering::SeqCst);
+        let second = prep(&s, T, &c).await;
+        assert_eq!(c.load(Ordering::SeqCst), decoded);
+        assert_eq!(first, second);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_predecessor_with_no_follower_of_its_source_at_from_still_hits() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        seg(&s, "loud", T + 5_000, 25_000, "mic").await;
+        let first = prep(&s, T, &c).await;
+        direct(&s)
+            .execute(
+                "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path) VALUES (?1, ?2, 'mic', 'audio/loud-29990-short.opus')",
+                rusqlite::params![T - 30_000, T],
+            )
+            .unwrap();
+        let decoded = c.load(Ordering::SeqCst);
+        let second = prep(&s, T, &c).await;
+        assert_eq!(c.load(Ordering::SeqCst), decoded, "nothing at T fades");
+        assert_eq!(first.range, second.range);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_deletes_a_range_after_a_predecessor_lands_at_its_start() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        prep(&s, T, &c).await;
+        short_predecessor(&s);
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert!(cache_files(&s).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_keeps_a_range_whose_predecessor_is_unchanged() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        short_predecessor(&s);
+        seg(&s, "loud", T, 30_000, "system").await;
+        prep(&s, T, &c).await;
+        let before = cache_files(&s);
+        assert_eq!(before.len(), 1);
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert_eq!(cache_files(&s), before);
     }
 
     #[tokio::test(flavor = "multi_thread")]

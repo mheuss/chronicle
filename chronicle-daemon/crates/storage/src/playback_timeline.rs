@@ -189,7 +189,8 @@ pub fn plan_range(rows: &[Row], run: Run, from: i64) -> RangePlan {
 }
 
 /// The span whose rows a range file depends on. Prepare, the hit check, and the
-/// reconcile all fingerprint the rows that overlap it. The extra `GAP_MS` covers
+/// reconcile all fingerprint the rows that overlap it, plus the lookbehind
+/// `range_fp` names. The extra `GAP_MS` covers
 /// a row that joins the run past the silence scan and so moves the run end the
 /// scan reads.
 pub fn dependency_interval(from: i64, planned_to: i64) -> (i64, i64) {
@@ -197,12 +198,16 @@ pub fn dependency_interval(from: i64, planned_to: i64) -> (i64, i64) {
 }
 
 /// The fingerprint of a range file from `from`: every row in `rows` that
-/// overlaps its dependency interval. The writer and the reconcile both use it.
+/// overlaps its dependency interval, and every row that ends at `from` where a
+/// row of its source starts. That row decides whether the next one fades in.
+/// The writer and the reconcile both use it.
 pub fn range_fp(rows: &[Row], from: i64, planned_to: i64) -> u64 {
     let (lo, hi) = dependency_interval(from, planned_to);
+    let fades_next =
+        |r: &Row| r.end == from && rows.iter().any(|o| o.source == r.source && o.start == from);
     fingerprint(
         rows.iter()
-            .filter(|r| r.overlaps(lo, hi))
+            .filter(|r| r.overlaps(lo, hi) || fades_next(r))
             .map(|r| (r.id, r.start)),
     )
 }
