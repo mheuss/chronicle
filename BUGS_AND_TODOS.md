@@ -162,3 +162,17 @@ mutation that shows it.
   `kill(pid, 0)` to fail with `ESRCH`. Don't check once right after
   `runHelper` returns: a killed child stays a zombie until `Process` reaps it,
   and `kill(pid, 0)` still succeeds on a zombie.
+
+## UI playback client
+
+- **`preparePlaybackRange` repeats the Duration-to-ms math.** Review ledger
+  row 4, branch `mrheuss/chr-228-ui-continuous-player`. The `took_ms` line in
+  `DaemonConnection.preparePlaybackRange` copies the conversion in
+  `remainingMillis(until:)`. Fix: one small helper both call.
+
+- **An unknown stop kind fails the whole range reply.** Review ledger row 5,
+  branch `mrheuss/chr-228-ui-continuous-player`. `PlaybackStopKind` has no
+  fallback case, so a daemon that adds a fourth kind turns the reply into
+  `malformedResponse` and the range is lost with it. The UI and daemon ship in
+  one bundle today. Fix if they ever ship apart: degrade an unknown kind, as
+  ipc-compat's "Wire Enums Degrade Unknown Values Instead of Throwing" does.
