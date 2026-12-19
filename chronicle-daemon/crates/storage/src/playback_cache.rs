@@ -387,10 +387,10 @@ pub(crate) struct PlaybackCache {
     lock: Mutex<()>,
     seq: AtomicU64,
     cap_bytes: AtomicU64,
-    /// Range files written after any decode failed, and files the startup
-    /// wipe could not delete. A range hit skips them, so the next request
-    /// decodes again.
-    uncached: Mutex<HashSet<PathBuf>>,
+    /// Range files this process wrote with every decode ok. Only these can
+    /// be a range hit, so a file left from before a restart, or one written
+    /// after a decode failed, is decoded again.
+    fresh: Mutex<HashSet<PathBuf>>,
     #[cfg(test)]
     pub(crate) fail_row_lookup: AtomicBool,
     #[cfg(test)]
@@ -404,7 +404,7 @@ impl PlaybackCache {
             media,
             lock: Mutex::new(()),
             seq: AtomicU64::new(0),
-            uncached: Mutex::new(HashSet::new()),
+            fresh: Mutex::new(HashSet::new()),
             cap_bytes: AtomicU64::new(CAP_BYTES),
             #[cfg(test)]
             fail_row_lookup: AtomicBool::new(false),
@@ -643,13 +643,13 @@ impl PlaybackCache {
                     let path = self.dir.join(name.file_name());
                     self.media.validate_path(&path)?;
                     self.write_atomically(&path, &wav_bytes(&mix(&samples, len)))?;
-                    let mut uncached = self.uncached.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
                     if any_failed {
-                        uncached.insert(path.clone());
+                        fresh.remove(&path);
                     } else {
-                        uncached.remove(&path);
+                        fresh.insert(path.clone());
                     }
-                    drop(uncached);
+                    drop(fresh);
                     self.evict_to_cap(&path);
                     (to, Some(path))
                 }
@@ -677,12 +677,12 @@ impl PlaybackCache {
 
     /// A cached range file for this start, plan, and fingerprint.
     fn find_range(&self, from: i64, planned_to: i64, fp: u64) -> Option<(RangeName, PathBuf)> {
-        let uncached = self.uncached.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
         std::fs::read_dir(&self.dir)
             .ok()?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-            .filter(|e| !uncached.contains(&e.path()))
+            .filter(|e| fresh.contains(&e.path()))
             .find_map(|e| {
                 let name = RangeName::parse(e.file_name().to_str()?)?;
                 (name.from == from && name.planned_to == planned_to && name.fp == fp)
@@ -690,21 +690,29 @@ impl PlaybackCache {
             })
     }
 
-    /// Deletes every regular file in the folder, leaving symlinks and
-    /// subfolders, and creates the folder if it is missing. A range file it
-    /// cannot delete is never a hit, since it may be degraded.
+    /// Deletes every regular file in the folder it can read, leaving symlinks
+    /// and subfolders, and creates the folder if it is missing.
     pub(crate) fn wipe(&self) -> Result<()> {
         let _held = self.guard();
         self.ensure_dir()?;
-        let mut uncached = self.uncached.lock().unwrap_or_else(|e| e.into_inner());
         for entry in std::fs::read_dir(&self.dir)?.filter_map(|e| e.ok()) {
-            if entry.file_type().is_ok_and(|t| t.is_file())
-                && !remove_logged(&self.media, &entry.path())
-            {
-                uncached.insert(entry.path());
+            if entry.file_type().is_ok_and(|t| t.is_file()) {
+                self.delete(&entry.path());
             }
         }
         Ok(())
+    }
+
+    /// Deletes a cached file and drops it from `fresh`. Whether it succeeded.
+    fn delete(&self, path: &Path) -> bool {
+        let gone = remove_logged(&self.media, path);
+        if gone {
+            self.fresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(path);
+        }
+        gone
     }
 
     /// Deletes a segment file whose row is gone, a range file whose rows
@@ -763,7 +771,7 @@ impl PlaybackCache {
                 Some(CacheName::Segment { id, start }) => keyed.push(((id, start), entry.path())),
                 Some(CacheName::Range(name)) => ranges.push((name, entry.path())),
                 None => {
-                    remove_logged(&self.media, &entry.path());
+                    self.delete(&entry.path());
                 }
             }
         }
@@ -772,14 +780,14 @@ impl PlaybackCache {
         keyed.retain(|((_, start), path)| {
             let expired = cutoff.is_some_and(|c| *start < c);
             if expired {
-                remove_logged(&self.media, path);
+                self.delete(path);
             }
             !expired
         });
         ranges.retain(|(name, path)| {
             let expired = cutoff.is_some_and(|c| name.min_start < c);
             if expired {
-                remove_logged(&self.media, path);
+                self.delete(path);
             }
             !expired
         });
@@ -792,13 +800,13 @@ impl PlaybackCache {
             let live = lookup(&conn, &ids)?;
             for ((id, start), path) in keyed {
                 if !live.contains(&(id, start)) {
-                    remove_logged(&self.media, &path);
+                    self.delete(&path);
                 }
             }
         }
         for (name, path) in ranges {
             if range_fp(&conn, name.from, name.planned_to)? != name.fp {
-                remove_logged(&self.media, &path);
+                self.delete(&path);
             }
         }
         Ok(())
@@ -835,7 +843,7 @@ impl PlaybackCache {
             if total <= cap {
                 break;
             }
-            if remove_logged(&self.media, &path) {
+            if self.delete(&path) {
                 total -= len;
             }
         }
@@ -2751,6 +2759,55 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_file_from_before_a_restart_is_never_a_hit() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        let old = prep(&s, T, &c).await.range.unwrap().path;
+        // A restart whose wipe never reached the file.
+        let restarted = PlaybackCache::new(MediaManager::new(s.base_dir().to_path_buf()).unwrap());
+        assert!(old.exists());
+        let decoded = c.load(Ordering::SeqCst);
+        restarted.prepare_range(&s.pool, T, by_path(&c)).unwrap();
+        assert!(
+            c.load(Ordering::SeqCst) > decoded,
+            "the old file is not a hit"
+        );
+        let decoded = c.load(Ordering::SeqCst);
+        restarted.prepare_range(&s.pool, T, by_path(&c)).unwrap();
+        assert_eq!(c.load(Ordering::SeqCst), decoded, "the rewrite is a hit");
+    }
+
+    fn is_fresh(s: &Storage, path: &Path) -> bool {
+        s.playback.fresh.lock().unwrap().contains(path)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_reconcile_deletes_leaves_fresh() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        let path = prep(&s, T, &c).await.range.unwrap().path;
+        assert!(is_fresh(&s, &path));
+        short_predecessor(&s);
+        s.playback.reconcile(&s.pool, None).unwrap();
+        assert!(!path.exists());
+        assert!(!is_fresh(&s, &path));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_eviction_deletes_leaves_fresh() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        let first = prep(&s, T, &c).await.range.unwrap().path;
+        s.playback.cap_bytes.store(1, Ordering::SeqCst);
+        prep(&s, T + 1_000, &c).await;
+        assert!(!first.exists());
+        assert!(!is_fresh(&s, &first));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_range_write_evicts_to_the_byte_cap() {
         let (_d, s) = storage(2).await;
         let c = Arc::new(AtomicUsize::new(0));
@@ -2888,6 +2945,42 @@ mod tests {
             tries.load(Ordering::SeqCst),
             decoded,
             "a clean file is a hit"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_rewrite_of_a_vanished_clean_range_is_not_a_hit() {
+        let (_d, s) = storage(2).await;
+        seg(&s, "loud", T, 30_000, "system").await;
+        seg(&s, "flaky", T + 30_000, 30_000, "system").await;
+        let fail = Arc::new(AtomicBool::new(false));
+        let tries = Arc::new(AtomicUsize::new(0));
+        let decoder = |fail: &Arc<AtomicBool>, tries: &Arc<AtomicUsize>| {
+            let (fail, tries) = (Arc::clone(fail), Arc::clone(tries));
+            move |p: &Path| {
+                tries.fetch_add(1, Ordering::SeqCst);
+                if p.to_str().unwrap().contains("flaky-") && fail.swap(false, Ordering::SeqCst) {
+                    return Err("busy".to_string());
+                }
+                Ok(vec![0.1; 30_000 * 48])
+            }
+        };
+        let clean = s
+            .prepare_playback_range(T, decoder(&fail, &tries))
+            .await
+            .unwrap();
+        std::fs::remove_file(clean.range.unwrap().path).unwrap();
+        fail.store(true, Ordering::SeqCst);
+        s.prepare_playback_range(T, decoder(&fail, &tries))
+            .await
+            .unwrap();
+        let decoded = tries.load(Ordering::SeqCst);
+        s.prepare_playback_range(T, decoder(&fail, &tries))
+            .await
+            .unwrap();
+        assert!(
+            tries.load(Ordering::SeqCst) > decoded,
+            "the degraded rewrite is not a hit"
         );
     }
 

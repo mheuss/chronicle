@@ -123,22 +123,12 @@ mutation that shows it.
   about 250 ms under the 1.5 s target. Fix if that headroom shrinks: hand range
   prep's decoded rows to the scan.
 
-- **The playback cache's `uncached` set never shrinks on its own.** Review
-  ledger row 60, branch `mrheuss/chr-227-daemon-range-api`. Eviction or the
-  reconcile can delete a range file that was written after a decode failed. Its
-  path then stays in the set until a clean rewrite of the same name or the next
-  daemon start. Growth needs a decode failure each time, so it stays tiny. Fix:
-  drop the path from the set wherever a range file is deleted.
-
-- **Two range-prepare messages say slightly the wrong thing.** Review ledger
-  rows 63 and 64, branch `mrheuss/chr-227-daemon-range-api`. The lookbehind
-  warn reads "segment {id} fades in unseen", but the failed segment is the
-  one before the range. Its failure only means the range's first segment
-  faded in without it. Suggested text: "segment {id} before the range failed
-  to decode, so the fade-in skipped it". The `uncached` doc's "written after
-  any decode failed" can read as any earlier failure. It means a failure in
-  that file's own prepare: "Range files from a prepare where any decode
-  failed."
+- **A range-prepare warning says slightly the wrong thing.** Review ledger
+  row 63, branch `mrheuss/chr-227-daemon-range-api`. The lookbehind warn reads
+  "segment {id} fades in unseen", but the failed segment is the one before the
+  range. Its failure only means the range's first segment faded in without it.
+  Suggested text: "segment {id} before the range failed to decode, so the
+  fade-in skipped it".
 
 - **Nothing pins that the range bounds check runs before the exclusion
   wait.** Review ledger row 72, branch `mrheuss/chr-227-daemon-range-api`.
