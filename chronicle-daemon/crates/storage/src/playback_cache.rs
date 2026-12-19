@@ -94,28 +94,36 @@ impl RangeName {
     /// `None` for any name this would not write.
     pub(crate) fn parse(name: &str) -> Option<Self> {
         let body = name.strip_prefix("r-")?.strip_suffix(".wav")?;
-        let parts: Vec<&str> = body.split('-').collect();
-        let &[min_start, from, planned_to, to, fp] = parts.as_slice() else {
-            return None;
-        };
-        let num = |s: &str| -> Option<i64> {
-            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            s.parse().ok()
-        };
-        if fp.len() != 16 || !fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            return None;
-        }
+        let ([min_start, from, planned_to, to], fp) = range_fields(body)?;
         let n = Self {
-            min_start: num(min_start)?,
-            from: num(from)?,
-            planned_to: num(planned_to)?,
-            to: num(to)?,
-            fp: u64::from_str_radix(fp, 16).ok()?,
+            min_start,
+            from,
+            planned_to,
+            to,
+            fp,
         };
         (n.file_name() == name && n.from < n.to && n.to <= n.planned_to).then_some(n)
     }
+}
+
+/// The four numbers and the fingerprint of a range name's body, read field by
+/// field. Each number is an optional `-` and then digits, followed by a `-`.
+fn range_fields(body: &str) -> Option<([i64; 4], u64)> {
+    let mut rest = body;
+    let mut nums = [0i64; 4];
+    for n in &mut nums {
+        let sign = usize::from(rest.starts_with('-'));
+        let digits = rest[sign..].bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        *n = rest[..sign + digits].parse().ok()?;
+        rest = rest[sign + digits..].strip_prefix('-')?;
+    }
+    if rest.len() != 16 || !rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    Some((nums, u64::from_str_radix(rest, 16).ok()?))
 }
 
 pub(crate) enum CacheName {
@@ -1834,6 +1842,56 @@ mod tests {
         }
     }
 
+    const EDGES: [i64; 4] = [i64::MIN, -1, 0, i64::MAX];
+
+    #[test]
+    fn range_fields_read_any_i64_in_every_position() {
+        for v in EDGES {
+            for pos in 0..4 {
+                let mut nums = [7i64; 4];
+                nums[pos] = v;
+                let body = format!(
+                    "{}-{}-{}-{}-{:016x}",
+                    nums[0], nums[1], nums[2], nums[3], 0xabcu64
+                );
+                assert_eq!(range_fields(&body), Some((nums, 0xabc)), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn range_names_round_trip_at_the_ends_of_i64() {
+        for (min_start, from, to, planned_to) in [
+            (i64::MIN, i64::MIN, -1, 0),
+            (-1, -1, 0, i64::MAX),
+            (0, i64::MIN, -1, -1),
+            (i64::MAX, 0, i64::MAX, i64::MAX),
+        ] {
+            let n = range(min_start, from, planned_to, to, u64::MAX);
+            assert_eq!(
+                RangeName::parse(&n.file_name()),
+                Some(n),
+                "{}",
+                n.file_name()
+            );
+        }
+    }
+
+    #[test]
+    fn range_names_with_a_doubled_sign_are_rejected() {
+        let fp = format!("{:016x}", 1u64);
+        for body in [
+            format!("--5-0-10-10-{fp}"),
+            format!("5--0-10-10-{fp}"),
+            format!("5---1-10-10-{fp}"),
+            format!("-0-0-10-10-{fp}"),
+            format!("5-0-10-10--{fp}"),
+            format!("5-0-10-10-{fp}-"),
+        ] {
+            assert_eq!(RangeName::parse(&format!("r-{body}.wav")), None, "{body}");
+        }
+    }
+
     #[test]
     fn range_names_round_trip() {
         let n = range(1, 2, 60_002, 30_002, 0xdead_beef);
@@ -1850,7 +1908,7 @@ mod tests {
             "r-1-2-3-4-00000000deadbeef.wav",
             "r-1-3-3-3-00000000deadbeef.wav",
             "r-01-2-3-3-00000000deadbeef.wav",
-            "r--1-2-3-3-00000000deadbeef.wav",
+            "r---1-2-3-3-00000000deadbeef.wav",
             "r-1-2-3-00000000deadbeef.wav",
             ".r-1-2-3-3-00000000deadbeef.wav.tmp-1-0",
         ] {
@@ -2321,6 +2379,22 @@ mod tests {
         let second = prep(&s, T, &c).await;
         assert_eq!(second.range.unwrap().to_ms, T + 60_000);
         assert!(c.load(Ordering::SeqCst) > decoded, "a miss decodes again");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_from_a_row_with_a_negative_start_hits_and_is_evicted() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", -10_000, 30_000, "system").await;
+        prep(&s, 0, &c).await;
+        let decoded = c.load(Ordering::SeqCst);
+        prep(&s, 0, &c).await;
+        assert_eq!(c.load(Ordering::SeqCst), decoded, "the second prepare hits");
+        s.playback.cap_bytes.store(1, Ordering::SeqCst);
+        for from in [1_000, 2_000, 3_000] {
+            prep(&s, from, &c).await;
+        }
+        assert_eq!(cache_files(&s).len(), 1, "eviction counts every range file");
     }
 
     #[tokio::test(flavor = "multi_thread")]
