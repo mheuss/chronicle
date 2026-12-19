@@ -897,6 +897,7 @@ struct PlaybackControllerTests {
         h.replies = [Harness.reply(Harness.range(target, target + 60_000))]
         h.controller.seek(toMs: target)
         await h.waitUntil { h.controller.state == .ready }
+        #expect(h.requests.last == target)
         #expect(h.players.last?.plays == 0)
         #expect(!h.controller.isPlaying)
     }
