@@ -518,6 +518,114 @@ struct PlaybackControllerTests {
         #expect(player.plays == 1)
     }
 
+    // MARK: Stops (design 5.2, 5.3)
+
+    static let silenceStop = PlaybackStop(kind: .silence, resumeAtMs: Harness.start + 400_000, resumeFound: true)
+    static let skipStop = PlaybackStop(kind: .silence, resumeAtMs: Harness.start + 720_000, resumeFound: false)
+
+    @Test func aStopWithARangeIsHeldUntilThatItemEnds() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(Harness.second, stop: Self.gapStop)]
+        player.send(.progressed(41))
+        await h.waitUntil { player.queue.count == 2 }
+        player.send(.ended)
+        #expect(h.controller.state == .ready)
+        #expect(h.controller.isPlaying)
+        player.send(.progressed(45))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.prepareCalls == 2)
+        player.send(.ended)
+        #expect(h.controller.state == .stopped(Self.gapStop))
+        #expect(h.controller.positionMs == Harness.second.toMs)
+        #expect(!h.controller.isPlaying)
+        #expect(player.stopped)
+    }
+
+    @Test func aStopWithNoRangeIsHeldUntilTheLastItemEnds() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(nil, stop: Self.silenceStop)]
+        player.send(.progressed(41))
+        await h.waitUntil { h.prepareCalls == 2 && h.replies.isEmpty }
+        await Task.yield()
+        #expect(h.controller.state == .ready)
+        player.send(.ended)
+        #expect(h.controller.state == .stopped(Self.silenceStop))
+        #expect(h.prepareCalls == 2)
+    }
+
+    @Test func aFailedQueuedItemDropsItsHeldStop() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(Harness.second, stop: Self.gapStop)]
+        player.send(.progressed(41))
+        await h.waitUntil { player.queue.count == 2 }
+        h.replies = [Harness.reply(Harness.second)]
+        player.send(.failed, from: try #require(player.queue.last?.id))
+        await h.waitUntil { h.prepareCalls == 3 && player.queue.count == 2 }
+        player.send(.ended)
+        h.replies = [Harness.reply(Harness.range(Harness.second.toMs, Harness.second.toMs + 60_000))]
+        player.send(.progressed(41))
+        await h.waitUntil { player.queue.count == 2 }
+        #expect(h.requests.last == Harness.second.toMs)
+    }
+
+    @Test func aStopReplyAfterTheLastItemEndedAppliesAtOnce() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        let held = HeldRead()
+        h.held = held
+        h.replies = [Harness.reply(nil, stop: Self.gapStop)]
+        player.send(.progressed(41))
+        await h.waitUntil { h.prepareCalls == 2 }
+        player.send(.ended)
+        await held.release()
+        await h.waitUntil { h.controller.state != .ready }
+        #expect(h.controller.state == .stopped(Self.gapStop))
+    }
+
+    @Test func aFirstReplyWithARangeAndAStopHoldsIt() async throws {
+        let h = Harness()
+        h.replies = [Harness.reply(Harness.first, stop: Self.gapStop)]
+        h.controller.play()
+        await h.waitUntil { h.controller.state == .ready }
+        let player = try #require(h.players.last)
+        player.send(.progressed(45))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.prepareCalls == 1)
+        player.send(.ended)
+        #expect(h.controller.state == .stopped(Self.gapStop))
+    }
+
+    @Test func continueAtAGapStopPreparesFromResumeAtAndPlays() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(nil, stop: Self.gapStop)]
+        player.send(.progressed(41))
+        await h.waitUntil { h.prepareCalls == 2 && h.replies.isEmpty }
+        player.send(.ended)
+        let later = Harness.range(Harness.start + 900_000, Harness.start + 960_000)
+        h.replies = [Harness.reply(later)]
+        h.controller.play()
+        await h.waitUntil { h.controller.state == .ready }
+        #expect(h.requests.last == Harness.start + 900_000)
+        #expect(h.players.last?.plays == 1)
+        #expect(h.controller.isPlaying)
+    }
+
+    @Test func skipAheadAtASilenceStopPreparesFromTheScanEnd() async throws {
+        let h = Harness()
+        h.replies = [Harness.reply(nil, stop: Self.skipStop)]
+        h.controller.play()
+        await h.waitUntil { h.controller.state != .preparing }
+        h.replies = [Harness.reply(nil, stop: Self.skipStop)]
+        h.controller.play()
+        await h.waitUntil { h.prepareCalls == 2 && h.controller.state != .preparing }
+        #expect(h.requests == [Harness.start, Harness.start + 720_000])
+        #expect(h.controller.state == .stopped(Self.skipStop))
+    }
+
     // MARK: Recovery
 
     static let otherFile = PlaybackRange(path: "/c/r-other.wav", fromMs: Harness.start + 7_000, toMs: Harness.start + 67_000)

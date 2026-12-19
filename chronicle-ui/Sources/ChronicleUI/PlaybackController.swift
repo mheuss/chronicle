@@ -88,9 +88,12 @@ final class PlaybackController {
     /// The item whose 20 s mark already asked for the next range.
     private var prefetchedFor: Int?
     private var prefetchPending = false
-    /// The `fromMs` of the last prefetch that failed. A second failure from
-    /// the same point, with nothing left to play, ends playback.
+    /// The `fromMs` of a failed prefetch, until the next one succeeds. A
+    /// second failure from that point, with nothing left to play, ends
+    /// playback.
     private var failedAskFrom: Int64?
+    /// A stop that applies when the item with this id ends.
+    private var heldStop: (itemId: Int, stop: PlaybackStop)?
 
     private let autoplay: AutoplayRequests?
     /// Cleared by teardown, so a closed window's controller that a prepare
@@ -216,6 +219,7 @@ final class PlaybackController {
             if let run = reply.run { self.run = run }
             if let range = reply.range {
                 load(range)
+                if let stop = reply.stop { heldStop = (items[0].id, stop) }
             } else if first && reply.run == nil {
                 state = .removed
             } else if let stop = reply.stop {
@@ -283,7 +287,7 @@ final class PlaybackController {
     }
 
     private func prefetchIfDue() {
-        guard items.count == 1, !prefetchPending, prefetchedFor != items[0].id else { return }
+        guard items.count == 1, heldStop == nil, !prefetchPending, prefetchedFor != items[0].id else { return }
         guard items[0].range.toMs - positionMs <= Self.prefetchLeadMs else { return }
         prefetchedFor = items[0].id
         startPrefetch(from: items[0].range.toMs)
@@ -323,14 +327,22 @@ final class PlaybackController {
             return
         }
         if let run = reply.run { self.run = run }
-        guard let range = reply.range else { return }
         let waiting = items.isEmpty
-        enqueue(range)
-        if waiting {
-            positionMs = range.fromMs
-            if wantsPlaying {
-                player?.play()
-                isPlaying = true
+        if let range = reply.range {
+            enqueue(range)
+            if let stop = reply.stop { heldStop = (items[items.count - 1].id, stop) }
+            if waiting {
+                positionMs = range.fromMs
+                if wantsPlaying {
+                    player?.play()
+                    isPlaying = true
+                }
+            }
+        } else if let stop = reply.stop {
+            if waiting {
+                applyStop(stop)
+            } else {
+                heldStop = (items[items.count - 1].id, stop)
             }
         }
     }
@@ -339,7 +351,10 @@ final class PlaybackController {
         let ended = items.removeFirst()
         positionMs = items.first?.range.fromMs ?? ended.range.toMs
         guard items.isEmpty else { return }
-        if !prefetchPending {
+        if let held = heldStop, held.itemId == ended.id {
+            heldStop = nil
+            applyStop(held.stop)
+        } else if !prefetchPending {
             startPrefetch(from: ended.range.toMs)
         }
     }
@@ -350,6 +365,7 @@ final class PlaybackController {
     private func queuedItemFailed(at index: Int) {
         let queued = items.remove(at: index)
         player?.remove(id: queued.id)
+        if heldStop?.itemId == queued.id { heldStop = nil }
         guard retryAvailable, !prefetchPending else { return }
         retryAvailable = false
         lastFailureAtMs = queued.range.fromMs
@@ -384,6 +400,7 @@ final class PlaybackController {
         prefetchPending = false
         prefetchedFor = nil
         failedAskFrom = nil
+        heldStop = nil
     }
 }
 
