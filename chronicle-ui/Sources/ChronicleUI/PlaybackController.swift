@@ -73,8 +73,8 @@ final class PlaybackController {
     private var nextItemId = 0
     /// Only the first reply can mean the audio was removed.
     private var hasReplied = false
-    /// Bumped by each fresh prepare, by a stop, and by teardown. Work tagged
-    /// with an older value is dropped.
+    /// Bumped by each fresh prepare, by a stop, by a failure with no retry
+    /// left, and by teardown. Work tagged with an older value is dropped.
     private var generation = 0
     private var wantsPlaying = false
     /// False once a failure uses the retry. Progress 1 s past that failure,
@@ -102,7 +102,6 @@ final class PlaybackController {
         watchRequests()
     }
 
-
     /// Plays at once when a search-result click opened this window.
     func start(autoplay wanted: Bool) {
         if wanted { play() }
@@ -122,7 +121,6 @@ final class PlaybackController {
             }
         }
     }
-
 
     func play() {
         wantsPlaying = true

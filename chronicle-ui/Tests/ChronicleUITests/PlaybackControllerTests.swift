@@ -82,7 +82,6 @@ final class FakePlayer: AudioPlaying {
     }
 }
 
-
 @MainActor
 final class Harness {
     let ref: TranscriptRef
