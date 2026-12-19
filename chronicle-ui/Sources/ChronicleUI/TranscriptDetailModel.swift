@@ -112,6 +112,14 @@ enum PlaybackTime {
     }
 
     private static func unit(_ n: Int) -> String { n == 1 ? "1 second" : "\(n) seconds" }
+
+    /// The scrubber's span: the run, widened to hold the play head when it
+    /// has moved past a capped run edge.
+    static func bounds(run: PlaybackRun?, positionMs: Int64) -> ClosedRange<Int64> {
+        let lower = min(run?.startMs ?? positionMs, positionMs)
+        let upper = max(run?.endMs ?? positionMs, positionMs, lower + 1)
+        return lower...upper
+    }
 }
 
 /// The display name for a stored `source` value.

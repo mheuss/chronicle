@@ -58,6 +58,14 @@ struct TranscriptDetailModelTests {
         #expect(h.controller.isPlaying)
     }
 
+    @Test("the scrubber spans the run, and widens to hold a play head past a capped edge")
+    func scrubberBounds() {
+        let run = PlaybackRun(startMs: 1_000, endMs: 9_000)
+        #expect(PlaybackTime.bounds(run: run, positionMs: 5_000) == 1_000...9_000)
+        #expect(PlaybackTime.bounds(run: run, positionMs: 9_500) == 1_000...9_500)
+        #expect(PlaybackTime.bounds(run: nil, positionMs: 5_000) == 5_000...5_001)
+    }
+
     @Test("a time that is not a finite number reads as zero")
     func playbackTimeNotFinite() {
         #expect(PlaybackTime.clock(.nan) == "0:00")

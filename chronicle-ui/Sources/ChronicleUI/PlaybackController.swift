@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 
-/// What a player reports about the item it was given.
+/// What a player reports about one of its items.
 enum PlayerEvent: Equatable {
     case ready
     case progressed(Double)
@@ -9,15 +9,13 @@ enum PlayerEvent: Equatable {
     case failed
 }
 
-/// The slice of a media player the controller drives.
+/// The slice of a queue player the controller drives. The controller names
+/// each item, and every event carries the name of the item it came from.
 @MainActor
 protocol AudioPlaying: AnyObject {
-    func load(url: URL, events: @escaping @MainActor (PlayerEvent) -> Void)
-    /// Appends an item. Each of its events carries `id`.
     func enqueue(id: Int, url: URL, events: @escaping @MainActor (Int, PlayerEvent) -> Void)
     func play()
     func pause()
-    func seek(to seconds: Double)
     /// Seeks inside item `id` if it is still current.
     func seek(id: Int, to seconds: Double)
     /// Makes the next item current if item `id` is still current.
@@ -27,7 +25,12 @@ protocol AudioPlaying: AnyObject {
     func stop()
 }
 
-/// Plays one Transcript window's segment.
+extension PlaybackRange {
+    func covers(_ ms: Int64) -> Bool { fromMs <= ms && ms < toMs }
+}
+
+/// Plays a Transcript window's audio as mixed clock-time ranges, from the
+/// matched segment's start.
 @MainActor
 @Observable
 final class PlaybackController {
@@ -35,6 +38,7 @@ final class PlaybackController {
         case idle
         case preparing
         case ready
+        case stopped(PlaybackStop)
         case removed
         case failed(String)
     }
@@ -43,26 +47,41 @@ final class PlaybackController {
 
     private(set) var state: State = .idle
     private(set) var isPlaying = false
-    private(set) var elapsed: Double = 0
-    private(set) var duration: Double = 0
+    /// The play head's clock time, in ms.
+    private(set) var positionMs: Int64
+    /// The run around the play head, from the latest reply that carried one.
+    private(set) var run: PlaybackRun?
+
+    var canSeek: Bool {
+        switch state {
+        case .ready, .stopped: true
+        case .idle, .preparing, .removed, .failed: false
+        }
+    }
+
+    private struct Item {
+        let id: Int
+        let range: PlaybackRange
+    }
 
     private let ref: TranscriptRef
-    private let prepare: @MainActor (TranscriptRef) async throws -> Playback?
+    private let prepare: @MainActor (Int64) async throws -> PlaybackRangeReply
     private let makePlayer: @MainActor () -> any AudioPlaying
     private var player: (any AudioPlaying)?
-    /// Bumped for each new item, by recovery, and by teardown. Work tagged with
-    /// an older value is dropped.
+    /// The current item first.
+    private var items: [Item] = []
+    private var nextItemId = 0
+    /// Only the first reply can mean the audio was removed.
+    private var hasReplied = false
+    /// Bumped by each fresh prepare, by a stop, and by teardown. Work tagged
+    /// with an older value is dropped.
     private var generation = 0
     private var wantsPlaying = false
-    /// Set by `.ended` until the next seek, restart, or load. A late progress
-    /// event does not move `elapsed` back from the end.
-    private var atEnd = false
-    /// False once a failure uses the retry. Progress 1 s past that failure, a
-    /// fresh Play, or a restart from the end restores it.
+    /// False once a failure uses the retry. Progress 1 s past that failure,
+    /// or a fresh Play or seek, restores it.
     private var retryAvailable = true
-    /// Where the last retried failure happened. Cleared once progress gets
-    /// 1 s past it, by a fresh Play, or by a restart from the end.
-    private var lastFailureAt: Double?
+    /// The clock time of the last retried failure.
+    private var lastFailureAtMs: Int64?
 
     private let autoplay: AutoplayRequests?
     /// Cleared by teardown, so a closed window's controller that a prepare
@@ -72,15 +91,17 @@ final class PlaybackController {
     init(
         ref: TranscriptRef,
         autoplay: AutoplayRequests? = nil,
-        prepare: @escaping @MainActor (TranscriptRef) async throws -> Playback?,
+        prepare: @escaping @MainActor (Int64) async throws -> PlaybackRangeReply,
         makePlayer: @escaping @MainActor () -> any AudioPlaying
     ) {
         self.ref = ref
         self.autoplay = autoplay
         self.prepare = prepare
         self.makePlayer = makePlayer
+        positionMs = ref.startTimestampMs
         watchRequests()
     }
+
 
     /// Plays at once when a search-result click opened this window.
     func start(autoplay wanted: Bool) {
@@ -102,25 +123,20 @@ final class PlaybackController {
         }
     }
 
+
     func play() {
         wantsPlaying = true
-        guard state == .ready, let player else {
-            if state != .preparing {
-                retryAvailable = true
-                lastFailureAt = nil
-                startPrepare(resumeAt: 0)
-            }
+        switch state {
+        case .preparing:
             return
+        case .ready where player != nil && !items.isEmpty:
+            player?.play()
+            isPlaying = true
+        case .stopped(let stop):
+            freshStart(from: stop.resumeAtMs ?? positionMs)
+        case .idle, .ready, .removed, .failed:
+            freshStart(from: positionMs)
         }
-        if atEnd || (duration > 0 && elapsed >= duration) {
-            player.seek(to: 0)
-            elapsed = 0
-            atEnd = false
-            retryAvailable = true
-            lastFailureAt = nil
-        }
-        player.play()
-        isPlaying = true
     }
 
     func pause() {
@@ -130,9 +146,8 @@ final class PlaybackController {
     }
 
     /// Stops playback for a closing window. Any reply or player event still in
-    /// flight is dropped. A ready controller stays `.ready` with no player, and a
-    /// later `play()` prepares again from 0. It stops consuming autoplay requests
-    /// for good.
+    /// flight is dropped. A later `play()` prepares again from the play head.
+    /// It stops consuming autoplay requests for good.
     func teardown() {
         watching = false
         generation += 1
@@ -141,104 +156,153 @@ final class PlaybackController {
         if state == .preparing { state = .idle }
     }
 
-    func seek(to seconds: Double) {
-        player?.seek(to: seconds)
-        elapsed = seconds
-        atEnd = false
+    /// Moves the play head to a clock time. Each seek restores the retry.
+    func seek(toMs target: Int64) {
+        guard canSeek else { return }
+        if case .ready = state, let current = items.first, current.range.covers(target) {
+            player?.seek(id: current.id, to: Self.seconds(target - current.range.fromMs))
+            positionMs = target
+            retryAvailable = true
+            lastFailureAtMs = nil
+            return
+        }
+        freshStart(from: target)
     }
 
-    private func startPrepare(resumeAt position: Double) {
+    private static func seconds(_ ms: Int64) -> Double { Double(ms) / 1000 }
+
+    private func freshStart(from ms: Int64) {
+        retryAvailable = true
+        lastFailureAtMs = nil
+        startPrepare(from: ms)
+    }
+
+    /// Drops the player and its queue, then prepares the range at `ms`.
+    private func startPrepare(from ms: Int64) {
+        generation += 1
+        releasePlayer()
+        positionMs = ms
         state = .preparing
         let gen = generation
         Task {
-            let result: Result<Playback?, any Error>
-            do {
-                result = .success(try await prepare(ref))
-            } catch {
-                result = .failure(error)
-            }
+            let result = await ask(from: ms)
             guard gen == generation else { return }
-            apply(result, resumeAt: position)
+            applyLoad(result)
         }
     }
 
-    private func apply(_ result: Result<Playback?, any Error>, resumeAt position: Double) {
+    private func ask(from ms: Int64) async -> Result<PlaybackRangeReply, any Error> {
+        do {
+            return .success(try await prepare(ms))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func applyLoad(_ result: Result<PlaybackRangeReply, any Error>) {
         switch result {
-        case .success(let playback?):
-            load(playback, resumeAt: position)
-        case .success(nil):
-            releasePlayer()
-            state = .removed
+        case .success(let reply):
+            let first = !hasReplied
+            hasReplied = true
+            if let run = reply.run { self.run = run }
+            if let range = reply.range {
+                load(range)
+            } else if first && reply.run == nil {
+                state = .removed
+            } else if let stop = reply.stop {
+                applyStop(stop)
+            } else {
+                state = .failed(Self.couldNotPlay)
+            }
         case .failure(let error as IPCError) where error.isConnectionLoss:
-            releasePlayer()
             wantsPlaying = false
             state = .idle
         case .failure:
-            releasePlayer()
             state = .failed(Self.couldNotPlay)
         }
     }
 
-    private func load(_ playback: Playback, resumeAt position: Double) {
-        releasePlayer()
-        generation += 1
-        let gen = generation
+    private func load(_ range: PlaybackRange) {
         let next = makePlayer()
         player = next
-        duration = Double(playback.durationMs) / 1000
-        next.load(url: URL(fileURLWithPath: playback.path)) { [weak self] event in
-            self?.handle(event, from: gen)
-        }
         state = .ready
-        atEnd = false
-        elapsed = position
-        if position > 0 {
-            next.seek(to: position)
-        }
+        positionMs = range.fromMs
+        enqueue(range)
         if wantsPlaying {
             next.play()
             isPlaying = true
         }
     }
 
-    private func handle(_ event: PlayerEvent, from gen: Int) {
-        guard gen == generation else { return }
+    private func enqueue(_ range: PlaybackRange) {
+        guard let player else { return }
+        nextItemId += 1
+        let id = nextItemId
+        items.append(Item(id: id, range: range))
+        player.enqueue(id: id, url: URL(fileURLWithPath: range.path)) { [weak self] item, event in
+            self?.handle(event, from: item)
+        }
+    }
+
+    /// Item ids never repeat, and a release empties `items`, so an event from
+    /// an item that is no longer queued finds nothing and is dropped.
+    private func handle(_ event: PlayerEvent, from id: Int) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         switch event {
         case .ready:
             break
         case .progressed(let seconds):
-            if !atEnd { elapsed = seconds }
-            if let failedAt = lastFailureAt, seconds >= failedAt + 1 {
-                retryAvailable = true
-                lastFailureAt = nil
-            }
+            guard index == 0 else { return }
+            progressed(seconds)
         case .ended:
-            isPlaying = false
-            wantsPlaying = false
-            atEnd = true
-            elapsed = duration
+            guard index == 0 else { return }
+            itemEnded()
         case .failed:
             recover()
         }
     }
 
+    private func progressed(_ seconds: Double) {
+        guard seconds.isFinite else { return }
+        let range = items[0].range
+        positionMs = min(range.fromMs + Int64((seconds * 1000).rounded()), range.toMs)
+        if let failedAt = lastFailureAtMs, positionMs >= failedAt + 1000 {
+            retryAvailable = true
+            lastFailureAtMs = nil
+        }
+    }
+
+    private func itemEnded() {
+        let ended = items.removeFirst()
+        positionMs = ended.range.toMs
+        isPlaying = false
+        wantsPlaying = false
+    }
+
     private func recover() {
-        let position = elapsed
-        // Retires the failed item, so its second failure signal is dropped.
-        generation += 1
-        releasePlayer()
+        let position = positionMs
         guard retryAvailable else {
+            generation += 1
+            releasePlayer()
             state = .failed(Self.couldNotPlay)
             return
         }
         retryAvailable = false
-        lastFailureAt = position
-        startPrepare(resumeAt: position)
+        lastFailureAtMs = position
+        startPrepare(from: position)
+    }
+
+    private func applyStop(_ stop: PlaybackStop) {
+        generation += 1
+        releasePlayer()
+        wantsPlaying = false
+        state = .stopped(stop)
     }
 
     private func releasePlayer() {
         player?.stop()
         player = nil
+        items = []
         isPlaying = false
     }
 }
@@ -274,10 +338,6 @@ final class AVQueuePlayback: AudioPlaying {
         entry.events(entry.id, .progressed(item.currentTime().seconds))
     }
 
-    func load(url: URL, events: @escaping @MainActor (PlayerEvent) -> Void) {
-        enqueue(id: 0, url: url) { _, event in events(event) }
-    }
-
     func enqueue(id: Int, url: URL, events: @escaping @MainActor (Int, PlayerEvent) -> Void) {
         let item = AVPlayerItem(url: url)
         let status = item.observe(\.status) { item, _ in
@@ -309,7 +369,7 @@ final class AVQueuePlayback: AudioPlaying {
     func play() { player.play() }
     func pause() { player.pause() }
 
-    func seek(to seconds: Double) {
+    private func seek(to seconds: Double) {
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 1000))
     }
 
