@@ -535,6 +535,12 @@ mod tests {
                     ok: true,
                     playback: None,
                 },
+                Request::PreparePlaybackRange { .. } => Response::PreparePlaybackRange {
+                    ok: true,
+                    range: None,
+                    run: None,
+                    stop: None,
+                },
                 Request::PauseCapture => Response::PauseCapture {
                     ok: true,
                     paused: false,

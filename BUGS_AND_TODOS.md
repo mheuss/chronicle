@@ -31,6 +31,150 @@ mutation that shows it.
   `.claude/worktrees/`, as one directory entry, so the files inside it would
   no longer match and would be reported as strays (PR #95 review).
 
+## Playback timeline
+
+- **The walk's `<=` edge rule is pinned only with 5 s of slack.** Review
+  ledger row 9, branch `mrheuss/chr-227-daemon-range-api`. Mutation that
+  survives: change `hi - end <= GAP_MS` to `<` in `walk_run` (or the matching
+  `start - lo` line). Fix: add a case where a row ends exactly `GAP_MS` before
+  the window edge and the next row starts at the edge. For example, use rows
+  `[-30_000, 3_590_000)` and `[3_600_000, 3_630_000)` from `at = 0`. Add the
+  mirror case on the lower edge.
+
+- **The lookahead test builds a run the join rule would split.** Review
+  ledger row 10, branch `mrheuss/chr-227-daemon-range-api`.
+  `lookahead_excludes_a_row_that_crosses_planned_to` has a 15 s gap inside its
+  hand-built `Run`. Fix: start its second row at 40_000, so the fixture is a
+  run `joined_runs` could produce.
+
+- **A few small timeline paths have no test.** Review ledger row 8, branch
+  `mrheuss/chr-227-daemon-range-api`. `Source::from_column`, an error from
+  `walk_run`'s `rows_in`, and a walk capped on one side only. Mutations that
+  survive: return `None` for `"mic"` in `from_column`, or swap
+  `start_capped` and `end_capped` in a one-sided case.
+
+- **`Track.source` is never read.** Review ledger row 16, branch
+  `mrheuss/chr-227-daemon-range-api`. Each `Track` is one source, and
+  `window_levels` only iterates them, so the label is never consulted. Fix:
+  drop the field and the `source` argument of the test helper `track`. Or read
+  it in a per-source log line, if one is ever added.
+
+- **The `synth` fixtures ship in the storage crate's public API.** Review
+  ledger row 18, branch `mrheuss/chr-227-daemon-range-api`. The daemon's
+  handler tests import them, and the crate has no `test-support` feature.
+  Fix: gate `pub mod synth` behind `#[cfg(any(test, feature = "test-support"))]`
+  and enable that feature from the daemon's dev-dependencies.
+
+- **A row that covers part of a window has its level diluted.** Review ledger
+  row 19, branch `mrheuss/chr-227-daemon-range-api`. `window_levels` takes the
+  RMS over the whole second. So 200 ms of speech at -50 dBFS in an otherwise
+  empty window measures about -57 dBFS. It reads `Silent`. It only affects row
+  edges, since gaps of 10 s or less join a run. Fix if it shows up: take the
+  RMS over the covered part only.
+
+- **`Level::Uncovered`'s doc says "shorter than 1 s".** Review ledger row 21,
+  branch `mrheuss/chr-227-daemon-range-api`. A window cut only by the run end
+  still reads a full second of samples. Fix: "a quiet window cut short by the
+  scan end or the run's end", as the `window_levels` doc says.
+
+- **`place_track`'s sort has no unit test.** Review ledger row 23, branch
+  `mrheuss/chr-227-daemon-range-api`. Mutation that survives: delete the
+  `sort_by_key` in `place_track`. The range prepare passes its lookbehind row
+  after the planned rows, so without the sort a range boundary would click.
+  Only the Opus handoff test in the handler covers it. Fix: pass
+  `[(b, …), (a_short, …)]` with `from = 1_000` and assert `out[0] == 0.0`.
+
+- **The fade-in's adjacency check has no test.** Review ledger row 24, branch
+  `mrheuss/chr-227-daemon-range-api`. Mutation that survives:
+  `short_end == Some(row.start)` to `short_end.is_some()`. The effect is an
+  extra fade-in after a gap. Fix: a short segment followed by a segment that
+  starts later, asserting the follower's first sample is untouched.
+
+- **The fade guards for very short decodes have no test.** Review ledger row
+  25, branch `mrheuss/chr-227-daemon-range-api`. Mutation that survives:
+  drop either `.min(samples.len())` in `place_track`. A decode under 96
+  samples, such as a short final flush, would then panic. Fix: a 10-sample
+  decode followed by an adjacent segment.
+
+- **The clamp test can't tell a clamp from a saturating cast.** Review ledger
+  row 26, branch `mrheuss/chr-227-daemon-range-api`. `f32 as i16` saturates,
+  so `+1.8` writes 32767 either way. Fix: add a `-1.8` case, which writes
+  -32767 with the clamp and -32768 without it.
+
+- **`FADE_SAMPLES` is the literal 96.** Review ledger row 27, branch
+  `mrheuss/chr-227-daemon-range-api`. Fix: `2 * SAMPLES_PER_MS as usize`, so
+  the "2 ms" doc stays true if the rate changes.
+
+- **`place_track` copies each whole decode.** Review ledger row 28, branch
+  `mrheuss/chr-227-daemon-range-api`. About 5.8 MB per 30 s segment, a few per
+  range. Fix if it shows in a profile: copy only the clipped, in-buffer part.
+
+- **A failed delete still lowers the cache total.** Review ledger row 33,
+  branch `mrheuss/chr-227-daemon-range-api`. In `evict_to_cap`, `total -= len`
+  runs even when `remove_logged` fails. The folder can then stay over the cap
+  until the next miss. CHR-50's count cap behaved the same way, and the failure
+  is logged. Fix: lower `total` only when the delete succeeds.
+
+- **A range miss copies decoded audio more than it needs to.** Review ledger
+  row 53, branch `mrheuss/chr-227-daemon-range-api`. `tracks_of` clones each
+  decoded sample vector before `place_track` copies it again. A miss then holds
+  about twice the decoded audio. It fits ADR-026's time budget. Fix if a
+  profile shows it: pass references into `tracks_of`.
+
+- **A range miss decodes the scan's first rows twice.** Review ledger row 84,
+  branch `mrheuss/chr-227-daemon-range-api`. Range prep decodes `[from,
+  planned_to + SILENCE_MS)`. The resume scan then starts at `to` and decodes
+  its first chunk again. That is about 8 rows on the worst-case timing test, or
+  roughly 150 to 250 ms. A hit skips range prep. The worst case still lands
+  about 250 ms under the 1.5 s target. Fix if that headroom shrinks: hand range
+  prep's decoded rows to the scan.
+
+- **The playback cache's `uncached` set never shrinks on its own.** Review
+  ledger row 60, branch `mrheuss/chr-227-daemon-range-api`. Eviction or the
+  reconcile can delete a range file that was written after a decode failed. Its
+  path then stays in the set until a clean rewrite of the same name or the next
+  daemon start. Growth needs a decode failure each time, so it stays tiny. Fix:
+  drop the path from the set wherever a range file is deleted.
+
+- **Two range-prepare messages say slightly the wrong thing.** Review ledger
+  rows 63 and 64, branch `mrheuss/chr-227-daemon-range-api`. The lookbehind
+  warn reads "segment {id} fades in unseen", but the failed segment is the
+  one before the range. Its failure only means the range's first segment
+  faded in without it. Suggested text: "segment {id} before the range failed
+  to decode, so the fade-in skipped it". The `uncached` doc's "written after
+  any decode failed" can read as any earlier failure. It means a failure in
+  that file's own prepare: "Range files from a prepare where any decode
+  failed."
+
+- **Nothing pins that the range bounds check runs before the exclusion
+  wait.** Review ledger row 72, branch `mrheuss/chr-227-daemon-range-api`.
+  Mutation that survives: move the `CLOCK_MS` check below
+  `wait_for_ui_exclusion()` in the `PreparePlaybackRange` arm. A bad request
+  would then ask for a refresh and wait up to 500 ms. Fix: with a refresh
+  pending and no runner, assert an out-of-clock request returns in under
+  100 ms.
+
+- **`write_tone` repeats `write_samples`.** Review ledger row 73, branch
+  `mrheuss/chr-227-daemon-range-api`. Both test helpers in `ipc_handler.rs`
+  create the folder and run the encoder. Fix: build the tone's samples and
+  call `write_samples`.
+
+- **`window_levels` can overflow near `i64::MAX`.** Review ledger row 131,
+  branch `mrheuss/chr-227-daemon-range-api`. `ws + WINDOW_MS` at
+  `playback_timeline.rs` `window_levels` is not saturated. Repro: store one row
+  `[i64::MAX - 20_000, i64::MAX - 1)`, then call
+  `Storage::prepare_playback_range(i64::MAX - 10_500, ..)` in a debug build. It
+  panics with "attempt to add with overflow". The IPC handler rejects that
+  `from_ms`, and capture never writes such a timestamp. Fix: use
+  `ws.saturating_add(WINDOW_MS)` at both adds.
+
+- **Rows the stop queries filter are skipped without a log line.** Review
+  ledger row 132, branch `mrheuss/chr-227-daemon-range-api`. `stop_after` and
+  the growth check in `stop_after_run` filter invalid rows in SQL and never
+  call `log_invalid_row`. Repro: no run at `from`, an empty row 2 h later, and
+  a valid row 3 h later. The `Gap` skips the empty row with no debug line. No
+  audio is lost. Fix if it matters: select the skipped ids and log them.
+
 ## UI tests
 
 - **`runHelperGivesUpAtTheTimeout` can't tell whether the child was killed.**
