@@ -10,6 +10,8 @@ struct TranscriptDetailModelTests {
         let utc = try #require(TimeZone(identifier: "UTC"))
         let text = PlaybackTime.clockTime(1_700_000_000_000, timeZone: utc, locale: Locale(identifier: "en_US"))
         #expect(text.contains("10:13:20"))
+        let gb = PlaybackTime.clockTime(1_700_000_000_000 + 12 * 3_600_000, timeZone: utc, locale: Locale(identifier: "en_GB"))
+        #expect(gb.contains("22:13:20"))
     }
 
     @Test("each stop kind has its own notice")
@@ -21,14 +23,16 @@ struct TranscriptDetailModelTests {
 
     @Test("gap and silence stops offer Continue, an unfound resume offers Skip ahead, an end offers neither")
     func stopNoticeAction() {
-        let clock: (Int64) -> String = { _ in "3:00:00 PM" }
+        let clock: (Int64) -> String = { "t\($0)" }
         let gap = PlaybackStop(kind: .gap, resumeAtMs: 5, resumeFound: true)
         let silence = PlaybackStop(kind: .silence, resumeAtMs: 5, resumeFound: true)
         let skip = PlaybackStop(kind: .silence, resumeAtMs: 5, resumeFound: false)
         let end = PlaybackStop(kind: .end, resumeAtMs: nil, resumeFound: false)
-        #expect(StopNotice.action(gap, clockTime: clock) == "Continue at 3:00:00 PM")
-        #expect(StopNotice.action(silence, clockTime: clock) == "Continue at 3:00:00 PM")
+        let noScanEnd = PlaybackStop(kind: .silence, resumeAtMs: nil, resumeFound: false)
+        #expect(StopNotice.action(gap, clockTime: clock) == "Continue at t5")
+        #expect(StopNotice.action(silence, clockTime: clock) == "Continue at t5")
         #expect(StopNotice.action(skip, clockTime: clock) == "Skip ahead")
+        #expect(StopNotice.action(noScanEnd, clockTime: clock) == nil)
         #expect(StopNotice.action(end, clockTime: clock) == nil)
     }
 

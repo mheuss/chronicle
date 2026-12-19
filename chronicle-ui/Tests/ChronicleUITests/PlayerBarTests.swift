@@ -3,7 +3,7 @@ import Testing
 
 @Suite("Player bar scrubber", .watchdog)
 struct PlayerBarTests {
-    @Test func withNoDragTheScrubberShowsElapsed() {
+    @Test func withNoDragTheScrubberShowsThePlayHead() {
         let scrub = ScrubState()
         #expect(scrub.shown(playHead: 5) == 5)
     }

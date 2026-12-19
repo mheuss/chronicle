@@ -138,7 +138,7 @@ enum StopNotice {
         case .end:
             nil
         case .silence where !stop.resumeFound:
-            "Skip ahead"
+            stop.resumeAtMs.map { _ in "Skip ahead" }
         case .gap, .silence:
             stop.resumeAtMs.map { "Continue at \(clockTime($0))" }
         }

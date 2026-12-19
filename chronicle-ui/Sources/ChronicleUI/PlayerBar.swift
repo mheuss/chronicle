@@ -60,7 +60,6 @@ struct StopNoticeRow: View {
             Spacer()
             if let title = StopNotice.action(stop) {
                 Button(title, action: resume)
-                    .accessibilityLabel(title)
             }
         }
     }

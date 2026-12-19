@@ -202,3 +202,9 @@ mutation that shows it.
   its own re-ask when the range ends. Two: on the late path, an end stop that
   arrives after the last item ended and whose re-ask also ends should show the
   notice with no third ask. Fix: one test for each in `PlaybackControllerTests`.
+
+- **VoiceOver doesn't announce a stop notice.** Review ledger row 59, branch
+  `mrheuss/chr-228-ui-continuous-player`. When playback stops at a gap,
+  silence or end, the notice row appears, but VoiceOver says nothing until
+  focus moves there. Fix: post an accessibility announcement with
+  `StopNotice.text(kind)` when the player's state becomes `.stopped`.
