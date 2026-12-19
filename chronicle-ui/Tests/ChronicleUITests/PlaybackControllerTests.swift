@@ -467,6 +467,41 @@ struct PlaybackControllerTests {
         #expect(h.controller.isPlaying)
     }
 
+    @Test func aQueuedFailureWithNoRetryLeftWaitsForTheItemEnd() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(Harness.second)]
+        player.send(.progressed(41))
+        await h.waitUntil { player.queue.count == 2 }
+        h.replies = [Harness.reply(Harness.second)]
+        player.send(.failed, from: try #require(player.queue.last?.id))
+        await h.waitUntil { h.prepareCalls == 3 && player.queue.count == 2 }
+        let again = try #require(player.queue.last?.id)
+        player.send(.failed, from: again)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.prepareCalls == 3)
+        #expect(player.removed.last == again)
+        h.replies = [Harness.reply(Harness.second)]
+        player.send(.ended)
+        await h.waitUntil { player.queue.count == 1 }
+        #expect(h.requests == [Harness.start, Harness.first.toMs, Harness.first.toMs, Harness.first.toMs])
+    }
+
+    @Test func progressOfTheCurrentItemDoesNotRestoreAQueuedRetry() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(Harness.second)]
+        player.send(.progressed(41))
+        await h.waitUntil { player.queue.count == 2 }
+        h.replies = [Harness.reply(Harness.second)]
+        player.send(.failed, from: try #require(player.queue.last?.id))
+        await h.waitUntil { h.prepareCalls == 3 && player.queue.count == 2 }
+        player.send(.progressed(43))
+        player.send(.failed, from: try #require(player.queue.last?.id))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.prepareCalls == 3)
+    }
+
     @Test func aClickAutoplaysIntoRangeTwo() async throws {
         let requests = AutoplayRequests()
         let h = Harness()

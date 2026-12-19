@@ -267,7 +267,7 @@ final class PlaybackController {
             guard index == 0 else { return }
             itemEnded()
         case .failed:
-            if index == 0 { recover() } else { queuedItemFailed() }
+            if index == 0 { recover() } else { queuedItemFailed(at: index) }
         }
     }
 
@@ -308,6 +308,7 @@ final class PlaybackController {
         switch result {
         case .success(let success):
             reply = success
+            failedAskFrom = nil
         case .failure(let error):
             let firstFailure = failedAskFrom != ms
             failedAskFrom = ms
@@ -336,7 +337,7 @@ final class PlaybackController {
 
     private func itemEnded() {
         let ended = items.removeFirst()
-        positionMs = ended.range.toMs
+        positionMs = items.first?.range.fromMs ?? ended.range.toMs
         guard items.isEmpty else { return }
         if !prefetchPending {
             startPrefetch(from: ended.range.toMs)
@@ -344,13 +345,14 @@ final class PlaybackController {
     }
 
     /// A queued item that fails is dropped and asked for again once. With no
-    /// retry left, the current item's end asks for it.
-    private func queuedItemFailed() {
-        let queued = items.removeLast()
+    /// retry left, the current item's end asks for it. The retry comes back
+    /// after 1 s of the re-fetched range, not of the current one.
+    private func queuedItemFailed(at index: Int) {
+        let queued = items.remove(at: index)
         player?.remove(id: queued.id)
         guard retryAvailable, !prefetchPending else { return }
         retryAvailable = false
-        lastFailureAtMs = positionMs
+        lastFailureAtMs = queued.range.fromMs
         startPrefetch(from: items[0].range.toMs)
     }
 
