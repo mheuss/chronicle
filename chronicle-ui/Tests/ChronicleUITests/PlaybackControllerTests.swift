@@ -664,7 +664,7 @@ struct PlaybackControllerTests {
         await h.waitUntil { player.queue.count == 1 }
         #expect(h.requests == [Harness.start, Harness.first.toMs])
         #expect(h.controller.positionMs == Harness.second.fromMs)
-        #expect(h.controller.isPlaying)
+        #expect(player.plays == 2)
     }
 
     @Test func anEndStopThatArrivesAfterTheLastItemEndedGetsItsReAsk() async throws {
@@ -679,7 +679,7 @@ struct PlaybackControllerTests {
         await held.release()
         await h.waitUntil { player.queue.count == 1 }
         #expect(h.requests == [Harness.start, Harness.first.toMs, Harness.first.toMs])
-        #expect(h.controller.isPlaying)
+        #expect(player.plays == 2)
     }
 
     @Test func aSeekPastTheAudioThenPlayAsksFromTheSeekTarget() async throws {

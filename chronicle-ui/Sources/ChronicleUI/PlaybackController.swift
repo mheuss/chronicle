@@ -92,7 +92,8 @@ final class PlaybackController {
     /// second failure from that point, with nothing left to play, ends
     /// playback.
     private var failedAskFrom: Int64?
-    /// A stop that applies when the item with this id ends.
+    /// A stop held until the item with this id ends. An end stop then asks
+    /// once more before it applies.
     private var heldStop: (itemId: Int, stop: PlaybackStop)?
 
     private let autoplay: AutoplayRequests?
