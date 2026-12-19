@@ -149,7 +149,7 @@ fn log_invalid_row(id: i64) {
 pub(crate) fn rows_overlapping(conn: &Connection, lo: i64, hi: i64) -> Result<Vec<(Row, String)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, start_timestamp, end_timestamp, source, audio_path FROM audio_segments \
-         WHERE start_timestamp > ?1 AND start_timestamp < ?2 AND end_timestamp > ?3 \
+         WHERE start_timestamp >= ?1 AND start_timestamp < ?2 AND end_timestamp > ?3 \
          ORDER BY start_timestamp, id",
     )?;
     let rows = stmt.query_map(params![lo.saturating_sub(MAX_SEGMENT_MS), hi, lo], |r| {
@@ -222,7 +222,7 @@ fn stop_after_run(conn: &Connection, run_end: i64) -> Result<Stop> {
     let read = conn.unchecked_transaction()?;
     let grew: bool = read.query_row(
         &format!(
-            "SELECT EXISTS(SELECT 1 FROM audio_segments WHERE start_timestamp > ?1 \
+            "SELECT EXISTS(SELECT 1 FROM audio_segments WHERE start_timestamp >= ?1 \
              AND start_timestamp <= ?2 AND end_timestamp > ?3 AND {VALID_ROW_SQL})"
         ),
         rusqlite::params![
@@ -2314,6 +2314,32 @@ mod tests {
         let second = prep(&s, T, &c).await;
         assert_eq!(second.range.unwrap().to_ms, T + 60_000);
         assert!(c.load(Ordering::SeqCst) > decoded, "a miss decodes again");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_plays_a_row_that_starts_at_i64_min() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", i64::MIN, 1_000, "system").await;
+        let p = prep(&s, i64::MIN, &c).await;
+        let range = p.range.expect("the row at i64::MIN plays");
+        assert_eq!(range.to_ms, i64::MIN + 1_000);
+        assert_eq!(p.stop.unwrap().kind, StopKind::End);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_stored_at_i64_min_that_joins_the_run_gives_end() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", i64::MIN, 1_000, "system").await;
+        seg(&s, "loud", i64::MIN + 100_000, 1_000, "system").await;
+        let db = s.base_dir().join("chronicle.db");
+        *s.playback.after_walk.lock().unwrap() =
+            Some(insert_late(db, "mic", "loud", i64::MIN, i64::MIN + 5_000));
+        let p = prep(&s, i64::MIN, &c).await;
+        *s.playback.after_walk.lock().unwrap() = None;
+        assert_eq!(p.range.unwrap().to_ms, i64::MIN + 1_000);
+        assert_eq!(p.stop.unwrap().kind, StopKind::End);
     }
 
     #[tokio::test(flavor = "multi_thread")]
