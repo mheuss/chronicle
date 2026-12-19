@@ -169,17 +169,32 @@ final class PlaybackController {
         if state == .preparing { state = .idle }
     }
 
-    /// Moves the play head to a clock time. Each seek restores the retry.
+    /// Moves the play head to a clock time. A target in a loaded item seeks
+    /// inside it. Any other target prepares the range there. Each seek
+    /// restores the retry.
     func seek(toMs target: Int64) {
         guard canSeek else { return }
-        if case .ready = state, let current = items.first, current.range.covers(target) {
-            player?.seek(id: current.id, to: Self.seconds(target - current.range.fromMs))
-            positionMs = target
-            retryAvailable = true
-            lastFailureAtMs = nil
-            return
+        if case .ready = state, let current = items.first {
+            if current.range.covers(target) {
+                player?.seek(id: current.id, to: Self.seconds(target - current.range.fromMs))
+                seekedInQueue(to: target)
+                return
+            }
+            if items.count == 2, items[1].range.covers(target) {
+                player?.advance(past: current.id)
+                items.removeFirst()
+                player?.seek(id: items[0].id, to: Self.seconds(target - items[0].range.fromMs))
+                seekedInQueue(to: target)
+                return
+            }
         }
         freshStart(from: target)
+    }
+
+    private func seekedInQueue(to target: Int64) {
+        positionMs = target
+        retryAvailable = true
+        lastFailureAtMs = nil
     }
 
     private static func seconds(_ ms: Int64) -> Double { Double(ms) / 1000 }
