@@ -5,21 +5,21 @@ import Testing
 struct PlayerBarTests {
     @Test func withNoDragTheScrubberShowsElapsed() {
         let scrub = ScrubState()
-        #expect(scrub.shown(elapsed: 5) == 5)
+        #expect(scrub.shown(playHead: 5) == 5)
     }
 
     @Test func aMoveWithNoDragSeeksAtOnce() {
         var scrub = ScrubState()
         #expect(scrub.moved(to: 12) == 12)
-        #expect(scrub.shown(elapsed: 3) == 3)
+        #expect(scrub.shown(playHead: 3) == 3)
     }
 
     @Test func aDragHoldsItsValueAndIgnoresProgress() {
         var scrub = ScrubState()
         #expect(scrub.editingChanged(true) == nil)
         #expect(scrub.moved(to: 20) == nil)
-        #expect(scrub.shown(elapsed: 7) == 20)
-        #expect(scrub.shown(elapsed: 7.25) == 20)
+        #expect(scrub.shown(playHead: 7) == 20)
+        #expect(scrub.shown(playHead: 7.25) == 20)
     }
 
     @Test func releasingADragSeeksToWhereItEnded() {
@@ -28,7 +28,7 @@ struct PlayerBarTests {
         _ = scrub.moved(to: 20)
         _ = scrub.moved(to: 22)
         #expect(scrub.editingChanged(false) == 22)
-        #expect(scrub.shown(elapsed: 7) == 7)
+        #expect(scrub.shown(playHead: 7) == 7)
         #expect(scrub.moved(to: 30) == 30)
     }
 

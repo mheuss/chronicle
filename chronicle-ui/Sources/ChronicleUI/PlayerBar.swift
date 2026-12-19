@@ -5,33 +5,36 @@ struct PlayerBar: View {
     @State private var scrub = ScrubState()
 
     var body: some View {
-        HStack(spacing: 8) {
-            Button {
-                controller.isPlaying ? controller.pause() : controller.play()
-            } label: {
-                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-            }
-            .buttonStyle(.borderless)
-            .disabled(controller.state == .preparing)
-            .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
-
-            Text(PlaybackTime.clock(sinceStart(shown))).monospacedDigit()
-            Slider(
-                value: Binding(
-                    get: { shown },
-                    set: { if let target = scrub.moved(to: $0) { controller.seek(toMs: Int64(target)) } }
-                ),
-                in: Double(span.lowerBound)...Double(span.upperBound),
-                onEditingChanged: { editing in
-                    if let target = scrub.editingChanged(editing) { controller.seek(toMs: Int64(target)) }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    controller.isPlaying ? controller.pause() : controller.play()
+                } label: {
+                    Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                 }
-            )
-            .disabled(!controller.canSeek)
-            .accessibilityLabel("Position")
-            .accessibilityValue(
-                PlaybackTime.spoken(elapsed: sinceStart(shown), total: sinceStart(Double(span.upperBound)))
-            )
-            Text(PlaybackTime.clock(sinceStart(Double(span.upperBound)))).monospacedDigit()
+                .buttonStyle(.borderless)
+                .disabled(controller.state == .preparing)
+                .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
+
+                Text(PlaybackTime.clockTime(Int64(shown))).monospacedDigit()
+                Slider(
+                    value: Binding(
+                        get: { shown },
+                        set: { if let target = scrub.moved(to: $0) { controller.seek(toMs: Int64(target)) } }
+                    ),
+                    in: Double(span.lowerBound)...Double(span.upperBound),
+                    onEditingChanged: { editing in
+                        if let target = scrub.editingChanged(editing) { controller.seek(toMs: Int64(target)) }
+                    }
+                )
+                .disabled(!controller.canSeek)
+                .accessibilityLabel("Position")
+                .accessibilityValue(PlaybackTime.clockTime(Int64(shown)))
+                Text(PlaybackTime.clockTime(span.upperBound)).monospacedDigit()
+            }
+            if case .stopped(let stop) = controller.state {
+                StopNoticeRow(stop: stop) { controller.play() }
+            }
         }
         .padding(8)
         // A drag cut off when the slider is disabled may never report its end.
@@ -42,9 +45,25 @@ struct PlayerBar: View {
         PlaybackTime.bounds(run: controller.run, positionMs: controller.positionMs)
     }
 
-    private var shown: Double { scrub.shown(elapsed: Double(controller.positionMs)) }
+    private var shown: Double { scrub.shown(playHead: Double(controller.positionMs)) }
+}
 
-    private func sinceStart(_ ms: Double) -> Double { (ms - Double(span.lowerBound)) / 1000 }
+/// The notice at a stop, with its resume button when it has one.
+struct StopNoticeRow: View {
+    let stop: PlaybackStop
+    let resume: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Label(StopNotice.text(stop.kind), systemImage: StopNotice.symbol(stop.kind))
+                .foregroundStyle(.secondary)
+            Spacer()
+            if let title = StopNotice.action(stop) {
+                Button(title, action: resume)
+                    .accessibilityLabel(title)
+            }
+        }
+    }
 }
 
 /// The scrubber's position while the person drags it. Progress ticks would
@@ -54,8 +73,8 @@ struct ScrubState {
     private var editing = false
     private var dragValue: Double?
 
-    /// The drag position while a drag has moved the thumb, else `elapsed`.
-    func shown(elapsed: Double) -> Double { dragValue ?? elapsed }
+    /// The drag position while a drag has moved the thumb, else `playHead`.
+    func shown(playHead: Double) -> Double { dragValue ?? playHead }
 
     /// Returns where to seek now, or `nil` while a drag holds the value.
     mutating func moved(to value: Double) -> Double? {

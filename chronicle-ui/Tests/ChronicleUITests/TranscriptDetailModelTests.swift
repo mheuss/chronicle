@@ -1,15 +1,35 @@
+import Foundation
 import Testing
 
 @testable import ChronicleUI
 
 @Suite("Transcript detail model", .watchdog)
 struct TranscriptDetailModelTests {
-    @Test("playback time reads as minutes and seconds, and as elapsed of total")
-    func playbackTimeText() {
-        #expect(PlaybackTime.clock(0) == "0:00")
-        #expect(PlaybackTime.clock(65.9) == "1:05")
-        #expect(PlaybackTime.spoken(elapsed: 5, total: 30) == "5 seconds of 30 seconds")
-        #expect(PlaybackTime.spoken(elapsed: 1, total: 1) == "1 second of 1 second")
+    @Test("a clock label reads the time of day")
+    func clockTimeReadsTheTimeOfDay() throws {
+        let utc = try #require(TimeZone(identifier: "UTC"))
+        let text = PlaybackTime.clockTime(1_700_000_000_000, timeZone: utc, locale: Locale(identifier: "en_US"))
+        #expect(text.contains("10:13:20"))
+    }
+
+    @Test("each stop kind has its own notice")
+    func stopNoticeText() {
+        #expect(StopNotice.text(.gap) == "Recording paused here")
+        #expect(StopNotice.text(.silence) == "Nothing to hear for a while")
+        #expect(StopNotice.text(.end) == "End of recording")
+    }
+
+    @Test("gap and silence stops offer Continue, an unfound resume offers Skip ahead, an end offers neither")
+    func stopNoticeAction() {
+        let clock: (Int64) -> String = { _ in "3:00:00 PM" }
+        let gap = PlaybackStop(kind: .gap, resumeAtMs: 5, resumeFound: true)
+        let silence = PlaybackStop(kind: .silence, resumeAtMs: 5, resumeFound: true)
+        let skip = PlaybackStop(kind: .silence, resumeAtMs: 5, resumeFound: false)
+        let end = PlaybackStop(kind: .end, resumeAtMs: nil, resumeFound: false)
+        #expect(StopNotice.action(gap, clockTime: clock) == "Continue at 3:00:00 PM")
+        #expect(StopNotice.action(silence, clockTime: clock) == "Continue at 3:00:00 PM")
+        #expect(StopNotice.action(skip, clockTime: clock) == "Skip ahead")
+        #expect(StopNotice.action(end, clockTime: clock) == nil)
     }
 
     @Test("an autoplay request is taken once")
@@ -64,13 +84,6 @@ struct TranscriptDetailModelTests {
         #expect(PlaybackTime.bounds(run: run, positionMs: 5_000) == 1_000...9_000)
         #expect(PlaybackTime.bounds(run: run, positionMs: 9_500) == 1_000...9_500)
         #expect(PlaybackTime.bounds(run: nil, positionMs: 5_000) == 5_000...5_001)
-    }
-
-    @Test("a time that is not a finite number reads as zero")
-    func playbackTimeNotFinite() {
-        #expect(PlaybackTime.clock(.nan) == "0:00")
-        #expect(PlaybackTime.clock(.infinity) == "0:00")
-        #expect(PlaybackTime.spoken(elapsed: .nan, total: 30) == "0 seconds of 30 seconds")
     }
 
     private func segment(
