@@ -162,7 +162,7 @@ struct TranscriptDetailView: View {
                             id: ref.id, startTimestampMs: ref.startTimestampMs
                         )
                     },
-                    makePlayer: { AVAudioPlayback() }
+                    makePlayer: { AVQueuePlayback() }
                 )
                 playback = controller
                 controller.start(autoplay: autoplayWanted)

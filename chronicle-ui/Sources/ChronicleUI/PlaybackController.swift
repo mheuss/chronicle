@@ -13,9 +13,17 @@ enum PlayerEvent: Equatable {
 @MainActor
 protocol AudioPlaying: AnyObject {
     func load(url: URL, events: @escaping @MainActor (PlayerEvent) -> Void)
+    /// Appends an item. Each of its events carries `id`.
+    func enqueue(id: Int, url: URL, events: @escaping @MainActor (Int, PlayerEvent) -> Void)
     func play()
     func pause()
     func seek(to seconds: Double)
+    /// Seeks inside item `id` if it is still current.
+    func seek(id: Int, to seconds: Double)
+    /// Makes the next item current if item `id` is still current.
+    func advance(past id: Int)
+    /// Drops an item queued behind the current one.
+    func remove(id: Int)
     func stop()
 }
 
@@ -235,59 +243,108 @@ final class PlaybackController {
     }
 }
 
-/// `AudioPlaying` backed by AVPlayer. `PlaybackController` makes a new
-/// instance for each item and stops the old one first. A second `load()` on one
-/// instance would leave the first load's notification and time observers
-/// registered.
+/// `AudioPlaying` backed by `AVQueuePlayer`. `PlaybackController` makes a new
+/// instance for each fresh prepare and stops the old one first.
 @MainActor
-final class AVAudioPlayback: AudioPlaying {
-    private let player = AVPlayer()
-    private var statusObservation: NSKeyValueObservation?
+final class AVQueuePlayback: AudioPlaying {
+    private struct Entry {
+        let id: Int
+        let item: AVPlayerItem
+        let events: @MainActor (Int, PlayerEvent) -> Void
+        let status: NSKeyValueObservation
+        let tokens: [any NSObjectProtocol]
+    }
+
+    private let player = AVQueuePlayer()
+    private var entries: [ObjectIdentifier: Entry] = [:]
     private var timeObserver: Any?
-    private var notificationTokens: [any NSObjectProtocol] = []
+
+    init() {
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(value: 1, timescale: 4), queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reportProgress() }
+        }
+    }
+
+    /// Reads the current item and its own time in one main-thread turn, so a
+    /// tick right after an advance is not credited to the wrong item.
+    private func reportProgress() {
+        guard let item = player.currentItem, let entry = entries[ObjectIdentifier(item)] else { return }
+        entry.events(entry.id, .progressed(item.currentTime().seconds))
+    }
 
     func load(url: URL, events: @escaping @MainActor (PlayerEvent) -> Void) {
+        enqueue(id: 0, url: url) { _, event in events(event) }
+    }
+
+    func enqueue(id: Int, url: URL, events: @escaping @MainActor (Int, PlayerEvent) -> Void) {
         let item = AVPlayerItem(url: url)
-        statusObservation = item.observe(\.status) { item, _ in
+        let status = item.observe(\.status) { item, _ in
             let status = item.status
             Task { @MainActor in
                 switch status {
-                case .readyToPlay: events(.ready)
-                case .failed: events(.failed)
+                case .readyToPlay: events(id, .ready)
+                case .failed: events(id, .failed)
                 default: break
                 }
             }
         }
         let center = NotificationCenter.default
-        notificationTokens = [
+        let tokens = [
             center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { _ in
-                Task { @MainActor in events(.failed) }
+                Task { @MainActor in events(id, .failed) }
             },
-            center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { _ in
-                Task { @MainActor in events(.ended) }
+            center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.forget(item)
+                    events(id, .ended)
+                }
             },
         ]
-        timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(value: 1, timescale: 4), queue: .main
-        ) { time in
-            Task { @MainActor in events(.progressed(time.seconds)) }
-        }
-        player.replaceCurrentItem(with: item)
+        entries[ObjectIdentifier(item)] = Entry(id: id, item: item, events: events, status: status, tokens: tokens)
+        player.insert(item, after: nil)
     }
 
     func play() { player.play() }
     func pause() { player.pause() }
+
     func seek(to seconds: Double) {
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 1000))
+    }
+
+    func seek(id: Int, to seconds: Double) {
+        guard currentId == id else { return }
+        seek(to: seconds)
+    }
+
+    func advance(past id: Int) {
+        guard let item = player.currentItem, currentId == id else { return }
+        forget(item)
+        player.advanceToNextItem()
+    }
+
+    private var currentId: Int? {
+        player.currentItem.flatMap { entries[ObjectIdentifier($0)]?.id }
+    }
+
+    func remove(id: Int) {
+        guard let entry = entries.values.first(where: { $0.id == id }) else { return }
+        forget(entry.item)
+        player.remove(entry.item)
     }
 
     func stop() {
         player.pause()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
-        notificationTokens.forEach(NotificationCenter.default.removeObserver)
-        notificationTokens = []
-        statusObservation = nil
-        player.replaceCurrentItem(with: nil)
+        for entry in entries.values { forget(entry.item) }
+        player.removeAllItems()
+    }
+
+    private func forget(_ item: AVPlayerItem) {
+        guard let entry = entries.removeValue(forKey: ObjectIdentifier(item)) else { return }
+        entry.status.invalidate()
+        entry.tokens.forEach(NotificationCenter.default.removeObserver)
     }
 }

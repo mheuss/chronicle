@@ -4,22 +4,82 @@ import Testing
 
 @MainActor
 final class FakePlayer: AudioPlaying {
-    var loadedURL: URL?
+    struct Entry: Equatable {
+        let id: Int
+        let url: URL
+    }
+
+    /// The current item first.
+    var queue: [Entry] = []
     var plays = 0
     var pauses = 0
     var seeks: [Double] = []
+    var advances = 0
+    var removed: [Int] = []
     var stopped = false
-    private var events: (@MainActor (PlayerEvent) -> Void)?
+    private var handlers: [Int: @MainActor (Int, PlayerEvent) -> Void] = [:]
+    private var lastEnqueued: Int?
+
+    var loadedURL: URL? { queue.first?.url }
+    var currentId: Int? { queue.first?.id }
 
     func load(url: URL, events: @escaping @MainActor (PlayerEvent) -> Void) {
-        loadedURL = url
-        self.events = events
+        enqueue(id: 0, url: url) { _, event in events(event) }
     }
+
+    func enqueue(id: Int, url: URL, events: @escaping @MainActor (Int, PlayerEvent) -> Void) {
+        queue.append(Entry(id: id, url: url))
+        handlers[id] = events
+        lastEnqueued = id
+    }
+
     func play() { plays += 1 }
     func pause() { pauses += 1 }
     func seek(to seconds: Double) { seeks.append(seconds) }
-    func stop() { stopped = true }
-    func send(_ event: PlayerEvent) { events?(event) }
+
+    func seek(id: Int, to seconds: Double) {
+        guard currentId == id else { return }
+        seeks.append(seconds)
+    }
+
+    func advance(past id: Int) {
+        guard currentId == id else { return }
+        advances += 1
+        queue.removeFirst()
+    }
+
+    /// Moves past the current item without an event, as `AVQueuePlayer`
+    /// does before its end notification reaches the controller.
+    func finishSilently() {
+        if !queue.isEmpty { queue.removeFirst() }
+    }
+
+    func remove(id: Int) {
+        removed.append(id)
+        queue.removeAll { $0.id == id }
+    }
+
+    func stop() {
+        stopped = true
+        queue = []
+    }
+
+    /// Sends `event` from item `id`. `.ended` from the current item drops it,
+    /// as `AVQueuePlayer` does.
+    func send(_ event: PlayerEvent, from id: Int) {
+        if event == .ended, queue.first?.id == id { queue.removeFirst() }
+        handlers[id]?(id, event)
+    }
+
+    /// Sends `event` from the current item. After an end or a stop empties
+    /// the queue, it sends from the last item enqueued, as a late event would.
+    func send(_ event: PlayerEvent) {
+        guard let id = currentId ?? lastEnqueued else {
+            Issue.record("no item to send from")
+            return
+        }
+        send(event, from: id)
+    }
 }
 
 @MainActor
