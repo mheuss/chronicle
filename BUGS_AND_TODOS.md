@@ -109,12 +109,6 @@ mutation that shows it.
   `mrheuss/chr-227-daemon-range-api`. About 5.8 MB per 30 s segment, a few per
   range. Fix if it shows in a profile: copy only the clipped, in-buffer part.
 
-- **A failed delete still lowers the cache total.** Review ledger row 33,
-  branch `mrheuss/chr-227-daemon-range-api`. In `evict_to_cap`, `total -= len`
-  runs even when `remove_logged` fails. The folder can then stay over the cap
-  until the next miss. CHR-50's count cap behaved the same way, and the failure
-  is logged. Fix: lower `total` only when the delete succeeds.
-
 - **A range miss copies decoded audio more than it needs to.** Review ledger
   row 53, branch `mrheuss/chr-227-daemon-range-api`. `tracks_of` clones each
   decoded sample vector before `place_track` copies it again. A miss then holds
