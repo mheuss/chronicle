@@ -274,7 +274,7 @@ pub fn window_levels(from: i64, end: i64, covered_end: i64, tracks: &[Track]) ->
             if ws >= covered_end {
                 return Level::Uncovered;
             }
-            let we = (ws + WINDOW_MS).min(end);
+            let we = ws.saturating_add(WINDOW_MS).min(end);
             let audible = tracks.iter().any(|t| {
                 let has_row = t.covered.iter().any(|&(s, e)| s < we && e > ws);
                 let a = ((ws - from) * SAMPLES_PER_MS) as usize;
@@ -283,7 +283,7 @@ pub fn window_levels(from: i64, end: i64, covered_end: i64, tracks: &[Track]) ->
             });
             if audible {
                 Level::Audible
-            } else if ws + WINDOW_MS > end.min(covered_end) {
+            } else if end.min(covered_end).saturating_sub(ws) < WINDOW_MS {
                 Level::Uncovered
             } else {
                 Level::Silent
@@ -822,6 +822,14 @@ mod tests {
         assert_eq!(window_levels(0, 1_500, 1_500, &t)[1], Level::Audible);
         let t = [track(Source::System, 0, vec![0.5; 2_000 * 48])];
         assert_eq!(window_levels(0, 2_000, 1_500, &t)[1], Level::Audible);
+    }
+
+    #[test]
+    fn a_quiet_partial_window_at_i64_max_stays_uncovered() {
+        let from = i64::MAX - 1_500;
+        let t = [track(Source::System, from, vec![0.0; 1_500 * 48])];
+        let l = window_levels(from, i64::MAX, i64::MAX, &t);
+        assert_eq!(l, vec![Level::Silent, Level::Uncovered]);
     }
 
     #[test]

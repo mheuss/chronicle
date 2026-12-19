@@ -159,15 +159,6 @@ mutation that shows it.
   create the folder and run the encoder. Fix: build the tone's samples and
   call `write_samples`.
 
-- **`window_levels` can overflow near `i64::MAX`.** Review ledger row 131,
-  branch `mrheuss/chr-227-daemon-range-api`. `ws + WINDOW_MS` at
-  `playback_timeline.rs` `window_levels` is not saturated. Repro: store one row
-  `[i64::MAX - 20_000, i64::MAX - 1)`, then call
-  `Storage::prepare_playback_range(i64::MAX - 10_500, ..)` in a debug build. It
-  panics with "attempt to add with overflow". The IPC handler rejects that
-  `from_ms`, and capture never writes such a timestamp. Fix: use
-  `ws.saturating_add(WINDOW_MS)` at both adds.
-
 - **Rows the stop queries filter are skipped without a log line.** Review
   ledger row 132, branch `mrheuss/chr-227-daemon-range-api`. `stop_after` and
   the growth check in `stop_after_run` filter invalid rows in SQL and never

@@ -2328,6 +2328,15 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_plays_a_run_that_ends_at_i64_max() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", i64::MAX - 1_500, 1_500, "system").await;
+        let p = prep(&s, i64::MAX - 1_500, &c).await;
+        assert_eq!(p.range.unwrap().to_ms, i64::MAX);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_row_stored_at_i64_min_that_joins_the_run_gives_end() {
         let (_d, s) = storage(2).await;
         let c = Arc::new(AtomicUsize::new(0));
