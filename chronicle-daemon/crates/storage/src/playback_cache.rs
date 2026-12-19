@@ -746,7 +746,9 @@ impl PlaybackCache {
             match entry.file_name().to_str().and_then(parse_any) {
                 Some(CacheName::Segment { id, start }) => keyed.push(((id, start), entry.path())),
                 Some(CacheName::Range(name)) => ranges.push((name, entry.path())),
-                None => remove_logged(&self.media, &entry.path()),
+                None => {
+                    remove_logged(&self.media, &entry.path());
+                }
             }
         }
         // The cutoff rule needs no database, so it runs before the lookup and
@@ -817,8 +819,9 @@ impl PlaybackCache {
             if total <= cap {
                 break;
             }
-            remove_logged(&self.media, &path);
-            total -= len;
+            if remove_logged(&self.media, &path) {
+                total -= len;
+            }
         }
     }
 }
@@ -853,9 +856,14 @@ fn live_keys(conn: &Connection, ids: &[i64]) -> Result<HashSet<(i64, i64)>> {
 
 /// Deletes through `MediaManager::delete_file`, which checks the path is
 /// inside the data root.
-fn remove_logged(media: &MediaManager, path: &Path) {
-    if let Err(e) = media.delete_file(path) {
-        log::warn!("playback cache: failed to delete {}: {e}", path.display());
+/// Whether the delete succeeded.
+fn remove_logged(media: &MediaManager, path: &Path) -> bool {
+    match media.delete_file(path) {
+        Ok(_) => true,
+        Err(e) => {
+            log::warn!("playback cache: failed to delete {}: {e}", path.display());
+            false
+        }
     }
 }
 
@@ -1149,6 +1157,64 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cache_files(&s), vec![cache_name(id, 9_000)]);
+    }
+
+    /// Sets the user-immutable flag on a file so its delete fails, and clears
+    /// it on drop so the temp folder can go.
+    struct Immutable(PathBuf);
+
+    impl Immutable {
+        fn set(path: PathBuf) -> Self {
+            let ok = std::process::Command::new("chflags")
+                .arg("uchg")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "chflags uchg failed");
+            Self(path)
+        }
+    }
+
+    impl Drop for Immutable {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("chflags")
+                .arg("nouchg")
+                .arg(&self.0)
+                .status();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_delete_does_not_stop_eviction() {
+        let (_d, s) = storage(2).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dir = s.base_dir().join(SUBDIR);
+        let mut names = Vec::new();
+        for (i, start) in [1_000i64, 40_000].into_iter().enumerate() {
+            let id = insert(&s, start, &format!("audio/{i}.opus")).await;
+            s.prepare_playback(id, start, one_second(&calls))
+                .await
+                .unwrap();
+            let name = cache_name(id, start);
+            let age = std::time::Duration::from_secs(100 - 10 * i as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join(&name))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+            names.push(name);
+        }
+        let _stuck = Immutable::set(dir.join(&names[0]));
+        cap_files(&s, 2);
+        let id = insert(&s, 80_000, "audio/new.opus").await;
+        s.prepare_playback(id, 80_000, one_second(&calls))
+            .await
+            .unwrap();
+        let mut want = vec![names[0].clone(), cache_name(id, 80_000)];
+        want.sort();
+        assert_eq!(cache_files(&s), want);
     }
 
     #[tokio::test(flavor = "multi_thread")]
