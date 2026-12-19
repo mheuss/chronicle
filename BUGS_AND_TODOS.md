@@ -195,3 +195,10 @@ mutation that shows it.
   `lastFailureAtMs = .max` in `queuedItemFailed`. Fix: fail a queued item, end
   the current one, send `.progressed(1.0)` on the re-fetched item, fail the
   next queued item, and expect another ask.
+
+- **Two end re-ask cases have no test.** Review ledger row 43, branch
+  `mrheuss/chr-228-ui-continuous-player`. Both work by trace. One: a re-ask
+  reply that brings a range plus its own end stop. That new held stop should get
+  its own re-ask when the range ends. Two: on the late path, an end stop that
+  arrives after the last item ended and whose re-ask also ends should show the
+  notice with no third ask. Fix: one test for each in `PlaybackControllerTests`.
