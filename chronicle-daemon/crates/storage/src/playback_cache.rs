@@ -2341,6 +2341,7 @@ mod tests {
         seg(&s, "loud", i64::MAX - 1_500, 1_500, "system").await;
         let p = prep(&s, i64::MAX - 1_500, &c).await;
         assert_eq!(p.range.unwrap().to_ms, i64::MAX);
+        assert_eq!(p.stop.unwrap().kind, StopKind::End);
     }
 
     #[tokio::test(flavor = "multi_thread")]

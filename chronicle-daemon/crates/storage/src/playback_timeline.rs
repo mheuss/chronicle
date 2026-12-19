@@ -122,8 +122,8 @@ pub fn walk_run<E>(
             return Ok(Some(Run {
                 start,
                 end,
-                start_capped: reaches_lo,
-                end_capped: reaches_hi,
+                start_capped: reaches_lo && lo > i64::MIN,
+                end_capped: reaches_hi && hi < i64::MAX,
             }));
         }
         if grow_lo {
@@ -614,6 +614,14 @@ mod tests {
         let rows = [sys(1, -3_595_000, 30_000), sys(2, -3_635_000, -3_605_000)];
         let run = walk(&rows, 0).unwrap();
         assert_eq!((run.start, run.start_capped), (-3_635_000, false));
+    }
+
+    #[test]
+    fn walk_does_not_cap_a_run_at_the_ends_of_i64() {
+        let run = walk(&[sys(1, i64::MAX - 1_500, i64::MAX)], i64::MAX - 1_500).unwrap();
+        assert_eq!((run.end, run.end_capped), (i64::MAX, false));
+        let run = walk(&[sys(1, i64::MIN, i64::MIN + 1_500)], i64::MIN).unwrap();
+        assert_eq!((run.start, run.start_capped), (i64::MIN, false));
     }
 
     #[test]
