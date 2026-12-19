@@ -1169,6 +1169,7 @@ mod tests {
     struct Immutable(PathBuf);
 
     impl Immutable {
+        #[allow(clippy::disallowed_methods, reason = "launches from a test process")]
         fn set(path: PathBuf) -> Self {
             let ok = std::process::Command::new("chflags")
                 .arg("uchg")
@@ -1182,6 +1183,7 @@ mod tests {
     }
 
     impl Drop for Immutable {
+        #[allow(clippy::disallowed_methods, reason = "launches from a test process")]
         fn drop(&mut self) {
             let _ = std::process::Command::new("chflags")
                 .arg("nouchg")
@@ -2053,7 +2055,7 @@ mod tests {
         let mut names = vec![
             write_range(&s, &all, 1_000, 61_000, 61_000),
             write_range(&s, &all, 1_000, 61_000, 40_000),
-            write_range(&s, &[(b, 31_000), (c, 61_000)], 31_000, 91_000, 91_000),
+            write_range(&s, &all, 31_000, 91_000, 91_000),
         ];
         names.sort();
         s.playback.reconcile(&s.pool, None).unwrap();
