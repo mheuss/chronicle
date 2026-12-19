@@ -130,7 +130,8 @@ enum StopNotice {
         }
     }
 
-    /// The resume button's title, or nil at an end stop, where Play asks again.
+    /// The resume button's title, or nil when the stop has no resume time,
+    /// as at an end stop. Play then asks again.
     static func action(
         _ stop: PlaybackStop, clockTime: (Int64) -> String = { PlaybackTime.clockTime($0) }
     ) -> String? {
