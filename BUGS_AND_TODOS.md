@@ -176,3 +176,22 @@ mutation that shows it.
   `malformedResponse` and the range is lost with it. The UI and daemon ship in
   one bundle today. Fix if they ever ship apart: degrade an unknown kind, as
   ipc-compat's "Wire Enums Degrade Unknown Values Instead of Throwing" does.
+
+- **No test pins the position after an advance.** Review ledger row 28,
+  branch `mrheuss/chr-228-ui-continuous-player`. `itemEnded` takes the new
+  item's `from_ms`, but the harness ranges touch, so `ended.range.toMs` gives
+  the same number. Mutation that survives: set `positionMs = ended.range.toMs`.
+  Fix: queue a next range that starts 5 s after the current one ends, and
+  assert `positionMs == next.fromMs` right after `.ended`.
+
+- **A queued re-fetch assumes a two-item queue.** Review ledger row 30,
+  branch `mrheuss/chr-228-ui-continuous-player`. `queuedItemFailed(at:)` asks
+  again from `items[0].range.toMs` and appends. That is right only while
+  `prefetchIfDue` keeps the queue at two items. Fix if that limit changes: ask
+  from `items[index - 1].range.toMs` and insert at `index`.
+
+- **No test for a queued retry coming back.** Review ledger row 31, branch
+  `mrheuss/chr-228-ui-continuous-player`. Mutation that survives: set
+  `lastFailureAtMs = .max` in `queuedItemFailed`. Fix: fail a queued item, end
+  the current one, send `.progressed(1.0)` on the re-fetched item, fail the
+  next queued item, and expect another ask.
