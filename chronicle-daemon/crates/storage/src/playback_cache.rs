@@ -387,9 +387,9 @@ pub(crate) struct PlaybackCache {
     lock: Mutex<()>,
     seq: AtomicU64,
     cap_bytes: AtomicU64,
-    /// Range files written after any decode failed. A hit skips them,
-    /// so the next request decodes again. The startup wipe clears the folder,
-    /// so the set can start empty.
+    /// Range files written after any decode failed, and files the startup
+    /// wipe could not delete. A hit skips them, so the next request decodes
+    /// again.
     uncached: Mutex<HashSet<PathBuf>>,
     #[cfg(test)]
     pub(crate) fail_row_lookup: AtomicBool,
@@ -691,14 +691,17 @@ impl PlaybackCache {
     }
 
     /// Deletes every regular file in the folder, leaving symlinks and
-    /// subfolders, and creates the folder if it is missing.
+    /// subfolders, and creates the folder if it is missing. A file it cannot
+    /// delete is never a hit, since it may be a degraded range from before.
     pub(crate) fn wipe(&self) -> Result<()> {
         let _held = self.guard();
         self.ensure_dir()?;
-        for entry in std::fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                remove_logged(&self.media, &entry.path());
+        let mut uncached = self.uncached.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in std::fs::read_dir(&self.dir)?.filter_map(|e| e.ok()) {
+            if entry.file_type().is_ok_and(|t| t.is_file())
+                && !remove_logged(&self.media, &entry.path())
+            {
+                uncached.insert(entry.path());
             }
         }
         Ok(())
@@ -2717,6 +2720,34 @@ mod tests {
         assert_eq!(before.len(), 1);
         s.playback.reconcile(&s.pool, None).unwrap();
         assert_eq!(cache_files(&s), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_that_survives_a_failed_wipe_never_hits() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        let old = prep(&s, T, &c).await.range.unwrap().path;
+        // A restart: a fresh cache with no memory of earlier writes, then a
+        // startup wipe that cannot delete the old file.
+        let restarted = PlaybackCache::new(MediaManager::new(s.base_dir().to_path_buf()).unwrap());
+        let stuck = Immutable::set(old.clone());
+        restarted.wipe().unwrap();
+        drop(stuck);
+        assert!(old.exists(), "the delete failed");
+        let decoded = c.load(Ordering::SeqCst);
+        restarted.prepare_range(&s.pool, T, by_path(&c)).unwrap();
+        assert!(
+            c.load(Ordering::SeqCst) > decoded,
+            "the survivor is not a hit"
+        );
+        let decoded = c.load(Ordering::SeqCst);
+        restarted.prepare_range(&s.pool, T, by_path(&c)).unwrap();
+        assert_eq!(
+            c.load(Ordering::SeqCst),
+            decoded,
+            "a clean range written after the wipe hits"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
