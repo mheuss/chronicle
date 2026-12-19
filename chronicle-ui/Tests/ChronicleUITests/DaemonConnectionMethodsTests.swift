@@ -301,6 +301,51 @@ struct DaemonConnectionMethodsTests {
         _ = await daemonTask.value
     }
 
+    @Test("preparePlaybackRange sends from_ms and returns the whole reply")
+    func preparePlaybackRangeSendsFromMs() async throws {
+        let pair = try SocketPairHelper.make()
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let serverFD = pair.serverFD
+
+        let reply = #"{"type":"prepare_playback_range","ok":true,"range":{"path":"/c/r-1.wav","from_ms":1700000000000,"to_ms":1700000060000},"run":{"start_ms":1699999000000,"end_ms":1700003600000},"stop":{"kind":"gap","resume_at_ms":1700007200000,"resume_found":true}}"#
+        let daemonTask = blockingServer {
+            let reqBytes = readLineSync(from: serverFD)
+            let req = reqBytes.flatMap { String(bytes: $0, encoding: .utf8) } ?? ""
+            #expect(req.contains("\"type\":\"prepare_playback_range\""))
+            #expect(req.contains("\"from_ms\":1700000000000"))
+            writeAll(reply + "\n", to: serverFD)
+            Darwin.close(serverFD)
+        }
+
+        let result = try await conn.preparePlaybackRange(fromMs: 1_700_000_000_000)
+        _ = await daemonTask.value
+
+        #expect(result.range?.toMs == 1_700_000_060_000)
+        #expect(result.run?.startMs == 1_699_999_000_000)
+        #expect(result.stop?.kind == .gap)
+    }
+
+    @Test("preparePlaybackRange throws daemonError on an error reply")
+    func preparePlaybackRangeErrorReplyThrows() async throws {
+        let pair = try SocketPairHelper.make()
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let serverFD = pair.serverFD
+
+        let reply = #"{"type":"error","ok":false,"code":"invalid_request","message":"audio could not be prepared"}"#
+        let daemonTask = blockingServer {
+            respondToOneRequest(on: serverFD, with: reply)
+            Darwin.close(serverFD)
+        }
+
+        do {
+            let result = try await conn.preparePlaybackRange(fromMs: 1)
+            Issue.record("Expected daemonError, got \(String(describing: result))")
+        } catch let error as IPCError {
+            #expect(error == .daemonError("audio could not be prepared", code: .invalidRequest))
+        }
+        _ = await daemonTask.value
+    }
+
     @Test("pauseCapture returns true and triggers a status refresh")
     func pauseCaptureRoundTrip() async throws {
         let pair = try SocketPairHelper.make()
