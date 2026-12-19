@@ -388,8 +388,8 @@ pub(crate) struct PlaybackCache {
     seq: AtomicU64,
     cap_bytes: AtomicU64,
     /// Range files written after any decode failed, and files the startup
-    /// wipe could not delete. A hit skips them, so the next request decodes
-    /// again.
+    /// wipe could not delete. A range hit skips them, so the next request
+    /// decodes again.
     uncached: Mutex<HashSet<PathBuf>>,
     #[cfg(test)]
     pub(crate) fail_row_lookup: AtomicBool,
@@ -691,8 +691,8 @@ impl PlaybackCache {
     }
 
     /// Deletes every regular file in the folder, leaving symlinks and
-    /// subfolders, and creates the folder if it is missing. A file it cannot
-    /// delete is never a hit, since it may be a degraded range from before.
+    /// subfolders, and creates the folder if it is missing. A range file it
+    /// cannot delete is never a hit, since it may be degraded.
     pub(crate) fn wipe(&self) -> Result<()> {
         let _held = self.guard();
         self.ensure_dir()?;
