@@ -10,7 +10,7 @@ struct TranscriptDetailModelTests {
         let utc = try #require(TimeZone(identifier: "UTC"))
         let text = PlaybackTime.clockTime(1_700_000_000_000, timeZone: utc, locale: Locale(identifier: "en_US"))
         #expect(text.contains("10:13:20"))
-        let gb = PlaybackTime.clockTime(1_700_000_000_000 + 12 * 3_600_000, timeZone: utc, locale: Locale(identifier: "en_GB"))
+        let gb = PlaybackTime.clockTime(1_700_000_000_000, timeZone: utc, locale: Locale(identifier: "en_GB"))
         #expect(gb.contains("22:13:20"))
     }
 
