@@ -2796,6 +2796,28 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_the_cutoff_deletes_leaves_fresh() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        let path = prep(&s, T, &c).await.range.unwrap().path;
+        s.playback.reconcile(&s.pool, Some(T + 1)).unwrap();
+        assert!(!path.exists());
+        assert!(!is_fresh(&s, &path));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_the_wipe_deletes_leaves_fresh() {
+        let (_d, s) = storage(2).await;
+        let c = Arc::new(AtomicUsize::new(0));
+        seg(&s, "loud", T, 30_000, "system").await;
+        let path = prep(&s, T, &c).await.range.unwrap().path;
+        s.playback.wipe().unwrap();
+        assert!(!path.exists());
+        assert!(!is_fresh(&s, &path));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_range_eviction_deletes_leaves_fresh() {
         let (_d, s) = storage(2).await;
         let c = Arc::new(AtomicUsize::new(0));
