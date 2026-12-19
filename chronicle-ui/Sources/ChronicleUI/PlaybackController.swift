@@ -83,6 +83,15 @@ final class PlaybackController {
     /// The clock time of the last retried failure.
     private var lastFailureAtMs: Int64?
 
+    static let prefetchLeadMs: Int64 = 20_000
+
+    /// The item whose 20 s mark already asked for the next range.
+    private var prefetchedFor: Int?
+    private var prefetchPending = false
+    /// The `fromMs` of the last prefetch that failed. A second failure from
+    /// the same point, with nothing left to play, ends playback.
+    private var failedAskFrom: Int64?
+
     private let autoplay: AutoplayRequests?
     /// Cleared by teardown, so a closed window's controller that a prepare
     /// still holds stops consuming requests meant for a new window.
@@ -129,6 +138,8 @@ final class PlaybackController {
             return
         case .ready where player != nil && !items.isEmpty:
             player?.play()
+            isPlaying = true
+        case .ready where player != nil && items.isEmpty && prefetchPending:
             isPlaying = true
         case .stopped(let stop):
             freshStart(from: stop.resumeAtMs ?? positionMs)
@@ -256,7 +267,7 @@ final class PlaybackController {
             guard index == 0 else { return }
             itemEnded()
         case .failed:
-            recover()
+            if index == 0 { recover() } else { queuedItemFailed() }
         }
     }
 
@@ -268,13 +279,79 @@ final class PlaybackController {
             retryAvailable = true
             lastFailureAtMs = nil
         }
+        prefetchIfDue()
+    }
+
+    private func prefetchIfDue() {
+        guard items.count == 1, !prefetchPending, prefetchedFor != items[0].id else { return }
+        guard items[0].range.toMs - positionMs <= Self.prefetchLeadMs else { return }
+        prefetchedFor = items[0].id
+        startPrefetch(from: items[0].range.toMs)
+    }
+
+    /// Asks for the range after the queue. The player and its queue stay.
+    private func startPrefetch(from ms: Int64) {
+        prefetchPending = true
+        let gen = generation
+        Task {
+            let result = await ask(from: ms)
+            guard gen == generation else { return }
+            prefetchPending = false
+            applyPrefetch(result, from: ms)
+        }
+    }
+
+    /// A failed prefetch gets one more ask from the same point, whether it
+    /// fails before or after the item ends.
+    private func applyPrefetch(_ result: Result<PlaybackRangeReply, any Error>, from ms: Int64) {
+        let reply: PlaybackRangeReply
+        switch result {
+        case .success(let success):
+            reply = success
+        case .failure(let error):
+            let firstFailure = failedAskFrom != ms
+            failedAskFrom = ms
+            guard items.isEmpty else { return }
+            if firstFailure {
+                startPrefetch(from: ms)
+            } else {
+                generation += 1
+                releasePlayer()
+                applyLoad(.failure(error))
+            }
+            return
+        }
+        if let run = reply.run { self.run = run }
+        guard let range = reply.range else { return }
+        let waiting = items.isEmpty
+        enqueue(range)
+        if waiting {
+            positionMs = range.fromMs
+            if wantsPlaying {
+                player?.play()
+                isPlaying = true
+            }
+        }
     }
 
     private func itemEnded() {
         let ended = items.removeFirst()
         positionMs = ended.range.toMs
-        isPlaying = false
-        wantsPlaying = false
+        guard items.isEmpty else { return }
+        if !prefetchPending {
+            startPrefetch(from: ended.range.toMs)
+        }
+    }
+
+    /// A queued item that fails is dropped and asked for again once. With no
+    /// retry left, the current item's end asks for it.
+    private func queuedItemFailed() {
+        let queued = items.removeLast()
+        player?.remove(id: queued.id)
+        guard retryAvailable, !prefetchPending else { return }
+        retryAvailable = false
+        lastFailureAtMs = positionMs
+        startPrefetch(from: items[0].range.toMs)
     }
 
     private func recover() {
@@ -302,6 +379,9 @@ final class PlaybackController {
         player = nil
         items = []
         isPlaying = false
+        prefetchPending = false
+        prefetchedFor = nil
+        failedAskFrom = nil
     }
 }
 
