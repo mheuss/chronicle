@@ -471,6 +471,18 @@ struct PlaybackControllerTests {
         #expect(player.stopped)
     }
 
+    @Test func anEmptyReplyWhileAnItemPlaysLeavesItPlaying() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(nil)]
+        player.send(.progressed(41))
+        await h.waitUntil { h.prepareCalls == 2 && h.replies.isEmpty }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.controller.state == .ready)
+        #expect(h.controller.isPlaying)
+        #expect(!player.stopped)
+    }
+
     @Test func playAndPauseWhileWaitingForTheNextRangeShowTheIntent() async throws {
         let h = Harness()
         let player = try await h.playToReady()
@@ -1129,6 +1141,31 @@ struct PlaybackControllerTests {
         await h.waitUntil { h.controller.state.errorText != nil }
         #expect(h.controller.state.showsPlayerBar)
         #expect(!h.controller.canSeek)
+    }
+
+    /// The re-fetched range is under 20 s long, so the next ask starts before
+    /// the retry comes back at 1 s.
+    @Test func aReplyFromBeforeAFailureLeavesItFailed() async throws {
+        let h = Harness()
+        let first = try await h.playToReady()
+        h.replies = [Harness.reply(Harness.second)]
+        first.send(.progressed(41))
+        await h.waitUntil { first.queue.count == 2 }
+        h.replies = [Harness.reply(Harness.range(Harness.start + 41_000, Harness.start + 60_000))]
+        first.send(.failed)
+        await h.waitUntil { h.players.count == 2 && h.controller.state == .ready }
+        let second = try #require(h.players.last)
+        let hold = HeldRead()
+        h.heldByFrom = [Harness.second.fromMs: hold]
+        h.repliesByFrom = [Harness.second.fromMs: Harness.reply(nil, stop: Self.gapStop)]
+        second.send(.progressed(0.2))
+        await h.waitUntil { h.prepareCalls == 4 }
+        second.send(.failed)
+        #expect(h.controller.state.errorText != nil)
+        await hold.release()
+        await h.waitUntil { h.repliesByFrom.isEmpty }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.controller.state == .failed(PlaybackController.couldNotPlay))
     }
 
     @Test func removedAudioShowsNoBar() {

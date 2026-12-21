@@ -71,6 +71,7 @@ struct StopNoticeRow: View {
 /// seeks once, on release. A move outside a drag seeks at once.
 struct ScrubState {
     private var editing = false
+    private var cutOff = false
     private var dragValue: Double?
 
     /// The drag position while a drag has moved the thumb, else `playHead`.
@@ -79,6 +80,7 @@ struct ScrubState {
     /// Returns where to seek now, or `nil` while a drag holds the value.
     mutating func moved(to value: Double) -> Double? {
         guard editing else { return value }
+        guard !cutOff else { return nil }
         dragValue = value
         return nil
     }
@@ -86,14 +88,17 @@ struct ScrubState {
     /// Returns where to seek when a drag that moved the thumb ends.
     mutating func editingChanged(_ isEditing: Bool) -> Double? {
         editing = isEditing
+        cutOff = false
         guard !isEditing else { return nil }
         defer { dragValue = nil }
         return dragValue
     }
 
-    /// Forgets a drag once the slider is disabled, since it may never report
-    /// its end. A stop leaves the slider enabled, so a drag outlives it.
+    /// Cuts off a drag once the slider is disabled. The slider can be enabled
+    /// again before the mouse is up, so the rest of that drag seeks nowhere.
     mutating func seekingChanged(_ canSeek: Bool) {
-        if !canSeek { self = ScrubState() }
+        guard !canSeek else { return }
+        cutOff = true
+        dragValue = nil
     }
 }
