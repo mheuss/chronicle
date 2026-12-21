@@ -487,6 +487,8 @@ private struct WindowObserver: NSViewRepresentable {
             let center = NotificationCenter.default
             center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
             guard let window else { return }
+            window.collectionBehavior = SearchPopoverView.popoverCollectionBehavior(
+                from: window.collectionBehavior)
             center.addObserver(
                 self, selector: #selector(occlusionChanged(_:)),
                 name: NSWindow.didChangeOcclusionStateNotification, object: window
