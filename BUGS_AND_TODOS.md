@@ -192,8 +192,8 @@ mutation that shows it.
 
 - **No test for a queued retry coming back.** Review ledger row 31, branch
   `mrheuss/chr-228-ui-continuous-player`. Mutation that survives: set
-  `lastFailureAtMs = .max` in `queuedItemFailed`. Fix: fail a queued item, end
-  the current one, send `.progressed(1.0)` on the re-fetched item, fail the
+  `lastFailureAtMs = Int64.max - 1000` in `queuedItemFailed`. Fix: fail a queued
+  item, end the current one, send `.progressed(1.0)` on the re-fetched item, fail the
   next queued item, and expect another ask.
 
 - **Two end re-ask cases have no test.** Review ledger row 43, branch
