@@ -48,7 +48,6 @@ struct PlayerBar: View {
     private var shown: Double { scrub.shown(playHead: Double(controller.positionMs)) }
 }
 
-/// The notice at a stop, with its resume button when it has one.
 struct StopNoticeRow: View {
     let stop: PlaybackStop
     let resume: () -> Void

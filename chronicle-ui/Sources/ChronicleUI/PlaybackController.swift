@@ -88,9 +88,8 @@ final class PlaybackController {
     /// The item whose 20 s mark already asked for the next range.
     private var prefetchedFor: Int?
     private var prefetchPending = false
-    /// The `fromMs` of a failed prefetch, until the next one succeeds. A
-    /// second failure from that point, with nothing left to play, ends
-    /// playback.
+    /// The `fromMs` of a failed prefetch, cleared by a success. With nothing
+    /// left to play, a second failure from there ends playback.
     private var failedAskFrom: Int64?
     /// A stop held until the item with this id ends. An end stop then asks
     /// once more before it applies.
@@ -158,9 +157,8 @@ final class PlaybackController {
         isPlaying = false
     }
 
-    /// Stops playback for a closing window. Any reply or player event still in
-    /// flight is dropped. A later `play()` prepares again from the play head.
-    /// It stops consuming autoplay requests for good.
+    /// For a closing window. In-flight replies and events are dropped. A later
+    /// `play()` prepares from the play head, but autoplay requests are ignored.
     func teardown() {
         watching = false
         generation += 1
@@ -169,8 +167,7 @@ final class PlaybackController {
         if state == .preparing { state = .idle }
     }
 
-    /// Moves the play head to a clock time. A target in a loaded item seeks
-    /// inside it. Any other target prepares the range there. Each seek
+    /// A target outside the loaded items prepares the range there. Each seek
     /// restores the retry.
     func seek(toMs target: Int64) {
         guard canSeek else { return }
@@ -205,7 +202,6 @@ final class PlaybackController {
         startPrepare(from: ms)
     }
 
-    /// Drops the player and its queue, then prepares the range at `ms`.
     private func startPrepare(from ms: Int64) {
         generation += 1
         releasePlayer()
@@ -383,9 +379,8 @@ final class PlaybackController {
         }
     }
 
-    /// A queued item that fails is dropped and asked for again once. With no
-    /// retry left, the current item's end asks for it. The retry comes back
-    /// after 1 s of the re-fetched range, not of the current one.
+    /// With no retry left, the current item's end asks for a failed range again.
+    /// The retry returns after 1 s of the re-fetched range, not the current one.
     private func queuedItemFailed(at index: Int) {
         let queued = items.remove(at: index)
         player?.remove(id: queued.id)

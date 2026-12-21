@@ -136,7 +136,6 @@ final class Harness {
         }
     )
 
-    /// Records the call, waits for `held` if set, then takes the next reply.
     func reply(from fromMs: Int64) async throws -> PlaybackRangeReply {
         requests.append(fromMs)
         if let held {
@@ -171,7 +170,6 @@ final class Harness {
         }
     }
 
-    /// Plays from idle with one range and waits for `.ready`.
     func playToReady(_ range: PlaybackRange = Harness.first) async throws -> FakePlayer {
         replies = [Self.reply(range)]
         controller.play()
@@ -746,7 +744,6 @@ struct PlaybackControllerTests {
 
     // MARK: Seek (design 5.2, BR 5)
 
-    /// Plays the first range with the second queued behind it.
     func playWithSecondQueued(_ h: Harness) async throws -> FakePlayer {
         let player = try await h.playToReady()
         h.replies = [Harness.reply(Harness.second)]

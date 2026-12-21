@@ -165,46 +165,46 @@ mutation that shows it.
 
 ## UI playback client
 
-- **`preparePlaybackRange` repeats the Duration-to-ms math.** Review ledger
-  row 4, branch `mrheuss/chr-228-ui-continuous-player`. The `took_ms` line in
+- **`preparePlaybackRange` repeats the Duration-to-ms math.** Review ledger row
+  4, branch `mrheuss/chr-228-ui-continuous-player`. The `took_ms` line in
   `DaemonConnection.preparePlaybackRange` copies the conversion in
   `remainingMillis(until:)`. Fix: one small helper both call.
 
 - **An unknown stop kind fails the whole range reply.** Review ledger row 5,
   branch `mrheuss/chr-228-ui-continuous-player`. `PlaybackStopKind` has no
-  fallback case, so a daemon that adds a fourth kind turns the reply into
-  `malformedResponse` and the range is lost with it. The UI and daemon ship in
+  fallback case. A daemon that adds a fourth kind turns the reply into
+  `malformedResponse`, and the range is lost with it. The UI and daemon ship in
   one bundle today. Fix if they ever ship apart: degrade an unknown kind, as
   ipc-compat's "Wire Enums Degrade Unknown Values Instead of Throwing" does.
 
-- **No test pins the position after an advance.** Review ledger row 28,
-  branch `mrheuss/chr-228-ui-continuous-player`. `itemEnded` takes the new
-  item's `from_ms`, but the harness ranges touch, so `ended.range.toMs` gives
-  the same number. Mutation that survives: set `positionMs = ended.range.toMs`.
-  Fix: queue a next range that starts 5 s after the current one ends, and
-  assert `positionMs == next.fromMs` right after `.ended`.
+- **No test pins the position after an advance.** Review ledger row 28, branch
+  `mrheuss/chr-228-ui-continuous-player`. `itemEnded` takes the new item's
+  `from_ms`. The harness ranges touch, so `ended.range.toMs` gives the same
+  number. Mutation that survives: set `positionMs = ended.range.toMs`. Fix:
+  queue a next range that starts 5 s after the current one ends, and assert
+  `positionMs == next.fromMs` right after `.ended`.
 
-- **A queued re-fetch assumes a two-item queue.** Review ledger row 30,
-  branch `mrheuss/chr-228-ui-continuous-player`. `queuedItemFailed(at:)` asks
-  again from `items[0].range.toMs` and appends. That is right only while
+- **A queued re-fetch assumes a two-item queue.** Review ledger row 30, branch
+  `mrheuss/chr-228-ui-continuous-player`. `queuedItemFailed(at:)` asks again
+  from `items[0].range.toMs` and appends. That is right only while
   `prefetchIfDue` keeps the queue at two items. Fix if that limit changes: ask
   from `items[index - 1].range.toMs` and insert at `index`.
 
 - **No test for a queued retry coming back.** Review ledger row 31, branch
   `mrheuss/chr-228-ui-continuous-player`. Mutation that survives: set
-  `lastFailureAtMs = Int64.max - 1000` in `queuedItemFailed`. Fix: fail a queued
-  item, end the current one, send `.progressed(1.0)` on the re-fetched item, fail the
-  next queued item, and expect another ask.
+  `lastFailureAtMs = Int64.max - 1000` in `queuedItemFailed`. Fix: fail a
+  queued item and end the current one. Send `.progressed(1.0)` on the
+  re-fetched item. Then fail the next queued item and expect another ask.
 
 - **Two end re-ask cases have no test.** Review ledger row 43, branch
   `mrheuss/chr-228-ui-continuous-player`. Both work by trace. One: a re-ask
-  reply that brings a range plus its own end stop. That new held stop should get
-  its own re-ask when the range ends. Two: on the late path, an end stop that
-  arrives after the last item ended and whose re-ask also ends should show the
-  notice with no third ask. Fix: one test for each in `PlaybackControllerTests`.
+  reply that brings a range plus its own end stop. That new held stop should
+  get its own re-ask when the range ends. Two: on the late path, an end stop
+  arrives after the last item ended. If its re-ask also ends, the notice should
+  show with no third ask. Fix: one test for each in `PlaybackControllerTests`.
 
 - **VoiceOver doesn't announce a stop notice.** Review ledger row 59, branch
-  `mrheuss/chr-228-ui-continuous-player`. When playback stops at a gap,
-  silence or end, the notice row appears, but VoiceOver says nothing until
-  focus moves there. Fix: post an accessibility announcement with
-  `StopNotice.text(kind)` when the player's state becomes `.stopped`.
+  `mrheuss/chr-228-ui-continuous-player`. When playback stops at a gap, silence
+  or end, the notice row appears. VoiceOver says nothing until focus moves
+  there. Fix: post an accessibility announcement with `StopNotice.text(kind)`
+  when the player's state becomes `.stopped`.
