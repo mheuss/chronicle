@@ -474,7 +474,8 @@ struct SearchPopoverView: View {
 }
 
 /// Calls `onOpen` each time the window holding this view turns visible,
-/// including when it is already visible as the view arrives.
+/// including when it is already visible as the view arrives. It also gives
+/// that window the popover collection behavior.
 private struct WindowObserver: NSViewRepresentable {
     let onOpen: (NSWindow) -> Void
 
