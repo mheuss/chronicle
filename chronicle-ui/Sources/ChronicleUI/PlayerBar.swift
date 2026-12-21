@@ -35,6 +35,9 @@ struct PlayerBar: View {
             if case .stopped(let stop) = controller.state {
                 StopNoticeRow(stop: stop) { controller.play() }
             }
+            if let text = controller.state.errorText {
+                Label(text, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+            }
         }
         .padding(8)
         .onChange(of: controller.canSeek) { _, canSeek in scrub.seekingChanged(canSeek) }

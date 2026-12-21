@@ -67,13 +67,10 @@ struct TranscriptDetailView: View {
 
     @ViewBuilder
     private func playerArea(_ playback: PlaybackController) -> some View {
-        switch playback.state {
-        case .idle, .preparing, .ready, .stopped:
+        if playback.state.showsPlayerBar {
             PlayerBar(controller: playback)
-        case .removed:
+        } else {
             notice("Audio removed", systemImage: "trash")
-        case .failed:
-            notice(PlaybackController.couldNotPlay, systemImage: "exclamationmark.triangle")
         }
     }
 

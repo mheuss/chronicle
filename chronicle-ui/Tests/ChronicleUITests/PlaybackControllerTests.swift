@@ -1062,6 +1062,79 @@ struct PlaybackControllerTests {
         #expect(h.prepareCalls == 4)
     }
 
+    // MARK: Failed state
+
+    static let failure: Result<PlaybackRangeReply, any Error> = .failure(
+        IPCError.daemonError("audio could not be prepared", code: .invalidRequest)
+    )
+
+    /// Plays the first range, then seeks to a target whose prepare fails.
+    func failASeek(_ h: Harness, to target: Int64) async throws {
+        _ = try await h.playToReady()
+        h.replies = [Self.failure]
+        h.controller.seek(toMs: target)
+        await h.waitUntil { h.controller.state != .preparing }
+    }
+
+    @Test func aFailedSeekKeepsTheBarAndPlayRetriesFromThePlayHead() async throws {
+        let h = Harness()
+        let target = Harness.start + 200_000
+        try await failASeek(h, to: target)
+        #expect(h.controller.state.showsPlayerBar)
+        #expect(h.controller.state.errorText == PlaybackController.couldNotPlay)
+        #expect(!h.controller.isPlaying)
+        #expect(h.controller.positionMs == target)
+        h.replies = [Harness.reply(Harness.range(target, target + 60_000))]
+        h.controller.play()
+        await h.waitUntil { h.controller.state == .ready }
+        #expect(h.requests == [Harness.start, target, target])
+        #expect(h.controller.state.errorText == nil)
+        #expect(h.controller.isPlaying)
+        #expect(h.players.last?.plays == 1)
+    }
+
+    @Test func aFailedContinueRetriesFromTheResumeTime() async throws {
+        let h = Harness()
+        h.replies = [Harness.reply(nil, stop: Self.gapStop)]
+        h.controller.play()
+        await h.waitUntil { h.controller.state == .stopped(Self.gapStop) }
+        let resumeAt = try #require(Self.gapStop.resumeAtMs)
+        h.replies = [Self.failure]
+        h.controller.play()
+        await h.waitUntil { h.controller.state.errorText != nil }
+        #expect(h.controller.state.showsPlayerBar)
+        h.replies = [Harness.reply(Harness.range(resumeAt, resumeAt + 60_000))]
+        h.controller.play()
+        await h.waitUntil { h.controller.state == .ready }
+        #expect(h.requests == [Harness.start, resumeAt, resumeAt])
+        #expect(h.controller.isPlaying)
+    }
+
+    @Test func aSeekAfterAFailurePreparesTheNewTargetWithoutPlaying() async throws {
+        let h = Harness()
+        try await failASeek(h, to: Harness.start + 200_000)
+        #expect(h.controller.canSeek)
+        h.replies = [Harness.reply(Harness.first)]
+        h.controller.seek(toMs: Harness.start)
+        await h.waitUntil { h.controller.state == .ready }
+        #expect(h.requests.last == Harness.start)
+        #expect(!h.controller.isPlaying)
+        #expect(h.players.last?.plays == 0)
+    }
+
+    @Test func aFailureBeforeAnyReplyShowsTheBarWithNothingToSeek() async {
+        let h = Harness()
+        h.replies = [Self.failure]
+        h.controller.play()
+        await h.waitUntil { h.controller.state.errorText != nil }
+        #expect(h.controller.state.showsPlayerBar)
+        #expect(!h.controller.canSeek)
+    }
+
+    @Test func removedAudioShowsNoBar() {
+        #expect(!PlaybackController.State.removed.showsPlayerBar)
+    }
+
     // MARK: Teardown
 
     /// Releases `held`, waits until its prepare has taken the queued reply,

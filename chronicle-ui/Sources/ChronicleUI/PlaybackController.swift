@@ -41,6 +41,12 @@ final class PlaybackController {
         case stopped(PlaybackStop)
         case removed
         case failed(String)
+
+        var showsPlayerBar: Bool { self != .removed }
+
+        var errorText: String? {
+            if case .failed(let text) = self { text } else { nil }
+        }
     }
 
     static let couldNotPlay = "Couldn't play this audio"
@@ -55,7 +61,9 @@ final class PlaybackController {
     var canSeek: Bool {
         switch state {
         case .ready, .stopped: true
-        case .idle, .preparing, .removed, .failed: false
+        // Play retries the same spot, so a seek is the way past a bad one.
+        case .failed: run != nil
+        case .idle, .preparing, .removed: false
         }
     }
 
@@ -237,13 +245,13 @@ final class PlaybackController {
             } else if let stop = reply.stop {
                 applyStop(stop)
             } else {
-                state = .failed(Self.couldNotPlay)
+                fail()
             }
         case .failure(let error as IPCError) where error.isConnectionLoss:
             wantsPlaying = false
             state = .idle
         case .failure:
-            state = .failed(Self.couldNotPlay)
+            fail()
         }
     }
 
@@ -407,6 +415,7 @@ final class PlaybackController {
     private func fail() {
         generation += 1
         releasePlayer()
+        wantsPlaying = false
         state = .failed(Self.couldNotPlay)
     }
 
