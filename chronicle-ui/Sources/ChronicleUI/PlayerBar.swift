@@ -37,8 +37,7 @@ struct PlayerBar: View {
             }
         }
         .padding(8)
-        // A drag cut off when the slider is disabled may never report its end.
-        .onChange(of: controller.state) { scrub = ScrubState() }
+        .onChange(of: controller.canSeek) { _, canSeek in scrub.seekingChanged(canSeek) }
     }
 
     private var span: ClosedRange<Int64> {
@@ -87,5 +86,11 @@ struct ScrubState {
         guard !isEditing else { return nil }
         defer { dragValue = nil }
         return dragValue
+    }
+
+    /// Forgets a drag once the slider is disabled, since it may never report
+    /// its end. A stop leaves the slider enabled, so a drag outlives it.
+    mutating func seekingChanged(_ canSeek: Bool) {
+        if !canSeek { self = ScrubState() }
     }
 }

@@ -434,6 +434,43 @@ struct PlaybackControllerTests {
         #expect(h.prepareCalls == 3)
     }
 
+    @Test func aSuccessfulAskForgetsAnEarlierFailureFromTheSamePoint() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        let failure: Result<PlaybackRangeReply, any Error> = .failure(IPCError.daemonError("audio could not be prepared", code: .invalidRequest))
+        h.replies = [failure]
+        player.send(.progressed(41))
+        await h.waitUntil { h.prepareCalls == 2 && h.replies.isEmpty }
+        await Task.yield()
+        h.replies = [Harness.reply(nil, stop: Self.endStop), failure, Harness.reply(Harness.second)]
+        player.send(.ended)
+        await h.waitUntil { player.queue.count == 1 || h.controller.state != .ready }
+        #expect(h.controller.state == .ready)
+        #expect(player.queue.count == 1)
+        #expect(h.prepareCalls == 5)
+    }
+
+    @Test func aPrefetchReplyRefreshesTheRun() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        let grown = PlaybackRun(startMs: Harness.run.startMs, endMs: Harness.run.endMs + 60_000)
+        h.replies = [Harness.reply(Harness.second, run: grown)]
+        player.send(.progressed(41))
+        await h.waitUntil { player.queue.count == 2 }
+        #expect(h.controller.run == grown)
+    }
+
+    @Test func anEmptyReplyAfterTheLastItemEndedEndsPlayback() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(nil)]
+        player.send(.ended)
+        await h.waitUntil { h.controller.state != .ready }
+        #expect(h.controller.state == .failed(PlaybackController.couldNotPlay))
+        #expect(!h.controller.isPlaying)
+        #expect(player.stopped)
+    }
+
     @Test func playAndPauseWhileWaitingForTheNextRangeShowTheIntent() async throws {
         let h = Harness()
         let player = try await h.playToReady()

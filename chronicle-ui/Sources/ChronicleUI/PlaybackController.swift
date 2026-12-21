@@ -73,8 +73,8 @@ final class PlaybackController {
     private var nextItemId = 0
     /// Only the first reply can mean the audio was removed.
     private var hasReplied = false
-    /// Bumped by each fresh prepare, by a stop, by a failure with no retry
-    /// left, and by teardown. Work tagged with an older value is dropped.
+    /// Bumped by each fresh prepare, by a stop, by a failure that ends
+    /// playback, and by teardown. Work tagged with an older value is dropped.
     private var generation = 0
     private var wantsPlaying = false
     /// False once a failure uses the retry. Progress 1 s past that failure,
@@ -359,6 +359,8 @@ final class PlaybackController {
             } else {
                 heldStop = (items[items.count - 1].id, stop)
             }
+        } else if waiting {
+            fail()
         }
     }
 
@@ -394,14 +396,18 @@ final class PlaybackController {
     private func recover() {
         let position = positionMs
         guard retryAvailable else {
-            generation += 1
-            releasePlayer()
-            state = .failed(Self.couldNotPlay)
+            fail()
             return
         }
         retryAvailable = false
         lastFailureAtMs = position
         startPrepare(from: position)
+    }
+
+    private func fail() {
+        generation += 1
+        releasePlayer()
+        state = .failed(Self.couldNotPlay)
     }
 
     private func applyStop(_ stop: PlaybackStop) {

@@ -37,4 +37,22 @@ struct PlayerBarTests {
         _ = scrub.editingChanged(true)
         #expect(scrub.editingChanged(false) == nil)
     }
+
+    @Test func aDragOutlivesAChangeThatLeavesSeekingOn() {
+        var scrub = ScrubState()
+        _ = scrub.editingChanged(true)
+        _ = scrub.moved(to: 20)
+        scrub.seekingChanged(true)
+        #expect(scrub.moved(to: 22) == nil)
+        #expect(scrub.editingChanged(false) == 22)
+    }
+
+    @Test func aDragIsForgottenWhenSeekingTurnsOff() {
+        var scrub = ScrubState()
+        _ = scrub.editingChanged(true)
+        _ = scrub.moved(to: 20)
+        scrub.seekingChanged(false)
+        #expect(scrub.shown(playHead: 7) == 7)
+        #expect(scrub.moved(to: 30) == 30)
+    }
 }
