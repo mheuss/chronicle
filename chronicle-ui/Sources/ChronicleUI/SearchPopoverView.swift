@@ -335,7 +335,7 @@ struct SearchPopoverView: View {
             : CaptureAvailabilityCopy.settingsText(a)
     }
 
-    /// Keeps a desktop reveal from pushing the panel off screen (CHR-223).
+    /// The collection behavior the popover panel should use (CHR-223).
     nonisolated static func popoverCollectionBehavior(
         from current: NSWindow.CollectionBehavior
     ) -> NSWindow.CollectionBehavior {
