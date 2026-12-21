@@ -162,3 +162,13 @@ mutation that shows it.
   `kill(pid, 0)` to fail with `ESRCH`. Don't check once right after
   `runHelper` returns: a killed child stays a zombie until `Process` reaps it,
   and `kill(pid, 0)` still succeeds on a zombie.
+
+## Search popover
+
+- **After a result click, the popover stays drawn over the viewer without
+  focus.** Found in the CHR-223 final review, branch
+  `mrheuss/chr-223-popover-offscreen`. Trigger: open the popover, search,
+  and click a result. The viewer window opens and takes focus, but the
+  popover stays on screen on top of it until Esc or a click elsewhere. Build
+  133, from before CHR-223, does the same in the VM, so that branch didn't
+  cause it. Expected: the popover closes once the viewer opens.
