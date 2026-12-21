@@ -335,6 +335,16 @@ struct SearchPopoverView: View {
             : CaptureAvailabilityCopy.settingsText(a)
     }
 
+    /// Keeps the panel out of the desktop reveal (CHR-223). `.moveToActiveSpace`
+    /// stops `.stationary` from pinning it to one Space.
+    nonisolated static func popoverCollectionBehavior(
+        from current: NSWindow.CollectionBehavior
+    ) -> NSWindow.CollectionBehavior {
+        current
+            .subtracting([.managed, .transient, .canJoinAllSpaces])
+            .union([.stationary, .moveToActiveSpace])
+    }
+
     @ViewBuilder
     private var content: some View {
         switch Self.searchContent(
@@ -465,7 +475,8 @@ struct SearchPopoverView: View {
 }
 
 /// Calls `onOpen` each time the window holding this view turns visible,
-/// including when it is already visible as the view arrives.
+/// including when it is already visible as the view arrives. It also gives
+/// that window the popover collection behavior.
 private struct WindowObserver: NSViewRepresentable {
     let onOpen: (NSWindow) -> Void
 
@@ -478,6 +489,8 @@ private struct WindowObserver: NSViewRepresentable {
             let center = NotificationCenter.default
             center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
             guard let window else { return }
+            window.collectionBehavior = SearchPopoverView.popoverCollectionBehavior(
+                from: window.collectionBehavior)
             center.addObserver(
                 self, selector: #selector(occlusionChanged(_:)),
                 name: NSWindow.didChangeOcclusionStateNotification, object: window
