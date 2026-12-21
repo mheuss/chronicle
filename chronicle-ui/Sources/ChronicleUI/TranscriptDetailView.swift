@@ -67,13 +67,10 @@ struct TranscriptDetailView: View {
 
     @ViewBuilder
     private func playerArea(_ playback: PlaybackController) -> some View {
-        switch playback.state {
-        case .idle, .preparing, .ready:
+        if playback.state.showsPlayerBar {
             PlayerBar(controller: playback)
-        case .removed:
+        } else {
             notice("Audio removed", systemImage: "trash")
-        case .failed:
-            notice(PlaybackController.couldNotPlay, systemImage: "exclamationmark.triangle")
         }
     }
 
@@ -157,12 +154,10 @@ struct TranscriptDetailView: View {
                 let controller = PlaybackController(
                     ref: ref,
                     autoplay: autoplay,
-                    prepare: { [connection] ref in
-                        try await connection.preparePlayback(
-                            id: ref.id, startTimestampMs: ref.startTimestampMs
-                        )
+                    prepare: { [connection] fromMs in
+                        try await connection.preparePlaybackRange(fromMs: fromMs)
                     },
-                    makePlayer: { AVAudioPlayback() }
+                    makePlayer: { AVQueuePlayback() }
                 )
                 playback = controller
                 controller.start(autoplay: autoplayWanted)

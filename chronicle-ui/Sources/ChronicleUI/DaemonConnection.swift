@@ -444,25 +444,29 @@ final class DaemonConnection {
         }
     }
 
-    /// Ask the daemon for a playable file for one audio segment. Returns `nil`
-    /// when no row has this id and start, such as after retention cleanup.
-    /// Throws `daemonError` when the daemon could not prepare the audio.
-    func preparePlayback(id: Int64, startTimestampMs: Int64) async throws -> Playback? {
+    /// Ask the daemon for the mixed range at a clock time. Throws
+    /// `daemonError` when the daemon could not prepare the audio.
+    func preparePlaybackRange(fromMs: Int64) async throws -> PlaybackRangeReply {
         struct Req: Codable, Sendable {
             let type: String
-            let id: Int64
-            let startTimestampMs: Int64
+            let fromMs: Int64
 
             enum CodingKeys: String, CodingKey {
-                case type, id
-                case startTimestampMs = "start_timestamp_ms"
+                case type
+                case fromMs = "from_ms"
             }
         }
+        let started = ContinuousClock.now
         let response = try await sendRequest(
-            Req(type: "prepare_playback", id: id, startTimestampMs: startTimestampMs),
-            expecting: PreparePlaybackResponse.self
+            Req(type: "prepare_playback_range", fromMs: fromMs),
+            expecting: PreparePlaybackRangeResponse.self
         )
-        return response.playback
+        let took = ContinuousClock.now - started
+        let tookMs = took.components.seconds * 1000 + took.components.attoseconds / 1_000_000_000_000_000
+        Self.logger.debug(
+            "prepare_playback_range from_ms=\(fromMs, privacy: .public) to_ms=\(response.range?.toMs ?? -1, privacy: .public) run_start_ms=\(response.run?.startMs ?? -1, privacy: .public) stop=\(response.stop?.kind.rawValue ?? "none", privacy: .public) resume_found=\(response.stop?.resumeFound ?? false, privacy: .public) took_ms=\(tookMs, privacy: .public)"
+        )
+        return PlaybackRangeReply(range: response.range, run: response.run, stop: response.stop)
     }
 
     /// Pause screen + audio capture. Returns the `paused` value from the
@@ -1170,16 +1174,44 @@ struct GetAudioSegmentResponse: Codable, Sendable {
     let segment: AudioSegmentDetail?
 }
 
-struct Playback: Codable, Sendable, Hashable {
+/// A mixed WAV covering `[fromMs, toMs)` on the clock.
+struct PlaybackRange: Codable, Sendable, Hashable {
     let path: String
-    let startOffsetMs: Int64
-    let durationMs: Int64
+    let fromMs: Int64
+    let toMs: Int64
 }
 
-struct PreparePlaybackResponse: Codable, Sendable {
+/// The stretch of stored audio around a range.
+struct PlaybackRun: Codable, Sendable, Hashable {
+    let startMs: Int64
+    let endMs: Int64
+}
+
+enum PlaybackStopKind: String, Codable, Sendable {
+    case gap, silence, end
+}
+
+/// Where playback stops. `resumeFound` is false on an `end` stop, and on a
+/// `silence` stop whose scan found nothing to hear.
+struct PlaybackStop: Codable, Sendable, Hashable {
+    let kind: PlaybackStopKind
+    let resumeAtMs: Int64?
+    let resumeFound: Bool
+}
+
+/// One `prepare_playback_range` reply. Each part is independent.
+struct PlaybackRangeReply: Sendable, Hashable {
+    let range: PlaybackRange?
+    let run: PlaybackRun?
+    let stop: PlaybackStop?
+}
+
+struct PreparePlaybackRangeResponse: Codable, Sendable {
     let type: String
     let ok: Bool
-    let playback: Playback?
+    let range: PlaybackRange?
+    let run: PlaybackRun?
+    let stop: PlaybackStop?
 }
 
 struct PauseResumeResponse: Codable, Sendable {

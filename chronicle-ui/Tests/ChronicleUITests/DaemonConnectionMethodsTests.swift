@@ -234,54 +234,32 @@ struct DaemonConnectionMethodsTests {
         _ = await daemonTask.value
     }
 
-    @Test("preparePlayback sends the id and start and decodes the playback")
-    func preparePlaybackSendsIdAndStart() async throws {
+    @Test("preparePlaybackRange sends from_ms and returns the whole reply")
+    func preparePlaybackRangeSendsFromMs() async throws {
         let pair = try SocketPairHelper.make()
         let conn = DaemonConnection(testingSocketFD: pair.clientFD)
         let serverFD = pair.serverFD
 
-        let reply = """
-        {"type":"prepare_playback","ok":true,"playback":{"path":"/c/3-1700000000000.wav","start_offset_ms":0,"duration_ms":30000}}
-        """
+        let reply = #"{"type":"prepare_playback_range","ok":true,"range":{"path":"/c/r-1.wav","from_ms":1700000000000,"to_ms":1700000060000},"run":{"start_ms":1699999000000,"end_ms":1700003600000},"stop":{"kind":"gap","resume_at_ms":1700007200000,"resume_found":true}}"#
         let daemonTask = blockingServer {
             let reqBytes = readLineSync(from: serverFD)
             let req = reqBytes.flatMap { String(bytes: $0, encoding: .utf8) } ?? ""
-            #expect(req.contains("\"type\":\"prepare_playback\""))
-            #expect(req.contains("\"id\":3"))
-            #expect(req.contains("\"start_timestamp_ms\":1700000000000"))
+            #expect(req.contains("\"type\":\"prepare_playback_range\""))
+            #expect(req.contains("\"from_ms\":1700000000000"))
             writeAll(reply + "\n", to: serverFD)
             Darwin.close(serverFD)
         }
 
-        let playback = try await conn.preparePlayback(id: 3, startTimestampMs: 1_700_000_000_000)
+        let result = try await conn.preparePlaybackRange(fromMs: 1_700_000_000_000)
         _ = await daemonTask.value
 
-        let p = try #require(playback)
-        #expect(p.path == "/c/3-1700000000000.wav")
-        #expect(p.startOffsetMs == 0)
-        #expect(p.durationMs == 30_000)
+        #expect(result.range?.toMs == 1_700_000_060_000)
+        #expect(result.run?.startMs == 1_699_999_000_000)
+        #expect(result.stop?.kind == .gap)
     }
 
-    @Test("preparePlayback returns nil when the daemon reports no playback")
-    func preparePlaybackReturnsNilWhenNoPlayback() async throws {
-        let pair = try SocketPairHelper.make()
-        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
-        let serverFD = pair.serverFD
-
-        let reply = #"{"type":"prepare_playback","ok":true,"playback":null}"#
-        let daemonTask = blockingServer {
-            respondToOneRequest(on: serverFD, with: reply)
-            Darwin.close(serverFD)
-        }
-
-        let playback = try await conn.preparePlayback(id: 3, startTimestampMs: 1)
-        _ = await daemonTask.value
-
-        #expect(playback == nil)
-    }
-
-    @Test("preparePlayback throws daemonError on an error reply")
-    func preparePlaybackErrorReplyThrows() async throws {
+    @Test("preparePlaybackRange throws daemonError on an error reply")
+    func preparePlaybackRangeErrorReplyThrows() async throws {
         let pair = try SocketPairHelper.make()
         let conn = DaemonConnection(testingSocketFD: pair.clientFD)
         let serverFD = pair.serverFD
@@ -293,8 +271,8 @@ struct DaemonConnectionMethodsTests {
         }
 
         do {
-            let playback = try await conn.preparePlayback(id: 3, startTimestampMs: 1)
-            Issue.record("Expected daemonError, got \(String(describing: playback))")
+            let result = try await conn.preparePlaybackRange(fromMs: 1)
+            Issue.record("Expected daemonError, got \(String(describing: result))")
         } catch let error as IPCError {
             #expect(error == .daemonError("audio could not be prepared", code: .invalidRequest))
         }

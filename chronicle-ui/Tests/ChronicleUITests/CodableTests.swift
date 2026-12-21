@@ -12,16 +12,34 @@ struct CodableTests {
         return try decoder.decode(StatusResponse.self, from: Data(json.utf8))
     }
 
-    @Test func preparePlaybackResponseDecodes() throws {
-        let json = """
-        {"type":"prepare_playback","ok":true,"playback":{"path":"/c/3-1700000000000.wav","start_offset_ms":0,"duration_ms":30000}}
-        """
+    private func decodeRange(_ json: String) throws -> PreparePlaybackRangeResponse {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let response = try decoder.decode(PreparePlaybackResponse.self, from: Data(json.utf8))
-        let playback = try #require(response.playback)
-        #expect(playback.startOffsetMs == 0)
-        #expect(playback.durationMs == 30_000)
+        return try decoder.decode(PreparePlaybackRangeResponse.self, from: Data(json.utf8))
+    }
+
+    @Test func aRangeReplyWithAudioDecodes() throws {
+        let response = try decodeRange(#"{"type":"prepare_playback_range","ok":true,"range":{"path":"/c/r-1.wav","from_ms":1700000000000,"to_ms":1700000060000},"run":{"start_ms":1699999000000,"end_ms":1700003600000},"stop":null}"#)
+        let range = try #require(response.range)
+        #expect(range.path == "/c/r-1.wav")
+        #expect(range.fromMs == 1_700_000_000_000)
+        #expect(range.toMs == 1_700_000_060_000)
+        #expect(response.run == PlaybackRun(startMs: 1_699_999_000_000, endMs: 1_700_003_600_000))
+        #expect(response.stop == nil)
+    }
+
+    @Test func aRangeReplyWithOnlyAGapStopDecodes() throws {
+        let response = try decodeRange(#"{"type":"prepare_playback_range","ok":true,"range":null,"run":null,"stop":{"kind":"gap","resume_at_ms":1700007200000,"resume_found":true}}"#)
+        #expect(response.range == nil)
+        #expect(response.run == nil)
+        #expect(response.stop == PlaybackStop(kind: .gap, resumeAtMs: 1_700_007_200_000, resumeFound: true))
+    }
+
+    @Test func silenceAndEndStopsDecode() throws {
+        let silence = try decodeRange(#"{"type":"prepare_playback_range","ok":true,"range":null,"run":{"start_ms":1,"end_ms":2},"stop":{"kind":"silence","resume_at_ms":600000,"resume_found":false}}"#)
+        #expect(silence.stop == PlaybackStop(kind: .silence, resumeAtMs: 600_000, resumeFound: false))
+        let end = try decodeRange(#"{"type":"prepare_playback_range","ok":true,"range":null,"run":null,"stop":{"kind":"end","resume_at_ms":null,"resume_found":false}}"#)
+        #expect(end.stop == PlaybackStop(kind: .end, resumeAtMs: nil, resumeFound: false))
     }
 
     @Test func statusDecodesThePermissionsBlock() throws {

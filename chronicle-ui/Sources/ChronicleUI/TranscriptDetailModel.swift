@@ -95,23 +95,55 @@ enum TranscriptBody: Equatable {
 
 /// Text for the player bar's time labels.
 enum PlaybackTime {
-    static func clock(_ seconds: Double) -> String {
-        let whole = wholeSeconds(seconds)
-        return "\(whole / 60):" + String(format: "%02d", whole % 60)
+    /// The time of day at a clock time in ms, such as "2:14:05 PM".
+    static func clockTime(
+        _ ms: Int64, timeZone: TimeZone = .current, locale: Locale = .current
+    ) -> String {
+        let style = Date.FormatStyle(date: .omitted, time: .standard, locale: locale, timeZone: timeZone)
+        return Date(timeIntervalSince1970: TimeInterval(ms) / 1000).formatted(style)
     }
 
-    static func spoken(elapsed: Double, total: Double) -> String {
-        "\(unit(wholeSeconds(elapsed))) of \(unit(wholeSeconds(total)))"
+    /// The scrubber's span: the run, widened to hold the play head when it
+    /// has moved past a capped run edge.
+    static func bounds(run: PlaybackRun?, positionMs: Int64) -> ClosedRange<Int64> {
+        let lower = min(run?.startMs ?? positionMs, positionMs)
+        let upper = max(run?.endMs ?? positionMs, positionMs, lower + 1)
+        return lower...upper
+    }
+}
+
+/// What the player bar says at a stop.
+enum StopNotice {
+    static func text(_ kind: PlaybackStopKind) -> String {
+        switch kind {
+        case .gap: "Recording paused here"
+        case .silence: "Nothing to hear for a while"
+        case .end: "End of recording"
+        }
     }
 
-    /// Whole seconds, or 0 for a negative time or one that is not a finite
-    /// number, such as a player's time before it has one.
-    private static func wholeSeconds(_ seconds: Double) -> Int {
-        guard seconds.isFinite, seconds > 0 else { return 0 }
-        return Int(seconds)
+    static func symbol(_ kind: PlaybackStopKind) -> String {
+        switch kind {
+        case .gap: "pause.circle"
+        case .silence: "speaker.slash"
+        case .end: "stop.circle"
+        }
     }
 
-    private static func unit(_ n: Int) -> String { n == 1 ? "1 second" : "\(n) seconds" }
+    /// The resume button's title, or nil when the stop has no resume time,
+    /// as at an end stop. Play then asks again.
+    static func action(
+        _ stop: PlaybackStop, clockTime: (Int64) -> String = { PlaybackTime.clockTime($0) }
+    ) -> String? {
+        switch stop.kind {
+        case .end:
+            nil
+        case .silence where !stop.resumeFound:
+            stop.resumeAtMs.map { _ in "Skip ahead" }
+        case .gap, .silence:
+            stop.resumeAtMs.map { "Continue at \(clockTime($0))" }
+        }
+    }
 }
 
 /// The display name for a stored `source` value.
