@@ -335,7 +335,8 @@ struct SearchPopoverView: View {
             : CaptureAvailabilityCopy.settingsText(a)
     }
 
-    /// The collection behavior the popover panel should use (CHR-223).
+    /// Keeps the panel out of the desktop reveal (CHR-223). `.moveToActiveSpace`
+    /// stops `.stationary` from pinning it to one Space.
     nonisolated static func popoverCollectionBehavior(
         from current: NSWindow.CollectionBehavior
     ) -> NSWindow.CollectionBehavior {
