@@ -91,7 +91,7 @@ final class OnboardingModel {
     }
 
     /// Waits for a Status. Until one arrives, a saved mic with no device looks
-    /// ready, and turning it on would clear the saved setting.
+    /// ready. `turnOnMic` asks for a fresh one again before it sends.
     var canTurnOnMic: Bool { status != nil && micStep.allowsTurnOn }
 
     /// A running microphone operation blocks Done in every row (design §3.3).

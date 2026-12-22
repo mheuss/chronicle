@@ -192,7 +192,7 @@ struct OnboardingModelTests {
         await model.turnOnMic()
         #expect(model.micStep == .savedOn)
         #expect(model.canFinish)
-        // A state read before the set, the set, then the read after it (BR5).
+        // The first read can stop the set. The second confirms it (BR5).
         #expect(micDaemon.log == ["status", "set(true)", "status"])
         #expect(await consents.count == 0, "already authorized, so no consent prompt")
     }
@@ -229,7 +229,7 @@ struct OnboardingModelTests {
         #expect(model.micStep == .savedOn)
     }
 
-    // A toggle would read authorized and send, so only the guard stops this one.
+    // This fake answers no Status, so a toggle would send. Only the guard stops it.
     @Test func turnOnNeverClearsASavedMicWithNoDevice() async {
         let daemon = FakeOnboardingDaemon()
         daemon.reply = statusWithMic(.noDevice)
