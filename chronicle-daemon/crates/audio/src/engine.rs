@@ -98,8 +98,8 @@ pub struct AudioPipeline {
     microphone: Mutex<MicSlot>,
     mic_factory: MicFactory,
     input_read: InputRead,
-    /// A clone of the encoding-channel sender, kept so a disable can send
-    /// `AudioMessage::FlushMic`. `None` after `stop()`.
+    /// A clone of the encoding-channel sender, kept so the pipeline can
+    /// send flush messages. `None` after `stop()`.
     flush_tx: Option<mpsc::SyncSender<AudioMessage>>,
     /// Buffers the SCK audio handler and the microphone tap discarded.
     /// Created here and never rebuilt, so the counts are monotonic for the
@@ -225,6 +225,14 @@ impl AudioPipeline {
     /// Start the microphone, building it if `slot` is empty. Anything but a
     /// successful start leaves `slot` empty, so the next enable builds again.
     fn start_mic(&self, slot: &mut MicSlot) -> MicToggleOutcome {
+        // A kept engine can have stopped by itself, with its last partial
+        // segment still open. That segment belongs to the earlier run.
+        if slot.is_some()
+            && let Err(reason) = self.flush_mic_segment()
+        {
+            *slot = None;
+            return MicToggleOutcome::Failed { reason };
+        }
         match (self.input_read)() {
             DefaultInput::Absent => {
                 *slot = None;
@@ -264,28 +272,28 @@ impl AudioPipeline {
 
     /// Stop `mic` and finalize its partial segment.
     fn stop_mic(&self, mic: &dyn MicPath) -> MicToggleOutcome {
-        match mic.stop() {
-            Ok(()) => {
-                // Finalize the partial mic segment so a later re-enable does
-                // not produce one segment spanning the off-period.
-                if let Some(tx) = &self.flush_tx
-                    && let Err(e) = tx.send(AudioMessage::FlushMic)
-                {
-                    // FlushMic is a control message, not an audio buffer —
-                    // it must not be dropped under backpressure, so this
-                    // blocks for a channel slot rather than `try_send`. A
-                    // send error means the encoding channel is closed,
-                    // which is a genuine failure.
-                    return MicToggleOutcome::Failed {
-                        reason: format!("failed to finalize microphone segment: {e}"),
-                    };
-                }
-                MicToggleOutcome::Disabled
-            }
-            Err(e) => MicToggleOutcome::Failed {
-                reason: e.to_string(),
-            },
+        let stopped = mic
+            .stop()
+            .map_err(|e| e.to_string())
+            .and_then(|()| self.flush_mic_segment());
+        match stopped {
+            Ok(()) => MicToggleOutcome::Disabled,
+            Err(reason) => MicToggleOutcome::Failed { reason },
         }
+    }
+
+    /// Finalize the partial mic segment, so the next run does not produce one
+    /// segment spanning the off-period.
+    ///
+    /// Blocking send — `FlushMic` is a control message that must not be dropped
+    /// under backpressure. A send error means the encoding channel is closed,
+    /// which is a genuine failure. `Ok` no-op after `stop()`.
+    fn flush_mic_segment(&self) -> std::result::Result<(), String> {
+        let Some(tx) = &self.flush_tx else {
+            return Ok(());
+        };
+        tx.send(AudioMessage::FlushMic)
+            .map_err(|e| format!("failed to finalize microphone segment: {e}"))
     }
 
     fn mic_slot(&self) -> MutexGuard<'_, MicSlot> {
@@ -318,8 +326,8 @@ impl AudioPipeline {
     /// Finalize the system accumulator's partial segment now. Sent when capture
     /// stops (system sleep, a screen lock, an IPC pause or a stream stop) so a
     /// later restart does not
-    /// produce one segment spanning the off-period. Symmetric with the `FlushMic`
-    /// send inside `set_microphone_enabled`.
+    /// produce one segment spanning the off-period. Symmetric with
+    /// `flush_mic_segment`.
     ///
     /// Blocking send — `FlushSystem` is a control message that must not be
     /// dropped under backpressure. A send error means the encoding channel is
@@ -904,10 +912,25 @@ mod tests {
         start_fails: &Rc<Cell<bool>>,
     ) -> (AudioPipeline, Arc<AtomicUsize>) {
         let dir = tempfile::tempdir().unwrap();
+        let (pipeline, builds, _rx) = fake_mic_pipeline_in(dir.path(), input, start_fails);
+        (pipeline, builds)
+    }
+
+    /// The same pipeline with the caller's output directory, plus the receiver
+    /// for its finished segments.
+    fn fake_mic_pipeline_in(
+        dir: &std::path::Path,
+        input: &Rc<Cell<DefaultInput>>,
+        start_fails: &Rc<Cell<bool>>,
+    ) -> (
+        AudioPipeline,
+        Arc<AtomicUsize>,
+        mpsc::Receiver<CompletedSegment>,
+    ) {
         let config = AudioConfig {
             segment_duration_secs: 30,
             bitrate: 64_000,
-            output_dir: dir.path().to_path_buf(),
+            output_dir: dir.to_path_buf(),
         };
         let builds = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&builds);
@@ -922,8 +945,84 @@ mod tests {
         });
         let input = Rc::clone(input);
         let read: InputRead = Box::new(move || input.get());
-        let (pipeline, _rx) = AudioPipeline::create_with_mic(config, factory, read).unwrap();
-        (pipeline, builds)
+        let (pipeline, segments) = AudioPipeline::create_with_mic(config, factory, read).unwrap();
+        (pipeline, builds, segments)
+    }
+
+    /// Records half a second, lets the microphone stop by itself, applies
+    /// `change`, then enables again. Asserts that the half second arrives as a
+    /// finished segment, and returns the second enable's outcome.
+    fn enable_after_the_mic_stops_by_itself(
+        change: impl FnOnce(&Cell<DefaultInput>, &Cell<bool>),
+    ) -> MicToggleOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let input = Rc::new(Cell::new(DefaultInput::Present(1)));
+        let start_fails = Rc::new(Cell::new(false));
+        let (mut pipeline, _, segments) = fake_mic_pipeline_in(dir.path(), &input, &start_fails);
+        pipeline.set_microphone_enabled(true);
+        let timestamp = 1_700_000_000_000_i64;
+        let half_second = AudioMessage::Buffer(AudioBuffer {
+            samples: vec![0.0_f32; 24_000],
+            timestamp_ms: timestamp,
+            source: AudioSource::Microphone,
+        });
+        pipeline
+            .flush_tx
+            .as_ref()
+            .unwrap()
+            .send(half_second)
+            .unwrap();
+        // Straight to the fake, so the pipeline doesn't see a stop.
+        pipeline.mic_slot().as_deref().unwrap().stop().unwrap();
+
+        change(&input, &start_fails);
+        let outcome = pipeline.set_microphone_enabled(true);
+
+        // Before `stop()`, which flushes on its own.
+        let segment = segments
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the enable should finalize the earlier run's segment");
+        assert_eq!(segment.source, AudioSource::Microphone);
+        assert_eq!(segment.start_timestamp, timestamp);
+        assert_eq!(segment.end_timestamp, timestamp + 500);
+        pipeline.stop().unwrap();
+        outcome
+    }
+
+    #[test]
+    fn enable_with_no_device_saves_audio_from_a_mic_that_stopped_by_itself() {
+        let outcome =
+            enable_after_the_mic_stops_by_itself(|input, _| input.set(DefaultInput::Absent));
+        assert_eq!(outcome, MicToggleOutcome::NoDevice);
+    }
+
+    #[test]
+    fn a_failed_restart_saves_audio_from_a_mic_that_stopped_by_itself() {
+        let outcome = enable_after_the_mic_stops_by_itself(|_, start_fails| start_fails.set(true));
+        assert!(matches!(outcome, MicToggleOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_restart_ends_the_segment_of_a_mic_that_stopped_by_itself() {
+        let outcome = enable_after_the_mic_stops_by_itself(|_, _| {});
+        assert_eq!(outcome, MicToggleOutcome::Enabled);
+    }
+
+    #[test]
+    fn a_restart_fails_when_the_encoding_channel_is_closed() {
+        let input = Rc::new(Cell::new(DefaultInput::Present(1)));
+        let (mut pipeline, _) = pipeline_with_fake_mic(&input, &Rc::default());
+        pipeline.set_microphone_enabled(true);
+        pipeline.set_microphone_enabled(false);
+        let (closed, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        pipeline.flush_tx = Some(closed);
+        assert!(matches!(
+            pipeline.set_microphone_enabled(true),
+            MicToggleOutcome::Failed { .. }
+        ));
+        assert!(pipeline.mic_slot().is_none());
+        pipeline.stop().unwrap();
     }
 
     #[test]

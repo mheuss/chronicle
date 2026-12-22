@@ -35,7 +35,8 @@ pub struct AudioBuffer {
 #[derive(Debug)]
 pub enum AudioMessage {
     Buffer(AudioBuffer),
-    /// Finalize the current mic segment now — sent when the mic is disabled.
+    /// Finalize the current mic segment now — sent when the mic is disabled, and
+    /// when an enable finds a stopped mic engine.
     FlushMic,
     /// Finalize the current system-audio segment now — sent when capture is
     /// stopped (system sleep, a screen lock, an IPC pause or a stream stop).
