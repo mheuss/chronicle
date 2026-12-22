@@ -220,8 +220,9 @@ struct MicControllerTests {
         #expect(mic.mark == .none)
     }
 
-    // Replies arrive in request order, so only a toggle that sends nothing can
-    // finish before a Status reply requested ahead of it.
+    // Replies arrive in request order, so a toggle that got its reply can't
+    // finish before a Status requested ahead of it. This toggle sends nothing,
+    // so it can.
     @Test(arguments: [(MicState.off, MicOperationMark.noDevice), (.on, .none)])
     func aSlowStatusFromBeforeTheToggleFollowsTheSameRule(micState: MicState, mark: MicOperationMark) async {
         let daemon = FakeMicDaemon()
