@@ -51,6 +51,7 @@ final class OnboardingModel {
     @ObservationIgnored private let daemon: OnboardingDaemon
     @ObservationIgnored private let backgroundEnabled: @MainActor () -> Bool
     @ObservationIgnored private let interval: Duration
+    private static let disconnectedInterval: Duration = .milliseconds(50)
     @ObservationIgnored private var helperLoop: Task<Void, Never>?
     @ObservationIgnored private var statusLoop: Task<Void, Never>?
     /// The last helper loop stop() cancelled. Its read may still be running.
@@ -134,7 +135,11 @@ final class OnboardingModel {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refreshStatus()
-                try? await Task.sleep(for: self.interval)
+                // The opening waits for a Status, so a new connection must
+                // not wait out a full interval. Nothing is sent while down.
+                let wait = self.daemon.isConnected
+                    ? self.interval : min(self.interval, Self.disconnectedInterval)
+                try? await Task.sleep(for: wait)
             }
         }
         openingRecheckDone = false
@@ -171,7 +176,7 @@ final class OnboardingModel {
     /// started" goes away during a daemon restart (NFR5).
     func refreshStatus() async {
         guard daemon.isConnected else {
-            lastStatus = nil
+            if lastStatus != nil { lastStatus = nil }
             return
         }
         guard !statusInFlight else { return }

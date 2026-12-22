@@ -39,7 +39,8 @@ func onboardingModel(
     consents: CallCounter = CallCounter(),
     micSpawns: ReadCount = ReadCount(),
     input: FakeInput = FakeInput(),
-    backgroundEnabled: Bool = true
+    backgroundEnabled: Bool = true,
+    interval: Duration = .milliseconds(10)
 ) -> OnboardingModel {
     let sr = HelperReads(srReads)
     let reader = ScreenRecordingPermission(readHelper: {
@@ -53,7 +54,7 @@ func onboardingModel(
     let mic = MicController(daemon: micDaemon, permission: permission, inputDevice: { input.read() },
                             pollInterval: .milliseconds(20), pollLimit: 50)
     return OnboardingModel(mic: mic, reader: reader, daemon: daemon,
-                           backgroundEnabled: { backgroundEnabled }, interval: .milliseconds(10))
+                           backgroundEnabled: { backgroundEnabled }, interval: interval)
 }
 
 @Suite(.watchdog)
@@ -377,6 +378,18 @@ struct OnboardingModelTests {
         model.stop()
     }
 
+    @Test func aConnectionBetweenPollsIsReadyBeforeTheNextPoll() async {
+        let daemon = FakeOnboardingDaemon()
+        daemon.isConnected = false
+        let model = onboardingModel(daemon: daemon, interval: .seconds(3600))
+        model.start(seed: .authorized)
+        #expect(await waitUntil { model.openingRecheckDone })
+        #expect(daemon.requests == 0)
+        daemon.isConnected = true
+        #expect(await waitUntil { model.readyToShowMicStep })
+        model.stop()
+    }
+
     // An overdue connection reaches the model as isConnected false
     // (DaemonConnectionReconnectTests.onboardingIsConnectedIsFalseWhileOverdue).
     @Test func anOverdueConnectionIsNotReady() async {
@@ -405,10 +418,12 @@ struct OnboardingModelTests {
         model.stop()
     }
 
-    @Test func notReadyRightAfterStartBeforeAnyMicWork() {
-        let model = onboardingModel()
+    // A settled step needs no Status, so only the mic work holds it back.
+    @Test func notReadyRightAfterStartBeforeAnyMicWork() async {
+        let model = onboardingModel(micReads: ["denied"])
+        await model.mic.permission.refresh()
         model.start(seed: .authorized)
-        #expect(model.micStep == .ready)
+        #expect(model.micStep == .noAccess(restricted: false))
         #expect(!model.readyToShowMicStep, "ready before the opening's mic work ran")
         model.stop()
     }
