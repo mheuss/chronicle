@@ -88,12 +88,24 @@ struct MicRowStateTests {
 
     @Test(arguments: [HelperPermission.authorized, .notDetermined])
     func aTurnOnThatFoundNoDeviceShowsOff(permission: HelperPermission) {
-        for micState in [MicState.off, .on, .error, .permissionDenied] {
+        for micState in [MicState.off, .error, .permissionDenied] {
             #expect(row(permission, statusWithMic(micState), mark: .noDevice) == MicRowState(
                 isOn: false, isEnabled: true,
                 caption: "No microphone is connected. Connect one, then try again.",
                 showsSettingsButton: false))
         }
+    }
+
+    @Test func aLiveMicShowsOnWhateverTheNoDeviceMarkSays() {
+        #expect(row(.authorized, statusWithMic(.on), mark: .noDevice) == MicRowState(
+            isOn: true, isEnabled: true, caption: nil, showsSettingsButton: false))
+    }
+
+    @Test func aMissingGrantStillShowsTheNoDeviceMessageOverStatusOn() {
+        #expect(row(.notDetermined, statusWithMic(.on), mark: .noDevice) == MicRowState(
+            isOn: false, isEnabled: true,
+            caption: "No microphone is connected. Connect one, then try again.",
+            showsSettingsButton: false))
     }
 
     @Test func notDetermined() {

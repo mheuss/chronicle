@@ -47,6 +47,14 @@ final class FakeMicDaemon: MicDaemonClient {
     func releaseStatus() { statusGate?.resume(); statusGate = nil; holdStatus = false }
 }
 
+@MainActor
+final class FakeInput {
+    var answer: InputDeviceCheck
+    private(set) var reads = 0
+    init(_ answer: InputDeviceCheck = .present) { self.answer = answer }
+    func read() -> InputDeviceCheck { reads += 1; return answer }
+}
+
 actor CallCounter {
     private(set) var count = 0
     func bump() { count += 1 }
@@ -55,13 +63,17 @@ actor CallCounter {
 @MainActor
 private func controller(_ daemon: FakeMicDaemon, reads: [String?] = ["authorized"],
                         granted: Bool = true, requests: CallCounter = CallCounter(),
-                        pollLimit: Int = 5) -> MicController {
+                        input: FakeInput = FakeInput(), pollLimit: Int = 5) -> MicController {
     let script = HelperReads(reads)
     let mic = MicrophonePermission(
         readHelper: { await script.next() },
         requestAccess: { await requests.bump(); return granted })
-    return MicController(daemon: daemon, permission: mic, pollInterval: .milliseconds(20), pollLimit: pollLimit)
+    return MicController(daemon: daemon, permission: mic, inputDevice: { input.read() },
+                         pollInterval: .milliseconds(20), pollLimit: pollLimit)
 }
+
+private let noDeviceReply = SetMicEnabledResponse(
+    type: "set_mic_enabled", ok: false, state: .noDevice, pending: false)
 
 /// Yields until `condition` holds, a bounded number of times, so a regression
 /// fails the test instead of spinning forever.
@@ -94,6 +106,170 @@ struct MicControllerTests {
         await mic.setEnabled(true)
         #expect(await requests.count == 1)
         #expect(daemon.log == ["set(true)", "status"])
+    }
+
+    @Test func turningOnWithNoDeviceNeverAsksOrSends() async {
+        let daemon = FakeMicDaemon()
+        let requests = CallCounter()
+        let mic = controller(daemon, reads: ["not_determined"], requests: requests, input: FakeInput(.absent))
+        let confirmed = await mic.setEnabled(true)
+        #expect(!confirmed)
+        #expect(await requests.count == 0)
+        #expect(daemon.log.isEmpty)
+        #expect(mic.mark == .noDevice)
+    }
+
+    @Test func turningOnWithAnUnreadableDeviceAsksAndSends() async {
+        let daemon = FakeMicDaemon()
+        daemon.statuses = [statusWithMic(.on)]
+        let requests = CallCounter()
+        let mic = controller(daemon, reads: ["not_determined", "authorized"], requests: requests,
+                             input: FakeInput(.unreadable))
+        let confirmed = await mic.setEnabled(true)
+        #expect(confirmed)
+        #expect(await requests.count == 1)
+        #expect(daemon.sets == ["set(true)"])
+    }
+
+    @Test func turningOnWhenAuthorizedLetsTheDaemonAnswerNoDevice() async {
+        let daemon = FakeMicDaemon()
+        daemon.replies = [noDeviceReply]
+        daemon.statuses = [statusWithMic(.off)]
+        let input = FakeInput(.absent)
+        let mic = controller(daemon, input: input)
+        let confirmed = await mic.setEnabled(true)
+        #expect(!confirmed)
+        #expect(daemon.sets == ["set(true)"])
+        #expect(input.reads == 0)
+        #expect(mic.mark == .noDevice)
+    }
+
+    @Test(arguments: [MicState.on, .noDevice])
+    func aNewerStatusReadDuringTheToggleLeavesNoMark(micState: MicState) async {
+        let daemon = FakeMicDaemon()
+        daemon.replies = [noDeviceReply]
+        daemon.statuses = [statusWithMic(micState)]
+        let mic = controller(daemon, input: FakeInput(.absent))
+        let confirmed = await mic.setEnabled(true)
+        #expect(!confirmed)
+        #expect(mic.mark == .none)
+    }
+
+    @Test func turningOnWhileDeniedSkipsTheDeviceCheck() async {
+        let input = FakeInput(.absent)
+        let mic = controller(FakeMicDaemon(), reads: ["denied"], input: input)
+        await mic.setEnabled(true)
+        #expect(input.reads == 0)
+        #expect(mic.mark == .none)
+    }
+
+    @Test func aStatusReplyClearsNoDeviceOnlyOnceADeviceIsPresent() async {
+        let daemon = FakeMicDaemon()
+        let input = FakeInput(.absent)
+        let mic = controller(daemon, reads: ["not_determined"], input: input)
+        await mic.setEnabled(true)
+        for micState in [MicState.off, .error] {
+            daemon.statusReply(micState)
+            #expect(mic.mark == .noDevice)
+        }
+        input.answer = .unreadable
+        daemon.statusReply(.off)
+        #expect(mic.mark == .noDevice)
+        input.answer = .present
+        daemon.statusReply(.off)
+        #expect(mic.mark == .none)
+    }
+
+    @Test(arguments: [MicState.on, .noDevice])
+    func aStatusThatReplacesTheMessageClearsNoDevice(micState: MicState) async {
+        let daemon = FakeMicDaemon()
+        let mic = controller(daemon, reads: ["not_determined"], input: FakeInput(.absent))
+        await mic.setEnabled(true)
+        daemon.statusReply(micState)
+        #expect(mic.mark == .none)
+    }
+
+    @Test(arguments: [MicState.off, .on, .noDevice])
+    func aStatusReplyWhileTheToggleIsOutDoesNotDropItsMessage(micState: MicState) async {
+        let daemon = FakeMicDaemon()
+        daemon.replies = [noDeviceReply]
+        daemon.statuses = [statusWithMic(.off)]
+        daemon.holdSet = true
+        // Long enough that load can't time out the held call.
+        let mic = controller(daemon, input: FakeInput(.absent), pollLimit: 1_000)
+        let toggle = Task { await mic.setEnabled(true) }
+        #expect(await eventually { daemon.log == ["set(true)"] })
+        daemon.statusReply(micState)
+        #expect(mic.mark == .none)
+        daemon.release()
+        #expect(!(await toggle.value))
+        #expect(mic.mark == .noDevice)
+    }
+
+    @Test func aStatusReplyJustAfterADaemonNoDeviceFollowsTheDevice() async {
+        let daemon = FakeMicDaemon()
+        daemon.replies = [noDeviceReply]
+        daemon.statuses = [statusWithMic(.off)]
+        let input = FakeInput(.absent)
+        let mic = controller(daemon, input: input)
+        await mic.setEnabled(true)
+        daemon.statusReply(.off)
+        #expect(mic.mark == .noDevice)
+        input.answer = .present
+        daemon.statusReply(.off)
+        #expect(mic.mark == .none)
+    }
+
+    // Replies arrive in request order, so only a toggle that sends nothing can
+    // finish before a Status reply requested ahead of it.
+    @Test(arguments: [(MicState.off, MicOperationMark.noDevice), (.on, .none)])
+    func aSlowStatusFromBeforeTheToggleFollowsTheSameRule(micState: MicState, mark: MicOperationMark) async {
+        let daemon = FakeMicDaemon()
+        daemon.statuses = [statusWithMic(micState)]
+        daemon.holdStatus = true
+        let mic = controller(daemon, reads: ["not_determined"], input: FakeInput(.absent))
+        let slowStatus = Task {
+            _ = try? await daemon.requestStatus()
+            daemon.statusReply(micState)
+        }
+        #expect(await eventually { daemon.log == ["status"] })
+        await mic.setEnabled(true)
+        #expect(mic.mark == .noDevice)
+        daemon.releaseStatus()
+        await slowStatus.value
+        #expect(daemon.sets.isEmpty)
+        #expect(mic.mark == mark)
+    }
+
+    @Test func aRecheckWithAChangedPermissionKeepsNoDevice() async {
+        let daemon = FakeMicDaemon()
+        daemon.statuses = [statusWithMic(.off)]
+        let input = FakeInput(.absent)
+        let mic = controller(daemon, reads: ["not_determined", "authorized"], input: input)
+        await mic.setEnabled(true)
+        await mic.recheck()
+        #expect(mic.permission.status == .authorized)
+        #expect(mic.mark == .noDevice)
+        input.answer = .present
+        await mic.recheck()
+        #expect(mic.mark == .none)
+    }
+
+    @Test func theNextToggleClearsNoDevice() async {
+        let daemon = FakeMicDaemon()
+        let mic = controller(daemon, reads: ["not_determined"], input: FakeInput(.absent))
+        await mic.setEnabled(true)
+        await mic.setEnabled(false)
+        #expect(mic.mark == .none)
+    }
+
+    @Test func statusRepliesReadTheDeviceOnlyWhileTheMarkIsSet() async {
+        let daemon = FakeMicDaemon()
+        let input = FakeInput()
+        let mic = controller(daemon, input: input)
+        daemon.statusReply(.off)
+        #expect(input.reads == 0)
+        #expect(mic.mark == .none)
     }
 
     @Test func dontAllowSendsNothing() async {

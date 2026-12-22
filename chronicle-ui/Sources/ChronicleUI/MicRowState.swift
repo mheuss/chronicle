@@ -3,7 +3,7 @@ import Foundation
 /// The outcome of the last microphone operation, shown until the next toggle
 /// or a re-check that finds the mic state or the permission read changed
 /// (design §2.3). `MicController.statusReplied` can also clear an
-/// unconfirmed off.
+/// unconfirmed off. `noDevice` clears by `MicController.clearNoDeviceMark`.
 enum MicOperationMark: Equatable, Sendable {
     case none, rejected, unconfirmed
     /// A turn-on found no input device.
@@ -80,7 +80,8 @@ struct MicRowState: Equatable {
         switch mark {
         case .rejected: return enabled(isOn, "Couldn't change the microphone. Try again.")
         case .unconfirmed: return enabled(isOn, "Chronicle hasn't confirmed the microphone change yet.")
-        case .noDevice where micState != .noDevice: return enabled(false, noDeviceCaption)
+        // With access granted, a live mic must show as on, even with a stale mark.
+        case .noDevice where !isOn && micState != .noDevice: return enabled(false, noDeviceCaption)
         case .noDevice, .none: break
         }
         if permission == .notDetermined {
