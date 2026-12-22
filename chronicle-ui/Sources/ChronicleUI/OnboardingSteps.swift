@@ -38,7 +38,7 @@ enum MicStepState: Equatable, Sendable {
     case noAccess(restricted: Bool)
     case working(turningOn: Bool)
     case noDaemon(backgroundOff: Bool)
-    /// The last Turn on found no input device.
+    /// The last turn-on, here or in Settings, found no input device.
     case noDevice
     case ready
 

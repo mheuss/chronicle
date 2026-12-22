@@ -1,4 +1,4 @@
-/// Every string in the onboarding window (CHR-94 design §5).
+/// Every string in the onboarding window.
 enum OnboardingCopy {
     static let windowTitle = "Set Up Chronicle"
 

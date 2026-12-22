@@ -1085,7 +1085,7 @@ struct MicControllerTests {
                 return "authorized"
             },
             requestAccess: { true })
-        let mic = MicController(daemon: daemon, permission: permission,
+        let mic = MicController(daemon: daemon, permission: permission, inputDevice: { .present },
                                 pollInterval: .milliseconds(20), pollLimit: 50)
         Task { await mic.setEnabled(true) }
         #expect(await waitUntil { daemon.sets.count == 1 })

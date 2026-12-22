@@ -225,7 +225,7 @@ struct OnboardingModelTests {
         #expect(model.micStep == .savedOn)
     }
 
-    // The permission read is unavailable before the click and authorized after it.
+    // A toggle would read authorized and send, so only the guard stops this one.
     @Test func turnOnNeverClearsASavedMicWithNoDevice() async {
         let daemon = FakeOnboardingDaemon()
         daemon.reply = statusWithMic(.noDevice)
