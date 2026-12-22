@@ -186,6 +186,7 @@ struct OnboardingModelTests {
         let consents = CallCounter()
         let model = onboardingModel(micDaemon: micDaemon, consents: consents)
         await model.refreshScreenRecording()
+        await model.refreshStatus()
         #expect(model.micStep == .ready)
         await model.turnOnMic()
         #expect(model.micStep == .savedOn)
@@ -201,6 +202,7 @@ struct OnboardingModelTests {
         let model = onboardingModel(micDaemon: micDaemon, micReads: ["not_determined"], consents: consents,
                                     input: FakeInput(.absent))
         await model.refreshScreenRecording()
+        await model.refreshStatus()
         await model.turnOnMic()
         #expect(model.micStep == .noDevice)
         #expect(!model.canFinish)
@@ -217,6 +219,7 @@ struct OnboardingModelTests {
         let model = onboardingModel(micDaemon: micDaemon, micReads: ["not_determined", "not_determined", "authorized"],
                                     input: input)
         await model.refreshScreenRecording()
+        await model.refreshStatus()
         await model.turnOnMic()
         #expect(model.micStep == .noDevice)
         input.answer = .present
@@ -241,6 +244,40 @@ struct OnboardingModelTests {
         #expect(micDaemon.sets.isEmpty)
     }
 
+    @Test func aReconnectAllowsTurnOnOnlyAfterItsFirstStatus() async {
+        let daemon = FakeOnboardingDaemon()
+        daemon.reply = statusWithMic(.noDevice)
+        let micDaemon = FakeMicDaemon()
+        let model = onboardingModel(daemon: daemon, micDaemon: micDaemon)
+        await model.refreshScreenRecording()
+        await model.refreshStatus()
+        #expect(model.micStep == .savedNoDevice)
+        daemon.isConnected = false
+        await model.refreshStatus()
+        daemon.isConnected = true
+        #expect(!model.canTurnOnMic)
+        #expect(model.micStep.allowsSkip)
+        await model.turnOnMic()
+        #expect(micDaemon.sets.isEmpty)
+        daemon.reply = statusWithMic(.off)
+        await model.refreshStatus()
+        #expect(model.canTurnOnMic)
+    }
+
+    @Test func noDeviceReturnsToReadyOnceADeviceIsPresent() async {
+        let micDaemon = FakeMicDaemon()
+        let input = FakeInput(.absent)
+        let model = onboardingModel(micDaemon: micDaemon, micReads: ["not_determined"], input: input)
+        await model.refreshScreenRecording()
+        await model.refreshStatus()
+        await model.turnOnMic()
+        micDaemon.statusReply(.off)
+        #expect(model.micStep == .noDevice)
+        input.answer = .present
+        micDaemon.statusReply(.off)
+        #expect(model.micStep == .ready)
+    }
+
     // The mark is cleared as soon as it is set, before turnOnMic resumes.
     @Test func aMarkClearedRightAfterAFailedTurnOnIsNotASuccess() async {
         let micDaemon = FakeMicDaemon()
@@ -249,6 +286,7 @@ struct OnboardingModelTests {
         micDaemon.statuses = [statusWithMic(.off)]
         let model = onboardingModel(micDaemon: micDaemon)
         await model.refreshScreenRecording()
+        await model.refreshStatus()
         let mic = model.mic
         withObservationTracking { _ = mic.isBusy } onChange: {
             // isBusy goes true first, so watch for its next change.
@@ -271,6 +309,7 @@ struct OnboardingModelTests {
         micDaemon.holdSet = true
         let model = onboardingModel(micDaemon: micDaemon)
         await model.refreshScreenRecording()
+        await model.refreshStatus()
         async let first: Void = model.turnOnMic()
         async let second: Void = model.turnOnMic()
         #expect(await waitUntil { micDaemon.log.contains("set(true)") })

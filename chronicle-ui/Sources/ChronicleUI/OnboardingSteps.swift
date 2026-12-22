@@ -58,7 +58,7 @@ enum MicStepState: Equatable, Sendable {
     static func from(_ i: Inputs) -> MicStepState {
         guard i.screenRecordingDone else { return .locked }
         if i.permission == .authorized && i.micState == .on { return .alreadyOn }
-        if i.micState == .noDevice && !refusals.contains(i.permission) { return .savedNoDevice }
+        if i.micState == .noDevice && i.permission?.clearsSavedMic != true { return .savedNoDevice }
         if i.skipped { return .skipped }
         if i.permission == .denied { return .noAccess(restricted: false) }
         if i.permission == .restricted { return .noAccess(restricted: true) }
@@ -67,9 +67,6 @@ enum MicStepState: Equatable, Sendable {
         if !i.connected { return .noDaemon(backgroundOff: !i.backgroundEnabled) }
         return i.foundNoDevice ? .noDevice : .ready
     }
-
-    /// Reads that make the daemon clear the saved setting.
-    private static let refusals: Set<HelperPermission?> = [.denied, .restricted, .notDetermined]
 
     var allowsTurnOn: Bool { self == .ready || self == .noDevice }
 

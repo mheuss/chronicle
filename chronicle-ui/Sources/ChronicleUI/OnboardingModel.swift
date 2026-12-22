@@ -89,6 +89,10 @@ final class OnboardingModel {
             backgroundEnabled: backgroundEnabled()))
     }
 
+    /// Waits for a Status. Until one arrives, a saved mic with no device looks
+    /// ready, and turning it on would clear the saved setting.
+    var canTurnOnMic: Bool { status != nil && micStep.allowsTurnOn }
+
     /// A running microphone operation blocks Done in every row (design §3.3).
     var canFinish: Bool {
         !(mic.isBusy || turningOn)
@@ -177,7 +181,7 @@ final class OnboardingModel {
     }
 
     func turnOnMic() async {
-        guard micStep.allowsTurnOn else { return }
+        guard canTurnOnMic else { return }
         turningOn = true
         let confirmed = await mic.setEnabled(true)
         micTurnOnSendCount = confirmed ? mic.sendCount : nil

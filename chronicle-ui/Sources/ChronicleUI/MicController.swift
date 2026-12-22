@@ -135,9 +135,8 @@ final class MicController {
         // the mic on (Architectural Decision 10).
         // The saved intent can be on while the mic is off, during a pause,
         // so a revoke clears it whatever the mic state is.
-        let revoked: Set<HelperPermission> = [.denied, .restricted, .notDetermined]
         // Its send sets no mark: the user did not ask for this change.
-        if let status = permission.status, revoked.contains(status) {
+        if permission.status?.clearsSavedMic == true {
             _ = await send(false)
         }
     }
