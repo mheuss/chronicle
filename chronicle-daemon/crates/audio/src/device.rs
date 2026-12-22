@@ -282,8 +282,49 @@ fn elements_to_keep(buffer_bytes: usize, reported_bytes: usize) -> Option<usize>
     (reported_bytes <= buffer_bytes).then(|| reported_bytes / size_of::<AudioObjectID>())
 }
 
-/// The device the user selected as the system default input, if it reads.
-fn default_input_device() -> Option<AudioObjectID> {
+/// The system default input device, as CoreAudio reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefaultInput {
+    Present(AudioObjectID),
+    /// The read worked, and the system has no input device.
+    Absent,
+    /// The read failed, which says nothing about the hardware.
+    Unreadable {
+        status: i32,
+        size: usize,
+    },
+}
+
+impl DefaultInput {
+    fn from_read(status: i32, size: usize, device: AudioObjectID) -> Self {
+        // A short write would leave a garbage id, so a wrong size is a failed read.
+        if status != 0 || size != size_of::<AudioObjectID>() {
+            Self::Unreadable { status, size }
+        } else if device == kAudioObjectUnknown {
+            Self::Absent
+        } else {
+            Self::Present(device)
+        }
+    }
+
+    /// The id for the device description. Logs a failed read, since `from_read`
+    /// doesn't.
+    fn id(self) -> Option<AudioObjectID> {
+        match self {
+            Self::Present(device) => Some(device),
+            Self::Absent => None,
+            Self::Unreadable { status, size } => {
+                log::debug!(
+                    "device lookup: default input read failed, OSStatus {status}, {size} bytes"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// Reads the device the user selected as the system default input.
+pub(crate) fn default_input() -> DefaultInput {
     let address = AudioObjectPropertyAddress {
         mSelector: kAudioHardwarePropertyDefaultInputDevice,
         mScope: kAudioObjectPropertyScopeGlobal,
@@ -305,18 +346,7 @@ fn default_input_device() -> Option<AudioObjectID> {
             NonNull::from(&mut device).cast(),
         )
     };
-    if status != 0 {
-        log::debug!("device lookup: default input read failed, OSStatus {status}");
-        return None;
-    }
-    // Same in/out size check the other reads carry. This handler is Apple's
-    // rather than a HAL plugin's, so a short write is far-fetched — but a
-    // partial one would leave a garbage id that passes the filter below.
-    if size as usize != size_of::<AudioObjectID>() {
-        log::debug!("device lookup: default input reported {size} bytes, expected an id");
-        return None;
-    }
-    (device != kAudioObjectUnknown).then_some(device)
+    DefaultInput::from_read(status, size as usize, device)
 }
 
 /// Which device the line should name, given the member resolved out of the
@@ -398,7 +428,7 @@ pub(crate) fn describe(node: &AVAudioInputNode) -> InputDevice {
         }
         Some(subdevices) => match first_input_subdevice(&subdevices) {
             Some(input) => {
-                let report = device_to_report(input, default_input_device());
+                let report = device_to_report(input, default_input().id());
                 if report == input {
                     log::debug!(
                         "device lookup: resolved aggregate {device} to input sub-device {input}"
@@ -437,6 +467,34 @@ pub(crate) fn describe(node: &AVAudioInputNode) -> InputDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_input_is_present_for_a_real_id() {
+        assert_eq!(DefaultInput::from_read(0, 4, 67), DefaultInput::Present(67));
+    }
+
+    #[test]
+    fn default_input_is_absent_only_for_a_good_read_of_no_device() {
+        assert_eq!(
+            DefaultInput::from_read(0, 4, kAudioObjectUnknown),
+            DefaultInput::Absent
+        );
+    }
+
+    #[test]
+    fn default_input_is_unreadable_on_an_error_or_a_wrong_size() {
+        assert_eq!(
+            DefaultInput::from_read(-1, 4, kAudioObjectUnknown),
+            DefaultInput::Unreadable {
+                status: -1,
+                size: 4
+            }
+        );
+        assert_eq!(
+            DefaultInput::from_read(0, 2, 67),
+            DefaultInput::Unreadable { status: 0, size: 2 }
+        );
+    }
 
     #[test]
     fn render_fields_redacts_when_identity_logging_is_off() {
