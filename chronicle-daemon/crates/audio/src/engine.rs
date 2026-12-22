@@ -93,8 +93,8 @@ pub struct AudioPipeline {
     queue: Retained<DispatchQueue>,
     encoding_thread: Option<JoinHandle<()>>,
     /// Empty until the first enable builds it, and again after
-    /// [`drop_microphone`](Self::drop_microphone) or a failed enable. No method
-    /// may lock it while it already holds a guard.
+    /// [`drop_microphone`](Self::drop_microphone) or an enable that didn't start
+    /// it. No method may lock it while it already holds a guard.
     microphone: Mutex<MicSlot>,
     mic_factory: MicFactory,
     input_read: InputRead,
@@ -207,8 +207,9 @@ impl AudioPipeline {
     /// Toggle microphone capture. Takes `&self` (not `&mut self`): a running
     /// `CaptureEngine` holds an `AudioHandlerToken` that immutably borrows this
     /// pipeline for its whole life, so a `&mut self` method would not compile.
-    /// An enable checks for an input device, then builds the engine if the slot
-    /// is empty. The build reads the input node, the call TCC checks.
+    /// An enable on a stopped mic returns early if there is no input device.
+    /// Otherwise it builds the engine if the slot is empty. The build reads the
+    /// input node, the call TCC checks.
     pub fn set_microphone_enabled(&self, enabled: bool) -> MicToggleOutcome {
         let mut slot = self.mic_slot();
         // Idempotent — single fact: the engine is running or it is not.
@@ -497,8 +498,8 @@ mod tests {
         //
         // Build the microphone the way the first enable would, minus the device
         // check. Conditional, because a build failure is soft and leaves the
-        // slot empty. A missing input device alone doesn't fail the build. In a
-        // macOS 27.2 VM with none, `new` succeeded and only the start failed.
+        // slot empty. In a macOS 27.2 VM with no input device, `new` succeeded
+        // and only the start failed.
         //
         // Skipping the assertion there costs nothing: an `Err` means no
         // `MicrophoneCapture`, so no tap block was constructed and there is no
