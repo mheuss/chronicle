@@ -49,8 +49,8 @@ impl GateOutcome {
 /// Why the gate runs. It matters only when no input device is connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MicCause {
-    /// The user just asked, and the reply says it failed. So the saved intent is
-    /// cleared.
+    /// The user just asked, and the reply says there is no device. So the saved
+    /// intent is cleared.
     UserToggle,
     /// The saved intent is being re-applied, so it survives.
     SavedSetting,
@@ -231,17 +231,18 @@ mod tests {
 
     #[test]
     fn authorized_start_failure_reports_error() {
-        let dir = intent_on();
-        let mut mic = FakeMic::new();
-        mic.start = MicToggleOutcome::Failed { reason: "x".into() };
-        let out = apply_mic_intent(&mic, dir.path(), true, MicCause::UserToggle, || {
-            PermissionRead::Authorized
-        });
-        assert_eq!(out, GateOutcome::same(MicState::Error));
-        assert!(
-            settings::read_mic_setting(dir.path()),
-            "a failed start is not a permission event, so intent stays"
-        );
+        for cause in [MicCause::UserToggle, MicCause::SavedSetting] {
+            let dir = intent_on();
+            let mut mic = FakeMic::new();
+            mic.start = MicToggleOutcome::Failed { reason: "x".into() };
+            let out =
+                apply_mic_intent(&mic, dir.path(), true, cause, || PermissionRead::Authorized);
+            assert_eq!(out, GateOutcome::same(MicState::Error), "{cause:?}");
+            assert!(
+                settings::read_mic_setting(dir.path()),
+                "a failed start is not a permission event, so intent stays ({cause:?})"
+            );
+        }
     }
 
     #[test]
