@@ -418,7 +418,7 @@ struct OnboardingModelTests {
         model.stop()
     }
 
-    // A settled step needs no Status, so only the mic work holds it back.
+    // A refused step needs no Status, so only the mic work holds it back.
     @Test func notReadyRightAfterStartBeforeAnyMicWork() async {
         let model = onboardingModel(micReads: ["denied"])
         await model.mic.permission.refresh()
