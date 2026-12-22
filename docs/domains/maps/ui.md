@@ -19,6 +19,7 @@
 - inside: what the Microphone row shows, chosen from the permission read, Status and the connection — `chronicle-ui/Sources/ChronicleUI/MicRowState.swift` — `MicRowState`
 - inside: playing a Transcript window's audio as back-to-back clock-time ranges, holding stops, and recovering when a file goes away — `chronicle-ui/Sources/ChronicleUI/PlaybackController.swift` — `PlaybackController`
 - inside: asking macOS for microphone access — `chronicle-ui/Sources/ChronicleUI/MicrophonePermission.swift` — `MicrophonePermission`
+- inside: whether macOS has a default input device — `chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift` — `InputDeviceCheck`
 - inside: the bundle keys that make this process a menu bar agent with no Dock icon — `chronicle-ui/Sources/ChronicleUI/Info.plist` — `LSUIElement`
 - outside: the socket, the reconnect loop, and the request methods these views call — `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift` — `DaemonConnection`
 - outside: declaring the wire types these views read — `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift` — `StatusData`
@@ -34,6 +35,7 @@
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
 - chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift
 - chronicle-ui/Sources/ChronicleUI/Info.plist
+- chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift
 - chronicle-ui/Sources/ChronicleUI/MenuBarIcon.swift
 - chronicle-ui/Sources/ChronicleUI/MicController.swift
 - chronicle-ui/Sources/ChronicleUI/MicRowState.swift
