@@ -114,7 +114,7 @@ struct MicRowStateTests {
             isOn: isOn, isEnabled: true, caption: caption, showsSettingsButton: false))
     }
 
-    // Each input matches two rows, so the earlier row of design §2.2 must win.
+    // Each input matches two rows, so the earlier row must win.
     @Test func firstMatchingRowWins() {
         let rejected = MicRowState(
             isOn: false, isEnabled: true, caption: "Couldn't change the microphone. Try again.",

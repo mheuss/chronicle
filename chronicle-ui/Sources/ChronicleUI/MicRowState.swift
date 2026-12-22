@@ -10,8 +10,8 @@ enum MicOperationMark: Equatable, Sendable {
     case noDevice
 }
 
-/// The Settings Microphone row. Rows of design §2.2 are checked top to
-/// bottom, and the first match wins.
+/// The Settings Microphone row. `from` checks its cases top to bottom, and the
+/// first match wins.
 struct MicRowState: Equatable {
     let isOn: Bool
     let isEnabled: Bool
