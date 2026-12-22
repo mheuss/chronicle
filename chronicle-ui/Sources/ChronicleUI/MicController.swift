@@ -52,11 +52,13 @@ final class MicController {
 
     /// The user flipped the toggle. Returns whether the daemon confirmed it.
     /// Read this rather than `mark`, which a Status reply can clear.
+    /// `keepingSavedMic` stops an on when the daemon has the mic saved on and
+    /// found no device. Sending it would clear the saved setting.
     @discardableResult
-    func setEnabled(_ on: Bool) async -> Bool {
+    func setEnabled(_ on: Bool, keepingSavedMic: Bool = false) async -> Bool {
         generation += 1
         let confirmed = Slot<Bool>()
-        await enqueue { confirmed.result = .value(await self.runToggle(on)) }
+        await enqueue { confirmed.result = .value(await self.runToggle(on, keepingSavedMic: keepingSavedMic)) }
         guard case .value(true) = confirmed.result else { return false }
         return true
     }
@@ -95,7 +97,7 @@ final class MicController {
         await task.value
     }
 
-    private func runToggle(_ on: Bool) async -> Bool {
+    private func runToggle(_ on: Bool, keepingSavedMic: Bool) async -> Bool {
         mark = .none
         lastToggleWasOff = !on
         if on {
@@ -115,6 +117,7 @@ final class MicController {
                 }
             }
             guard permission.status == .authorized else { return false }
+            if keepingSavedMic, await readMicState() == .noDevice { return false }
         }
         let (outcome, seen) = await send(on)
         // The Status read after the reply can already say what replaces the message.

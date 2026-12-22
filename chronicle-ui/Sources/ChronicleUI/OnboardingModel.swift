@@ -190,7 +190,9 @@ final class OnboardingModel {
     func turnOnMic() async {
         guard canTurnOnMic else { return }
         turningOn = true
-        let confirmed = await mic.setEnabled(true)
+        let confirmed = await mic.setEnabled(true, keepingSavedMic: true)
+        // The step can still show an older Status than the one that stopped it.
+        if !confirmed { await refreshStatus() }
         micTurnOnSendCount = confirmed ? mic.sendCount : nil
         turningOn = false
     }

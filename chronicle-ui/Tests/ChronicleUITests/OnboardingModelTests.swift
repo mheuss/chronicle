@@ -192,8 +192,8 @@ struct OnboardingModelTests {
         await model.turnOnMic()
         #expect(model.micStep == .savedOn)
         #expect(model.canFinish)
-        // setEnabled(true)'s own path: one set, then its state read (BR5).
-        #expect(micDaemon.log == ["set(true)", "status"])
+        // A state read before the set, the set, then the read after it (BR5).
+        #expect(micDaemon.log == ["status", "set(true)", "status"])
         #expect(await consents.count == 0, "already authorized, so no consent prompt")
     }
 
@@ -243,6 +243,25 @@ struct OnboardingModelTests {
         #expect(model.canFinish)
         await model.turnOnMic()
         #expect(micDaemon.sets.isEmpty)
+    }
+
+    // The model last saw `off`. The daemon has since found no device.
+    @Test(arguments: ["authorized", "not_determined"])
+    func turnOnStopsWhenAFreshStatusSaysNoDevice(firstRead: String) async {
+        let daemon = FakeOnboardingDaemon()
+        daemon.reply = statusWithMic(.off)
+        let micDaemon = FakeMicDaemon()
+        micDaemon.statuses = [statusWithMic(.noDevice)]
+        let model = onboardingModel(daemon: daemon, micDaemon: micDaemon,
+                                    micReads: [firstRead, firstRead, "authorized"])
+        await model.refreshScreenRecording()
+        await model.mic.permission.refresh()
+        await model.refreshStatus()
+        #expect(model.canTurnOnMic)
+        daemon.reply = statusWithMic(.noDevice)
+        await model.turnOnMic()
+        #expect(micDaemon.sets.isEmpty)
+        #expect(model.micStep == .savedNoDevice)
     }
 
     @Test func aReconnectAllowsTurnOnOnlyAfterItsFirstStatus() async {
