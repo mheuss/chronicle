@@ -1364,13 +1364,14 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
             Some(cmd) = mic_rx.recv() => {
                 let _arm = beacon.enter(LoopArm::MicCommand);
                 // Persist the user's intent first. The gate may then clear it
-                // when the grant is missing (design §1.2).
+                // when the grant or the input device is missing.
                 settings::write_mic_setting(storage.base_dir(), cmd.enabled);
                 let outcome = if supervisor.is_running() {
                     let o = mic_gate::apply_mic_intent(
                         &audio_pipeline,
                         storage.base_dir(),
                         cmd.enabled,
+                        mic_gate::MicCause::UserToggle,
                         permissions::fresh_microphone_status,
                     );
                     log::info!(

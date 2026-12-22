@@ -12,7 +12,7 @@
 - inside: binding an engine's lifetime to the task that consumes its frames — `chronicle-daemon/src/capture_runtime.rs` — `CaptureRuntime`
 - inside: deciding whether capture should be running, and retrying a failed start — `chronicle-daemon/src/capture_supervisor.rs` — `CaptureSupervisor`
 - inside: deciding whether a microphone start may go ahead on a fresh permission read — `chronicle-daemon/src/mic_gate.rs` — `apply_mic_intent`
-- inside: clearing the saved intent when a start is refused for a missing grant — `chronicle-daemon/src/mic_gate.rs` — `apply_mic_intent`
+- inside: clearing the saved intent when a start is refused for a missing grant, or when a user toggle finds no input device — `chronicle-daemon/src/mic_gate.rs` — `apply_mic_intent`
 - inside: deciding the Screen Recording gate from each read — `chronicle-daemon/src/permission_gate.rs` — `SrGate`
 - inside: reading both permissions on a timer, at a pace set by the gates — `chronicle-daemon/src/permission_monitor.rs` — `run`
 - outside: what happens to a frame after it leaves the channel — `chronicle-daemon/src/pipeline/sinks.rs` — `AppMetadata`
