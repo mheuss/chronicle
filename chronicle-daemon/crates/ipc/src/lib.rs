@@ -134,6 +134,8 @@ pub enum MicState {
     PermissionDenied = 2,
     /// A toggle failed for another reason (see daemon logs).
     Error = 3,
+    /// The microphone could not start because no input device is connected.
+    NoDevice = 4,
 }
 
 impl MicState {
@@ -144,6 +146,7 @@ impl MicState {
             1 => MicState::On,
             2 => MicState::PermissionDenied,
             3 => MicState::Error,
+            4 => MicState::NoDevice,
             _ => MicState::Off,
         }
     }
@@ -756,6 +759,12 @@ mod tests {
     }
 
     #[test]
+    fn mic_state_no_device_serializes_correctly() {
+        let json = serde_json::to_string(&MicState::NoDevice).unwrap();
+        assert_eq!(json, r#""no_device""#);
+    }
+
+    #[test]
     fn mic_state_on_serializes_correctly() {
         let json = serde_json::to_string(&MicState::On).unwrap();
         assert_eq!(json, r#""on""#);
@@ -768,6 +777,7 @@ mod tests {
             MicState::On,
             MicState::PermissionDenied,
             MicState::Error,
+            MicState::NoDevice,
         ];
         for variant in variants {
             let json = serde_json::to_string(&variant).unwrap();
@@ -801,6 +811,7 @@ mod tests {
             MicState::On,
             MicState::PermissionDenied,
             MicState::Error,
+            MicState::NoDevice,
         ] {
             assert_eq!(MicState::from_u8(variant as u8), variant);
         }

@@ -151,10 +151,11 @@ pub(crate) fn mic_tick_calls_gate(
     match read {
         // Drop, whatever the atom holds (AD17).
         PermissionRead::Denied | PermissionRead::Restricted | PermissionRead::NotDetermined => true,
-        // Drop, except from Error. The gate would store Off there. The next
-        // Authorized read would then restart the mic.
-        PermissionRead::Unavailable => atom != MicState::Error,
-        // Restart, only after a drop caused by an Unavailable read. Never from Error.
+        // Drop, except from Error or NoDevice. The gate would store Off there.
+        // The next Authorized read would then restart the mic.
+        PermissionRead::Unavailable => !matches!(atom, MicState::Error | MicState::NoDevice),
+        // Restart, only after a drop caused by an Unavailable read. Never from
+        // Error or NoDevice.
         PermissionRead::Authorized => atom == MicState::Off && intent_on && capture_running,
     }
 }
@@ -510,17 +511,19 @@ mod tests {
     }
 
     const READS: [PermissionRead; 5] = [Authorized, Denied, Restricted, NotDetermined, Unavailable];
-    const ATOMS: [MicState; 4] = [
+    const ATOMS: [MicState; 5] = [
         MicState::Off,
         MicState::On,
         MicState::PermissionDenied,
         MicState::Error,
+        MicState::NoDevice,
     ];
 
     /// The design's two cases (design §3 Step 2), written as data rather
     /// than as the function's own match.
     fn expected(read: PermissionRead, atom: MicState, intent: bool, running: bool) -> bool {
-        let drop = read != Authorized && !(read == Unavailable && atom == MicState::Error);
+        let failed_start = atom == MicState::Error || atom == MicState::NoDevice;
+        let drop = read != Authorized && !(read == Unavailable && failed_start);
         let restart = read == Authorized && atom == MicState::Off && intent && running;
         drop || restart
     }
@@ -607,6 +610,18 @@ mod tests {
         assert_eq!(
             run_ticks(&[Unavailable, Authorized], MicState::Error, true, true),
             (MicState::Error, true)
+        );
+    }
+
+    #[test]
+    fn mic_tick_leaves_no_device_alone_until_a_revoke() {
+        assert_eq!(
+            run_ticks(&[Unavailable, Authorized], MicState::NoDevice, true, true),
+            (MicState::NoDevice, true)
+        );
+        assert_eq!(
+            run_ticks(&[Denied, Authorized], MicState::NoDevice, true, true),
+            (MicState::Off, false)
         );
     }
 

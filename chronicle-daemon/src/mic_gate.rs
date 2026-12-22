@@ -85,8 +85,8 @@ pub(crate) fn apply_mic_intent(
 /// §1.2).
 ///
 /// A periodic caller must call this on every read other than `Authorized`,
-/// except an `Unavailable` read while `mic_state` is `error`, which would turn
-/// `error` into `off`. A caller that already holds a read passes it as
+/// except an `Unavailable` read while `mic_state` is `error` or `no_device`,
+/// which would turn that state into `off`. A caller that already holds a read passes it as
 /// `|| read`.
 pub(crate) fn reapply_mic_gate(
     audio: &impl MicControl,
