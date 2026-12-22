@@ -170,10 +170,8 @@ final class MicController {
         if stateMoved || permissionMoved { mark = .none }
     }
 
-    /// `noDevice` describes the hardware, so only a device that is present or a
-    /// mic state that replaces the message clears it. `statusReplied` calls this
-    /// for each Status reply and `clearStaleMark` for a re-check. The next
-    /// toggle clears the mark in `runToggle`.
+    /// `noDevice` describes the hardware. Until the next toggle, only a present
+    /// device or a mic state that replaces the message clears it.
     private func clearNoDeviceMark(micState: MicState?) {
         if Self.replacesNoDevice(micState) || inputDevice() == .present { mark = .none }
     }
