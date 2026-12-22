@@ -383,8 +383,8 @@ in that case looks identical to "the log is missing" while the actual
 explanation scrolls past. When the engine builds but doesn't start, both
 `tap installed` and `microphone toggle failed: {reason}` appear.
 
-A `default input device read failed` warning can come before any of these. The
-daemon still tries to start the mic after it.
+A `default input device read failed` warning means the daemon couldn't tell
+whether an input device exists. It tries to start the mic anyway.
 
 If you do set `RUST_LOG`, it replaces the default filter wholesale rather than
 adding to it, and that catches people out. `RUST_LOG=chronicle_audio=debug` is
