@@ -131,6 +131,15 @@ struct MicRowStateTests {
             == disabled("This version of Chronicle can't read the microphone state. Update Chronicle."))
         #expect(row(.denied, statusWithMic(.noDevice), mark: .noDevice)
             == disabled(MicRowState.deniedCaption, button: true))
+        for (micState, mark) in [(MicState.off, MicOperationMark.noDevice), (.noDevice, .none), (.noDevice, .noDevice)] {
+            #expect(row(.authorized, statusWithMic(micState, paused: true), mark: mark)
+                == disabled("Capture is paused. Resume capture to change the microphone."))
+        }
+        #expect(row(.unavailable, statusWithMic(.off), mark: .noDevice)
+            == disabled("Chronicle couldn't check microphone access. Close and reopen Settings to check again."))
+        #expect(row(.notDetermined, statusWithMic(.noDevice), mark: .noDevice) == MicRowState(
+            isOn: false, isEnabled: true,
+            caption: "Chronicle asks for microphone access when you turn this on.", showsSettingsButton: false))
         #expect(row(.notDetermined, statusWithMic(.off), mark: .rejected) == rejected)
         #expect(row(.authorized, statusWithMic(.error), mark: .rejected) == rejected)
     }
