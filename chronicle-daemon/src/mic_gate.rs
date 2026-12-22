@@ -52,7 +52,8 @@ enum MicCause {
     /// The user just asked, and the reply says there is no device. So the saved
     /// intent is cleared.
     UserToggle,
-    /// The intent was saved before this call, so it survives.
+    /// The mic was already saved on before this start or toggle, so the setting
+    /// survives.
     SavedSetting,
 }
 
