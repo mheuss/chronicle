@@ -916,6 +916,10 @@ pub(crate) fn map_outcome(outcome: chronicle_audio::MicToggleOutcome) -> chronic
     match outcome {
         MicToggleOutcome::Enabled => MicState::On,
         MicToggleOutcome::Disabled => MicState::Off,
+        MicToggleOutcome::NoDevice => {
+            log::info!("microphone not started: no input device is connected");
+            MicState::NoDevice
+        }
         MicToggleOutcome::Failed { reason } => {
             // CHR-103: log the reason daemon-side; the IPC response carries
             // only MicState, never internal error detail.
@@ -1104,6 +1108,11 @@ mod tests {
     #[test]
     fn map_outcome_disabled_returns_off() {
         assert_eq!(map_outcome(MicToggleOutcome::Disabled), MicState::Off);
+    }
+
+    #[test]
+    fn map_outcome_no_device_returns_no_device() {
+        assert_eq!(map_outcome(MicToggleOutcome::NoDevice), MicState::NoDevice);
     }
 
     #[test]

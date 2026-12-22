@@ -372,9 +372,11 @@ printf '{"type":"hello","secret":"%s"}\n{"type":"set_mic_enabled","enabled":true
 
 This command never asks for mic access. The daemon uses the grant of the
 terminal that launched it, so that terminal must already have access. Without
-it, the log shows `mic gate: refused start` and neither line below.
+it, the log shows `mic gate: refused start` and none of the lines below.
 
-Watch for one of two lines, not just the first. When `MicrophoneCapture::new`
+Watch for one of three lines, not just the first. With no input device
+connected, the log shows
+`microphone not started: no input device is connected`. When `MicrophoneCapture::new`
 fails there is no tap install at all — `ipc_handler.rs` logs
 `microphone toggle failed: {reason}` instead. Waiting only for `tap installed`
 in that case looks identical to "the log is missing" while the actual
