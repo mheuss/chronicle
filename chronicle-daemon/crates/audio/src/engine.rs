@@ -949,11 +949,10 @@ mod tests {
         (pipeline, builds, segments)
     }
 
-    /// Records half a second, lets the microphone stop by itself, applies
-    /// `change`, then enables again. Asserts that the half second arrives as a
-    /// finished segment, and returns the second enable's outcome.
-    fn enable_after_the_mic_stops_by_itself(
-        change: impl FnOnce(&Cell<DefaultInput>, &Cell<bool>),
+    /// Records half a second, then runs `act`. Asserts that the half second
+    /// arrives as a finished segment, and returns `act`'s outcome.
+    fn outcome_after_half_a_second(
+        act: impl FnOnce(&AudioPipeline, &Cell<DefaultInput>, &Cell<bool>) -> MicToggleOutcome,
     ) -> MicToggleOutcome {
         let dir = tempfile::tempdir().unwrap();
         let input = Rc::new(Cell::new(DefaultInput::Present(1)));
@@ -972,21 +971,43 @@ mod tests {
             .unwrap()
             .send(half_second)
             .unwrap();
-        // Straight to the fake, so the pipeline doesn't see a stop.
-        pipeline.mic_slot().as_deref().unwrap().stop().unwrap();
 
-        change(&input, &start_fails);
-        let outcome = pipeline.set_microphone_enabled(true);
+        let outcome = act(&pipeline, &input, &start_fails);
 
         // Before `stop()`, which flushes on its own.
         let segment = segments
             .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("the enable should finalize the earlier run's segment");
+            .expect("the partial segment should be finalized");
         assert_eq!(segment.source, AudioSource::Microphone);
         assert_eq!(segment.start_timestamp, timestamp);
         assert_eq!(segment.end_timestamp, timestamp + 500);
         pipeline.stop().unwrap();
         outcome
+    }
+
+    /// Lets the microphone stop by itself, applies `change`, then enables again.
+    fn enable_after_the_mic_stops_by_itself(
+        change: impl FnOnce(&Cell<DefaultInput>, &Cell<bool>),
+    ) -> MicToggleOutcome {
+        outcome_after_half_a_second(|pipeline, input, start_fails| {
+            // Straight to the fake, so the pipeline doesn't see a stop.
+            pipeline.mic_slot().as_deref().unwrap().stop().unwrap();
+            change(input, start_fails);
+            pipeline.set_microphone_enabled(true)
+        })
+    }
+
+    #[test]
+    fn a_disable_finalizes_the_partial_segment() {
+        let outcome =
+            outcome_after_half_a_second(|pipeline, _, _| pipeline.set_microphone_enabled(false));
+        assert_eq!(outcome, MicToggleOutcome::Disabled);
+    }
+
+    #[test]
+    fn dropping_the_microphone_finalizes_the_partial_segment() {
+        let outcome = outcome_after_half_a_second(|pipeline, _, _| pipeline.drop_microphone());
+        assert_eq!(outcome, MicToggleOutcome::Disabled);
     }
 
     #[test]
