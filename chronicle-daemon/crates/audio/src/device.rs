@@ -286,7 +286,7 @@ fn elements_to_keep(buffer_bytes: usize, reported_bytes: usize) -> Option<usize>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DefaultInput {
     Present(AudioObjectID),
-    /// The read worked, and the system has no input device.
+    /// The read worked, and the system has no default input device.
     Absent,
     /// The read failed, which says nothing about the hardware.
     Unreadable {
