@@ -49,11 +49,11 @@ impl GateOutcome {
 /// Why the gate runs. It matters only when no input device is connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MicCause {
-    /// The user just asked, and the reply says there is no device. So the saved
-    /// intent is cleared.
+    /// A user's toggle from any state but `NoDevice`. The reply says there is no
+    /// device, so the saved intent is cleared.
     UserToggle,
-    /// The mic was already saved on before this start or toggle, so the setting
-    /// survives.
+    /// A saved setting being applied, or a user's toggle from `NoDevice`. The mic
+    /// was already saved on, so the setting survives.
     SavedSetting,
 }
 
