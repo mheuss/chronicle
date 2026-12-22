@@ -277,7 +277,8 @@ struct MicControllerTests {
         let daemon = FakeMicDaemon()
         let requests = CallCounter()
         let mic = controller(daemon, reads: ["not_determined", "denied"], granted: false, requests: requests)
-        await mic.setEnabled(true)
+        let confirmed = await mic.setEnabled(true)
+        #expect(!confirmed)
         #expect(await requests.count == 1)
         #expect(daemon.log.isEmpty)
     }
@@ -285,7 +286,8 @@ struct MicControllerTests {
     @Test func turningOnWhileDeniedSendsNothing() async {
         let daemon = FakeMicDaemon()
         let mic = controller(daemon, reads: ["denied"])
-        await mic.setEnabled(true)
+        let confirmed = await mic.setEnabled(true)
+        #expect(!confirmed)
         #expect(daemon.log.isEmpty)
     }
 
@@ -302,7 +304,8 @@ struct MicControllerTests {
         let daemon = FakeMicDaemon()
         daemon.statuses = [statusWithMic(.off)]
         let mic = controller(daemon, reads: ["denied"])
-        await mic.setEnabled(false)
+        let confirmed = await mic.setEnabled(false)
+        #expect(confirmed)
         #expect(daemon.log == ["set(false)", "status"])
     }
 
@@ -311,7 +314,18 @@ struct MicControllerTests {
         daemon.statuses = [statusWithMic(.off)]
         daemon.replies = [SetMicEnabledResponse(type: "set_mic_enabled", ok: false, state: .error, pending: false)]
         let mic = controller(daemon)
-        await mic.setEnabled(true)
+        let confirmed = await mic.setEnabled(true)
+        #expect(!confirmed)
+        #expect(mic.mark == .rejected)
+    }
+
+    @Test func aNoDeviceReplyToAnOffMarksRejected() async {
+        let daemon = FakeMicDaemon()
+        daemon.statuses = [statusWithMic(.off)]
+        daemon.replies = [noDeviceReply]
+        let mic = controller(daemon)
+        let confirmed = await mic.setEnabled(false)
+        #expect(!confirmed)
         #expect(mic.mark == .rejected)
     }
 
@@ -320,7 +334,8 @@ struct MicControllerTests {
         daemon.statuses = [statusWithMic(.off)]
         daemon.setError = IPCError.connectionClosed
         let mic = controller(daemon)
-        await mic.setEnabled(true)
+        let confirmed = await mic.setEnabled(true)
+        #expect(!confirmed)
         #expect(mic.mark == .rejected)
         #expect(daemon.log == ["set(true)", "status"])
     }
@@ -330,7 +345,8 @@ struct MicControllerTests {
         daemon.replies = [SetMicEnabledResponse(type: "set_mic_enabled", ok: false, state: .off, pending: true)]
         daemon.statuses = [statusWithMic(.off), statusWithMic(.on)]
         let mic = controller(daemon, pollLimit: 50)
-        await mic.setEnabled(true)
+        let confirmed = await mic.setEnabled(true)
+        #expect(confirmed)
         #expect(mic.mark == .none)
         #expect(daemon.log == ["set(true)", "status", "status"])
     }
@@ -340,7 +356,8 @@ struct MicControllerTests {
         daemon.replies = [SetMicEnabledResponse(type: "set_mic_enabled", ok: false, state: .off, pending: true)]
         daemon.statuses = [statusWithMic(.off)]
         let mic = controller(daemon, pollLimit: 10)
-        await mic.setEnabled(true)
+        let confirmed = await mic.setEnabled(true)
+        #expect(!confirmed)
         #expect(mic.mark == .unconfirmed)
         #expect(daemon.log.first == "set(true)")
         #expect(daemon.log.filter { $0 == "status" }.count >= 2)
@@ -565,7 +582,8 @@ struct MicControllerTests {
     @Test func allowThenAFreshReadThatIsNotAuthorizedMarksRejected() async {
         let daemon = FakeMicDaemon()
         let mic = controller(daemon, reads: ["not_determined", "not_determined"], granted: true)
-        await mic.setEnabled(true)
+        let confirmed = await mic.setEnabled(true)
+        #expect(!confirmed)
         #expect(daemon.log == ["status"])
         #expect(mic.mark == .rejected)
     }
