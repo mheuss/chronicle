@@ -1287,6 +1287,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn set_mic_enabled_with_no_device_is_not_ok() {
+        let (handler, mut mic_rx, _atom, _dir) = handler_with_mic_channel(8, true).await;
+
+        tokio::spawn(async move {
+            let cmd = mic_rx.recv().await.expect("command should arrive");
+            let _ = cmd.reply.send(MicState::NoDevice);
+        });
+
+        let resp = handler.handle(Request::SetMicEnabled { enabled: true });
+        match resp {
+            Response::SetMicEnabled { ok, state, pending } => {
+                assert!(!pending);
+                assert!(!ok);
+                assert_eq!(state, MicState::NoDevice);
+            }
+            other => panic!("expected SetMicEnabled response, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn set_mic_enabled_not_ready_returns_error() {
         // mic_ready = false: the event loop is not yet draining the channel.
         // The handler rejects the toggle immediately — no try_send, no block.
