@@ -100,12 +100,14 @@ final class OnboardingModel {
     }
 
     /// True once the opening's mic work is done, while `micStep` is neither
-    /// `.noDaemon` nor `.working`.
+    /// `.noDaemon` nor `.working`. A step that offers Turn on also needs it
+    /// enabled, or first focus lands on Skip.
     var readyToShowMicStep: Bool {
         guard openingRecheckDone else { return false }
         switch micStep {
         case .noDaemon, .working: return false
-        default: return true
+        case .ready, .noDevice: return canTurnOnMic
+        case .locked, .alreadyOn, .savedNoDevice, .skipped, .noAccess, .savedOn: return true
         }
     }
 

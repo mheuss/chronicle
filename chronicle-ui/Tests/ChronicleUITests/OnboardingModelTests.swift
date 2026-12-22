@@ -360,16 +360,21 @@ struct OnboardingModelTests {
         #expect(!model.openingRecheckDone, "a Task from before stop() set it")
     }
 
-    @Test func connectedWithNoStatusYetIsReady() async {
+    // Turn on is disabled until a Status arrives, so a window shown before
+    // then would put first focus on Skip.
+    @Test func connectedWithNoStatusYetIsNotReady() async {
         let daemon = FakeOnboardingDaemon()
         daemon.hold = true
         let model = onboardingModel(daemon: daemon)
         model.start(seed: .authorized)
-        #expect(await waitUntil { model.readyToShowMicStep })
+        #expect(await waitUntil { model.openingRecheckDone && daemon.requests == 1 })
         #expect(model.status == nil)
         #expect(model.micStep == .ready)
-        model.stop()
+        #expect(!model.readyToShowMicStep)
         daemon.release()
+        #expect(await waitUntil { model.readyToShowMicStep })
+        #expect(model.canTurnOnMic)
+        model.stop()
     }
 
     // An overdue connection reaches the model as isConnected false
