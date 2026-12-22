@@ -124,7 +124,8 @@ final class OnboardingWindowControllerTests {
         })
         let model = OnboardingModel(
             mic: MicController(daemon: micDaemon,
-                               permission: MicrophonePermission(readHelper: { "authorized" }, requestAccess: { true })),
+                               permission: MicrophonePermission(readHelper: { "authorized" }, requestAccess: { true }),
+                               inputDevice: { .present }),
             reader: reader, daemon: daemon, backgroundEnabled: { backgroundEnabled },
             interval: .milliseconds(10))
         let presenter = FakePresenter()

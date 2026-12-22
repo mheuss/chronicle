@@ -38,6 +38,7 @@ func onboardingModel(
     held: HeldRead? = nil,
     consents: CallCounter = CallCounter(),
     micSpawns: ReadCount = ReadCount(),
+    input: FakeInput = FakeInput(),
     backgroundEnabled: Bool = true
 ) -> OnboardingModel {
     let sr = HelperReads(srReads)
@@ -49,7 +50,7 @@ func onboardingModel(
     let micScript = HelperReads(micReads)
     let permission = MicrophonePermission(readHelper: { micSpawns.bump(); return await micScript.next() },
                                           requestAccess: { await consents.bump(); return true })
-    let mic = MicController(daemon: micDaemon, permission: permission,
+    let mic = MicController(daemon: micDaemon, permission: permission, inputDevice: { input.read() },
                             pollInterval: .milliseconds(20), pollLimit: 50)
     return OnboardingModel(mic: mic, reader: reader, daemon: daemon,
                            backgroundEnabled: { backgroundEnabled }, interval: .milliseconds(10))
@@ -192,6 +193,77 @@ struct OnboardingModelTests {
         // setEnabled(true)'s own path: one set, then its state read (BR5).
         #expect(micDaemon.log == ["set(true)", "status"])
         #expect(await consents.count == 0, "already authorized, so no consent prompt")
+    }
+
+    @Test func turnOnWithNoDeviceCanBeSkippedToFinish() async {
+        let consents = CallCounter()
+        let micDaemon = FakeMicDaemon()
+        let model = onboardingModel(micDaemon: micDaemon, micReads: ["not_determined"], consents: consents,
+                                    input: FakeInput(.absent))
+        await model.refreshScreenRecording()
+        await model.turnOnMic()
+        #expect(model.micStep == .noDevice)
+        #expect(!model.canFinish)
+        #expect(await consents.count == 0)
+        #expect(micDaemon.sets.isEmpty)
+        model.skipMic()
+        #expect(model.micStep == .skipped)
+        #expect(model.canFinish)
+    }
+
+    @Test func turnOnWorksAgainOnceADeviceIsConnected() async {
+        let micDaemon = FakeMicDaemon()
+        let input = FakeInput(.absent)
+        let model = onboardingModel(micDaemon: micDaemon, micReads: ["not_determined", "not_determined", "authorized"],
+                                    input: input)
+        await model.refreshScreenRecording()
+        await model.turnOnMic()
+        #expect(model.micStep == .noDevice)
+        input.answer = .present
+        await model.turnOnMic()
+        #expect(micDaemon.sets == ["set(true)"])
+        #expect(model.micStep == .savedOn)
+    }
+
+    // The permission read is unavailable before the click and authorized after it.
+    @Test func turnOnNeverClearsASavedMicWithNoDevice() async {
+        let daemon = FakeOnboardingDaemon()
+        daemon.reply = statusWithMic(.noDevice)
+        let micDaemon = FakeMicDaemon()
+        let model = onboardingModel(daemon: daemon, micDaemon: micDaemon, micReads: [nil, "authorized"])
+        await model.refreshScreenRecording()
+        await model.mic.permission.refresh()
+        #expect(model.mic.permission.status == .unavailable)
+        await model.refreshStatus()
+        #expect(model.micStep == .savedNoDevice)
+        #expect(model.canFinish)
+        await model.turnOnMic()
+        #expect(micDaemon.sets.isEmpty)
+    }
+
+    // The mark is cleared as soon as it is set, before turnOnMic resumes.
+    @Test func aMarkClearedRightAfterAFailedTurnOnIsNotASuccess() async {
+        let micDaemon = FakeMicDaemon()
+        micDaemon.replies = [SetMicEnabledResponse(
+            type: "set_mic_enabled", ok: false, state: .noDevice, pending: false)]
+        micDaemon.statuses = [statusWithMic(.off)]
+        let model = onboardingModel(micDaemon: micDaemon)
+        await model.refreshScreenRecording()
+        let mic = model.mic
+        withObservationTracking { _ = mic.isBusy } onChange: {
+            // isBusy goes true first, so watch for its next change.
+            MainActor.assumeIsolated {
+                Task { @MainActor in
+                    withObservationTracking { _ = mic.isBusy } onChange: {
+                        MainActor.assumeIsolated { micDaemon.statusReply(.off) }
+                    }
+                }
+            }
+        }
+        await model.turnOnMic()
+        #expect(mic.mark == .none, "the Status reply must land before turnOnMic resumes")
+        #expect(model.micStep == .ready)
+        #expect(!model.canFinish)
     }
 
     @Test func turnOnTwiceSendsOnce() async {

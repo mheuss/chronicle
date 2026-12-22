@@ -56,6 +56,9 @@ enum OnboardingCopy {
         case .noAccess(let restricted): restricted ? MicRowState.restrictedCaption : MicRowState.deniedCaption
         case .working(let turningOn): turningOn ? "Turning on the microphone…" : "Checking the microphone…"
         case .noDaemon(let backgroundOff): backgroundOff ? micBackgroundOff : CaptureAvailabilityCopy.notRunning
+        case .savedNoDevice:
+            "The microphone is turned on, but Chronicle found none. Connect one, then turn it off and on again in Settings."
+        case .noDevice: "No microphone is connected. Connect one and try again, or skip this step."
         case .ready: nil
         }
     }

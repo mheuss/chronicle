@@ -80,10 +80,10 @@ struct OnboardingView: View {
                 Text(status).foregroundStyle(.secondary)
             }
             switch step {
-            case .locked, .ready, .noDaemon, .working:
+            case .locked, .ready, .noDevice, .noDaemon, .working:
                 HStack {
                     Button(OnboardingCopy.turnOnButton) { Task { await controller.turnOnMic() } }
-                        .disabled(step != .ready)
+                        .disabled(!step.allowsTurnOn)
                         .focused($focused, equals: .microphone)
                     Button(OnboardingCopy.skipButton) { model.skipMic() }
                         .disabled(!step.allowsSkip)

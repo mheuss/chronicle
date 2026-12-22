@@ -82,6 +82,7 @@ final class OnboardingModel {
             micState: status?.data.audio?.micState,
             skipped: micSkipped,
             turnOnSucceeded: micTurnOnSendCount == mic.sendCount,
+            foundNoDevice: mic.mark == .noDevice,
             busy: mic.isBusy,
             turningOn: turningOn,
             connected: daemon.isConnected,
@@ -176,17 +177,16 @@ final class OnboardingModel {
     }
 
     func turnOnMic() async {
-        guard micStep == .ready else { return }
+        guard micStep.allowsTurnOn else { return }
         turningOn = true
-        await mic.setEnabled(true)
-        let succeeded = mic.mark == .none && mic.permission.status == .authorized
-        micTurnOnSendCount = succeeded ? mic.sendCount : nil
+        let confirmed = await mic.setEnabled(true)
+        micTurnOnSendCount = confirmed ? mic.sendCount : nil
         turningOn = false
     }
 
     func skipMic() {
         switch micStep {
-        case .ready, .noDaemon: micSkipped = true
+        case .ready, .noDevice, .noDaemon: micSkipped = true
         default: break
         }
     }

@@ -150,7 +150,7 @@ struct ReplyDeadlineTests {
         let mic = MicController(
             daemon: conn,
             permission: MicrophonePermission(readHelper: { "authorized" }, requestAccess: { true }),
-            pollInterval: .milliseconds(20), pollLimit: 5)
+            inputDevice: { .present }, pollInterval: .milliseconds(20), pollLimit: 5)
         conn.connect()
         try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
         #expect(first.types == ["status"])

@@ -28,13 +28,18 @@ enum ScreenRecordingStepState: Equatable, Sendable {
     }
 }
 
-/// The microphone step's row in CHR-94 design §3.3. The first match wins.
+/// What the microphone step shows. `from` checks its cases top to bottom, and
+/// the first match wins.
 enum MicStepState: Equatable, Sendable {
     case locked
     case alreadyOn, skipped, savedOn
+    /// The mic is saved on, but the daemon found no input device.
+    case savedNoDevice
     case noAccess(restricted: Bool)
     case working(turningOn: Bool)
     case noDaemon(backgroundOff: Bool)
+    /// The last Turn on found no input device.
+    case noDevice
     case ready
 
     struct Inputs: Equatable, Sendable {
@@ -43,6 +48,7 @@ enum MicStepState: Equatable, Sendable {
         var micState: MicState?
         var skipped: Bool
         var turnOnSucceeded: Bool
+        var foundNoDevice: Bool
         var busy: Bool
         var turningOn: Bool
         var connected: Bool
@@ -52,14 +58,20 @@ enum MicStepState: Equatable, Sendable {
     static func from(_ i: Inputs) -> MicStepState {
         guard i.screenRecordingDone else { return .locked }
         if i.permission == .authorized && i.micState == .on { return .alreadyOn }
+        if i.micState == .noDevice && !refusals.contains(i.permission) { return .savedNoDevice }
         if i.skipped { return .skipped }
         if i.permission == .denied { return .noAccess(restricted: false) }
         if i.permission == .restricted { return .noAccess(restricted: true) }
         if i.turnOnSucceeded && i.permission == .authorized { return .savedOn }
         if i.busy || i.turningOn { return .working(turningOn: i.turningOn) }
         if !i.connected { return .noDaemon(backgroundOff: !i.backgroundEnabled) }
-        return .ready
+        return i.foundNoDevice ? .noDevice : .ready
     }
+
+    /// Reads that make the daemon clear the saved setting.
+    private static let refusals: Set<HelperPermission?> = [.denied, .restricted, .notDetermined]
+
+    var allowsTurnOn: Bool { self == .ready || self == .noDevice }
 
     var allowsSkip: Bool {
         switch self {
@@ -70,8 +82,8 @@ enum MicStepState: Equatable, Sendable {
 
     var isSettled: Bool {
         switch self {
-        case .alreadyOn, .skipped, .savedOn, .noAccess: true
-        case .locked, .working, .noDaemon, .ready: false
+        case .alreadyOn, .skipped, .savedOn, .savedNoDevice, .noAccess: true
+        case .locked, .working, .noDaemon, .noDevice, .ready: false
         }
     }
 }
