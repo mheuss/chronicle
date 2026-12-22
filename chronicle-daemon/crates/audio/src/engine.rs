@@ -19,6 +19,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_screen_capture_kit::SCStreamOutput;
 
 use crate::accumulator::SegmentAccumulator;
+use crate::device::{DefaultInput, default_input};
 use crate::handler::{AudioMessage, AudioOutputHandler};
 use crate::microphone::MicrophoneCapture;
 use crate::{AudioConfig, AudioDropCounters, AudioError, AudioSource, CompletedSegment, Result};
@@ -29,14 +30,50 @@ use crate::{AudioConfig, AudioDropCounters, AudioError, AudioSource, CompletedSe
 pub enum MicToggleOutcome {
     Enabled,
     Disabled,
-    Failed { reason: String },
+    /// No input device is connected, so nothing was built.
+    NoDevice,
+    Failed {
+        reason: String,
+    },
 }
+
+/// The microphone calls the pipeline makes, so tests can use a fake.
+trait MicPath {
+    fn start(&self) -> Result<()>;
+    fn stop(&self) -> Result<()>;
+    fn is_running(&self) -> bool;
+    #[cfg(test)]
+    fn counters(&self) -> &Arc<AudioDropCounters>;
+}
+
+impl MicPath for MicrophoneCapture {
+    fn start(&self) -> Result<()> {
+        MicrophoneCapture::start(self)
+    }
+
+    fn stop(&self) -> Result<()> {
+        MicrophoneCapture::stop(self)
+    }
+
+    fn is_running(&self) -> bool {
+        MicrophoneCapture::is_running(self)
+    }
+
+    #[cfg(test)]
+    fn counters(&self) -> &Arc<AudioDropCounters> {
+        MicrophoneCapture::counters(self)
+    }
+}
+
+type MicSlot = Option<Box<dyn MicPath>>;
 
 /// Builds a microphone path from an encoding-channel sender and the shared
 /// drop counters. Production uses `MicrophoneCapture::new`.
-type MicFactory = Box<
-    dyn Fn(mpsc::SyncSender<AudioMessage>, Arc<AudioDropCounters>) -> Result<MicrophoneCapture>,
->;
+type MicFactory =
+    Box<dyn Fn(mpsc::SyncSender<AudioMessage>, Arc<AudioDropCounters>) -> Result<Box<dyn MicPath>>>;
+
+/// Reads the default input device. Production uses `default_input`.
+type InputRead = Box<dyn Fn() -> DefaultInput>;
 
 /// Audio encoding pipeline.
 ///
@@ -56,12 +93,13 @@ pub struct AudioPipeline {
     queue: Retained<DispatchQueue>,
     encoding_thread: Option<JoinHandle<()>>,
     /// Empty until the first enable builds it, and again after
-    /// [`drop_microphone`](Self::drop_microphone). No method may lock it while
-    /// it already holds a guard.
-    microphone: Mutex<Option<MicrophoneCapture>>,
+    /// [`drop_microphone`](Self::drop_microphone) or an enable that didn't start
+    /// it. No method may lock it while it already holds a guard.
+    microphone: Mutex<MicSlot>,
     mic_factory: MicFactory,
-    /// A clone of the encoding-channel sender, kept so a disable can send
-    /// `AudioMessage::FlushMic`. `None` after `stop()`.
+    input_read: InputRead,
+    /// A clone of the encoding-channel sender, kept so the pipeline can
+    /// send flush messages. `None` after `stop()`.
     flush_tx: Option<mpsc::SyncSender<AudioMessage>>,
     /// Buffers the SCK audio handler and the microphone tap discarded.
     /// Created here and never rebuilt, so the counts are monotonic for the
@@ -112,12 +150,15 @@ impl AudioPipeline {
     /// borrow-based `AudioHandlerToken` via `token()` and passes it to
     /// `chronicle-capture::CaptureEngine::start` for SCStream registration.
     pub fn create(config: AudioConfig) -> Result<(Self, mpsc::Receiver<CompletedSegment>)> {
-        Self::create_with_mic_factory(config, Box::new(MicrophoneCapture::new))
+        let mic_factory: MicFactory =
+            Box::new(|tx, counters| Ok(Box::new(MicrophoneCapture::new(tx, counters)?)));
+        Self::create_with_mic(config, mic_factory, Box::new(default_input))
     }
 
-    fn create_with_mic_factory(
+    fn create_with_mic(
         config: AudioConfig,
         mic_factory: MicFactory,
+        input_read: InputRead,
     ) -> Result<(Self, mpsc::Receiver<CompletedSegment>)> {
         let (segment_tx, segment_rx) = mpsc::channel::<CompletedSegment>();
         let (buffer_tx, buffer_rx) = mpsc::sync_channel::<AudioMessage>(64);
@@ -141,6 +182,7 @@ impl AudioPipeline {
             encoding_thread: Some(encoding_thread),
             microphone: Mutex::new(None),
             mic_factory,
+            input_read,
             flush_tx: Some(buffer_tx),
             drop_counters,
         };
@@ -165,34 +207,54 @@ impl AudioPipeline {
     /// Toggle microphone capture. Takes `&self` (not `&mut self`): a running
     /// `CaptureEngine` holds an `AudioHandlerToken` that immutably borrows this
     /// pipeline for its whole life, so a `&mut self` method would not compile.
-    /// An enable first builds the engine if the slot is empty, which reads the
+    /// An enable on a stopped mic returns early if there is no input device.
+    /// Otherwise it builds the engine if the slot is empty. The build reads the
     /// input node, the call TCC checks.
     pub fn set_microphone_enabled(&self, enabled: bool) -> MicToggleOutcome {
         let mut slot = self.mic_slot();
-        if enabled && let Err(reason) = self.fill_mic_slot(&mut slot) {
+        // Idempotent — single fact: the engine is running or it is not.
+        let running = slot.as_deref().filter(|mic| mic.is_running());
+        match (enabled, running) {
+            (true, Some(_)) => MicToggleOutcome::Enabled,
+            (true, None) => self.start_mic(&mut slot),
+            (false, Some(mic)) => self.stop_mic(mic),
+            (false, None) => MicToggleOutcome::Disabled,
+        }
+    }
+
+    /// Start the microphone, building it if `slot` is empty. Anything but a
+    /// successful start leaves `slot` empty, so the next enable builds again.
+    fn start_mic(&self, slot: &mut MicSlot) -> MicToggleOutcome {
+        // A kept engine can have stopped by itself, with its last partial
+        // segment still open. That segment belongs to the earlier run.
+        if slot.is_some()
+            && let Err(reason) = self.flush_mic_segment()
+        {
+            *slot = None;
             return MicToggleOutcome::Failed { reason };
         }
-        let Some(mic) = slot.as_ref() else {
-            // Never built, so the microphone is not capturing: a disable is a
-            // satisfied no-op.
-            return MicToggleOutcome::Disabled;
-        };
-        // Idempotent — single fact: the engine is running or it is not.
-        if enabled && mic.is_running() {
-            return MicToggleOutcome::Enabled;
-        }
-        if !enabled && !mic.is_running() {
-            return MicToggleOutcome::Disabled;
-        }
-        if enabled {
-            match mic.start() {
-                Ok(()) => MicToggleOutcome::Enabled,
-                Err(e) => MicToggleOutcome::Failed {
-                    reason: e.to_string(),
-                },
+        match (self.input_read)() {
+            DefaultInput::Absent => {
+                *slot = None;
+                return MicToggleOutcome::NoDevice;
             }
-        } else {
-            self.stop_mic(mic)
+            DefaultInput::Unreadable { status, size } => {
+                log::warn!(
+                    "default input device read failed (OSStatus {status}, {size} bytes); \
+                     starting the microphone anyway"
+                );
+            }
+            DefaultInput::Present(_) => {}
+        }
+        let started = self
+            .fill_mic_slot(slot)
+            .and_then(|mic| mic.start().map_err(|e| e.to_string()));
+        match started {
+            Ok(()) => MicToggleOutcome::Enabled,
+            Err(reason) => {
+                *slot = None;
+                MicToggleOutcome::Failed { reason }
+            }
         }
     }
 
@@ -200,7 +262,7 @@ impl AudioPipeline {
     /// next enable builds a new one (design §1.1). Returns the stop's outcome.
     pub fn drop_microphone(&self) -> MicToggleOutcome {
         let mut slot = self.mic_slot();
-        let outcome = match slot.as_ref() {
+        let outcome = match slot.as_deref() {
             Some(mic) => self.stop_mic(mic),
             None => MicToggleOutcome::Disabled,
         };
@@ -209,62 +271,63 @@ impl AudioPipeline {
     }
 
     /// Stop `mic` and finalize its partial segment.
-    fn stop_mic(&self, mic: &MicrophoneCapture) -> MicToggleOutcome {
-        match mic.stop() {
-            Ok(()) => {
-                // Finalize the partial mic segment so a later re-enable does
-                // not produce one segment spanning the off-period.
-                if let Some(tx) = &self.flush_tx
-                    && let Err(e) = tx.send(AudioMessage::FlushMic)
-                {
-                    // FlushMic is a control message, not an audio buffer —
-                    // it must not be dropped under backpressure, so this
-                    // blocks for a channel slot rather than `try_send`. A
-                    // send error means the encoding channel is closed,
-                    // which is a genuine failure.
-                    return MicToggleOutcome::Failed {
-                        reason: format!("failed to finalize microphone segment: {e}"),
-                    };
-                }
-                MicToggleOutcome::Disabled
-            }
-            Err(e) => MicToggleOutcome::Failed {
-                reason: e.to_string(),
-            },
+    fn stop_mic(&self, mic: &dyn MicPath) -> MicToggleOutcome {
+        let stopped = mic
+            .stop()
+            .map_err(|e| e.to_string())
+            .and_then(|()| self.flush_mic_segment());
+        match stopped {
+            Ok(()) => MicToggleOutcome::Disabled,
+            Err(reason) => MicToggleOutcome::Failed { reason },
         }
     }
 
-    fn mic_slot(&self) -> MutexGuard<'_, Option<MicrophoneCapture>> {
+    /// Finalize the partial mic segment, so the next run does not produce one
+    /// segment spanning the off-period.
+    ///
+    /// Blocking send — `FlushMic` is a control message that must not be dropped
+    /// under backpressure. A send error means the encoding channel is closed,
+    /// which is a genuine failure. `Ok` no-op after `stop()`.
+    fn flush_mic_segment(&self) -> std::result::Result<(), String> {
+        let Some(tx) = &self.flush_tx else {
+            return Ok(());
+        };
+        tx.send(AudioMessage::FlushMic)
+            .map_err(|e| format!("failed to finalize microphone segment: {e}"))
+    }
+
+    fn mic_slot(&self) -> MutexGuard<'_, MicSlot> {
         self.microphone
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Build the microphone path into `slot` if it is empty. Fails after
-    /// `stop()`, when no encoding-channel sender is left to hand it.
-    fn fill_mic_slot(
+    /// Build the microphone path into `slot` if it is empty, and return it.
+    /// Fails after `stop()`, when no encoding-channel sender is left to hand it.
+    fn fill_mic_slot<'s>(
         &self,
-        slot: &mut Option<MicrophoneCapture>,
-    ) -> std::result::Result<(), String> {
-        if slot.is_some() {
-            return Ok(());
-        }
-        let tx = self
-            .flush_tx
-            .as_ref()
-            .ok_or_else(|| "audio pipeline is stopped".to_string())?
-            .clone();
-        let mic =
-            (self.mic_factory)(tx, Arc::clone(&self.drop_counters)).map_err(|e| e.to_string())?;
-        *slot = Some(mic);
-        Ok(())
+        slot: &'s mut MicSlot,
+    ) -> std::result::Result<&'s dyn MicPath, String> {
+        let mic = match slot.take() {
+            Some(mic) => mic,
+            None => {
+                let tx = self
+                    .flush_tx
+                    .as_ref()
+                    .ok_or_else(|| "audio pipeline is stopped".to_string())?
+                    .clone();
+                (self.mic_factory)(tx, Arc::clone(&self.drop_counters))
+                    .map_err(|e| e.to_string())?
+            }
+        };
+        Ok(&**slot.insert(mic))
     }
 
     /// Finalize the system accumulator's partial segment now. Sent when capture
     /// stops (system sleep, a screen lock, an IPC pause or a stream stop) so a
     /// later restart does not
-    /// produce one segment spanning the off-period. Symmetric with the `FlushMic`
-    /// send inside `set_microphone_enabled`.
+    /// produce one segment spanning the off-period. Symmetric with
+    /// `flush_mic_segment`.
     ///
     /// Blocking send — `FlushSystem` is a control message that must not be
     /// dropped under backpressure. A send error means the encoding channel is
@@ -406,6 +469,8 @@ fn run_encoding_loop(
 mod tests {
     use super::*;
     use crate::handler::AudioBuffer;
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -439,17 +504,15 @@ mod tests {
         // MicrophoneCapture compiles and counts where nothing reads — which
         // would silently lose exactly the mic drop burst CHR-53 reports.
         //
-        // Build the microphone the way the first enable would. Conditional,
-        // because a build failure is soft and leaves the slot empty: on a host
-        // with no input device, `AVAudioConverter::initFromFormat_toFormat`
-        // in `MicrophoneCapture::new` returns nil against a zero-channel
-        // native format and `new` returns `Err`. Asserting unconditionally
-        // would fail such a host for behaving as designed.
+        // Build the microphone the way the first enable would, minus the device
+        // check. Conditional, because a build failure is soft and leaves the
+        // slot empty. In a macOS 27.2 VM with no input device, `new` succeeded
+        // and only the start failed.
         //
         // Skipping the assertion there costs nothing: an `Err` means no
         // `MicrophoneCapture`, so no tap block was constructed and there is no
         // wrong-capture bug for the skip to hide. The count below is what keeps
-        // this honest on every host that DOES have a device.
+        // this honest on every host where the build succeeds.
         let mut slot = pipeline.mic_slot();
         let _ = pipeline.fill_mic_slot(&mut slot);
         if let Some(mic) = slot.as_ref() {
@@ -471,7 +534,8 @@ mod tests {
         // and the tap block's capture — so the expected count is derived from
         // whether the mic exists rather than hardcoded. That keeps this running
         // by DEFAULT on every dev machine, where it is the only assertion that
-        // reaches inside the tap block, while staying green on a mic-less host.
+        // reaches inside the tap block, while staying green where the build
+        // fails.
         // Do not replace this with a bare `5` and do not move it behind
         // `#[ignore]`: both were tried, and both stop it catching the mutation
         // it exists for on the machines that actually run the suite.
@@ -805,10 +869,291 @@ mod tests {
         let seen = Arc::clone(&calls);
         let factory: MicFactory = Box::new(move |_, _| {
             seen.fetch_add(1, Ordering::SeqCst);
-            Err(AudioError::Microphone("no input device".into()))
+            Err(AudioError::Microphone("engine setup failed".into()))
         });
-        let (pipeline, _rx) = AudioPipeline::create_with_mic_factory(config, factory).unwrap();
+        let input: InputRead = Box::new(|| DefaultInput::Present(1));
+        let (pipeline, _rx) = AudioPipeline::create_with_mic(config, factory, input).unwrap();
         (pipeline, calls)
+    }
+
+    struct FakeMic {
+        counters: Arc<AudioDropCounters>,
+        start_fails: Rc<Cell<bool>>,
+        running: Cell<bool>,
+    }
+
+    impl MicPath for FakeMic {
+        fn start(&self) -> Result<()> {
+            if self.start_fails.get() {
+                return Err(AudioError::Microphone("start failed".into()));
+            }
+            self.running.set(true);
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<()> {
+            self.running.set(false);
+            Ok(())
+        }
+
+        fn is_running(&self) -> bool {
+            self.running.get()
+        }
+
+        fn counters(&self) -> &Arc<AudioDropCounters> {
+            &self.counters
+        }
+    }
+
+    /// A pipeline whose microphone always builds. The caller sets what the
+    /// device read answers and whether a start fails. Returns the build count.
+    fn pipeline_with_fake_mic(
+        input: &Rc<Cell<DefaultInput>>,
+        start_fails: &Rc<Cell<bool>>,
+    ) -> (AudioPipeline, Arc<AtomicUsize>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (pipeline, builds, _rx) = fake_mic_pipeline_in(dir.path(), input, start_fails);
+        (pipeline, builds)
+    }
+
+    /// The same pipeline with the caller's output directory, plus the receiver
+    /// for its finished segments.
+    fn fake_mic_pipeline_in(
+        dir: &std::path::Path,
+        input: &Rc<Cell<DefaultInput>>,
+        start_fails: &Rc<Cell<bool>>,
+    ) -> (
+        AudioPipeline,
+        Arc<AtomicUsize>,
+        mpsc::Receiver<CompletedSegment>,
+    ) {
+        let config = AudioConfig {
+            segment_duration_secs: 30,
+            bitrate: 64_000,
+            output_dir: dir.to_path_buf(),
+        };
+        let builds = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&builds);
+        let start_fails = Rc::clone(start_fails);
+        let factory: MicFactory = Box::new(move |_, counters| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeMic {
+                counters,
+                start_fails: Rc::clone(&start_fails),
+                running: Cell::new(false),
+            }))
+        });
+        let input = Rc::clone(input);
+        let read: InputRead = Box::new(move || input.get());
+        let (pipeline, segments) = AudioPipeline::create_with_mic(config, factory, read).unwrap();
+        (pipeline, builds, segments)
+    }
+
+    /// Records half a second, then runs `act`. Asserts that the half second
+    /// arrives as a finished segment, and returns `act`'s outcome.
+    fn outcome_after_half_a_second(
+        act: impl FnOnce(&AudioPipeline, &Cell<DefaultInput>, &Cell<bool>) -> MicToggleOutcome,
+    ) -> MicToggleOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let input = Rc::new(Cell::new(DefaultInput::Present(1)));
+        let start_fails = Rc::new(Cell::new(false));
+        let (mut pipeline, _, segments) = fake_mic_pipeline_in(dir.path(), &input, &start_fails);
+        pipeline.set_microphone_enabled(true);
+        let timestamp = 1_700_000_000_000_i64;
+        let half_second = AudioMessage::Buffer(AudioBuffer {
+            samples: vec![0.0_f32; 24_000],
+            timestamp_ms: timestamp,
+            source: AudioSource::Microphone,
+        });
+        pipeline
+            .flush_tx
+            .as_ref()
+            .unwrap()
+            .send(half_second)
+            .unwrap();
+
+        let outcome = act(&pipeline, &input, &start_fails);
+
+        // Before `stop()`, which flushes on its own.
+        let segment = segments
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the partial segment should be finalized");
+        assert_eq!(segment.source, AudioSource::Microphone);
+        assert_eq!(segment.start_timestamp, timestamp);
+        assert_eq!(segment.end_timestamp, timestamp + 500);
+        pipeline.stop().unwrap();
+        outcome
+    }
+
+    /// Lets the microphone stop by itself, applies `change`, then enables again.
+    fn enable_after_the_mic_stops_by_itself(
+        change: impl FnOnce(&Cell<DefaultInput>, &Cell<bool>),
+    ) -> MicToggleOutcome {
+        outcome_after_half_a_second(|pipeline, input, start_fails| {
+            // Straight to the fake, so the pipeline doesn't see a stop.
+            pipeline.mic_slot().as_deref().unwrap().stop().unwrap();
+            change(input, start_fails);
+            pipeline.set_microphone_enabled(true)
+        })
+    }
+
+    #[test]
+    fn a_disable_finalizes_the_partial_segment() {
+        let outcome =
+            outcome_after_half_a_second(|pipeline, _, _| pipeline.set_microphone_enabled(false));
+        assert_eq!(outcome, MicToggleOutcome::Disabled);
+    }
+
+    #[test]
+    fn dropping_the_microphone_finalizes_the_partial_segment() {
+        let outcome = outcome_after_half_a_second(|pipeline, _, _| pipeline.drop_microphone());
+        assert_eq!(outcome, MicToggleOutcome::Disabled);
+    }
+
+    #[test]
+    fn enable_with_no_device_saves_audio_from_a_mic_that_stopped_by_itself() {
+        let outcome =
+            enable_after_the_mic_stops_by_itself(|input, _| input.set(DefaultInput::Absent));
+        assert_eq!(outcome, MicToggleOutcome::NoDevice);
+    }
+
+    #[test]
+    fn a_failed_restart_saves_audio_from_a_mic_that_stopped_by_itself() {
+        let outcome = enable_after_the_mic_stops_by_itself(|_, start_fails| start_fails.set(true));
+        assert!(matches!(outcome, MicToggleOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_restart_ends_the_segment_of_a_mic_that_stopped_by_itself() {
+        let outcome = enable_after_the_mic_stops_by_itself(|_, _| {});
+        assert_eq!(outcome, MicToggleOutcome::Enabled);
+    }
+
+    #[test]
+    fn a_restart_fails_when_the_encoding_channel_is_closed() {
+        let input = Rc::new(Cell::new(DefaultInput::Present(1)));
+        let (mut pipeline, _) = pipeline_with_fake_mic(&input, &Rc::default());
+        pipeline.set_microphone_enabled(true);
+        pipeline.set_microphone_enabled(false);
+        let (closed, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        pipeline.flush_tx = Some(closed);
+        assert!(matches!(
+            pipeline.set_microphone_enabled(true),
+            MicToggleOutcome::Failed { .. }
+        ));
+        assert!(pipeline.mic_slot().is_none());
+        pipeline.stop().unwrap();
+    }
+
+    #[test]
+    fn enable_with_no_device_builds_nothing() {
+        let input = Rc::new(Cell::new(DefaultInput::Absent));
+        let (mut pipeline, builds) = pipeline_with_fake_mic(&input, &Rc::default());
+        assert_eq!(
+            pipeline.set_microphone_enabled(true),
+            MicToggleOutcome::NoDevice
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
+        assert!(pipeline.mic_slot().is_none());
+        pipeline.stop().unwrap();
+    }
+
+    #[test]
+    fn enable_with_no_device_drops_a_stopped_engine() {
+        let input = Rc::new(Cell::new(DefaultInput::Present(1)));
+        let (mut pipeline, builds) = pipeline_with_fake_mic(&input, &Rc::default());
+        pipeline.set_microphone_enabled(true);
+        pipeline.set_microphone_enabled(false);
+        assert!(pipeline.mic_slot().is_some());
+
+        input.set(DefaultInput::Absent);
+        assert_eq!(
+            pipeline.set_microphone_enabled(true),
+            MicToggleOutcome::NoDevice
+        );
+        assert!(pipeline.mic_slot().is_none());
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        pipeline.stop().unwrap();
+    }
+
+    #[test]
+    fn enable_after_a_device_appears_starts_the_microphone() {
+        let input = Rc::new(Cell::new(DefaultInput::Absent));
+        let (mut pipeline, _) = pipeline_with_fake_mic(&input, &Rc::default());
+        pipeline.set_microphone_enabled(true);
+        input.set(DefaultInput::Present(1));
+        assert_eq!(
+            pipeline.set_microphone_enabled(true),
+            MicToggleOutcome::Enabled
+        );
+        pipeline.stop().unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_device_still_starts_the_microphone() {
+        let input = Rc::new(Cell::new(DefaultInput::Unreadable {
+            status: -1,
+            size: 4,
+        }));
+        let (mut pipeline, _) = pipeline_with_fake_mic(&input, &Rc::default());
+        assert_eq!(
+            pipeline.set_microphone_enabled(true),
+            MicToggleOutcome::Enabled
+        );
+        pipeline.stop().unwrap();
+    }
+
+    #[test]
+    fn a_running_microphone_skips_the_device_check() {
+        let input = Rc::new(Cell::new(DefaultInput::Present(1)));
+        let (mut pipeline, _) = pipeline_with_fake_mic(&input, &Rc::default());
+        pipeline.set_microphone_enabled(true);
+        input.set(DefaultInput::Absent);
+        assert_eq!(
+            pipeline.set_microphone_enabled(true),
+            MicToggleOutcome::Enabled
+        );
+        pipeline.stop().unwrap();
+    }
+
+    #[test]
+    fn a_kept_engine_restarts_without_a_build_and_goes_if_that_fails() {
+        let input = Rc::new(Cell::new(DefaultInput::Present(1)));
+        let start_fails = Rc::new(Cell::new(false));
+        let (mut pipeline, builds) = pipeline_with_fake_mic(&input, &start_fails);
+        for _ in 0..2 {
+            assert_eq!(
+                pipeline.set_microphone_enabled(true),
+                MicToggleOutcome::Enabled
+            );
+            pipeline.set_microphone_enabled(false);
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        start_fails.set(true);
+        assert!(matches!(
+            pipeline.set_microphone_enabled(true),
+            MicToggleOutcome::Failed { .. }
+        ));
+        assert!(pipeline.mic_slot().is_none());
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        pipeline.stop().unwrap();
+    }
+
+    #[test]
+    fn a_failed_start_drops_the_engine_and_the_next_enable_builds_again() {
+        let input = Rc::new(Cell::new(DefaultInput::Present(1)));
+        let (mut pipeline, builds) = pipeline_with_fake_mic(&input, &Rc::new(Cell::new(true)));
+        for expected_builds in [1, 2] {
+            assert!(matches!(
+                pipeline.set_microphone_enabled(true),
+                MicToggleOutcome::Failed { .. }
+            ));
+            assert!(pipeline.mic_slot().is_none());
+            assert_eq!(builds.load(Ordering::SeqCst), expected_builds);
+        }
+        pipeline.stop().unwrap();
     }
 
     #[test]

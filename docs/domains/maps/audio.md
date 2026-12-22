@@ -62,7 +62,7 @@ two are joined by the file format rather than by an import — see
 |---|---|---|
 | `docs/use-cases/INDEX.md` | Assigns `chronicle-daemon/crates/audio/` — the whole crate — to `audio-encoding` | right boundary, wrong name — the crate is one domain, called `audio`. The column is superseded regardless; see CHR-151 |
 | `docs/use-cases/audio-encoding.md` | The catalogue's only audio entry, documenting three patterns: RFC 7845 pre-skip encoding, segment accumulation with timestamp tracking, sleep-gap detection | accurate about `encoder.rs` and `accumulator.rs`, silent on the other six files. Its knowledge survives the merge; only the domain name changes |
-| `docs/decisions/010-dedicated-avaudioengine-for-microphone.md` | "Capture the mic on its own `AVAudioEngine`, off the `SCStream` entirely" because SCK will not release the mic on a live config change | accurate — this is why `microphone.rs` is the largest file here |
+| `docs/decisions/010-dedicated-avaudioengine-for-microphone.md` | "Capture the mic on its own `AVAudioEngine`, off the `SCStream` entirely" because SCK will not release the mic on a live config change | accurate — `microphone.rs` holds that engine |
 | `docs/decisions/009-typed-lifecycle-for-capture-and-audio.md` | A borrow-based `AudioHandlerToken` ties the handler's lifetime to the pipeline | accurate — and it is why `capture` owns the seam above rather than this domain |
 | `docs/decisions/013-record-on-the-audio-thread-analyse-offline.md` | "Real-time audio callbacks record; they never analyse" | accurate — `drops.rs` counts, and the reporting happens off-thread in a file this domain does not own |
 | `docs/project-description.md` | Names audio capture among the components | accurate |

@@ -28,6 +28,8 @@ struct MicRowStateTests {
         let caption = "Chronicle couldn't check microphone access. Close and reopen Settings to check again."
         #expect(row(.unavailable, statusWithMic(.on))
             == MicRowState(isOn: true, isEnabled: false, caption: caption, showsSettingsButton: false))
+        #expect(row(.unavailable, statusWithMic(.noDevice))
+            == MicRowState(isOn: true, isEnabled: false, caption: caption, showsSettingsButton: false))
         #expect(row(.unavailable, statusWithMic(.off)) == disabled(caption))
         #expect(row(.unavailable, statusWithMic(.error)) == disabled(caption))
     }
@@ -66,6 +68,46 @@ struct MicRowStateTests {
             showsSettingsButton: false))
     }
 
+    @Test func savedOnWithNoDeviceShowsOnAndCanBeTurnedOff() {
+        let saved = MicRowState(
+            isOn: true, isEnabled: true,
+            caption: "Chronicle found no microphone. Connect one, then turn this off and on again.",
+            showsSettingsButton: false)
+        #expect(row(.authorized, statusWithMic(.noDevice)) == saved)
+        #expect(row(.authorized, statusWithMic(.noDevice), mark: .noDevice) == saved)
+    }
+
+    @Test(arguments: [
+        (MicOperationMark.rejected, "Couldn't change the microphone. Try again."),
+        (.unconfirmed, "Chronicle hasn't confirmed the microphone change yet."),
+    ])
+    func aFailedOffWithNoDeviceKeepsItsOwnMessage(mark: MicOperationMark, caption: String) {
+        #expect(row(.authorized, statusWithMic(.noDevice), mark: mark) == MicRowState(
+            isOn: true, isEnabled: true, caption: caption, showsSettingsButton: false))
+    }
+
+    @Test(arguments: [HelperPermission.authorized, .notDetermined])
+    func aTurnOnThatFoundNoDeviceShowsOff(permission: HelperPermission) {
+        for micState in [MicState.off, .error, .permissionDenied] {
+            #expect(row(permission, statusWithMic(micState), mark: .noDevice) == MicRowState(
+                isOn: false, isEnabled: true,
+                caption: "No microphone is connected. Connect one, then try again.",
+                showsSettingsButton: false))
+        }
+    }
+
+    @Test func aLiveMicShowsOnWhateverTheNoDeviceMarkSays() {
+        #expect(row(.authorized, statusWithMic(.on), mark: .noDevice) == MicRowState(
+            isOn: true, isEnabled: true, caption: nil, showsSettingsButton: false))
+    }
+
+    @Test func aMissingGrantStillShowsTheNoDeviceMessageOverStatusOn() {
+        #expect(row(.notDetermined, statusWithMic(.on), mark: .noDevice) == MicRowState(
+            isOn: false, isEnabled: true,
+            caption: "No microphone is connected. Connect one, then try again.",
+            showsSettingsButton: false))
+    }
+
     @Test func notDetermined() {
         #expect(row(.notDetermined, statusWithMic(.off)) == MicRowState(
             isOn: false, isEnabled: true,
@@ -84,7 +126,7 @@ struct MicRowStateTests {
             isOn: isOn, isEnabled: true, caption: caption, showsSettingsButton: false))
     }
 
-    // Each input matches two rows, so the earlier row of design §2.2 must win.
+    // Each input matches two rows, so the earlier row must win.
     @Test func firstMatchingRowWins() {
         let rejected = MicRowState(
             isOn: false, isEnabled: true, caption: "Couldn't change the microphone. Try again.",
@@ -97,6 +139,19 @@ struct MicRowStateTests {
             == disabled("Capture is paused. Resume capture to change the microphone."))
         #expect(row(.authorized, statusWithMic(.unknown), mark: .rejected)
             == disabled("This version of Chronicle can't read the microphone state. Update Chronicle."))
+        #expect(row(.authorized, statusWithMic(.unknown), mark: .noDevice)
+            == disabled("This version of Chronicle can't read the microphone state. Update Chronicle."))
+        #expect(row(.denied, statusWithMic(.noDevice), mark: .noDevice)
+            == disabled(MicRowState.deniedCaption, button: true))
+        for (micState, mark) in [(MicState.off, MicOperationMark.noDevice), (.noDevice, .none), (.noDevice, .noDevice)] {
+            #expect(row(.authorized, statusWithMic(micState, paused: true), mark: mark)
+                == disabled("Capture is paused. Resume capture to change the microphone."))
+        }
+        #expect(row(.unavailable, statusWithMic(.off), mark: .noDevice)
+            == disabled("Chronicle couldn't check microphone access. Close and reopen Settings to check again."))
+        #expect(row(.notDetermined, statusWithMic(.noDevice), mark: .noDevice) == MicRowState(
+            isOn: false, isEnabled: true,
+            caption: "Chronicle asks for microphone access when you turn this on.", showsSettingsButton: false))
         #expect(row(.notDetermined, statusWithMic(.off), mark: .rejected) == rejected)
         #expect(row(.authorized, statusWithMic(.error), mark: .rejected) == rejected)
     }
@@ -104,6 +159,7 @@ struct MicRowStateTests {
     @Test func aMissingGrantNeverRendersOn() {
         for permission in [HelperPermission.denied, .restricted, .notDetermined] {
             #expect(!row(permission, statusWithMic(.on)).isOn)
+            #expect(!row(permission, statusWithMic(.noDevice)).isOn)
         }
     }
 }

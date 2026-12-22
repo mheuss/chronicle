@@ -124,7 +124,8 @@ final class OnboardingWindowControllerTests {
         })
         let model = OnboardingModel(
             mic: MicController(daemon: micDaemon,
-                               permission: MicrophonePermission(readHelper: { "authorized" }, requestAccess: { true })),
+                               permission: MicrophonePermission(readHelper: { "authorized" }, requestAccess: { true }),
+                               inputDevice: { .present }),
             reader: reader, daemon: daemon, backgroundEnabled: { backgroundEnabled },
             interval: .milliseconds(10))
         let presenter = FakePresenter()
@@ -465,7 +466,7 @@ final class OnboardingWindowControllerTests {
         let (controller, presenter, _) = make(read: "authorized")
         controller.show(.microphone)
         controller.windowBecameKey()
-        #expect(await waitUntil { controller.model.micStep == .ready })
+        #expect(await waitUntil { controller.model.canTurnOnMic })
         await controller.turnOnMic()
         #expect(presenter.presents == 2)
         controller.windowBecameKey()
@@ -670,7 +671,7 @@ final class OnboardingWindowControllerTests {
         micDaemon.holdSet = true
         let (controller, presenter, _) = make(read: "authorized", micDaemon: micDaemon)
         controller.show(.microphone)
-        #expect(await waitUntil { controller.model.micStep == .ready })
+        #expect(await waitUntil { controller.model.canTurnOnMic })
         let turnOn = Task { await controller.turnOnMic() }
         #expect(await waitUntil { micDaemon.log.contains("set(true)") })
         #expect(presenter.presents == 1, "not while the mic operation is still running")
@@ -692,7 +693,7 @@ final class OnboardingWindowControllerTests {
             state: .started, read: "authorized", micDaemon: micDaemon,
             now: { clock.now }, sleep: { await sleeper.sleep($0) }, readiness: { ready.value })
         controller.show(.microphone)
-        #expect(await waitUntil { controller.model.micStep == .ready })
+        #expect(await waitUntil { controller.model.canTurnOnMic })
         let turnOn = Task { await controller.turnOnMic() }
         #expect(await waitUntil { micDaemon.log.contains("set(true)") })
         controller.close()
@@ -709,10 +710,16 @@ final class OnboardingWindowControllerTests {
     }
 
     @Test func turnOnMicAfterCloseLeavesTheWindowClosed() async {
-        let (controller, presenter, _) = make(read: "authorized")
+        let micDaemon = FakeMicDaemon()
+        micDaemon.holdSet = true
+        let (controller, presenter, _) = make(read: "authorized", micDaemon: micDaemon)
         controller.show(.microphone)
+        #expect(await waitUntil { controller.model.canTurnOnMic })
+        let turnOn = Task { await controller.turnOnMic() }
+        #expect(await waitUntil { micDaemon.log.contains("set(true)") })
         controller.close()
-        await controller.turnOnMic()
+        micDaemon.release()
+        await turnOn.value
         #expect(presenter.presents == 1)
         #expect(!controller.isOpen)
     }
@@ -721,7 +728,7 @@ final class OnboardingWindowControllerTests {
     @Test func turningTheMicOffInSettingsUndoesSavedOnForTheResume() async {
         let (controller, _, _) = make(state: .started, read: "authorized")
         controller.show(.microphone)
-        #expect(await waitUntil { controller.model.micStep == .ready })
+        #expect(await waitUntil { controller.model.canTurnOnMic })
         await controller.turnOnMic()
         #expect(controller.model.micStep == .savedOn)
         controller.close()
@@ -736,7 +743,7 @@ final class OnboardingWindowControllerTests {
         let micDaemon = FakeMicDaemon()
         let (controller, _, _) = make(state: .started, read: "authorized", micDaemon: micDaemon)
         controller.show(.microphone)
-        #expect(await waitUntil { controller.model.micStep == .ready })
+        #expect(await waitUntil { controller.model.canTurnOnMic })
         await controller.turnOnMic()
         #expect(controller.model.micStep == .savedOn)
         await controller.model.mic.setEnabled(false)

@@ -723,6 +723,12 @@ struct CodableTests {
                 "rest of the unknown-source hit still decodes")
     }
 
+    @Test("The no-device mic state decodes")
+    func noDeviceMicStateDecodes() throws {
+        let decoded = try JSONDecoder().decode([MicState].self, from: Data(#"["no_device"]"#.utf8))
+        #expect(decoded == [.noDevice])
+    }
+
     @Test("Unknown mic state degrades, not throws")
     func unknownMicStateDegrades() throws {
         // StatusData.audio is optional, but that does NOT save you: a present

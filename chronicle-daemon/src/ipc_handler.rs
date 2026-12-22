@@ -916,6 +916,10 @@ pub(crate) fn map_outcome(outcome: chronicle_audio::MicToggleOutcome) -> chronic
     match outcome {
         MicToggleOutcome::Enabled => MicState::On,
         MicToggleOutcome::Disabled => MicState::Off,
+        MicToggleOutcome::NoDevice => {
+            log::info!("microphone not started: no input device is connected");
+            MicState::NoDevice
+        }
         MicToggleOutcome::Failed { reason } => {
             // CHR-103: log the reason daemon-side; the IPC response carries
             // only MicState, never internal error detail.
@@ -1107,6 +1111,11 @@ mod tests {
     }
 
     #[test]
+    fn map_outcome_no_device_returns_no_device() {
+        assert_eq!(map_outcome(MicToggleOutcome::NoDevice), MicState::NoDevice);
+    }
+
+    #[test]
     fn map_outcome_failed_returns_error() {
         assert_eq!(
             map_outcome(MicToggleOutcome::Failed {
@@ -1272,6 +1281,26 @@ mod tests {
                 assert!(!pending);
                 assert!(ok);
                 assert_eq!(state, MicState::On);
+            }
+            other => panic!("expected SetMicEnabled response, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_mic_enabled_with_no_device_is_not_ok() {
+        let (handler, mut mic_rx, _atom, _dir) = handler_with_mic_channel(8, true).await;
+
+        tokio::spawn(async move {
+            let cmd = mic_rx.recv().await.expect("command should arrive");
+            let _ = cmd.reply.send(MicState::NoDevice);
+        });
+
+        let resp = handler.handle(Request::SetMicEnabled { enabled: true });
+        match resp {
+            Response::SetMicEnabled { ok, state, pending } => {
+                assert!(!pending);
+                assert!(!ok);
+                assert_eq!(state, MicState::NoDevice);
             }
             other => panic!("expected SetMicEnabled response, got: {other:?}"),
         }

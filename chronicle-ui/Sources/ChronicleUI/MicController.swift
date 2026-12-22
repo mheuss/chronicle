@@ -25,6 +25,7 @@ final class MicController {
     private(set) var sendCount = 0
 
     @ObservationIgnored private let daemon: MicDaemonClient
+    @ObservationIgnored private let inputDevice: @MainActor () -> InputDeviceCheck
     @ObservationIgnored private let pollInterval: Duration
     @ObservationIgnored private let pollLimit: Int
     @ObservationIgnored private var generation = 0
@@ -38,19 +39,26 @@ final class MicController {
 
     init(daemon: MicDaemonClient,
          permission: MicrophonePermission = MicrophonePermission(),
+         inputDevice: @escaping @MainActor () -> InputDeviceCheck = { InputDeviceCheck.read() },
          pollInterval: Duration = .seconds(1),
          pollLimit: Int = 5) {
         self.daemon = daemon
         self.permission = permission
+        self.inputDevice = inputDevice
         self.pollInterval = pollInterval
         self.pollLimit = pollLimit
         daemon.onStatusReply = { [weak self] micState in self?.statusReplied(micState) }
     }
 
-    /// The user flipped the toggle.
-    func setEnabled(_ on: Bool) async {
+    /// The user flipped the toggle. Returns whether the daemon confirmed it.
+    /// Read this rather than `mark`, which a Status reply can clear.
+    @discardableResult
+    func setEnabled(_ on: Bool) async -> Bool {
         generation += 1
-        await enqueue { await self.runToggle(on) }
+        let confirmed = Slot<Bool>()
+        await enqueue { confirmed.result = .value(await self.runToggle(on)) }
+        guard case .value(true) = confirmed.result else { return false }
+        return true
     }
 
     /// Settings opened or the app became active. Triggers that arrive while
@@ -87,25 +95,33 @@ final class MicController {
         await task.value
     }
 
-    private func runToggle(_ on: Bool) async {
+    private func runToggle(_ on: Bool) async -> Bool {
         mark = .none
         lastToggleWasOff = !on
         if on {
             await permission.refresh()
             if permission.status == .notDetermined {
+                if inputDevice() == .absent {
+                    setMark(.noDevice, micState: nil)
+                    return false
+                }
                 let granted = await permission.request()
                 await permission.refresh()
                 // After Don't Allow the intent stays off (design §2.3 step 1).
-                guard granted else { return }
+                guard granted else { return false }
                 guard permission.status == .authorized else {
                     setMark(.rejected, micState: await readMicState())
-                    return
+                    return false
                 }
             }
-            guard permission.status == .authorized else { return }
+            guard permission.status == .authorized else { return false }
         }
         let (outcome, seen) = await send(on)
-        if let outcome { setMark(outcome, micState: seen) }
+        // The Status read after the reply can already say what replaces the message.
+        if let outcome, outcome != .noDevice || !Self.replacesNoDevice(seen) {
+            setMark(outcome, micState: seen)
+        }
+        return outcome == nil
     }
 
     private func runRecheck(triggeredAt: Int) async {
@@ -119,9 +135,8 @@ final class MicController {
         // the mic on (Architectural Decision 10).
         // The saved intent can be on while the mic is off, during a pause,
         // so a revoke clears it whatever the mic state is.
-        let revoked: Set<HelperPermission> = [.denied, .restricted, .notDetermined]
         // Its send sets no mark: the user did not ask for this change.
-        if let status = permission.status, revoked.contains(status) {
+        if permission.status?.clearsSavedMic == true {
             _ = await send(false)
         }
     }
@@ -141,8 +156,10 @@ final class MicController {
     /// as its baseline. An unconfirmed mark is cleared by that read instead.
     /// An unconfirmed off keeps its mark while it is kept or any daemon call
     /// is out.
+    /// None of this applies to `noDevice`, which has its own rule.
     private func clearStaleMark(micState: MicState?) {
         guard mark != .none else { return }
+        if mark == .noDevice { return clearNoDeviceMark(micState: micState) }
         if mark == .unconfirmed, lastToggleWasOff, pendingOff || callOutstanding { return }
         if mark == .rejected, markedMicState == nil, micState != nil {
             markedMicState = micState
@@ -151,6 +168,16 @@ final class MicController {
         let permissionMoved = markedPermission != nil && permission.status != .unavailable
             && permission.status != markedPermission
         if stateMoved || permissionMoved { mark = .none }
+    }
+
+    /// `noDevice` describes the hardware. Until the next toggle, only a present
+    /// device or a mic state that replaces the message clears it.
+    private func clearNoDeviceMark(micState: MicState?) {
+        if Self.replacesNoDevice(micState) || inputDevice() == .present { mark = .none }
+    }
+
+    private static func replacesNoDevice(_ micState: MicState?) -> Bool {
+        micState == .on || micState == .noDevice
     }
 
     /// Returns the mark the outcome earns, or `nil` when it earns none, and
@@ -164,7 +191,7 @@ final class MicController {
                 let (matched, seen) = await poll(until: on ? .on : .off)
                 return (matched ? nil : .unconfirmed, seen)
             }
-            if !reply.ok { outcome = .rejected }
+            if !reply.ok { outcome = on && reply.state == .noDevice ? .noDevice : .rejected }
         case .failed(let error):
             Self.logger.error("set_mic_enabled failed: \(error.localizedDescription, privacy: .public)")
             outcome = !on && Self.isConnectionLoss(error) ? .unconfirmed : .rejected
@@ -213,6 +240,7 @@ final class MicController {
         if micState == .off, mark == .unconfirmed, lastToggleWasOff, !pendingOff, !callOutstanding {
             mark = .none
         }
+        if mark == .noDevice { clearNoDeviceMark(micState: micState) }
         flushPendingOff()
     }
 

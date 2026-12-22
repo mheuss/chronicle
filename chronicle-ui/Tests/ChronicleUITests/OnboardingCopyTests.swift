@@ -52,6 +52,10 @@ struct OnboardingCopyTests {
         #expect(OnboardingCopy.micStatus(.ready) == nil)
         #expect(OnboardingCopy.micStatus(.savedOn) == "Microphone on. It records once capture is running.")
         #expect(OnboardingCopy.micStatus(.alreadyOn) == "The microphone is on.")
+        #expect(OnboardingCopy.micStatus(.savedNoDevice)
+                == "The microphone is turned on, but Chronicle found none. Connect one, then turn it off and on again in Settings.")
+        #expect(OnboardingCopy.micStatus(.noDevice)
+                == "No microphone is connected. Connect one and try again, or skip this step.")
     }
 
     @Test func micRowCaptionsKeepTheirOpening() {

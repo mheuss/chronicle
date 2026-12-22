@@ -32,9 +32,9 @@ impl MicControl for AudioPipeline {
 
 /// One gate decision: the IPC reply, and the value `Status` stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GateOutcome {
-    pub reply: MicState,
-    pub status: MicState,
+struct GateOutcome {
+    reply: MicState,
+    status: MicState,
 }
 
 impl GateOutcome {
@@ -46,12 +46,24 @@ impl GateOutcome {
     }
 }
 
+/// Why the gate runs. It matters only when no input device is connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MicCause {
+    /// A user's toggle from any state but `NoDevice`. The reply says there is no
+    /// device, so the saved intent is cleared.
+    UserToggle,
+    /// A saved setting being applied, or a user's toggle from `NoDevice`. The mic
+    /// was already saved on, so the setting survives.
+    SavedSetting,
+}
+
 /// Apply `wanted` under a fresh permission read. `permission` runs only for a
 /// start, so a stop never spawns the helper.
-pub(crate) fn apply_mic_intent(
+fn apply_mic_intent(
     audio: &impl MicControl,
     base_dir: &Path,
     wanted: bool,
+    cause: MicCause,
     permission: impl FnOnce() -> PermissionRead,
 ) -> GateOutcome {
     if !wanted {
@@ -61,7 +73,15 @@ pub(crate) fn apply_mic_intent(
     }
     match permission() {
         PermissionRead::Authorized => {
-            GateOutcome::same(map_outcome(audio.set_microphone_enabled(true)))
+            let state = map_outcome(audio.set_microphone_enabled(true));
+            if state == MicState::NoDevice && cause == MicCause::UserToggle {
+                settings::write_mic_setting(base_dir, false);
+                return GateOutcome {
+                    reply: MicState::NoDevice,
+                    status: MicState::Off,
+                };
+            }
+            GateOutcome::same(state)
         }
         read => {
             let _ = audio.drop_microphone();
@@ -79,15 +99,35 @@ pub(crate) fn apply_mic_intent(
     }
 }
 
+/// Apply a user's toggle, store the `Status` value and return the reply. The
+/// caller must save `wanted` first, and must run on the event loop task.
+pub(crate) fn toggle_mic(
+    audio: &impl MicControl,
+    base_dir: &Path,
+    wanted: bool,
+    mic_state: &AtomicU8,
+    permission: impl FnOnce() -> PermissionRead,
+) -> MicState {
+    // `NoDevice` means the mic was already saved on. The user can click before
+    // the UI has seen that, so the click must not clear the setting.
+    let cause = match MicState::from_u8(mic_state.load(Ordering::Acquire)) {
+        MicState::NoDevice => MicCause::SavedSetting,
+        _ => MicCause::UserToggle,
+    };
+    let outcome = apply_mic_intent(audio, base_dir, wanted, cause, permission);
+    mic_state.store(outcome.status as u8, Ordering::Release);
+    outcome.reply
+}
+
 /// Re-apply the gate to the saved intent, then store the `Status` value. With
 /// `capture_running` false it never starts the engine. Callers must run on the
 /// event loop task, or in the boot `reconcile` before the loop starts (design
 /// §1.2).
 ///
 /// A periodic caller must call this on every read other than `Authorized`,
-/// except an `Unavailable` read while `mic_state` is `error`, which would turn
-/// `error` into `off`. A caller that already holds a read passes it as
-/// `|| read`.
+/// except an `Unavailable` read while `mic_state` is `error` or `no_device`,
+/// which would turn that state into `off`. A caller that already holds a read
+/// passes it as `|| read`.
 pub(crate) fn reapply_mic_gate(
     audio: &impl MicControl,
     base_dir: &Path,
@@ -96,18 +136,19 @@ pub(crate) fn reapply_mic_gate(
     mic_state: &AtomicU8,
 ) -> MicState {
     let intent = settings::read_mic_setting(base_dir);
+    let cause = MicCause::SavedSetting;
     let outcome = if capture_running {
-        apply_mic_intent(audio, base_dir, intent, permission)
+        apply_mic_intent(audio, base_dir, intent, cause, permission)
     } else if !intent {
-        apply_mic_intent(audio, base_dir, false, permission)
+        apply_mic_intent(audio, base_dir, false, cause, permission)
     } else {
         // Capture is stopped, so an Authorized read becomes a plain stop.
         // Any other read still goes through the refusal path.
         match permission() {
             PermissionRead::Authorized => {
-                apply_mic_intent(audio, base_dir, false, || PermissionRead::Authorized)
+                apply_mic_intent(audio, base_dir, false, cause, || PermissionRead::Authorized)
             }
-            read => apply_mic_intent(audio, base_dir, true, || read),
+            read => apply_mic_intent(audio, base_dir, true, cause, || read),
         }
     };
     mic_state.store(outcome.status as u8, Ordering::Release);
@@ -165,7 +206,9 @@ mod tests {
     fn stop_never_reads_permission() {
         let dir = intent_on();
         let mic = FakeMic::new();
-        let out = apply_mic_intent(&mic, dir.path(), false, || panic!("read on a stop"));
+        let out = apply_mic_intent(&mic, dir.path(), false, MicCause::UserToggle, || {
+            panic!("read on a stop")
+        });
         assert_eq!(out, GateOutcome::same(MicState::Off));
         assert_eq!(*mic.calls.borrow(), vec!["drop"]);
     }
@@ -184,9 +227,13 @@ mod tests {
             let dir = intent_on();
             let mut mic = FakeMic::new();
             mic.stop = MicToggleOutcome::Failed { reason: "x".into() };
-            let out = apply_mic_intent(&mic, dir.path(), false, || -> PermissionRead {
-                panic!("read on a stop ({read:?})")
-            });
+            let out = apply_mic_intent(
+                &mic,
+                dir.path(),
+                false,
+                MicCause::UserToggle,
+                || -> PermissionRead { panic!("read on a stop ({read:?})") },
+            );
             assert_eq!(out, GateOutcome::same(MicState::Error), "{read:?}");
         }
     }
@@ -195,7 +242,9 @@ mod tests {
     fn authorized_start_reports_on() {
         let dir = intent_on();
         let mic = FakeMic::new();
-        let out = apply_mic_intent(&mic, dir.path(), true, || PermissionRead::Authorized);
+        let out = apply_mic_intent(&mic, dir.path(), true, MicCause::UserToggle, || {
+            PermissionRead::Authorized
+        });
         assert_eq!(out, GateOutcome::same(MicState::On));
         assert_eq!(*mic.calls.borrow(), vec!["start"]);
         assert!(settings::read_mic_setting(dir.path()));
@@ -203,15 +252,170 @@ mod tests {
 
     #[test]
     fn authorized_start_failure_reports_error() {
+        for cause in [MicCause::UserToggle, MicCause::SavedSetting] {
+            let dir = intent_on();
+            let mut mic = FakeMic::new();
+            mic.start = MicToggleOutcome::Failed { reason: "x".into() };
+            let out =
+                apply_mic_intent(&mic, dir.path(), true, cause, || PermissionRead::Authorized);
+            assert_eq!(out, GateOutcome::same(MicState::Error), "{cause:?}");
+            assert!(
+                settings::read_mic_setting(dir.path()),
+                "a failed start is not a permission event, so intent stays ({cause:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_toggle_with_no_device_clears_intent_so_a_later_start_stays_off() {
         let dir = intent_on();
         let mut mic = FakeMic::new();
-        mic.start = MicToggleOutcome::Failed { reason: "x".into() };
-        let out = apply_mic_intent(&mic, dir.path(), true, || PermissionRead::Authorized);
-        assert_eq!(out, GateOutcome::same(MicState::Error));
-        assert!(
-            settings::read_mic_setting(dir.path()),
-            "a failed start is not a permission event, so intent stays"
+        mic.start = MicToggleOutcome::NoDevice;
+        let out = apply_mic_intent(&mic, dir.path(), true, MicCause::UserToggle, || {
+            PermissionRead::Authorized
+        });
+        assert_eq!(
+            out,
+            GateOutcome {
+                reply: MicState::NoDevice,
+                status: MicState::Off
+            }
         );
+        assert!(!settings::read_mic_setting(dir.path()));
+
+        mic.start = MicToggleOutcome::Enabled;
+        let atom = AtomicU8::new(MicState::Off as u8);
+        let s = reapply_mic_gate(&mic, dir.path(), || PermissionRead::Authorized, true, &atom);
+        assert_eq!(s, MicState::Off);
+        assert_eq!(*mic.calls.borrow(), vec!["start", "drop"]);
+    }
+
+    #[test]
+    fn a_saved_start_with_no_device_keeps_intent_until_an_off() {
+        let dir = intent_on();
+        let mut mic = FakeMic::new();
+        mic.start = MicToggleOutcome::NoDevice;
+        let atom = AtomicU8::new(MicState::Off as u8);
+        let s = reapply_mic_gate(&mic, dir.path(), || PermissionRead::Authorized, true, &atom);
+        assert_eq!(s, MicState::NoDevice);
+        assert_eq!(atom.load(Ordering::Acquire), MicState::NoDevice as u8);
+        assert!(settings::read_mic_setting(dir.path()));
+
+        // The mic command arm saves the off before it calls the gate.
+        settings::write_mic_setting(dir.path(), false);
+        let out = apply_mic_intent(&mic, dir.path(), false, MicCause::UserToggle, || {
+            panic!("read on a stop")
+        });
+        assert_eq!(out, GateOutcome::same(MicState::Off));
+        assert!(!settings::read_mic_setting(dir.path()));
+    }
+
+    /// Runs one toggle the way the mic command arm does: save, then apply.
+    /// Returns the reply, the stored state and the saved setting.
+    fn toggle(
+        mic: &FakeMic,
+        dir: &tempfile::TempDir,
+        wanted: bool,
+        atom: &AtomicU8,
+        read: PermissionRead,
+    ) -> (MicState, MicState, bool) {
+        settings::write_mic_setting(dir.path(), wanted);
+        let reply = toggle_mic(mic, dir.path(), wanted, atom, || read);
+        (
+            reply,
+            MicState::from_u8(atom.load(Ordering::Acquire)),
+            settings::read_mic_setting(dir.path()),
+        )
+    }
+
+    fn no_device_mic() -> FakeMic {
+        let mut mic = FakeMic::new();
+        mic.start = MicToggleOutcome::NoDevice;
+        mic
+    }
+
+    #[test]
+    fn a_turn_on_while_status_says_no_device_keeps_intent() {
+        let dir = intent_on();
+        let atom = AtomicU8::new(MicState::NoDevice as u8);
+        let mic = no_device_mic();
+        assert_eq!(
+            toggle(&mic, &dir, true, &atom, PermissionRead::Authorized),
+            (MicState::NoDevice, MicState::NoDevice, true)
+        );
+    }
+
+    #[test]
+    fn a_turn_on_with_no_device_clears_intent_in_every_other_state() {
+        for state in [MicState::Off, MicState::Error, MicState::On] {
+            let dir = intent_on();
+            let atom = AtomicU8::new(state as u8);
+            assert_eq!(
+                toggle(
+                    &no_device_mic(),
+                    &dir,
+                    true,
+                    &atom,
+                    PermissionRead::Authorized
+                ),
+                (MicState::NoDevice, MicState::Off, false),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_turn_on_clears_intent_even_from_no_device() {
+        let dir = intent_on();
+        let atom = AtomicU8::new(MicState::NoDevice as u8);
+        assert_eq!(
+            toggle(&no_device_mic(), &dir, true, &atom, PermissionRead::Denied),
+            (MicState::PermissionDenied, MicState::Off, false)
+        );
+    }
+
+    #[test]
+    fn a_turn_on_from_no_device_starts_once_a_device_is_present() {
+        let dir = intent_on();
+        let atom = AtomicU8::new(MicState::NoDevice as u8);
+        assert_eq!(
+            toggle(
+                &FakeMic::new(),
+                &dir,
+                true,
+                &atom,
+                PermissionRead::Authorized
+            ),
+            (MicState::On, MicState::On, true)
+        );
+    }
+
+    #[test]
+    fn an_off_from_no_device_lets_the_next_turn_on_clear_intent() {
+        let dir = intent_on();
+        let atom = AtomicU8::new(MicState::NoDevice as u8);
+        let mic = no_device_mic();
+        assert_eq!(
+            toggle(&mic, &dir, false, &atom, PermissionRead::Authorized),
+            (MicState::Off, MicState::Off, false)
+        );
+        assert_eq!(
+            toggle(&mic, &dir, true, &atom, PermissionRead::Authorized),
+            (MicState::NoDevice, MicState::Off, false)
+        );
+    }
+
+    #[test]
+    fn a_missing_grant_wins_over_a_missing_device() {
+        let dir = intent_on();
+        let mut mic = FakeMic::new();
+        mic.start = MicToggleOutcome::NoDevice;
+        let out = apply_mic_intent(&mic, dir.path(), true, MicCause::SavedSetting, || {
+            PermissionRead::Denied
+        });
+        assert_eq!(out.reply, MicState::PermissionDenied);
+        assert_eq!(*mic.calls.borrow(), vec!["drop"]);
+        assert!(!settings::read_mic_setting(dir.path()));
     }
 
     #[test]
@@ -223,7 +427,7 @@ mod tests {
         ] {
             let dir = intent_on();
             let mic = FakeMic::new();
-            let out = apply_mic_intent(&mic, dir.path(), true, || read);
+            let out = apply_mic_intent(&mic, dir.path(), true, MicCause::UserToggle, || read);
             assert_eq!(
                 out,
                 GateOutcome {
@@ -244,7 +448,9 @@ mod tests {
     fn unavailable_read_drops_the_engine_and_keeps_intent() {
         let dir = intent_on();
         let mic = FakeMic::new();
-        let out = apply_mic_intent(&mic, dir.path(), true, || PermissionRead::Unavailable);
+        let out = apply_mic_intent(&mic, dir.path(), true, MicCause::UserToggle, || {
+            PermissionRead::Unavailable
+        });
         assert_eq!(
             out,
             GateOutcome {
@@ -265,8 +471,12 @@ mod tests {
         // sees it: the failed helper read alone decides (design N9).
         let dir = intent_on();
         let mic = FakeMic::new();
-        apply_mic_intent(&mic, dir.path(), true, || PermissionRead::Authorized);
-        let out = apply_mic_intent(&mic, dir.path(), true, || PermissionRead::Unavailable);
+        apply_mic_intent(&mic, dir.path(), true, MicCause::UserToggle, || {
+            PermissionRead::Authorized
+        });
+        let out = apply_mic_intent(&mic, dir.path(), true, MicCause::UserToggle, || {
+            PermissionRead::Unavailable
+        });
         assert_eq!(out.status, MicState::Off);
         assert_eq!(*mic.calls.borrow(), vec!["start", "drop"]);
     }

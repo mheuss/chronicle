@@ -51,6 +51,7 @@ final class OnboardingModel {
     @ObservationIgnored private let daemon: OnboardingDaemon
     @ObservationIgnored private let backgroundEnabled: @MainActor () -> Bool
     @ObservationIgnored private let interval: Duration
+    private static let disconnectedInterval: Duration = .milliseconds(50)
     @ObservationIgnored private var helperLoop: Task<Void, Never>?
     @ObservationIgnored private var statusLoop: Task<Void, Never>?
     /// The last helper loop stop() cancelled. Its read may still be running.
@@ -82,11 +83,16 @@ final class OnboardingModel {
             micState: status?.data.audio?.micState,
             skipped: micSkipped,
             turnOnSucceeded: micTurnOnSendCount == mic.sendCount,
+            foundNoDevice: mic.mark == .noDevice,
             busy: mic.isBusy,
             turningOn: turningOn,
             connected: daemon.isConnected,
             backgroundEnabled: backgroundEnabled()))
     }
+
+    /// Waits for a Status. Until one arrives, a saved mic with no device looks
+    /// ready.
+    var canTurnOnMic: Bool { status != nil && micStep.allowsTurnOn }
 
     /// A running microphone operation blocks Done in every row (design §3.3).
     var canFinish: Bool {
@@ -95,12 +101,14 @@ final class OnboardingModel {
     }
 
     /// True once the opening's mic work is done, while `micStep` is neither
-    /// `.noDaemon` nor `.working`.
+    /// `.noDaemon` nor `.working`. A step that offers Turn on also needs it
+    /// enabled, or first focus lands on Skip.
     var readyToShowMicStep: Bool {
         guard openingRecheckDone else { return false }
         switch micStep {
         case .noDaemon, .working: return false
-        default: return true
+        case .ready, .noDevice: return canTurnOnMic
+        case .locked, .alreadyOn, .savedNoDevice, .skipped, .noAccess, .savedOn: return true
         }
     }
 
@@ -127,7 +135,11 @@ final class OnboardingModel {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refreshStatus()
-                try? await Task.sleep(for: self.interval)
+                // The opening waits for a Status, so a new connection must
+                // not wait out a full interval. Nothing is sent while down.
+                let wait = self.daemon.isConnected
+                    ? self.interval : min(self.interval, Self.disconnectedInterval)
+                try? await Task.sleep(for: wait)
             }
         }
         openingRecheckDone = false
@@ -164,7 +176,7 @@ final class OnboardingModel {
     /// started" goes away during a daemon restart (NFR5).
     func refreshStatus() async {
         guard daemon.isConnected else {
-            lastStatus = nil
+            if lastStatus != nil { lastStatus = nil }
             return
         }
         guard !statusInFlight else { return }
@@ -176,17 +188,16 @@ final class OnboardingModel {
     }
 
     func turnOnMic() async {
-        guard micStep == .ready else { return }
+        guard canTurnOnMic else { return }
         turningOn = true
-        await mic.setEnabled(true)
-        let succeeded = mic.mark == .none && mic.permission.status == .authorized
-        micTurnOnSendCount = succeeded ? mic.sendCount : nil
+        let confirmed = await mic.setEnabled(true)
+        micTurnOnSendCount = confirmed ? mic.sendCount : nil
         turningOn = false
     }
 
     func skipMic() {
         switch micStep {
-        case .ready, .noDaemon: micSkipped = true
+        case .ready, .noDevice, .noDaemon: micSkipped = true
         default: break
         }
     }

@@ -18,15 +18,15 @@ struct OnboardingStepsTests {
 
     private static func inputs(
         srDone: Bool = true, permission: HelperPermission? = .authorized, micState: MicState? = .off,
-        skipped: Bool = false, turnOnSucceeded: Bool = false, busy: Bool = false,
+        skipped: Bool = false, turnOnSucceeded: Bool = false, foundNoDevice: Bool = false, busy: Bool = false,
         turningOn: Bool = false, connected: Bool = true, backgroundEnabled: Bool = true
     ) -> MicStepState.Inputs {
         .init(screenRecordingDone: srDone, permission: permission, micState: micState, skipped: skipped,
-              turnOnSucceeded: turnOnSucceeded, busy: busy, turningOn: turningOn, connected: connected,
+              turnOnSucceeded: turnOnSucceeded, foundNoDevice: foundNoDevice, busy: busy, turningOn: turningOn, connected: connected,
               backgroundEnabled: backgroundEnabled)
     }
 
-    // Design §3.3, one row each, in order.
+    // At least one check for each state.
     @Test func micStepRows() {
         #expect(MicStepState.from(Self.inputs(srDone: false, micState: .on, skipped: true)) == .locked)
         #expect(MicStepState.from(Self.inputs(micState: .on)) == .alreadyOn)
@@ -40,7 +40,27 @@ struct OnboardingStepsTests {
         #expect(MicStepState.from(Self.inputs(connected: false)) == .noDaemon(backgroundOff: false))
         #expect(MicStepState.from(Self.inputs(connected: false, backgroundEnabled: false))
                 == .noDaemon(backgroundOff: true))
+        #expect(MicStepState.from(Self.inputs(micState: .noDevice)) == .savedNoDevice)
+        #expect(MicStepState.from(Self.inputs(foundNoDevice: true)) == .noDevice)
         #expect(MicStepState.from(Self.inputs()) == .ready)
+    }
+
+    @Test(arguments: [HelperPermission?.some(.authorized), .some(.unavailable), .none])
+    func savedNoDeviceOffersNoTurnOn(permission: HelperPermission?) {
+        let step = MicStepState.from(Self.inputs(permission: permission, micState: .noDevice))
+        #expect(step == .savedNoDevice)
+        #expect(!step.allowsTurnOn)
+    }
+
+    @Test func aRefusalWinsOverSavedNoDevice() {
+        #expect(MicStepState.from(Self.inputs(permission: .denied, micState: .noDevice)) == .noAccess(restricted: false))
+        #expect(MicStepState.from(Self.inputs(permission: .restricted, micState: .noDevice)) == .noAccess(restricted: true))
+        #expect(MicStepState.from(Self.inputs(permission: .notDetermined, micState: .noDevice)) == .ready)
+    }
+
+    @Test func noDeviceAllowsTurnOnAndSkip() {
+        #expect(MicStepState.noDevice.allowsTurnOn)
+        #expect(MicStepState.noDevice.allowsSkip)
     }
 
     // Each check gives inputs that match two rows, and expects the earlier one.
@@ -53,6 +73,12 @@ struct OnboardingStepsTests {
         #expect(MicStepState.from(Self.inputs(permission: .restricted, busy: true)) == .noAccess(restricted: true))
         #expect(MicStepState.from(Self.inputs(turnOnSucceeded: true, busy: true)) == .savedOn)
         #expect(MicStepState.from(Self.inputs(busy: true, connected: false)) == .working(turningOn: false))
+        #expect(MicStepState.from(Self.inputs(micState: .noDevice, skipped: true)) == .savedNoDevice)
+        #expect(MicStepState.from(Self.inputs(micState: .noDevice, turnOnSucceeded: true)) == .savedNoDevice)
+        #expect(MicStepState.from(Self.inputs(skipped: true, foundNoDevice: true)) == .skipped)
+        #expect(MicStepState.from(Self.inputs(permission: .denied, foundNoDevice: true)) == .noAccess(restricted: false))
+        #expect(MicStepState.from(Self.inputs(foundNoDevice: true, busy: true)) == .working(turningOn: false))
+        #expect(MicStepState.from(Self.inputs(foundNoDevice: true, connected: false)) == .noDaemon(backgroundOff: false))
     }
 
     @Test func alreadyOnSettlesWithNoButtonPressed() {
@@ -65,10 +91,10 @@ struct OnboardingStepsTests {
     }
 
     @Test(arguments: [MicStepState.locked, .working(turningOn: true), .working(turningOn: false),
-                      .noDaemon(backgroundOff: false), .noDaemon(backgroundOff: true), .ready])
+                      .noDaemon(backgroundOff: false), .noDaemon(backgroundOff: true), .noDevice, .ready])
     func unsettled(step: MicStepState) { #expect(!step.isSettled) }
 
-    @Test(arguments: [MicStepState.alreadyOn, .skipped, .noAccess(restricted: false), .noAccess(restricted: true), .savedOn])
+    @Test(arguments: [MicStepState.alreadyOn, .skipped, .noAccess(restricted: false), .noAccess(restricted: true), .savedOn, .savedNoDevice])
     func settled(step: MicStepState) { #expect(step.isSettled) }
 
     // BR11: 5 reads × settled/unsettled. Only one row enables Done.

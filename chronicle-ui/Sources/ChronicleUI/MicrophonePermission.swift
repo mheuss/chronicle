@@ -17,6 +17,15 @@ enum HelperPermission: Hashable, Sendable {
         default: self = .unavailable
         }
     }
+
+    /// Whether this microphone read clears the saved setting. An unavailable
+    /// read doesn't, because it says nothing about the grant.
+    var clearsSavedMic: Bool {
+        switch self {
+        case .denied, .restricted, .notDetermined: true
+        case .authorized, .unavailable: false
+        }
+    }
 }
 
 /// Reads microphone permission through the bundle's helper and asks for it

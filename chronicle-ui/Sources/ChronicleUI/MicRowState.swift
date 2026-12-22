@@ -3,13 +3,15 @@ import Foundation
 /// The outcome of the last microphone operation, shown until the next toggle
 /// or a re-check that finds the mic state or the permission read changed
 /// (design §2.3). `MicController.statusReplied` can also clear an
-/// unconfirmed off.
+/// unconfirmed off. `noDevice` clears by `MicController.clearNoDeviceMark`.
 enum MicOperationMark: Equatable, Sendable {
     case none, rejected, unconfirmed
+    /// A turn-on found no input device.
+    case noDevice
 }
 
-/// The Settings Microphone row. Rows of design §2.2 are checked top to
-/// bottom, and the first match wins.
+/// The Settings Microphone row. `from` checks its cases top to bottom, and the
+/// first match wins.
 struct MicRowState: Equatable {
     let isOn: Bool
     let isEnabled: Bool
@@ -23,6 +25,10 @@ struct MicRowState: Equatable {
         "Chronicle doesn't have microphone access. Turn it on in System Settings → Privacy & Security → Microphone."
     static let restrictedCaption =
         "Microphone access is restricted on this Mac, for example by a device management profile."
+
+    static let savedNoDeviceCaption =
+        "Chronicle found no microphone. Connect one, then turn this off and on again."
+    static let noDeviceCaption = "No microphone is connected. Connect one, then try again."
 
     /// Shared with the capture rows (design §6.2, BR14).
     static func notConnectedCaption() -> String {
@@ -44,11 +50,11 @@ struct MicRowState: Equatable {
         }
         switch permission {
         case .unavailable:
-            // A failed UI read must not hide a live mic. A revoke since the
-            // daemon's last check can still show as on here.
+            // A failed UI read must not hide a live or saved-on mic. A revoke
+            // since the daemon's last check can still show as on here.
             return disabled(
                 "Chronicle couldn't check microphone access. Close and reopen Settings to check again.",
-                isOn: micState == .on)
+                isOn: micState == .on || micState == .noDevice)
         case .denied:
             return disabled(deniedCaption, button: true)
         case .restricted:
@@ -59,24 +65,28 @@ struct MicRowState: Equatable {
         if status?.data.capture?.paused == true {
             return disabled("Capture is paused. Resume capture to change the microphone.")
         }
-        let errorCaption: String?
+        let stateCaption: String?
         switch micState {
         case .unknown:
             return disabled("This version of Chronicle can't read the microphone state. Update Chronicle.")
         case .error:
-            errorCaption = "The microphone couldn't start."
+            stateCaption = "The microphone couldn't start."
+        case .noDevice:
+            stateCaption = savedNoDeviceCaption
         case .on, .off, .permissionDenied:
-            errorCaption = nil
+            stateCaption = nil
         }
-        let isOn = permission == .authorized && micState == .on
+        let isOn = permission == .authorized && (micState == .on || micState == .noDevice)
         switch mark {
         case .rejected: return enabled(isOn, "Couldn't change the microphone. Try again.")
         case .unconfirmed: return enabled(isOn, "Chronicle hasn't confirmed the microphone change yet.")
-        case .none: break
+        // With access granted, a live mic must show as on, even with a stale mark.
+        case .noDevice where !isOn && micState != .noDevice: return enabled(false, noDeviceCaption)
+        case .noDevice, .none: break
         }
         if permission == .notDetermined {
             return enabled(false, "Chronicle asks for microphone access when you turn this on.")
         }
-        return enabled(isOn, errorCaption)
+        return enabled(isOn, stateCaption)
     }
 }
