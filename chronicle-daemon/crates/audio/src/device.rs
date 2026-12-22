@@ -494,6 +494,10 @@ mod tests {
             DefaultInput::from_read(0, 2, 67),
             DefaultInput::Unreadable { status: 0, size: 2 }
         );
+        assert_eq!(
+            DefaultInput::from_read(0, 0, kAudioObjectUnknown),
+            DefaultInput::Unreadable { status: 0, size: 0 }
+        );
     }
 
     #[test]
