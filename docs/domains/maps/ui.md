@@ -83,7 +83,7 @@
 
 | Document | Said | Verdict |
 |---|---|---|
-| `docs/project-description.md:25-26, 166-178, 207` | A "thin menu bar app" whose icon click opens a search popover, built in SwiftUI | accurate in shape — `MenuBarExtra` with `SearchPopoverView` as content is `ChronicleApp.swift:11-19`. "Thin" understates it: this domain is 13 Swift files and 1,737 lines |
+| `docs/project-description.md:25-26, 166-178, 207` | A "thin menu bar app" whose icon click opens a search popover, built in SwiftUI | accurate in shape — `MenuBarExtra` with `SearchPopoverView` as content is `ChronicleApp.swift:11-19`. "Thin" understates it: this domain also holds onboarding, settings and the permission checks |
 | `docs/guides/chronicle-daemon.md`, "What depends on the daemon" | The UI "does not depend on the daemon as a library". It talks over the IPC protocol and runs the bundled daemon binary for a fresh permission read | accurate — the UI links no daemon code. `MicrophonePermission.swift` runs `chronicle-daemon --permission-status microphone`, and `ScreenRecordingPermission.swift` runs it with `screen-recording`. `BackgroundService.swift` registers the daemon's login agent and fingerprints its binary. Requests go through `DaemonConnection`. Revised 2026-11-21 |
 | `.claude/audit/architecture-design.md:60` | "the Swift app only connects, polls status, and renders a connection indicator" | stale — true when written 2026-04-06, falsified by CHR-121 (Done 2026-05-21). `SearchPopoverView.swift` is 457 lines and `SettingsView.swift` 488 |
 | `.claude/audit/documentation-drift.md:57-59` | "the UI only connects to the daemon, polls `status`, and offers a Quit action" | stale — same date and same cause as the row above |
