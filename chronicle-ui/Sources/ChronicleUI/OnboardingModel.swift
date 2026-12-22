@@ -91,7 +91,7 @@ final class OnboardingModel {
     }
 
     /// Waits for a Status. Until one arrives, a saved mic with no device looks
-    /// ready. `turnOnMic` asks for a fresh one again before it sends.
+    /// ready.
     var canTurnOnMic: Bool { status != nil && micStep.allowsTurnOn }
 
     /// A running microphone operation blocks Done in every row (design §3.3).
@@ -190,9 +190,7 @@ final class OnboardingModel {
     func turnOnMic() async {
         guard canTurnOnMic else { return }
         turningOn = true
-        let confirmed = await mic.setEnabled(true, keepingSavedMic: true)
-        // The step can still show an older Status than the one that stopped it.
-        if !confirmed { await refreshStatus() }
+        let confirmed = await mic.setEnabled(true)
         micTurnOnSendCount = confirmed ? mic.sendCount : nil
         turningOn = false
     }

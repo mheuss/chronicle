@@ -824,7 +824,8 @@ enum MicState: String, Codable, Sendable {
     case permissionDenied = "permission_denied"
     case error
     /// The daemon found no input device. In Status, the mic is still saved on.
-    /// In a toggle's final reply, the daemon has cleared the saved setting.
+    /// In a toggle's final reply, the daemon has cleared the saved setting,
+    /// unless Status already said `no_device`.
     /// A `pending` reply carries the Status value.
     case noDevice = "no_device"
     /// A mic state this UI doesn't know yet (newer daemon). `AudioStats` is

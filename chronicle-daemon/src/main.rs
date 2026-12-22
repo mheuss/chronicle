@@ -1366,20 +1366,19 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 // Persist the user's intent first. The gate may then clear it
                 // when the grant or the input device is missing.
                 settings::write_mic_setting(storage.base_dir(), cmd.enabled);
-                let outcome = if supervisor.is_running() {
-                    let o = mic_gate::apply_mic_intent(
+                let reply = if supervisor.is_running() {
+                    let reply = mic_gate::toggle_mic(
                         &audio_pipeline,
                         storage.base_dir(),
                         cmd.enabled,
-                        mic_gate::MicCause::UserToggle,
+                        &mic_state_atom,
                         permissions::fresh_microphone_status,
                     );
                     log::info!(
-                        "mic toggle: requested enabled={}, result={:?}",
+                        "mic toggle: requested enabled={}, result={reply:?}",
                         cmd.enabled,
-                        o.reply
                     );
-                    o
+                    reply
                 } else {
                     // No runtime: save the preference only. `start()`
                     // applies the gate to it.
@@ -1388,17 +1387,15 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                          preference saved, device left off",
                         cmd.enabled,
                     );
-                    mic_gate::GateOutcome {
-                        reply: chronicle_ipc::MicState::Off,
-                        status: chronicle_ipc::MicState::Off,
-                    }
+                    let off = chronicle_ipc::MicState::Off;
+                    mic_state_atom.store(off as u8, Ordering::Release);
+                    off
                 };
-                mic_state_atom.store(outcome.status as u8, std::sync::atomic::Ordering::Release);
                 // Every command has saved its intent, so older reads are stale
                 // whatever the reply.
                 mic_generation += 1;
                 permission_gate::publish_state(&mode_tx, supervisor.gates(), mic_generation);
-                let _ = cmd.reply.send(outcome.reply);
+                let _ = cmd.reply.send(reply);
             }
             Some(cmd) = capture_rx.recv() => {
                 let _arm = beacon.enter(LoopArm::CaptureCommand);

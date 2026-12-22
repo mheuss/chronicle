@@ -192,8 +192,8 @@ struct OnboardingModelTests {
         await model.turnOnMic()
         #expect(model.micStep == .savedOn)
         #expect(model.canFinish)
-        // The first read can stop the set. The second confirms it (BR5).
-        #expect(micDaemon.log == ["status", "set(true)", "status"])
+        // setEnabled(true)'s own path: one set, then its state read (BR5).
+        #expect(micDaemon.log == ["set(true)", "status"])
         #expect(await consents.count == 0, "already authorized, so no consent prompt")
     }
 
@@ -229,7 +229,7 @@ struct OnboardingModelTests {
         #expect(model.micStep == .savedOn)
     }
 
-    // This fake answers no Status, so a toggle would send. Only the guard stops it.
+    // A toggle would read authorized and send, so only the guard stops this one.
     @Test func turnOnNeverClearsASavedMicWithNoDevice() async {
         let daemon = FakeOnboardingDaemon()
         daemon.reply = statusWithMic(.noDevice)
@@ -246,21 +246,21 @@ struct OnboardingModelTests {
     }
 
     // The model last saw `off`. The daemon has since found no device.
-    @Test(arguments: ["authorized", "not_determined"])
-    func turnOnStopsWhenAFreshStatusSaysNoDevice(firstRead: String) async {
+    @Test func aTurnOnThatMeetsASavedNoDeviceShowsItWithNoMark() async {
         let daemon = FakeOnboardingDaemon()
         daemon.reply = statusWithMic(.off)
         let micDaemon = FakeMicDaemon()
+        micDaemon.replies = [SetMicEnabledResponse(type: "set_mic_enabled", ok: false, state: .noDevice, pending: false)]
         micDaemon.statuses = [statusWithMic(.noDevice)]
-        let model = onboardingModel(daemon: daemon, micDaemon: micDaemon,
-                                    micReads: [firstRead, firstRead, "authorized"])
+        let model = onboardingModel(daemon: daemon, micDaemon: micDaemon, input: FakeInput(.absent))
         await model.refreshScreenRecording()
         await model.mic.permission.refresh()
         await model.refreshStatus()
-        #expect(model.canTurnOnMic)
-        daemon.reply = statusWithMic(.noDevice)
         await model.turnOnMic()
-        #expect(micDaemon.sets.isEmpty)
+        #expect(micDaemon.sets == ["set(true)"])
+        #expect(model.mic.mark == .none)
+        daemon.reply = statusWithMic(.noDevice)
+        await model.refreshStatus()
         #expect(model.micStep == .savedNoDevice)
     }
 
