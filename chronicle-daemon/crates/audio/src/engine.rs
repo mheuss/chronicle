@@ -870,13 +870,13 @@ mod tests {
 
     struct FakeMic {
         counters: Arc<AudioDropCounters>,
-        start_fails: bool,
+        start_fails: Rc<Cell<bool>>,
         running: Cell<bool>,
     }
 
     impl MicPath for FakeMic {
         fn start(&self) -> Result<()> {
-            if self.start_fails {
+            if self.start_fails.get() {
                 return Err(AudioError::Microphone("start failed".into()));
             }
             self.running.set(true);
@@ -901,7 +901,7 @@ mod tests {
     /// device read answers and whether a start fails. Returns the build count.
     fn pipeline_with_fake_mic(
         input: &Rc<Cell<DefaultInput>>,
-        start_fails: bool,
+        start_fails: &Rc<Cell<bool>>,
     ) -> (AudioPipeline, Arc<AtomicUsize>) {
         let dir = tempfile::tempdir().unwrap();
         let config = AudioConfig {
@@ -911,11 +911,12 @@ mod tests {
         };
         let builds = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&builds);
+        let start_fails = Rc::clone(start_fails);
         let factory: MicFactory = Box::new(move |_, counters| {
             seen.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeMic {
                 counters,
-                start_fails,
+                start_fails: Rc::clone(&start_fails),
                 running: Cell::new(false),
             }))
         });
@@ -928,7 +929,7 @@ mod tests {
     #[test]
     fn enable_with_no_device_builds_nothing() {
         let input = Rc::new(Cell::new(DefaultInput::Absent));
-        let (mut pipeline, builds) = pipeline_with_fake_mic(&input, false);
+        let (mut pipeline, builds) = pipeline_with_fake_mic(&input, &Rc::default());
         assert_eq!(
             pipeline.set_microphone_enabled(true),
             MicToggleOutcome::NoDevice
@@ -941,7 +942,7 @@ mod tests {
     #[test]
     fn enable_with_no_device_drops_a_stopped_engine() {
         let input = Rc::new(Cell::new(DefaultInput::Present(1)));
-        let (mut pipeline, builds) = pipeline_with_fake_mic(&input, false);
+        let (mut pipeline, builds) = pipeline_with_fake_mic(&input, &Rc::default());
         pipeline.set_microphone_enabled(true);
         pipeline.set_microphone_enabled(false);
         assert!(pipeline.mic_slot().is_some());
@@ -959,7 +960,7 @@ mod tests {
     #[test]
     fn enable_after_a_device_appears_starts_the_microphone() {
         let input = Rc::new(Cell::new(DefaultInput::Absent));
-        let (mut pipeline, _) = pipeline_with_fake_mic(&input, false);
+        let (mut pipeline, _) = pipeline_with_fake_mic(&input, &Rc::default());
         pipeline.set_microphone_enabled(true);
         input.set(DefaultInput::Present(1));
         assert_eq!(
@@ -975,7 +976,7 @@ mod tests {
             status: -1,
             size: 4,
         }));
-        let (mut pipeline, _) = pipeline_with_fake_mic(&input, false);
+        let (mut pipeline, _) = pipeline_with_fake_mic(&input, &Rc::default());
         assert_eq!(
             pipeline.set_microphone_enabled(true),
             MicToggleOutcome::Enabled
@@ -986,7 +987,7 @@ mod tests {
     #[test]
     fn a_running_microphone_skips_the_device_check() {
         let input = Rc::new(Cell::new(DefaultInput::Present(1)));
-        let (mut pipeline, _) = pipeline_with_fake_mic(&input, false);
+        let (mut pipeline, _) = pipeline_with_fake_mic(&input, &Rc::default());
         pipeline.set_microphone_enabled(true);
         input.set(DefaultInput::Absent);
         assert_eq!(
@@ -997,9 +998,33 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_engine_restarts_without_a_build_and_goes_if_that_fails() {
+        let input = Rc::new(Cell::new(DefaultInput::Present(1)));
+        let start_fails = Rc::new(Cell::new(false));
+        let (mut pipeline, builds) = pipeline_with_fake_mic(&input, &start_fails);
+        for _ in 0..2 {
+            assert_eq!(
+                pipeline.set_microphone_enabled(true),
+                MicToggleOutcome::Enabled
+            );
+            pipeline.set_microphone_enabled(false);
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        start_fails.set(true);
+        assert!(matches!(
+            pipeline.set_microphone_enabled(true),
+            MicToggleOutcome::Failed { .. }
+        ));
+        assert!(pipeline.mic_slot().is_none());
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        pipeline.stop().unwrap();
+    }
+
+    #[test]
     fn a_failed_start_drops_the_engine_and_the_next_enable_builds_again() {
         let input = Rc::new(Cell::new(DefaultInput::Present(1)));
-        let (mut pipeline, builds) = pipeline_with_fake_mic(&input, true);
+        let (mut pipeline, builds) = pipeline_with_fake_mic(&input, &Rc::new(Cell::new(true)));
         for expected_builds in [1, 2] {
             assert!(matches!(
                 pipeline.set_microphone_enabled(true),

@@ -380,7 +380,11 @@ connected, the log shows
 fails there is no tap install at all — `ipc_handler.rs` logs
 `microphone toggle failed: {reason}` instead. Waiting only for `tap installed`
 in that case looks identical to "the log is missing" while the actual
-explanation scrolls past.
+explanation scrolls past. When the engine builds but doesn't start, both
+`tap installed` and `microphone toggle failed: {reason}` appear.
+
+A `default input device read failed` warning can come before any of these. The
+daemon still tries to start the mic after it.
 
 If you do set `RUST_LOG`, it replaces the default filter wholesale rather than
 adding to it, and that catches people out. `RUST_LOG=chronicle_audio=debug` is
