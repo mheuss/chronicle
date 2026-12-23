@@ -155,6 +155,24 @@ pub(crate) fn reapply_mic_gate(
     outcome.status
 }
 
+/// Turn the mic off and store the `Status` value. The saved setting stays.
+pub(crate) fn mic_off(audio: &impl MicControl, mic_state: &AtomicU8) {
+    let state = map_outcome(audio.set_microphone_enabled(false));
+    mic_state.store(state as u8, Ordering::Release);
+    log::info!("stop: disabled mic, result={state:?}");
+}
+
+/// Turn the mic off, then run `capture_stop`. The capture stop can wait many
+/// seconds, and the mic must not record through it.
+pub(crate) async fn mic_off_then<T>(
+    audio: &impl MicControl,
+    mic_state: &AtomicU8,
+    capture_stop: impl Future<Output = T>,
+) -> T {
+    mic_off(audio, mic_state);
+    capture_stop.await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +218,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         settings::write_mic_setting(dir.path(), true);
         dir
+    }
+
+    #[tokio::test]
+    async fn the_mic_is_off_before_the_stop_runs() {
+        let mic = FakeMic::new();
+        let atom = AtomicU8::new(MicState::On as u8);
+        let seen = mic_off_then(&mic, &atom, async {
+            mic.calls.borrow_mut().push("capture stop");
+            MicState::from_u8(atom.load(Ordering::Acquire))
+        })
+        .await;
+        assert_eq!(*mic.calls.borrow(), vec!["stop", "capture stop"]);
+        assert_eq!(seen, MicState::Off, "Status reads off during the stop");
+    }
+
+    #[tokio::test]
+    async fn a_failed_mic_off_still_runs_the_capture_stop() {
+        let mut mic = FakeMic::new();
+        mic.stop = MicToggleOutcome::Failed { reason: "x".into() };
+        let atom = AtomicU8::new(MicState::On as u8);
+        let ran = mic_off_then(&mic, &atom, async { true }).await;
+        assert!(ran);
+        assert_eq!(
+            MicState::from_u8(atom.load(Ordering::Acquire)),
+            MicState::Error
+        );
     }
 
     #[test]

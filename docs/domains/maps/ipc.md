@@ -50,7 +50,6 @@
 ## Depended On By
 
 - pipeline — `chronicle-daemon/src/main.rs` — `IpcServer`
-- capture — `chronicle-daemon/src/capture_supervisor.rs` — `map_outcome`
 - capture — `chronicle-daemon/src/mic_gate.rs` — `map_outcome`
 - capture — `chronicle-daemon/src/permission_gate.rs` — `MicState`
 - capture — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:561`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`

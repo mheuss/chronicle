@@ -16,7 +16,6 @@ use chronicle_storage::Storage;
 use tokio::sync::mpsc;
 
 use crate::capture_runtime::{CaptureRuntime, CaptureRuntimeError, engine_poisoned};
-use crate::ipc_handler;
 use crate::mic_gate;
 use crate::permissions;
 use crate::pipeline::counters::PipelineCounters;
@@ -830,28 +829,31 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         }
     }
 
-    /// Tear down the current runtime, disable the mic, and flush the system
-    /// segment so a later restart doesn't span the off-period.
+    /// Disable the mic, tear down the current runtime, then flush the system
+    /// segment so a later restart doesn't span the off-period. The flush comes
+    /// last because system audio arrives until the stream stops.
     ///
     /// Persisted `capture_paused` is NOT written here. `mark_user_paused`
     /// writes it, for the IPC pause path and a -3817 user stop.
     async fn stop_capture(&mut self, audio: &'a AudioPipeline) -> ReconcileOutcome {
+        let runtime = self.detach_runtime();
+        let on_stop_poisoned = self.on_stop_poisoned;
+        // ADR-010: stopping the SCStream doesn't release the mic. Only an
+        // explicit mic-off does.
+        let stopped = mic_gate::mic_off_then(audio, &self.mic_state_atom, async {
+            match runtime {
+                Some(rt) => rt.stop(on_stop_poisoned).await,
+                None => Ok(()),
+            }
+        })
+        .await;
         let mut poisoned = false;
-        if let Some(rt) = self.detach_runtime()
-            && let Err(e) = rt.stop(self.on_stop_poisoned).await
-        {
+        if let Err(e) = stopped {
             log::error!("CaptureRuntime stop failed: {e}");
             let CaptureRuntimeError::Engine(engine_err) = &e;
             poisoned = engine_poisoned(engine_err);
         }
         *self.probe_holder.lock().unwrap() = None;
-
-        // ADR-010: SCStream stop alone doesn't release the OS mic indicator;
-        // explicit set_microphone_enabled(false) is what releases it.
-        let outcome = audio.set_microphone_enabled(false);
-        let state = ipc_handler::map_outcome(outcome);
-        self.mic_state_atom.store(state as u8, Ordering::Release);
-        log::info!("stop: disabled mic, result={state:?}");
 
         // Best-effort: finalize the system accumulator's partial segment so a
         // later restart does not produce one segment spanning the off-period.
@@ -3038,7 +3040,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn stop_capture_publishes_the_phase() {
+    async fn stop_capture_turns_the_mic_off_and_publishes_the_phase() {
         let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;
         let mut s = clear_supervisor(
@@ -3052,7 +3054,13 @@ mod tests {
         );
         s.phase_mirror
             .store(CapturePhase::Live as u8, Ordering::Release);
+        s.mic_state_atom
+            .store(MicState::On as u8, Ordering::Release);
         assert_eq!(s.stop_capture(&audio).await, ReconcileOutcome::Stopped);
         assert_eq!(phase(&s), CapturePhase::Recovering);
+        assert_eq!(
+            MicState::from_u8(s.mic_state_atom.load(Ordering::Acquire)),
+            MicState::Off
+        );
     }
 }

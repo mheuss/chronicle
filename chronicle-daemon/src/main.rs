@@ -990,7 +990,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // terminal.
     //
     // It takes its own shutdown channel rather than the shared `cancel` token:
-    // `cancel.cancel()` fires at the top of the shutdown block, while both
+    // `cancel.cancel()` fires early in the shutdown block, while the SCK
     // callbacks are still live. That is the same reasoning `transcribe_loop`
     // already follows — see "Graceful Multi-Stage Shutdown" in
     // docs/use-cases/pipeline.md.
@@ -1631,6 +1631,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     if let Some(code) = exit_watchdog_code(loop_poisoned, loop_exit) {
         spawn_exit_watchdog(POISON_EXIT_GRACE, code);
     }
+    // Before any shutdown wait, so the mic doesn't record through them. Nothing
+    // starts the mic once the event loop has ended.
+    mic_gate::mic_off(&audio_pipeline, &mic_state_atom);
     // Set when an owned task/thread panic is OBSERVED during shutdown — for
     // the provision join below, the panic itself may have happened much
     // earlier and only surfaces here, since nothing clears `provision_task`
@@ -1754,7 +1757,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // requests and await socket cleanup.
     ipc_server.shutdown().await;
 
-    // Stop the capture runtime FIRST (if active) — stops SCStream and joins
+    // Stop the capture runtime (if active) — stops SCStream and joins
     // the store loop for up to `STOP_JOIN_LIMIT`, detaching it if it is still
     // running (aborts it if the stop poisoned the engine). Must run before
     // `audio_pipeline.stop()` so the handler Retained ref is released and the
