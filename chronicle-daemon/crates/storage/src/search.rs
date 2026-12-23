@@ -368,6 +368,21 @@ mod tests {
     }
 
     #[test]
+    fn audio_is_ordered_by_its_start_not_its_end() {
+        let conn = setup_db();
+        let long = audio_at(&conn, T0, "kubernetes");
+        let end = T0 + 5 * MINUTE;
+        conn.execute(
+            "UPDATE audio_segments SET end_timestamp = ?1 WHERE id = ?2",
+            [end, long],
+        )
+        .unwrap();
+        let short = audio_at(&conn, T0 + MINUTE, "kubernetes");
+        let results = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(hit_keys(&results), [("audio", short), ("audio", long)]);
+    }
+
+    #[test]
     fn a_common_word_returns_the_newest_match_first() {
         let conn = setup_db();
         let mut newest = Vec::new();
@@ -393,11 +408,12 @@ mod tests {
         for i in 0..5 {
             screen_at(&conn, T0 + i * MINUTE, &format!("window {i}"), "kubernetes");
         }
-        for i in 0..2 {
+        // More than one page of audio, so its reads must go past the limit too.
+        for i in 0..3 {
             audio_at(&conn, T0 + i * MINUTE + 1, "kubernetes");
         }
         let full = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
-        assert_eq!(full.len(), 7, "fixture premise: seven matches");
+        assert_eq!(full.len(), 8, "fixture premise: eight matches");
         let mut joined = Vec::new();
         for offset in (0..8).step_by(2) {
             let page = search(&conn, "kubernetes", &SearchFilter::All, 2, offset).unwrap();
