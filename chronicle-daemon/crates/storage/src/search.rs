@@ -20,7 +20,7 @@ pub(crate) fn search(
     // FTS5 parses the MATCH argument as query syntax, so raw user input with
     // punctuation (parens, quotes, `*`, ...) triggers a syntax error that would
     // otherwise surface to the user as a misleading "No matches". Convert the
-    // input into quoted prefix terms via `sanitize_fts5_query` so arbitrary
+    // input into quoted terms via `sanitize_fts5_query` so arbitrary
     // input is safe. A query with no alphanumeric characters has no search
     // terms, so return empty rather than building a degenerate MATCH
     // expression. See CHR-68 / CHR-63.
@@ -141,23 +141,51 @@ fn interleave(screen: Vec<SearchResult>, audio: Vec<SearchResult>) -> Vec<Search
 
 /// Convert raw user input into a safe FTS5 MATCH expression.
 ///
-/// Each whitespace-delimited token is wrapped as a quoted literal phrase with a
-/// trailing prefix wildcard (`tok` -> `"tok"*`). Quoting makes FTS5-significant
-/// punctuation literal so arbitrary input cannot produce a syntax error;
-/// space-joining preserves the default AND semantics across tokens; and the
-/// wildcard enables prefix matching. Internal double quotes are escaped by
-/// doubling, per FTS5 string rules. Non-alphanumeric tokens survive as quoted
-/// literals (e.g. `()` -> `"()"*`); `search()` short-circuits input with no
-/// alphanumeric characters before calling this, since FTS5 rejects an empty
-/// MATCH expression. Punctuation *inside* a token (e.g. `foo.bar` -> `"foo.bar"*`)
-/// tokenizes to an adjacent-phrase prefix — it matches `foo` next to `bar`, not
-/// the two as independent AND terms.
+/// Each word outside quotes becomes a quoted prefix term (`tok` -> `"tok"*`).
+/// Text inside a pair of double quotes becomes an exact phrase. A quote left
+/// open at the start of the input or after whitespace runs to the end of the
+/// input, and its last word matches as a prefix. A quote left open anywhere
+/// else (`6" pipe`) acts as a space. FTS5 ANDs the terms.
+///
+/// No user quote or NUL reaches a term, so every term is a valid FTS5 string
+/// and its punctuation is literal. Punctuation inside a word (`foo.bar`) still
+/// matches `foo` next to `bar`, not two independent terms.
+///
+/// A phrase with no alphanumeric character is dropped. `search()` returns early
+/// on a query with none at all, because an empty MATCH is a syntax error.
 fn sanitize_fts5_query(query: &str) -> String {
-    query
-        .split_whitespace()
-        .map(|token| format!("\"{}\"*", token.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let query = query
+        .replace(['\u{201C}', '\u{201D}'], "\"")
+        .replace('\0', " ");
+    let mut terms = Vec::new();
+    let mut rest = query.as_str();
+    while let Some((before, after)) = rest.split_once('"') {
+        push_words(&mut terms, before);
+        if let Some((phrase, tail)) = after.split_once('"') {
+            push_phrase(&mut terms, phrase, "");
+            rest = tail;
+        } else {
+            let quote_at = query.len() - after.len() - 1;
+            if query[..quote_at].ends_with(|c: char| !c.is_whitespace()) {
+                push_words(&mut terms, after);
+            } else {
+                push_phrase(&mut terms, after, "*");
+            }
+            rest = "";
+        }
+    }
+    push_words(&mut terms, rest);
+    terms.join(" ")
+}
+
+fn push_words(terms: &mut Vec<String>, text: &str) {
+    terms.extend(text.split_whitespace().map(|word| format!("\"{word}\"*")));
+}
+
+fn push_phrase(terms: &mut Vec<String>, phrase: &str, suffix: &str) {
+    if phrase.chars().any(char::is_alphanumeric) {
+        terms.push(format!("\"{phrase}\"{suffix}"));
+    }
 }
 
 /// Map an FTS5 `MATCH` query failure to a generic, PII-safe `StorageError`.
@@ -499,7 +527,7 @@ mod tests {
 
     #[test]
     fn search_with_punctuation_does_not_error() {
-        // FTS5-significant punctuation (parens, quotes, `*`) must be treated as
+        // FTS5-significant punctuation (parens, `*`) must be treated as
         // literal text, not query syntax — otherwise a syntax error surfaces as
         // a misleading "No matches". Regression: CHR-68.
         let conn = setup_db();
@@ -550,11 +578,111 @@ mod tests {
         assert_eq!(sanitize_fts5_query("foo bar"), "\"foo\"* \"bar\"*");
         // FTS5-significant punctuation stays inside the quoted literal.
         assert_eq!(sanitize_fts5_query("foo(bar)"), "\"foo(bar)\"*");
-        // Internal double quotes are escaped by doubling.
-        assert_eq!(
-            sanitize_fts5_query("say \"hi\""),
-            "\"say\"* \"\"\"hi\"\"\"*"
-        );
+    }
+
+    #[test]
+    fn sanitize_fts5_query_handles_quotes() {
+        let cases = [
+            // A closed pair is exact. An open quote prefixes its last word.
+            (r#""foo bar""#, r#""foo bar""#),
+            (r#""foo ba"#, r#""foo ba"*"#),
+            (r#"baz "foo bar" qux"#, r#""baz"* "foo bar" "qux"*"#),
+            (r#""foo bar" "baz qu"#, r#""foo bar" "baz qu"*"#),
+            // Curly quotes, including one paired with a straight quote.
+            ("\u{201C}foo bar\u{201D}", r#""foo bar""#),
+            ("\u{201C}foo bar\"", r#""foo bar""#),
+            // A pair is a phrase anywhere. A lone quote right after a word
+            // or a closed pair is a space.
+            (r#"foo"bar baz""#, r#""foo"* "bar baz""#),
+            (r#"6" pipe fitting"#, r#""6"* "pipe"* "fitting"*"#),
+            (r#""foo bar"" baz qux"#, r#""foo bar" "baz"* "qux"*"#),
+            // Phrases with nothing to search for are dropped.
+            (r#""" foo"#, r#""foo"*"#),
+            (r#""--" foo"#, r#""foo"*"#),
+            (r#"foo ""#, r#""foo"*"#),
+            ("foo\0bar", r#""foo"* "bar"*"#),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(sanitize_fts5_query(input), expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn search_phrase_matches_adjacent_words_in_order() {
+        let conn = setup_db();
+        insert_test_screenshot(&conn); // "deployment pipeline kubernetes cluster"
+        insert_test_audio(&conn); // "discussing the kubernetes deployment strategy"
+        let sources = |q| kinds(&search(&conn, q, &SearchFilter::All, 10, 0).unwrap());
+
+        // Unquoted, both records hold both words.
+        assert_eq!(sources("kubernetes deployment"), ["screen", "audio"]);
+        assert_eq!(sources(r#""kubernetes deployment""#), ["audio"]);
+        assert_eq!(sources(r#""deployment pipeline""#), ["screen"]);
+        // Wrong order, then right order but apart.
+        assert!(sources(r#""pipeline deployment""#).is_empty());
+        assert!(sources(r#""deployment kubernetes""#).is_empty());
+
+        // The last word matches as a prefix only while the quote is open.
+        assert_eq!(sources(r#""kubernetes deploy"#), ["audio"]);
+        assert!(sources(r#""kubernetes deploy""#).is_empty());
+
+        assert_eq!(sources(r#""kubernetes deployment" strat"#), ["audio"]);
+        assert!(sources(r#""kubernetes deployment" pipeline"#).is_empty());
+    }
+
+    #[test]
+    fn search_empty_phrases() {
+        let conn = setup_db();
+        insert_test_screenshot(&conn);
+        for query in [r#""""#, r#""--""#] {
+            let results = search(&conn, query, &SearchFilter::All, 10, 0).unwrap();
+            assert!(results.is_empty(), "query: {query:?}");
+        }
+        let results = search(&conn, r#""--" kubernetes"#, &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    fn search_never_errors_on_awkward_input() {
+        let conn = setup_db();
+        insert_test_screenshot(&conn);
+        insert_test_audio(&conn);
+        let queries = [
+            r#"""#,
+            r#""foo bar"#,
+            r#"foo""#,
+            r#"foo " bar"#,
+            r#""""#,
+            r#""""foo""""#,
+            r#"""foo"""#,
+            r#""foo""bar""#,
+            r#""foo bar" "baz"#,
+            r#"foo"bar baz""#,
+            r#"6" pipe"#,
+            "\u{201C}foo bar\u{201D}",
+            "\u{201C}foo bar",
+            "\u{201D}foo\u{201C}",
+            "foo\0bar",
+            "\"foo\0bar\"",
+            "\"foo\0",
+            "\0\"\0\"\0foo",
+            r#""foo (bar)""#,
+            r#""foo* bar""#,
+            r#""ocr_text: foo""#,
+            r#""-foo - bar""#,
+            r#""foo"* AND NOT ("bar""#,
+            r#"NEAR("foo" "bar", 2)"#,
+            r#"ocr_text:"foo" ^"bar" + "baz""#,
+            // Rust counts this symbol as alphanumeric. FTS5 finds no token in it.
+            "\u{24B6}",
+            "\"\u{24B6}\"",
+        ];
+        for query in queries {
+            for filter in [SearchFilter::ScreenOnly, SearchFilter::AudioOnly] {
+                let result = search(&conn, query, &filter, 10, 0);
+                assert!(result.is_ok(), "query {query:?}: {:?}", result.err());
+            }
+        }
     }
 
     #[test]
