@@ -80,6 +80,30 @@ struct SearchPopoverView: View {
         }
     }
 
+    /// Consecutive hits that share a section.
+    struct ResultSection: Identifiable {
+        let wordsTogether: Bool?
+        var hits: [SearchHit]
+
+        var id: RowKey? { hits.first?.rowKey }
+
+        var title: String? {
+            wordsTogether.map { $0 ? "Words together" : "Words apart" }
+        }
+    }
+
+    nonisolated static func sections(_ results: [SearchHit]) -> [ResultSection] {
+        var sections: [ResultSection] = []
+        for hit in results {
+            if let last = sections.last, last.wordsTogether == hit.wordsTogether {
+                sections[sections.count - 1].hits.append(hit)
+            } else {
+                sections.append(ResultSection(wordsTogether: hit.wordsTogether, hits: [hit]))
+            }
+        }
+        return sections
+    }
+
     /// The first row the list can select. Unknown rows can't be selected.
     nonisolated static func firstKey(_ results: [SearchHit]) -> RowKey? {
         results.first { $0.source != .unknown }?.rowKey
@@ -369,21 +393,17 @@ struct SearchPopoverView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .results:
-            List(results, id: \.rowKey, selection: $selection) { hit in
-                switch hit.source {
-                case .screen, .audio:
-                    // Not a Button: in a selectable List a row Button's click only selects.
-                    ResultRow(hit: hit)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .simultaneousGesture(TapGesture().onEnded { open(hit) })
-                        .accessibilityElement(children: .combine)
-                        .accessibilityAddTraits(.isButton)
-                        .accessibilityAction { open(hit) }
-                case .unknown:
-                    ResultRow(hit: hit)
-                        .accessibilityElement(children: .combine)
-                        .selectionDisabled()
+            List(selection: $selection) {
+                ForEach(Self.sections(results)) { section in
+                    if let title = section.title {
+                        Section {
+                            rows(section.hits)
+                        } header: {
+                            Text(title).accessibilityAddTraits(.isHeader)
+                        }
+                    } else {
+                        rows(section.hits)
+                    }
                 }
             }
             .listStyle(.plain)
@@ -397,6 +417,26 @@ struct SearchPopoverView: View {
                 guard Self.isFirst(selection, in: results) else { return .ignored }
                 focus = .field
                 return .handled
+            }
+        }
+    }
+
+    private func rows(_ hits: [SearchHit]) -> some View {
+        ForEach(hits, id: \.rowKey) { hit in
+            switch hit.source {
+            case .screen, .audio:
+                // Not a Button: in a selectable List a row Button's click only selects.
+                ResultRow(hit: hit)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(TapGesture().onEnded { open(hit) })
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { open(hit) }
+            case .unknown:
+                ResultRow(hit: hit)
+                    .accessibilityElement(children: .combine)
+                    .selectionDisabled()
             }
         }
     }

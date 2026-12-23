@@ -1120,7 +1120,7 @@ struct SearchHit: Codable, Sendable, Hashable {
     let snippet: String
     let rank: Double
     /// True for "Words together" and false for "Words apart". Nil when the list
-    /// has no sections.
+    /// has no sections or the daemon is too old to send it.
     let wordsTogether: Bool?
 
     /// List identity. `id` is unique only within one source.

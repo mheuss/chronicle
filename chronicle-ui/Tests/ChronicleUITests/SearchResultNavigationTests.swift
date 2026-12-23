@@ -4,12 +4,40 @@ import Testing
 
 @Suite("SearchPopoverView result navigation", .watchdog)
 struct SearchResultNavigationTests {
-    private func hit(_ source: SearchHitSource, id: Int64, timestampMs: Int64 = 0) -> SearchHit {
+    private func hit(
+        _ source: SearchHitSource, id: Int64, timestampMs: Int64 = 0, together: Bool? = nil
+    ) -> SearchHit {
         SearchHit(
             id: id, source: source, timestampMs: timestampMs, appName: nil, appBundleId: nil,
             windowTitle: nil, imagePath: nil, endTimestampMs: nil,
-            audioSource: nil, snippet: "", rank: 0, wordsTogether: nil
+            audioSource: nil, snippet: "", rank: 0, wordsTogether: together
         )
+    }
+
+    @Test("hits with a section are split under their headers, in list order")
+    func sectionsSplit() {
+        let results = [
+            hit(.screen, id: 1, together: true), hit(.audio, id: 2, together: true),
+            hit(.screen, id: 3, together: false),
+        ]
+        let sections = SearchPopoverView.sections(results)
+        #expect(sections.map(\.title) == ["Words together", "Words apart"])
+        #expect(sections.map { $0.hits.map(\.id) } == [[1, 2], [3]])
+    }
+
+    @Test("a single section still gets its header")
+    func oneSection() {
+        let sections = SearchPopoverView.sections([hit(.screen, id: 1, together: true)])
+        #expect(sections.map(\.title) == ["Words together"])
+    }
+
+    @Test("hits with no section form one list with no header")
+    func noSections() {
+        let sections = SearchPopoverView.sections([hit(.screen, id: 1), hit(.audio, id: 2)])
+        #expect(sections.map(\.title) == [nil])
+        #expect(sections.map(\.hits.count) == [2])
+        let none = SearchPopoverView.sections([])
+        #expect(none.isEmpty)
     }
 
     @Test("a screen hit opens its screenshot")

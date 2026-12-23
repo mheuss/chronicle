@@ -378,9 +378,9 @@ struct CodableTests {
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             return try decoder.decode(SearchHit.self, from: Data(json.utf8))
         }
-        let together = try #require(try decode(#","words_together":true"#).wordsTogether)
+        let together = try decode(#","words_together":true"#).wordsTogether ?? false
         #expect(together)
-        let apart = try #require(try decode(#","words_together":false"#).wordsTogether)
+        let apart = try decode(#","words_together":false"#).wordsTogether ?? true
         #expect(!apart)
         let missing = try decode("").wordsTogether == nil
         #expect(missing)
