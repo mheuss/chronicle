@@ -1837,7 +1837,8 @@ mod tests {
                 display_id: "display1".into(),
                 app_name: None,
                 app_bundle_id: None,
-                window_title: None,
+                // A unique title keeps search from grouping these screenshots.
+                window_title: Some(image_path.into()),
                 image_path: image_path.into(),
                 ocr_text: Some("findable marker text".into()),
                 phash: None,

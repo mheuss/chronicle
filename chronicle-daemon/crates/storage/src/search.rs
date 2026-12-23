@@ -1,7 +1,33 @@
-use rusqlite::{Connection, params};
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::{Connection, Transaction, params};
 
 use crate::error::{Result, StorageError};
 use crate::models::{AudioSegment, Screenshot, SearchFilter, SearchResult, SearchSource};
+
+/// Length of one block. Screenshots of one display, app and window title in one
+/// block share a result. Blocks are fixed to the clock.
+const BLOCK_MS: i64 = 10 * 60 * 1000;
+
+#[derive(PartialEq, Eq, Hash)]
+struct BlockKey {
+    display_id: String,
+    app_name: String,
+    window_title: String,
+    block: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HitId {
+    Screen(i64),
+    Audio(i64),
+}
+
+/// A result before its row and snippet are loaded.
+struct Hit {
+    id: HitId,
+    time: i64,
+}
 
 pub(crate) fn search(
     conn: &Connection,
@@ -10,13 +36,6 @@ pub(crate) fn search(
     limit: usize,
     offset: usize,
 ) -> Result<Vec<SearchResult>> {
-    let mut screen: Vec<SearchResult> = Vec::new();
-    let mut audio: Vec<SearchResult> = Vec::new();
-
-    // A page can come entirely from one source, so each source is fetched up to
-    // (limit + offset) rows before the merge.
-    let sub_limit = (limit + offset) as i64;
-
     // FTS5 parses the MATCH argument as query syntax, so raw user input with
     // punctuation (parens, quotes, `*`, ...) triggers a syntax error that would
     // otherwise surface to the user as a misleading "No matches". Convert the
@@ -29,111 +48,96 @@ pub(crate) fn search(
     }
     let match_query = sanitize_fts5_query(query);
 
-    if *filter == SearchFilter::All || *filter == SearchFilter::ScreenOnly {
-        let mut stmt = conn.prepare(
-            "SELECT s.id, s.timestamp, s.display_id, s.app_name, s.app_bundle_id,
-                    s.window_title, s.image_path, s.ocr_text, s.phash, s.resolution,
-                    s.created_at,
-                    snippet(screenshots_fts, -1, '<b>', '</b>', '...', 32) AS snip,
-                    rank
-             FROM screenshots_fts
-             JOIN screenshots s ON s.id = screenshots_fts.rowid
-             WHERE screenshots_fts MATCH ?1
-             ORDER BY screenshots_fts.rowid DESC
-             LIMIT ?2",
-        )?;
+    // One snapshot for every read, so a delete in between can't shorten the page.
+    let tx = conn.unchecked_transaction()?;
+    find_hits(&tx, &match_query, filter, offset + limit)
+        .and_then(|mut hits| {
+            hits.drain(..offset.min(hits.len()));
+            load_results(&tx, &match_query, &hits)
+        })
+        .map_err(|e| map_fts5_error(e, query.chars().count()))
+}
 
-        let rows = stmt
-            .query_map(params![match_query, sub_limit], |row| {
-                let screenshot = Screenshot {
-                    id: row.get(0)?,
-                    timestamp: row.get(1)?,
-                    display_id: row.get(2)?,
-                    app_name: row.get(3)?,
-                    app_bundle_id: row.get(4)?,
-                    window_title: row.get(5)?,
-                    image_path: row.get(6)?,
-                    ocr_text: row.get(7)?,
-                    phash: row.get(8)?,
-                    resolution: row.get(9)?,
-                    created_at: row.get(10)?,
-                };
-                let snippet: String = row.get(11)?;
-                let rank: f64 = row.get(12)?;
-                Ok(SearchResult {
-                    source: SearchSource::Screen(screenshot),
-                    snippet,
-                    rank,
-                })
-            })
-            .map_err(|e| map_fts5_error(e, query.chars().count()))?;
+/// The newest `want` results, with screen and audio merged by time.
+fn find_hits(
+    tx: &Transaction,
+    match_query: &str,
+    filter: &SearchFilter,
+    want: usize,
+) -> rusqlite::Result<Vec<Hit>> {
+    // A page can come entirely from one source, so each one is read up to `want`.
+    let screen = match filter {
+        SearchFilter::All | SearchFilter::ScreenOnly => screen_hits(tx, match_query, want)?,
+        SearchFilter::AudioOnly => Vec::new(),
+    };
+    let audio = match filter {
+        SearchFilter::All | SearchFilter::AudioOnly => audio_hits(tx, match_query, want)?,
+        SearchFilter::ScreenOnly => Vec::new(),
+    };
+    let mut hits = merge_by_time(screen, audio);
+    hits.truncate(want);
+    Ok(hits)
+}
 
-        for row in rows {
-            screen.push(row?);
+/// The newest matching screenshot of each block, newest first.
+///
+/// Row id stands in for capture time, so the read can stop early. A new code
+/// path that inserts old screenshots would break this order.
+fn screen_hits(tx: &Transaction, match_query: &str, want: usize) -> rusqlite::Result<Vec<Hit>> {
+    let mut stmt = tx.prepare(
+        "SELECT s.id, s.timestamp, s.display_id, s.app_name, s.window_title
+         FROM screenshots_fts
+         JOIN screenshots s ON s.id = screenshots_fts.rowid
+         WHERE screenshots_fts MATCH ?1
+         ORDER BY screenshots_fts.rowid DESC",
+    )?;
+    let mut rows = stmt.query(params![match_query])?;
+    let mut seen = HashSet::new();
+    let mut hits = Vec::new();
+    while hits.len() < want {
+        let Some(row) = rows.next()? else { break };
+        let time: i64 = row.get(1)?;
+        let key = BlockKey {
+            display_id: row.get(2)?,
+            app_name: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            window_title: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            block: time.div_euclid(BLOCK_MS),
+        };
+        if seen.insert(key) {
+            let id = HitId::Screen(row.get(0)?);
+            hits.push(Hit { id, time });
         }
     }
+    Ok(hits)
+}
 
-    if *filter == SearchFilter::All || *filter == SearchFilter::AudioOnly {
-        let mut stmt = conn.prepare(
-            "SELECT a.id, a.start_timestamp, a.end_timestamp, a.source, a.audio_path,
-                    a.transcript, a.whisper_model, a.language, a.created_at,
-                    snippet(audio_fts, -1, '<b>', '</b>', '...', 32) AS snip,
-                    rank
-             FROM audio_fts
-             JOIN audio_segments a ON a.id = audio_fts.rowid
-             WHERE audio_fts MATCH ?1
-             ORDER BY a.start_timestamp DESC, a.id DESC
-             LIMIT ?2",
-        )?;
-
-        let rows = stmt
-            .query_map(params![match_query, sub_limit], |row| {
-                let segment = AudioSegment {
-                    id: row.get(0)?,
-                    start_timestamp: row.get(1)?,
-                    end_timestamp: row.get(2)?,
-                    source: row.get(3)?,
-                    audio_path: row.get(4)?,
-                    transcript: row.get(5)?,
-                    whisper_model: row.get(6)?,
-                    language: row.get(7)?,
-                    created_at: row.get(8)?,
-                };
-                let snippet: String = row.get(9)?;
-                let rank: f64 = row.get(10)?;
-                Ok(SearchResult {
-                    source: SearchSource::Audio(segment),
-                    snippet,
-                    rank,
-                })
-            })
-            .map_err(|e| map_fts5_error(e, query.chars().count()))?;
-
-        for row in rows {
-            audio.push(row?);
-        }
-    }
-
-    let results = merge_by_time(screen, audio)
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .collect();
-
-    Ok(results)
+/// Matching audio segments, newest first. Sorted by start time, because a
+/// leftover segment can be saved long after it started.
+fn audio_hits(tx: &Transaction, match_query: &str, want: usize) -> rusqlite::Result<Vec<Hit>> {
+    let mut stmt = tx.prepare(
+        "SELECT a.id, a.start_timestamp
+         FROM audio_fts
+         JOIN audio_segments a ON a.id = audio_fts.rowid
+         WHERE audio_fts MATCH ?1
+         ORDER BY a.start_timestamp DESC, a.id DESC
+         LIMIT ?2",
+    )?;
+    stmt.query_map(params![match_query, want as i64], |row| {
+        Ok(Hit {
+            id: HitId::Audio(row.get(0)?),
+            time: row.get(1)?,
+        })
+    })?
+    .collect()
 }
 
 /// Merge two newest-first lists by time. A screen hit goes first on a tie.
-///
-/// Screenshots are read by row id, which stands in for capture time. A new code
-/// path that inserts old screenshots would break that order. Audio is sorted by
-/// start time, because a leftover segment can be saved long after it started.
-fn merge_by_time(screen: Vec<SearchResult>, audio: Vec<SearchResult>) -> Vec<SearchResult> {
+fn merge_by_time(screen: Vec<Hit>, audio: Vec<Hit>) -> Vec<Hit> {
     let mut out = Vec::with_capacity(screen.len() + audio.len());
     let mut screen = screen.into_iter().peekable();
     let mut audio = audio.into_iter().peekable();
     while let (Some(s), Some(a)) = (screen.peek(), audio.peek()) {
-        let next = if time(s) >= time(a) {
+        let next = if s.time >= a.time {
             screen.next()
         } else {
             audio.next()
@@ -145,11 +149,124 @@ fn merge_by_time(screen: Vec<SearchResult>, audio: Vec<SearchResult>) -> Vec<Sea
     out
 }
 
-fn time(result: &SearchResult) -> i64 {
-    match &result.source {
-        SearchSource::Screen(s) => s.timestamp,
-        SearchSource::Audio(a) => a.start_timestamp,
+/// Load the rows and snippets for `hits`, in the same order.
+fn load_results(
+    tx: &Transaction,
+    match_query: &str,
+    hits: &[Hit],
+) -> rusqlite::Result<Vec<SearchResult>> {
+    let mut screen_ids = Vec::new();
+    let mut audio_ids = Vec::new();
+    for hit in hits {
+        match hit.id {
+            HitId::Screen(id) => screen_ids.push(id),
+            HitId::Audio(id) => audio_ids.push(id),
+        }
     }
+    let mut loaded = HashMap::with_capacity(hits.len());
+    load_screens(tx, match_query, &screen_ids, &mut loaded)?;
+    load_audio(tx, match_query, &audio_ids, &mut loaded)?;
+    Ok(hits.iter().filter_map(|h| loaded.remove(&h.id)).collect())
+}
+
+/// The ids as a SQL list, with the lowest and the highest. `None` when empty.
+/// The range lets FTS5 skip most of the index. The list picks the exact rows.
+fn id_list(ids: &[i64]) -> Option<(String, i64, i64)> {
+    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    Some((list, *ids.iter().min()?, *ids.iter().max()?))
+}
+
+fn load_screens(
+    tx: &Transaction,
+    match_query: &str,
+    ids: &[i64],
+    out: &mut HashMap<HitId, SearchResult>,
+) -> rusqlite::Result<()> {
+    let Some((list, low, high)) = id_list(ids) else {
+        return Ok(());
+    };
+    let mut stmt = tx.prepare(&format!(
+        "SELECT s.id, s.timestamp, s.display_id, s.app_name, s.app_bundle_id,
+                s.window_title, s.image_path, s.ocr_text, s.phash, s.resolution,
+                s.created_at,
+                snippet(screenshots_fts, -1, '<b>', '</b>', '...', 32) AS snip,
+                rank
+         FROM screenshots_fts
+         JOIN screenshots s ON s.id = screenshots_fts.rowid
+         WHERE screenshots_fts MATCH ?1
+           AND screenshots_fts.rowid BETWEEN ?2 AND ?3
+           AND +screenshots_fts.rowid IN ({list})"
+    ))?;
+    let mut rows = stmt.query(params![match_query, low, high])?;
+    while let Some(row) = rows.next()? {
+        let screenshot = Screenshot {
+            id: row.get(0)?,
+            timestamp: row.get(1)?,
+            display_id: row.get(2)?,
+            app_name: row.get(3)?,
+            app_bundle_id: row.get(4)?,
+            window_title: row.get(5)?,
+            image_path: row.get(6)?,
+            ocr_text: row.get(7)?,
+            phash: row.get(8)?,
+            resolution: row.get(9)?,
+            created_at: row.get(10)?,
+        };
+        out.insert(
+            HitId::Screen(screenshot.id),
+            SearchResult {
+                source: SearchSource::Screen(screenshot),
+                snippet: row.get(11)?,
+                rank: row.get(12)?,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn load_audio(
+    tx: &Transaction,
+    match_query: &str,
+    ids: &[i64],
+    out: &mut HashMap<HitId, SearchResult>,
+) -> rusqlite::Result<()> {
+    let Some((list, low, high)) = id_list(ids) else {
+        return Ok(());
+    };
+    let mut stmt = tx.prepare(&format!(
+        "SELECT a.id, a.start_timestamp, a.end_timestamp, a.source, a.audio_path,
+                a.transcript, a.whisper_model, a.language, a.created_at,
+                snippet(audio_fts, -1, '<b>', '</b>', '...', 32) AS snip,
+                rank
+         FROM audio_fts
+         JOIN audio_segments a ON a.id = audio_fts.rowid
+         WHERE audio_fts MATCH ?1
+           AND audio_fts.rowid BETWEEN ?2 AND ?3
+           AND +audio_fts.rowid IN ({list})"
+    ))?;
+    let mut rows = stmt.query(params![match_query, low, high])?;
+    while let Some(row) = rows.next()? {
+        let segment = AudioSegment {
+            id: row.get(0)?,
+            start_timestamp: row.get(1)?,
+            end_timestamp: row.get(2)?,
+            source: row.get(3)?,
+            audio_path: row.get(4)?,
+            transcript: row.get(5)?,
+            whisper_model: row.get(6)?,
+            language: row.get(7)?,
+            created_at: row.get(8)?,
+        };
+        out.insert(
+            HitId::Audio(segment.id),
+            SearchResult {
+                source: SearchSource::Audio(segment),
+                snippet: row.get(9)?,
+                rank: row.get(10)?,
+            },
+        );
+    }
+    Ok(())
 }
 
 /// Convert raw user input into a safe FTS5 MATCH expression.
@@ -420,6 +537,98 @@ mod tests {
             joined.extend(hit_keys(&page));
         }
         assert_eq!(joined, hit_keys(&full));
+    }
+
+    #[test]
+    fn one_window_in_one_block_gives_its_newest_match() {
+        let conn = setup_db();
+        let mut last = 0;
+        for i in 0..=9 {
+            last = screen_at(&conn, T0 + i * MINUTE, "plan", "kubernetes");
+        }
+        let results = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(hit_keys(&results), [("screen", last)]);
+    }
+
+    #[test]
+    fn another_display_app_title_or_block_gives_another_hit() {
+        let conn = setup_db();
+        let insert = |timestamp, display: &str, app: Option<&str>, title: Option<&str>| {
+            let meta = ScreenshotMetadata {
+                timestamp,
+                display_id: display.into(),
+                app_name: app.map(Into::into),
+                app_bundle_id: None,
+                window_title: title.map(Into::into),
+                image_path: "/data/screenshots/shot.heif".into(),
+                ocr_text: Some("kubernetes".into()),
+                phash: None,
+                resolution: None,
+            };
+            screenshots::insert(&conn, &meta).unwrap()
+        };
+        let base = insert(T0, "1", Some("Notes"), Some("plan"));
+        let display = insert(T0 + 1, "2", Some("Notes"), Some("plan"));
+        let app = insert(T0 + 2, "1", Some("Mail"), Some("plan"));
+        let title = insert(T0 + 3, "1", Some("Notes"), Some("todo"));
+        insert(T0 + 4, "1", None, None);
+        // A missing app or title is the same as an empty one.
+        let untitled = insert(T0 + 5, "1", Some(""), Some(""));
+        let next_block = insert(T0 + 10 * MINUTE, "1", Some("Notes"), Some("plan"));
+        let results = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(
+            hit_keys(&results),
+            [next_block, untitled, title, app, display, base].map(|id| ("screen", id))
+        );
+    }
+
+    #[test]
+    fn different_text_in_one_window_and_block_gives_one_hit() {
+        let conn = setup_db();
+        screen_at(&conn, T0, "plan", "kubernetes upgrade notes");
+        let newest = screen_at(&conn, T0 + MINUTE, "plan", "lunch and kubernetes");
+        let results = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(hit_keys(&results), [("screen", newest)]);
+    }
+
+    #[test]
+    fn grouped_screenshots_do_not_use_up_the_limit() {
+        let conn = setup_db();
+        let old = screen_at(&conn, T0, "todo", "kubernetes");
+        let mut newest = 0;
+        for i in 1..=9 {
+            newest = screen_at(&conn, T0 + i * MINUTE, "plan", "kubernetes");
+        }
+        let results = search(&conn, "kubernetes", &SearchFilter::All, 2, 0).unwrap();
+        assert_eq!(hit_keys(&results), [("screen", newest), ("screen", old)]);
+    }
+
+    #[test]
+    fn a_delete_between_the_reads_does_not_shorten_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("search.db");
+        let reader = Connection::open(&path).unwrap();
+        schema::setup_connection(&reader).unwrap();
+        schema::migrate(&reader).unwrap();
+        let id = screen_at(&reader, T0, "plan", "kubernetes");
+        let writer = Connection::open(&path).unwrap();
+        schema::setup_connection(&writer).unwrap();
+
+        let query = sanitize_fts5_query("kubernetes");
+        let tx = reader.unchecked_transaction().unwrap();
+        let hits = find_hits(&tx, &query, &SearchFilter::All, 10).unwrap();
+        writer
+            .execute("DELETE FROM screenshots WHERE id = ?1", [id])
+            .unwrap();
+        let results = load_results(&tx, &query, &hits).unwrap();
+        assert_eq!(hit_keys(&results), [("screen", id)]);
+        drop(tx);
+
+        let after = search(&reader, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
+        assert!(
+            after.is_empty(),
+            "the delete must be visible to the next search"
+        );
     }
 
     #[test]
