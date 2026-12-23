@@ -82,8 +82,8 @@ struct SearchPopoverView: View {
 
     /// Consecutive hits that share a section.
     struct ResultSection: Identifiable {
-        /// The section's position. An id taken from the hits would change with
-        /// new results, and the list would lose its selected row.
+        /// The section's position. An id taken from the hits can change with new
+        /// results, and the list can then lose its selected row.
         let id: Int
         let wordsTogether: Bool?
         var hits: [SearchHit]

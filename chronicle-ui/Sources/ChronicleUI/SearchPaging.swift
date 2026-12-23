@@ -1,8 +1,8 @@
 /// A search result list and the request that extends it.
 ///
-/// Replies to an older search can still arrive, because the connection never
-/// stops a sent request. Each request has its own id. Only the pending one
-/// can change the list.
+/// Replies to an older search can still arrive, because cancelling a search does
+/// not stop a request that was sent. Each request has its own id. Only the
+/// pending one can change the list.
 struct SearchPaging {
     static let pageSize = 50
 
