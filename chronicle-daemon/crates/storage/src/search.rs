@@ -143,9 +143,9 @@ fn interleave(screen: Vec<SearchResult>, audio: Vec<SearchResult>) -> Vec<Search
 ///
 /// Each word outside quotes becomes a quoted prefix term (`tok` -> `"tok"*`).
 /// Text inside a pair of double quotes becomes an exact phrase. A quote left
-/// open at the start of a word runs to the end of the input, and its last word
-/// matches as a prefix. A quote left open anywhere else (`6" pipe`) acts as a
-/// space. FTS5 ANDs the terms.
+/// open at the start of the input or after whitespace runs to the end of the
+/// input, and its last word matches as a prefix. A quote left open anywhere
+/// else (`6" pipe`) acts as a space. FTS5 ANDs the terms.
 ///
 /// No user quote or NUL reaches a term, so every term is a valid FTS5 string
 /// and its punctuation is literal. Punctuation inside a word (`foo.bar`) still
@@ -591,7 +591,8 @@ mod tests {
             // Curly quotes, including one paired with a straight quote.
             ("\u{201C}foo bar\u{201D}", r#""foo bar""#),
             ("\u{201C}foo bar\"", r#""foo bar""#),
-            // A pair is a phrase anywhere. A lone mid-word quote is a space.
+            // A pair is a phrase anywhere. A lone quote right after a word
+            // or a closed pair is a space.
             (r#"foo"bar baz""#, r#""foo"* "bar baz""#),
             (r#"6" pipe fitting"#, r#""6"* "pipe"* "fitting"*"#),
             (r#""foo bar"" baz qux"#, r#""foo bar" "baz"* "qux"*"#),
