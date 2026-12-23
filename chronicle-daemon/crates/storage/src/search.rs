@@ -344,6 +344,8 @@ fn map_fts5_error(err: rusqlite::Error, query_len: usize) -> StorageError {
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
     use super::*;
     use crate::models::{AudioSegmentMetadata, ScreenshotMetadata};
     use crate::schema;
@@ -605,31 +607,47 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_between_the_reads_does_not_shorten_the_page() {
+    fn windows_that_take_turns_in_one_block_give_one_hit_each() {
+        let conn = setup_db();
+        let mut last = [0; 2];
+        for i in 0..6 {
+            let title = ["plan", "todo"][i % 2];
+            last[i % 2] = screen_at(&conn, T0 + i as i64, title, "kubernetes");
+        }
+        let results = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(
+            hit_keys(&results),
+            [("screen", last[1]), ("screen", last[0])]
+        );
+    }
+
+    #[test]
+    fn a_delete_during_a_search_does_not_shorten_the_page() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("search.db");
-        let reader = Connection::open(&path).unwrap();
+        let mut reader = Connection::open(&path).unwrap();
         schema::setup_connection(&reader).unwrap();
         schema::migrate(&reader).unwrap();
         let id = screen_at(&reader, T0, "plan", "kubernetes");
         let writer = Connection::open(&path).unwrap();
         schema::setup_connection(&writer).unwrap();
 
-        let query = sanitize_fts5_query("kubernetes");
-        let tx = reader.unchecked_transaction().unwrap();
-        let hits = find_hits(&tx, &query, &SearchFilter::All, 10).unwrap();
-        writer
-            .execute("DELETE FROM screenshots WHERE id = ?1", [id])
+        // Delete the match after its id is found and before its row is loaded.
+        let hook = move |event: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(_, sql) = event
+                && sql.contains("snippet(")
+            {
+                writer.execute("DELETE FROM screenshots", []).unwrap();
+            }
+        };
+        reader
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(hook))
             .unwrap();
-        let results = load_results(&tx, &query, &hits).unwrap();
+        let results = search(&reader, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
         assert_eq!(hit_keys(&results), [("screen", id)]);
-        drop(tx);
 
         let after = search(&reader, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
-        assert!(
-            after.is_empty(),
-            "the delete must be visible to the next search"
-        );
+        assert!(after.is_empty(), "the delete must have run");
     }
 
     #[test]
@@ -639,7 +657,12 @@ mod tests {
 
         let results = search(&conn, "pipeline", &SearchFilter::All, 10, 0).unwrap();
         assert_eq!(results.len(), 1);
-        assert!(matches!(results[0].source, SearchSource::Screen(_)));
+        assert!(results[0].snippet.contains("<b>pipeline</b>"));
+        let SearchSource::Screen(shot) = &results[0].source else {
+            panic!("expected a screen hit");
+        };
+        assert_eq!(shot.app_name.as_deref(), Some("Terminal"));
+        assert_eq!(shot.window_title.as_deref(), Some("kubectl"));
     }
 
     #[test]
