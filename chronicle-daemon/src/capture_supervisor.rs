@@ -838,7 +838,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     async fn stop_capture(&mut self, audio: &'a AudioPipeline) -> ReconcileOutcome {
         let runtime = self.detach_runtime();
         let on_stop_poisoned = self.on_stop_poisoned;
-        // ADR-010: stopping the SCStream doesn't release the mic. Only this
+        // ADR-010: stopping the SCStream doesn't release the mic. Only an
         // explicit mic-off does.
         let stopped = mic_gate::mic_off_then(audio, &self.mic_state_atom, async {
             match runtime {
