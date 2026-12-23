@@ -15,6 +15,8 @@ struct SearchPopoverView: View {
 
     @State private var query: String = ""
     @State private var paging = SearchPaging()
+    /// Goes up when new results drop the selected row of a focused list.
+    @State private var lostRows = 0
     /// Why the daemon turned down the last model request, if it did. Cleared
     /// on the next attempt; a rejection changes no daemon state, so nothing
     /// else would ever tell the user the click did nothing.
@@ -139,11 +141,23 @@ struct SearchPopoverView: View {
     /// it as it is.
     struct ListStart: Equatable {
         let reloads: Int
+        let lostRows: Int
         let hasHeaders: Bool
     }
 
-    nonisolated static func listStart(_ results: [SearchHit], reloads: Int) -> ListStart {
-        ListStart(reloads: reloads, hasHeaders: results.first?.wordsTogether != nil)
+    nonisolated static func listStart(
+        _ results: [SearchHit], reloads: Int, lostRows: Int
+    ) -> ListStart {
+        ListStart(
+            reloads: reloads, lostRows: lostRows,
+            hasHeaders: results.first?.wordsTogether != nil)
+    }
+
+    /// Whether new results make a focused list select its first row.
+    nonisolated static func selectionMovesToFirst(
+        _ key: RowKey?, in results: [SearchHit], listFocused: Bool
+    ) -> Bool {
+        listFocused && retained(key, in: results) == nil && firstKey(results) != nil
     }
 
     var body: some View {
@@ -233,6 +247,9 @@ struct SearchPopoverView: View {
             if new == .results, selection == nil { selection = Self.firstKey(results) }
         }
         .onChange(of: results) { _, new in
+            if Self.selectionMovesToFirst(selection, in: new, listFocused: focus == .results) {
+                lostRows += 1
+            }
             selection = Self.selectionAfterResultsChange(selection, in: new, listFocused: focus == .results)
         }
         .task {
@@ -435,7 +452,7 @@ struct SearchPopoverView: View {
                     focus = .field
                     return .handled
                 }
-                .onChange(of: Self.listStart(results, reloads: paging.reloads)) {
+                .onChange(of: Self.listStart(results, reloads: paging.reloads, lostRows: lostRows)) {
                     // The list can drop its highlighted row here and keep the
                     // selection. A new selection only shows once the list has
                     // its new rows, so set it in a later turn.

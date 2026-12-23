@@ -192,8 +192,28 @@ struct SearchResultNavigationTests {
         arguments: [(nil, true), (nil, false), (true, nil), (false, nil)] as [(Bool?, Bool?)]
     )
     func headerChangeStartsOver(old: Bool?, new: Bool?) {
-        let before = SearchPopoverView.listStart([hit(.screen, id: 1, together: old)], reloads: 0)
-        let after = SearchPopoverView.listStart([hit(.screen, id: 1, together: new)], reloads: 0)
+        let before = SearchPopoverView.listStart([hit(.screen, id: 1, together: old)], reloads: 0, lostRows: 0)
+        let after = SearchPopoverView.listStart([hit(.screen, id: 1, together: new)], reloads: 0, lostRows: 0)
+        #expect(before != after)
+    }
+
+    @Test("a focused list's selection moves to the first row only when its own row is gone")
+    func selectionMovesWhenItsRowIsGone() {
+        let results = [hit(.screen, id: 1), hit(.screen, id: 2)]
+        let gone = RowKey(source: .audio, id: 2)
+        let first = RowKey(source: .screen, id: 1)
+        let moves = SearchPopoverView.selectionMovesToFirst(gone, in: results, listFocused: true)
+        #expect(moves)
+        // A selected first row must not scroll the list when a page lands.
+        let firstMoves = SearchPopoverView.selectionMovesToFirst(first, in: results, listFocused: true)
+        #expect(!firstMoves)
+        let unfocused = SearchPopoverView.selectionMovesToFirst(gone, in: results, listFocused: false)
+        #expect(!unfocused)
+        let nothingToSelect = SearchPopoverView.selectionMovesToFirst(
+            gone, in: [hit(.unknown, id: 3)], listFocused: true)
+        #expect(!nothingToSelect)
+        let before = SearchPopoverView.listStart(results, reloads: 0, lostRows: 0)
+        let after = SearchPopoverView.listStart(results, reloads: 0, lostRows: 1)
         #expect(before != after)
     }
 
@@ -201,8 +221,8 @@ struct SearchResultNavigationTests {
     func reloadStartsOver() {
         let results = [hit(.screen, id: 1)]
         #expect(
-            SearchPopoverView.listStart(results, reloads: 0)
-                != SearchPopoverView.listStart(results, reloads: 1))
+            SearchPopoverView.listStart(results, reloads: 0, lostRows: 0)
+                != SearchPopoverView.listStart(results, reloads: 1, lostRows: 0))
     }
 
     @Test(
@@ -213,12 +233,12 @@ struct SearchResultNavigationTests {
         var paging = SearchPaging()
         let first = paging.newSearch()
         _ = paging.receive((0..<50).map { hit(.screen, id: $0, together: listed) }, for: first)
-        let before = SearchPopoverView.listStart(paging.hits, reloads: paging.reloads)
+        let before = SearchPopoverView.listStart(paging.hits, reloads: paging.reloads, lostRows: 0)
         let request = paging.nextPage()
         let next = try #require(request)
         _ = paging.receive((50..<100).map { hit(.screen, id: $0, together: page) }, for: next)
         #expect(paging.hits.count == 100)
-        #expect(SearchPopoverView.listStart(paging.hits, reloads: paging.reloads) == before)
+        #expect(SearchPopoverView.listStart(paging.hits, reloads: paging.reloads, lostRows: 0) == before)
         let key = RowKey(source: .screen, id: 45)
         #expect(SearchPopoverView.selectionAfterResultsChange(
             key, in: paging.hits, listFocused: true) == key)
