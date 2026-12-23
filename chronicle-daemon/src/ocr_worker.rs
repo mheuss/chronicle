@@ -675,13 +675,14 @@ read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#;
         }
     }
 
-    /// Answers with the worker's pid, or with an error for an image holding
-    /// `bad`.
+    /// Answers with the worker's pid, with an error for an image holding `bad`,
+    /// or with empty text for an empty image.
     const ERRS_ON_BAD: &str = r#"
 while read -r len; do
     data=$(dd bs=1 count="$len" 2>/dev/null)
     case "$data" in
         *bad*) printf '{"error":"x"}\n' ;;
+        "") printf '{"text":""}\n' ;;
         *) printf '{"text":"%s"}\n' "$$" ;;
     esac
 done"#;
@@ -706,12 +707,18 @@ done"#;
         let mut client = scripted(ERRS_ON_BAD, LONG, LONG);
         let (_bad, bad) = temp_image(b"bad");
         let (_good, good) = temp_image(b"good");
+        let (_blank, blank) = temp_image(b"");
         let first = text(client.extract(&good).await);
-        for errors in [1, 2, 2] {
+        for (errors, image, want) in [
+            (1, &good, first.as_str()),
+            (2, &good, &first),
+            (2, &blank, ""),
+            (2, &good, &first),
+        ] {
             for _ in 0..errors {
                 client.extract(&bad).await.unwrap();
             }
-            assert_eq!(text(client.extract(&good).await), first);
+            assert_eq!(text(client.extract(image).await), want);
         }
     }
 
