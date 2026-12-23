@@ -144,7 +144,7 @@ fn interleave(screen: Vec<SearchResult>, audio: Vec<SearchResult>) -> Vec<Search
 /// Each word outside quotes becomes a quoted prefix term (`tok` -> `"tok"*`).
 /// Text inside a pair of double quotes becomes an exact phrase. A quote left
 /// open at the start of a word runs to the end of the input, and its last word
-/// matches as a prefix. A quote left open inside a word (`6" pipe`) acts as a
+/// matches as a prefix. A quote left open anywhere else (`6" pipe`) acts as a
 /// space. FTS5 ANDs the terms.
 ///
 /// No user quote or NUL reaches a term, so every term is a valid FTS5 string
@@ -165,10 +165,11 @@ fn sanitize_fts5_query(query: &str) -> String {
             push_phrase(&mut terms, phrase, "");
             rest = tail;
         } else {
-            if before.is_empty() || before.ends_with(char::is_whitespace) {
-                push_phrase(&mut terms, after, "*");
-            } else {
+            let quote_at = query.len() - after.len() - 1;
+            if query[..quote_at].ends_with(|c: char| !c.is_whitespace()) {
                 push_words(&mut terms, after);
+            } else {
+                push_phrase(&mut terms, after, "*");
             }
             rest = "";
         }
@@ -593,6 +594,7 @@ mod tests {
             // A pair is a phrase anywhere. A lone mid-word quote is a space.
             (r#"foo"bar baz""#, r#""foo"* "bar baz""#),
             (r#"6" pipe fitting"#, r#""6"* "pipe"* "fitting"*"#),
+            (r#""foo bar"" baz qux"#, r#""foo bar" "baz"* "qux"*"#),
             // Phrases with nothing to search for are dropped.
             (r#""" foo"#, r#""foo"*"#),
             (r#""--" foo"#, r#""foo"*"#),
@@ -609,16 +611,7 @@ mod tests {
         let conn = setup_db();
         insert_test_screenshot(&conn); // "deployment pipeline kubernetes cluster"
         insert_test_audio(&conn); // "discussing the kubernetes deployment strategy"
-        let sources = |q: &str| {
-            search(&conn, q, &SearchFilter::All, 10, 0)
-                .unwrap()
-                .into_iter()
-                .map(|r| match r.source {
-                    SearchSource::Screen(_) => "screen",
-                    SearchSource::Audio(_) => "audio",
-                })
-                .collect::<Vec<_>>()
-        };
+        let sources = |q| kinds(&search(&conn, q, &SearchFilter::All, 10, 0).unwrap());
 
         // Unquoted, both records hold both words.
         assert_eq!(sources("kubernetes deployment"), ["screen", "audio"]);
