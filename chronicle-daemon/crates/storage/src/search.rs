@@ -47,9 +47,15 @@ struct Term {
 
 impl Term {
     /// Whether this term counts toward the two terms that sections need. A term
-    /// with no letter or digit does not, because punctuation alone finds nothing.
+    /// with no letter or digit does not. FTS5 ignores most of them, but it can
+    /// find some, such as newer emoji.
     fn counts(&self) -> bool {
         self.text.chars().any(char::is_alphanumeric)
+    }
+
+    /// This term as FTS5 query text.
+    fn quoted(&self) -> String {
+        format!("\"{}\"{}", self.text, if self.prefix { "*" } else { "" })
     }
 }
 
@@ -417,17 +423,15 @@ fn push_phrase(terms: &mut Vec<Term>, phrase: &str, prefix: bool) {
 /// A match has every term, in any order. FTS5 ANDs terms that have only a space between
 /// them.
 fn all_words(terms: &[Term]) -> String {
-    let quoted: Vec<String> = terms
-        .iter()
-        .map(|t| format!("\"{}\"{}", t.text, if t.prefix { "*" } else { "" }))
-        .collect();
+    let quoted: Vec<String> = terms.iter().map(Term::quoted).collect();
     quoted.join(" ")
 }
 
 /// Every counted term next to the one before it, in typed order. Only the last
-/// one can be partly typed. `None` for fewer than two counted terms.
+/// one can be partly typed. The other terms can be in any place. `None` for
+/// fewer than two counted terms.
 fn words_together(terms: &[Term]) -> Option<String> {
-    let counted: Vec<&Term> = terms.iter().filter(|t| t.counts()).collect();
+    let (counted, others): (Vec<&Term>, Vec<&Term>) = terms.iter().partition(|t| t.counts());
     let [first, .., last] = counted.as_slice() else {
         return None;
     };
@@ -437,6 +441,9 @@ fn words_together(terms: &[Term]) -> Option<String> {
     }
     if last.prefix {
         phrase.push('*');
+    }
+    for term in others {
+        phrase.push_str(&format!(" {}", term.quoted()));
     }
     Some(phrase)
 }
@@ -800,8 +807,8 @@ mod tests {
                 Some(r#""prod" + "deploy failed""#),
             ),
             (r#"prod "deploy fai"#, Some(r#""prod" + "deploy fai"*"#)),
-            // A term with no letter or digit is left out of "words together".
-            ("deploy - failed", Some(r#""deploy" + "failed"*"#)),
+            // A term with no letter or digit can be anywhere.
+            ("deploy - failed", Some(r#""deploy" + "failed"* "-"*"#)),
             ("deploy -", None),
             ("deploy", None),
             (r#""deploy failed""#, None),
@@ -814,7 +821,7 @@ mod tests {
         let together = words_together(&terms).unwrap();
         assert_eq!(
             words_apart(&terms, &together),
-            r#"("deploy"* "-"* "failed"*) NOT ("deploy" + "failed"*)"#
+            r#"("deploy"* "-"* "failed"*) NOT ("deploy" + "failed"* "-"*)"#
         );
     }
 
@@ -833,6 +840,53 @@ mod tests {
                 (("screen", old), Some(true)),
                 (("audio", new_audio), Some(false)),
                 (("screen", new), Some(false)),
+            ]
+        );
+        assert!(results[0].snippet.contains("<b>deploy failed</b>"));
+        assert!(results[1].snippet.contains("<b>deploy failed</b>"));
+    }
+
+    #[test]
+    fn both_sections_keep_to_the_filter() {
+        let conn = setup_db();
+        let screen = screen_at(&conn, T0, "one", "deploy failed");
+        let audio = audio_at(&conn, T0, "deploy failed");
+        let screen_apart = screen_at(&conn, T0, "two", "failed to deploy");
+        let audio_apart = audio_at(&conn, T0, "failed to deploy");
+        let find = |filter| search(&conn, "deploy failed", &filter, 10, 0).unwrap();
+        assert_eq!(
+            sectioned(&find(SearchFilter::ScreenOnly)),
+            [
+                (("screen", screen), Some(true)),
+                (("screen", screen_apart), Some(false)),
+            ]
+        );
+        assert_eq!(
+            sectioned(&find(SearchFilter::AudioOnly)),
+            [
+                (("audio", audio), Some(true)),
+                (("audio", audio_apart), Some(false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_typed_emoji_is_in_every_hit() {
+        let conn = setup_db();
+        // FTS5 indexes this emoji, and `is_alphanumeric` is false for it.
+        let emoji = "\u{1FAE8}";
+        screen_at(&conn, T0, "one", "deploy failed");
+        let apart = screen_at(&conn, T0, "two", &format!("deploy {emoji} failed"));
+        let query = format!("deploy {emoji} failed");
+        let find = || search(&conn, &query, &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(sectioned(&find()), [(("screen", apart), None)]);
+
+        let together = screen_at(&conn, T0, "three", &format!("deploy failed {emoji}"));
+        assert_eq!(
+            sectioned(&find()),
+            [
+                (("screen", together), Some(true)),
+                (("screen", apart), Some(false)),
             ]
         );
     }
