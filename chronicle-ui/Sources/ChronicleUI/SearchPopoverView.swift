@@ -82,10 +82,11 @@ struct SearchPopoverView: View {
 
     /// Consecutive hits that share a section.
     struct ResultSection: Identifiable {
+        /// The section's position. An id taken from the hits would change with
+        /// new results, and the list would lose its selected row.
+        let id: Int
         let wordsTogether: Bool?
         var hits: [SearchHit]
-
-        var id: RowKey? { hits.first?.rowKey }
 
         var title: String? {
             wordsTogether.map { $0 ? "Words together" : "Words apart" }
@@ -98,7 +99,8 @@ struct SearchPopoverView: View {
             if let last = sections.last, last.wordsTogether == hit.wordsTogether {
                 sections[sections.count - 1].hits.append(hit)
             } else {
-                sections.append(ResultSection(wordsTogether: hit.wordsTogether, hits: [hit]))
+                sections.append(
+                    ResultSection(id: sections.count, wordsTogether: hit.wordsTogether, hits: [hit]))
             }
         }
         return sections

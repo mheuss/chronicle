@@ -31,6 +31,19 @@ struct SearchResultNavigationTests {
         #expect(sections.map(\.title) == ["Words together"])
     }
 
+    @Test("a section keeps its id when its first hit changes")
+    func sectionIdsAreStable() {
+        let old = SearchPopoverView.sections([
+            hit(.audio, id: 9, together: true), hit(.screen, id: 1, together: true),
+            hit(.screen, id: 3, together: false),
+        ])
+        let new = SearchPopoverView.sections([
+            hit(.screen, id: 1, together: true), hit(.screen, id: 4, together: false),
+        ])
+        #expect(old.map(\.id) == new.map(\.id))
+        #expect(Set(old.map(\.id)).count == 2)
+    }
+
     @Test("hits with no section form one list with no header")
     func noSections() {
         let sections = SearchPopoverView.sections([hit(.screen, id: 1), hit(.audio, id: 2)])
