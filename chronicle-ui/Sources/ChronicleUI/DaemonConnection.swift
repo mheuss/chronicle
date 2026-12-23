@@ -1118,6 +1118,9 @@ struct SearchHit: Codable, Sendable, Hashable {
     let audioSource: String?
     let snippet: String
     let rank: Double
+    /// True for "Words together" and false for "Words apart". Nil when the list
+    /// has no sections.
+    let wordsTogether: Bool?
 
     /// List identity. `id` is unique only within one source.
     var rowKey: RowKey { RowKey(source: source, id: id) }

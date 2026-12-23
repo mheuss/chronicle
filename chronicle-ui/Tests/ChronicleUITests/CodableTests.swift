@@ -366,6 +366,26 @@ struct CodableTests {
         #expect(hit.audioSource == "mic")
     }
 
+    @Test("A search hit decodes with and without words_together")
+    func searchHitDecodesWordsTogether() throws {
+        func decode(_ field: String) throws -> SearchHit {
+            let json = """
+            {"id":1,"source":"screen","timestamp_ms":0,"app_name":null,
+             "app_bundle_id":null,"window_title":null,"image_path":"/x.heif",
+             "snippet":"","rank":0\(field)}
+            """
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            return try decoder.decode(SearchHit.self, from: Data(json.utf8))
+        }
+        let together = try #require(try decode(#","words_together":true"#).wordsTogether)
+        #expect(together)
+        let apart = try #require(try decode(#","words_together":false"#).wordsTogether)
+        #expect(!apart)
+        let missing = try decode("").wordsTogether == nil
+        #expect(missing)
+    }
+
     @Test("A screen hit and an audio hit with the same id get different row keys")
     func rowKeyDistinguishesSources() throws {
         let json = """
