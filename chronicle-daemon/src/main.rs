@@ -990,7 +990,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // terminal.
     //
     // It takes its own shutdown channel rather than the shared `cancel` token:
-    // `cancel.cancel()` fires at the top of the shutdown block, while the SCK
+    // `cancel.cancel()` fires early in the shutdown block, while the SCK
     // callbacks are still live. That is the same reasoning `transcribe_loop`
     // already follows — see "Graceful Multi-Stage Shutdown" in
     // docs/use-cases/pipeline.md.
