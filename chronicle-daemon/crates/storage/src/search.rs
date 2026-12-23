@@ -359,6 +359,15 @@ mod tests {
     }
 
     #[test]
+    fn audio_with_the_same_start_time_is_listed_by_id() {
+        let conn = setup_db();
+        let first = audio_at(&conn, T0, "kubernetes");
+        let second = audio_at(&conn, T0, "kubernetes");
+        let results = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(hit_keys(&results), [("audio", second), ("audio", first)]);
+    }
+
+    #[test]
     fn a_common_word_returns_the_newest_match_first() {
         let conn = setup_db();
         let mut newest = Vec::new();
