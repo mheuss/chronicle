@@ -13,8 +13,8 @@ pub(crate) fn search(
     let mut screen: Vec<SearchResult> = Vec::new();
     let mut audio: Vec<SearchResult> = Vec::new();
 
-    // Each source is fetched in its own rank order, up to (limit + offset)
-    // rows, then interleaved in memory before limit/offset are applied.
+    // A page can come entirely from one source, so each source is fetched up to
+    // (limit + offset) rows before the merge.
     let sub_limit = (limit + offset) as i64;
 
     // FTS5 parses the MATCH argument as query syntax, so raw user input with
@@ -39,7 +39,7 @@ pub(crate) fn search(
              FROM screenshots_fts
              JOIN screenshots s ON s.id = screenshots_fts.rowid
              WHERE screenshots_fts MATCH ?1
-             ORDER BY rank
+             ORDER BY screenshots_fts.rowid DESC
              LIMIT ?2",
         )?;
 
@@ -82,7 +82,7 @@ pub(crate) fn search(
              FROM audio_fts
              JOIN audio_segments a ON a.id = audio_fts.rowid
              WHERE audio_fts MATCH ?1
-             ORDER BY rank
+             ORDER BY a.start_timestamp DESC, a.id DESC
              LIMIT ?2",
         )?;
 
@@ -114,7 +114,7 @@ pub(crate) fn search(
         }
     }
 
-    let results = interleave(screen, audio)
+    let results = merge_by_time(screen, audio)
         .into_iter()
         .skip(offset)
         .take(limit)
@@ -123,20 +123,33 @@ pub(crate) fn search(
     Ok(results)
 }
 
-/// Alternate screen and audio hits, screen first, each already in its own
-/// rank order. bm25 scores from the two FTS tables are not comparable, so
-/// they are never sorted against each other.
-fn interleave(screen: Vec<SearchResult>, audio: Vec<SearchResult>) -> Vec<SearchResult> {
+/// Merge two newest-first lists by time. A screen hit goes first on a tie.
+///
+/// Screenshots are read by row id, which stands in for capture time. A new code
+/// path that inserts old screenshots would break that order. Audio is sorted by
+/// start time, because a leftover segment can be saved long after it started.
+fn merge_by_time(screen: Vec<SearchResult>, audio: Vec<SearchResult>) -> Vec<SearchResult> {
     let mut out = Vec::with_capacity(screen.len() + audio.len());
-    let mut s = screen.into_iter();
-    let mut a = audio.into_iter();
-    loop {
-        match (s.next(), a.next()) {
-            (None, None) => break,
-            (x, y) => out.extend(x.into_iter().chain(y)),
-        }
+    let mut screen = screen.into_iter().peekable();
+    let mut audio = audio.into_iter().peekable();
+    while let (Some(s), Some(a)) = (screen.peek(), audio.peek()) {
+        let next = if time(s) >= time(a) {
+            screen.next()
+        } else {
+            audio.next()
+        };
+        out.extend(next);
     }
+    out.extend(screen);
+    out.extend(audio);
     out
+}
+
+fn time(result: &SearchResult) -> i64 {
+    match &result.source {
+        SearchSource::Screen(s) => s.timestamp,
+        SearchSource::Audio(a) => a.start_timestamp,
+    }
 }
 
 /// Convert raw user input into a safe FTS5 MATCH expression.
@@ -253,13 +266,17 @@ mod tests {
         audio::insert(conn, &meta).unwrap()
     }
 
-    fn insert_screen_text(conn: &Connection, ocr: &str) -> i64 {
+    /// The start of a 10-minute clock block.
+    const T0: i64 = 1_700_000_400_000;
+    const MINUTE: i64 = 60_000;
+
+    fn screen_at(conn: &Connection, timestamp: i64, title: &str, ocr: &str) -> i64 {
         let meta = ScreenshotMetadata {
-            timestamp: 1_700_000_000_000,
+            timestamp,
             display_id: "display1".into(),
-            app_name: None,
+            app_name: Some("Notes".into()),
             app_bundle_id: None,
-            window_title: None,
+            window_title: Some(title.into()),
             image_path: "/data/screenshots/shot.heif".into(),
             ocr_text: Some(ocr.into()),
             phash: None,
@@ -268,10 +285,10 @@ mod tests {
         screenshots::insert(conn, &meta).unwrap()
     }
 
-    fn insert_audio_text(conn: &Connection, transcript: &str) -> i64 {
+    fn audio_at(conn: &Connection, start: i64, transcript: &str) -> i64 {
         let meta = AudioSegmentMetadata {
-            start_timestamp: 1_700_000_000_000,
-            end_timestamp: 1_700_000_030_000,
+            start_timestamp: start,
+            end_timestamp: start + 30_000,
             source: "mic".into(),
             audio_path: "/data/audio/segment.opus".into(),
             transcript: Some(transcript.into()),
@@ -279,21 +296,6 @@ mod tests {
             language: Some("en".into()),
         };
         audio::insert(conn, &meta).unwrap()
-    }
-
-    /// Every screen row matches "kubernetes", so its bm25 weight clamps to
-    /// near zero. Six non-matching audio rows make the term rare in
-    /// `audio_fts`, so every audio match outranks every screen match.
-    fn mixed_fixture(conn: &Connection, screens: usize, audios: usize) {
-        for _ in 0..screens {
-            insert_screen_text(conn, "kubernetes cluster notes");
-        }
-        for _ in 0..audios {
-            insert_audio_text(conn, "we talked about kubernetes");
-        }
-        for _ in 0..6 {
-            insert_audio_text(conn, "lunch plans for friday");
-        }
     }
 
     fn kinds(results: &[SearchResult]) -> Vec<&'static str> {
@@ -316,123 +318,83 @@ mod tests {
             .collect()
     }
 
-    fn screen_ids(results: &[SearchResult]) -> Vec<i64> {
-        results
-            .iter()
-            .filter_map(|r| match &r.source {
-                SearchSource::Screen(s) => Some(s.id),
-                SearchSource::Audio(_) => None,
-            })
-            .collect()
-    }
-
-    fn audio_ids(results: &[SearchResult]) -> Vec<i64> {
-        results
-            .iter()
-            .filter_map(|r| match &r.source {
-                SearchSource::Audio(a) => Some(a.id),
-                SearchSource::Screen(_) => None,
-            })
-            .collect()
-    }
-
     #[test]
-    fn all_mode_alternates_screen_and_audio() {
+    fn results_are_newest_first_across_sources() {
         let conn = setup_db();
-        mixed_fixture(&conn, 2, 2);
+        let s1 = screen_at(&conn, T0, "one", "kubernetes");
+        let a1 = audio_at(&conn, T0 + MINUTE, "kubernetes");
+        let s2 = screen_at(&conn, T0 + 2 * MINUTE, "two", "kubernetes");
+        let a2 = audio_at(&conn, T0 + 3 * MINUTE, "kubernetes");
         let results = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
-        assert_eq!(kinds(&results), ["screen", "audio", "screen", "audio"]);
+        assert_eq!(
+            hit_keys(&results),
+            [("audio", a2), ("screen", s2), ("audio", a1), ("screen", s1)]
+        );
     }
 
     #[test]
-    fn all_mode_starts_with_screen_even_when_audio_ranks_better() {
+    fn audio_saved_late_is_listed_at_its_start_time() {
         let conn = setup_db();
-        mixed_fixture(&conn, 1, 1);
-        let audio_only = search(&conn, "kubernetes", &SearchFilter::AudioOnly, 10, 0).unwrap();
-        let screen_only = search(&conn, "kubernetes", &SearchFilter::ScreenOnly, 10, 0).unwrap();
+        let newer = audio_at(&conn, T0 + 2 * MINUTE, "kubernetes");
+        let shot = screen_at(&conn, T0 + MINUTE, "one", "kubernetes");
+        let late = audio_at(&conn, T0, "kubernetes");
         assert!(
-            audio_only[0].rank < screen_only[0].rank,
-            "fixture premise: the audio hit must outrank the screen hit"
+            late > newer,
+            "fixture premise: the old segment has the higher id"
         );
         let results = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
-        assert_eq!(kinds(&results), ["screen", "audio"]);
+        assert_eq!(
+            hit_keys(&results),
+            [("audio", newer), ("screen", shot), ("audio", late)]
+        );
     }
 
     #[test]
-    fn all_mode_appends_the_longer_source() {
+    fn a_screen_hit_goes_first_on_a_tie() {
         let conn = setup_db();
-        mixed_fixture(&conn, 3, 1);
+        let a = audio_at(&conn, T0, "kubernetes");
+        let s = screen_at(&conn, T0, "one", "kubernetes");
         let results = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
-        assert_eq!(kinds(&results), ["screen", "audio", "screen", "screen"]);
+        assert_eq!(hit_keys(&results), [("screen", s), ("audio", a)]);
     }
 
     #[test]
-    fn all_mode_appends_the_longer_audio_source_in_audio_order() {
+    fn a_common_word_returns_the_newest_match_first() {
         let conn = setup_db();
-        insert_screen_text(&conn, "kubernetes cluster notes");
-        insert_audio_text(&conn, "kubernetes kubernetes kubernetes");
-        insert_audio_text(
-            &conn,
-            "kubernetes came up once in a long call about many other unrelated things",
-        );
-        insert_audio_text(&conn, "kubernetes again");
-        for _ in 0..6 {
-            insert_audio_text(&conn, "lunch plans for friday");
+        let mut newest = Vec::new();
+        for i in 0..30 {
+            // The oldest match has the best bm25 score.
+            let text = match i {
+                0 => "kubernetes kubernetes kubernetes",
+                i if i % 3 == 2 => "nothing here",
+                _ => "kubernetes in a longer line of other words",
+            };
+            let id = screen_at(&conn, T0 + i * MINUTE, &format!("window {i}"), text);
+            if i % 3 != 2 {
+                newest.insert(0, ("screen", id));
+            }
         }
-        let audio_only = search(&conn, "kubernetes", &SearchFilter::AudioOnly, 10, 0).unwrap();
-        let all = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
-        assert_eq!(kinds(&all), ["screen", "audio", "audio", "audio"]);
-        assert_eq!(audio_ids(&all), audio_ids(&audio_only));
+        let results = search(&conn, "kubernetes", &SearchFilter::All, 5, 0).unwrap();
+        assert_eq!(hit_keys(&results), newest[..5]);
     }
 
     #[test]
-    fn all_mode_pages_through_the_interleaved_sequence() {
+    fn pages_join_into_the_full_list() {
         let conn = setup_db();
-        mixed_fixture(&conn, 2, 2);
-        let full = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
-        assert_eq!(full.len(), 4, "fixture premise: four matches");
-        let even = search(&conn, "kubernetes", &SearchFilter::All, 2, 2).unwrap();
-        assert_eq!(kinds(&even), ["screen", "audio"]);
-        assert_eq!(hit_keys(&even), hit_keys(&full[2..4]));
-        let odd = search(&conn, "kubernetes", &SearchFilter::All, 2, 1).unwrap();
-        assert_eq!(hit_keys(&odd), hit_keys(&full[1..3]));
-    }
-
-    #[test]
-    fn all_mode_page_in_the_remainder_fetches_past_limit_per_source() {
-        let conn = setup_db();
-        mixed_fixture(&conn, 5, 1);
-        let full = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
-        assert_eq!(
-            kinds(&full),
-            ["screen", "audio", "screen", "screen", "screen", "screen"]
-        );
-        let page = search(&conn, "kubernetes", &SearchFilter::All, 2, 3).unwrap();
-        assert_eq!(hit_keys(&page), hit_keys(&full[3..5]));
-    }
-
-    #[test]
-    fn all_mode_keeps_screen_mode_order_for_screen_hits() {
-        let conn = setup_db();
-        insert_screen_text(&conn, "kubernetes kubernetes kubernetes");
-        insert_screen_text(
-            &conn,
-            "kubernetes and a much longer line of unrelated words about other things",
-        );
-        insert_screen_text(&conn, "kubernetes notes");
-        for _ in 0..4 {
-            insert_screen_text(&conn, "nothing relevant here");
+        for i in 0..5 {
+            screen_at(&conn, T0 + i * MINUTE, &format!("window {i}"), "kubernetes");
         }
-        insert_audio_text(&conn, "kubernetes on the call");
-        insert_audio_text(&conn, "more kubernetes talk");
-        let screen_only = search(&conn, "kubernetes", &SearchFilter::ScreenOnly, 10, 0).unwrap();
-        let all = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
-        assert_eq!(
-            screen_ids(&screen_only).len(),
-            3,
-            "fixture must match 3 screens"
-        );
-        assert_eq!(screen_ids(&all), screen_ids(&screen_only));
+        for i in 0..2 {
+            audio_at(&conn, T0 + i * MINUTE + 1, "kubernetes");
+        }
+        let full = search(&conn, "kubernetes", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(full.len(), 7, "fixture premise: seven matches");
+        let mut joined = Vec::new();
+        for offset in (0..8).step_by(2) {
+            let page = search(&conn, "kubernetes", &SearchFilter::All, 2, offset).unwrap();
+            joined.extend(hit_keys(&page));
+        }
+        assert_eq!(joined, hit_keys(&full));
     }
 
     #[test]
