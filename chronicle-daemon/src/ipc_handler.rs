@@ -704,6 +704,7 @@ impl RequestHandler for DaemonHandler {
                             audio_source: None,
                             snippet: String::new(),
                             rank: 0.0,
+                            words_together: None,
                         }),
                     },
                     Ok(None) => Response::GetScreenshot {
@@ -890,6 +891,7 @@ fn search_hit_from_storage(r: chronicle_storage::SearchResult) -> chronicle_ipc:
             audio_source: None,
             snippet: r.snippet,
             rank: r.rank,
+            words_together: None,
         },
         chronicle_storage::SearchSource::Audio(a) => chronicle_ipc::SearchHit {
             id: a.id,
@@ -903,6 +905,7 @@ fn search_hit_from_storage(r: chronicle_storage::SearchResult) -> chronicle_ipc:
             audio_source: Some(a.source),
             snippet: r.snippet,
             rank: r.rank,
+            words_together: None,
         },
     }
 }

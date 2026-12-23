@@ -458,6 +458,10 @@ pub struct SearchHit {
     /// FTS5 rank within this hit's own source (lower is better). Not
     /// comparable across sources.
     pub rank: f64,
+    /// `true` for "Words together" and `false` for "Words apart". Left out when
+    /// the list has no sections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words_together: Option<bool>,
 }
 
 /// One audio segment row, as sent over IPC.
@@ -966,6 +970,7 @@ mod tests {
             audio_source: Some("mic".into()),
             snippet: "the <b>budget</b> call".into(),
             rank: -2.0,
+            words_together: None,
         };
         let v = serde_json::to_value(&hit).unwrap();
         assert_eq!(v["source"], "audio");
@@ -988,6 +993,7 @@ mod tests {
             audio_source: None,
             snippet: "find this <b>text</b> here".into(),
             rank: -1.5,
+            words_together: None,
         };
         let json = serde_json::to_string(&hit).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -998,6 +1004,24 @@ mod tests {
         assert_eq!(v["image_path"], "/data/screenshots/shot.heif");
         assert!(v["end_timestamp_ms"].is_null());
         assert!(v["audio_source"].is_null());
+    }
+
+    #[test]
+    fn search_hit_carries_words_together_only_when_set() {
+        let old = r#"{"id":1,"source":"screen","timestamp_ms":0,"app_name":null,
+            "app_bundle_id":null,"window_title":null,"image_path":"/x.heif",
+            "end_timestamp_ms":null,"audio_source":null,"snippet":"","rank":0.0}"#;
+        let mut hit: SearchHit = serde_json::from_str(old).unwrap();
+        assert_eq!(hit.words_together, None);
+        let v = serde_json::to_value(&hit).unwrap();
+        assert!(v.get("words_together").is_none(), "{v}");
+
+        for value in [true, false] {
+            hit.words_together = Some(value);
+            let v = serde_json::to_value(&hit).unwrap();
+            assert_eq!(v["words_together"], value);
+            assert_eq!(serde_json::from_value::<SearchHit>(v).unwrap(), hit);
+        }
     }
 
     #[test]
@@ -1406,6 +1430,7 @@ mod tests {
             audio_source: None,
             snippet: String::new(),
             rank: 0.0,
+            words_together: None,
         };
         let resp = Response::GetScreenshot {
             ok: true,
