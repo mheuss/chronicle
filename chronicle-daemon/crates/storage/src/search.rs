@@ -170,7 +170,8 @@ fn load_results(
 }
 
 /// The ids as a SQL list, with the lowest and the highest. `None` when empty.
-/// The range lets FTS5 skip most of the index. The list picks the exact rows.
+/// The range keeps FTS5 from stepping through matches above the highest id or
+/// below the lowest. The list picks the exact rows.
 fn id_list(ids: &[i64]) -> Option<(String, i64, i64)> {
     let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     Some((list, *ids.iter().min()?, *ids.iter().max()?))
