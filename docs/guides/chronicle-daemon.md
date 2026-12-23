@@ -171,9 +171,9 @@ enters the same ordered teardown that cascades through the system. After a
 failed first start after a grant, an exit watchdog ends the process with status
 4 if the teardown takes longer than 15 s.
 
-The mic goes off first, before any of these waits (CHR-217). The saved mic
-setting stays, so the next start applies it again. The main steps then run in this
-order:
+The mic goes off first, before any shutdown wait (CHR-217). The saved mic
+setting stays, so the next start applies it again. The main steps then run in
+this order:
 
 1. `supervisor.shutdown()` — stops SCStream and joins `capture_store_loop`. The
    join waits up to `STOP_JOIN_LIMIT` (10 s). It then logs an error and detaches
