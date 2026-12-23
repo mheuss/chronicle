@@ -29,6 +29,30 @@ struct Hit {
     time: i64,
 }
 
+/// Hits that came from one MATCH expression.
+struct Section {
+    match_query: String,
+    /// `None` when the list has no sections.
+    words_together: Option<bool>,
+    hits: Vec<Hit>,
+}
+
+/// One search term: a word outside quotes, or a quoted phrase.
+struct Term {
+    /// Holds no double quote and no NUL.
+    text: String,
+    /// Whether the last word can be partly typed.
+    prefix: bool,
+}
+
+impl Term {
+    /// Whether this term counts toward the two terms that sections need. A term
+    /// with no letter or digit finds nothing, so it does not count.
+    fn counts(&self) -> bool {
+        self.text.chars().any(char::is_alphanumeric)
+    }
+}
+
 pub(crate) fn search(
     conn: &Connection,
     query: &str,
@@ -46,28 +70,86 @@ pub(crate) fn search(
     if !query.chars().any(char::is_alphanumeric) {
         return Ok(Vec::new());
     }
-    let match_query = sanitize_fts5_query(query);
+    let terms = sanitize_fts5_query(query);
 
     // One snapshot for every read, so a delete in between can't shorten the page.
     let tx = conn.unchecked_transaction()?;
-    find_hits(&tx, &match_query, filter, offset + limit)
-        .and_then(|mut hits| {
-            hits.drain(..offset.min(hits.len()));
-            load_results(&tx, &match_query, &hits)
-        })
+    find_page(&tx, &terms, filter, limit, offset)
+        .and_then(|sections| load_page(&tx, &sections))
         .map_err(|e| map_fts5_error(e, query.chars().count()))
 }
 
-/// The newest `want` results, with screen and audio merged by time.
+/// The hits at `offset..offset + limit`, counted across both sections.
+fn find_page(
+    tx: &Transaction,
+    terms: &[Term],
+    filter: &SearchFilter,
+    limit: usize,
+    offset: usize,
+) -> rusqlite::Result<Vec<Section>> {
+    let want = offset + limit;
+    let mut seen = HashSet::new();
+    let mut sections = Vec::new();
+    if let Some(together) = words_together(terms) {
+        let hits = find_hits(tx, &together, filter, want, &mut seen)?;
+        if !hits.is_empty() {
+            let left = want - hits.len();
+            let apart = words_apart(terms, &together);
+            sections.push(Section {
+                match_query: together,
+                words_together: Some(true),
+                hits,
+            });
+            // Fewer than `want` "words together" hits means every match was read.
+            // So `seen` holds every block that "words apart" has to skip.
+            if left > 0 {
+                let hits = find_hits(tx, &apart, filter, left, &mut seen)?;
+                sections.push(Section {
+                    match_query: apart,
+                    words_together: Some(false),
+                    hits,
+                });
+            }
+        }
+    }
+    if sections.is_empty() {
+        let all = all_words(terms);
+        let hits = find_hits(tx, &all, filter, want, &mut seen)?;
+        sections.push(Section {
+            match_query: all,
+            words_together: None,
+            hits,
+        });
+    }
+    let mut skip = offset;
+    for section in &mut sections {
+        let dropped = skip.min(section.hits.len());
+        section.hits.drain(..dropped);
+        skip -= dropped;
+    }
+    Ok(sections)
+}
+
+fn load_page(tx: &Transaction, sections: &[Section]) -> rusqlite::Result<Vec<SearchResult>> {
+    let mut page = Vec::new();
+    for section in sections {
+        page.extend(load_results(tx, section)?);
+    }
+    Ok(page)
+}
+
+/// The newest `want` results, with screen and audio merged by time. Skips
+/// screenshots whose block is in `seen`, and adds the blocks it returns.
 fn find_hits(
     tx: &Transaction,
     match_query: &str,
     filter: &SearchFilter,
     want: usize,
+    seen: &mut HashSet<BlockKey>,
 ) -> rusqlite::Result<Vec<Hit>> {
     // A page can come entirely from one source, so each one is read up to `want`.
     let screen = match filter {
-        SearchFilter::All | SearchFilter::ScreenOnly => screen_hits(tx, match_query, want)?,
+        SearchFilter::All | SearchFilter::ScreenOnly => screen_hits(tx, match_query, want, seen)?,
         SearchFilter::AudioOnly => Vec::new(),
     };
     let audio = match filter {
@@ -83,7 +165,12 @@ fn find_hits(
 ///
 /// Row id stands in for capture time, so the read can stop early. A new code
 /// path that inserts old screenshots would break this order.
-fn screen_hits(tx: &Transaction, match_query: &str, want: usize) -> rusqlite::Result<Vec<Hit>> {
+fn screen_hits(
+    tx: &Transaction,
+    match_query: &str,
+    want: usize,
+    seen: &mut HashSet<BlockKey>,
+) -> rusqlite::Result<Vec<Hit>> {
     let mut stmt = tx.prepare(
         "SELECT s.id, s.timestamp, s.display_id, s.app_name, s.window_title
          FROM screenshots_fts
@@ -92,7 +179,6 @@ fn screen_hits(tx: &Transaction, match_query: &str, want: usize) -> rusqlite::Re
          ORDER BY screenshots_fts.rowid DESC",
     )?;
     let mut rows = stmt.query(params![match_query])?;
-    let mut seen = HashSet::new();
     let mut hits = Vec::new();
     while hits.len() < want {
         let Some(row) = rows.next()? else { break };
@@ -149,24 +235,24 @@ fn merge_by_time(screen: Vec<Hit>, audio: Vec<Hit>) -> Vec<Hit> {
     out
 }
 
-/// Load the rows and snippets for `hits`, in the same order.
-fn load_results(
-    tx: &Transaction,
-    match_query: &str,
-    hits: &[Hit],
-) -> rusqlite::Result<Vec<SearchResult>> {
+/// Load the rows and snippets for a section's hits, in the same order.
+fn load_results(tx: &Transaction, section: &Section) -> rusqlite::Result<Vec<SearchResult>> {
     let mut screen_ids = Vec::new();
     let mut audio_ids = Vec::new();
-    for hit in hits {
+    for hit in &section.hits {
         match hit.id {
             HitId::Screen(id) => screen_ids.push(id),
             HitId::Audio(id) => audio_ids.push(id),
         }
     }
-    let mut loaded = HashMap::with_capacity(hits.len());
-    load_screens(tx, match_query, &screen_ids, &mut loaded)?;
-    load_audio(tx, match_query, &audio_ids, &mut loaded)?;
-    Ok(hits.iter().filter_map(|h| loaded.remove(&h.id)).collect())
+    let mut loaded = HashMap::with_capacity(section.hits.len());
+    load_screens(tx, section, &screen_ids, &mut loaded)?;
+    load_audio(tx, section, &audio_ids, &mut loaded)?;
+    Ok(section
+        .hits
+        .iter()
+        .filter_map(|h| loaded.remove(&h.id))
+        .collect())
 }
 
 /// The ids as a SQL list, with the lowest and the highest. `None` when empty.
@@ -179,7 +265,7 @@ fn id_list(ids: &[i64]) -> Option<(String, i64, i64)> {
 
 fn load_screens(
     tx: &Transaction,
-    match_query: &str,
+    section: &Section,
     ids: &[i64],
     out: &mut HashMap<HitId, SearchResult>,
 ) -> rusqlite::Result<()> {
@@ -198,7 +284,7 @@ fn load_screens(
            AND screenshots_fts.rowid BETWEEN ?2 AND ?3
            AND +screenshots_fts.rowid IN ({list})"
     ))?;
-    let mut rows = stmt.query(params![match_query, low, high])?;
+    let mut rows = stmt.query(params![section.match_query, low, high])?;
     while let Some(row) = rows.next()? {
         let screenshot = Screenshot {
             id: row.get(0)?,
@@ -219,6 +305,7 @@ fn load_screens(
                 source: SearchSource::Screen(screenshot),
                 snippet: row.get(11)?,
                 rank: row.get(12)?,
+                words_together: section.words_together,
             },
         );
     }
@@ -227,7 +314,7 @@ fn load_screens(
 
 fn load_audio(
     tx: &Transaction,
-    match_query: &str,
+    section: &Section,
     ids: &[i64],
     out: &mut HashMap<HitId, SearchResult>,
 ) -> rusqlite::Result<()> {
@@ -245,7 +332,7 @@ fn load_audio(
            AND audio_fts.rowid BETWEEN ?2 AND ?3
            AND +audio_fts.rowid IN ({list})"
     ))?;
-    let mut rows = stmt.query(params![match_query, low, high])?;
+    let mut rows = stmt.query(params![section.match_query, low, high])?;
     while let Some(row) = rows.next()? {
         let segment = AudioSegment {
             id: row.get(0)?,
@@ -264,19 +351,19 @@ fn load_audio(
                 source: SearchSource::Audio(segment),
                 snippet: row.get(9)?,
                 rank: row.get(10)?,
+                words_together: section.words_together,
             },
         );
     }
     Ok(())
 }
 
-/// Convert raw user input into a safe FTS5 MATCH expression.
+/// Split raw user input into search terms that are safe in an FTS5 MATCH.
 ///
-/// Each word outside quotes becomes a quoted prefix term (`tok` -> `"tok"*`).
-/// Text inside a pair of double quotes becomes an exact phrase. A quote left
-/// open at the start of the input or after whitespace runs to the end of the
-/// input, and its last word matches as a prefix. A quote left open anywhere
-/// else (`6" pipe`) acts as a space. FTS5 ANDs the terms.
+/// Each word outside quotes is a prefix term. Text inside a pair of double
+/// quotes is an exact phrase. A quote left open at the start of the input or
+/// after whitespace runs to the end of the input, and its last word matches as
+/// a prefix. A quote left open anywhere else (`6" pipe`) acts as a space.
 ///
 /// No user quote or NUL reaches a term, so every term is a valid FTS5 string
 /// and its punctuation is literal. Punctuation inside a word (`foo.bar`) still
@@ -284,7 +371,7 @@ fn load_audio(
 ///
 /// A phrase with no alphanumeric character is dropped. `search()` returns early
 /// on a query with none at all, because an empty MATCH is a syntax error.
-fn sanitize_fts5_query(query: &str) -> String {
+fn sanitize_fts5_query(query: &str) -> Vec<Term> {
     let query = query
         .replace(['\u{201C}', '\u{201D}'], "\"")
         .replace('\0', " ");
@@ -293,30 +380,69 @@ fn sanitize_fts5_query(query: &str) -> String {
     while let Some((before, after)) = rest.split_once('"') {
         push_words(&mut terms, before);
         if let Some((phrase, tail)) = after.split_once('"') {
-            push_phrase(&mut terms, phrase, "");
+            push_phrase(&mut terms, phrase, false);
             rest = tail;
         } else {
             let quote_at = query.len() - after.len() - 1;
             if query[..quote_at].ends_with(|c: char| !c.is_whitespace()) {
                 push_words(&mut terms, after);
             } else {
-                push_phrase(&mut terms, after, "*");
+                push_phrase(&mut terms, after, true);
             }
             rest = "";
         }
     }
     push_words(&mut terms, rest);
-    terms.join(" ")
+    terms
 }
 
-fn push_words(terms: &mut Vec<String>, text: &str) {
-    terms.extend(text.split_whitespace().map(|word| format!("\"{word}\"*")));
+fn push_words(terms: &mut Vec<Term>, text: &str) {
+    terms.extend(text.split_whitespace().map(|word| Term {
+        text: word.into(),
+        prefix: true,
+    }));
 }
 
-fn push_phrase(terms: &mut Vec<String>, phrase: &str, suffix: &str) {
-    if phrase.chars().any(char::is_alphanumeric) {
-        terms.push(format!("\"{phrase}\"{suffix}"));
+fn push_phrase(terms: &mut Vec<Term>, phrase: &str, prefix: bool) {
+    let term = Term {
+        text: phrase.into(),
+        prefix,
+    };
+    if term.counts() {
+        terms.push(term);
     }
+}
+
+/// A match has every term, in any order. FTS5 ANDs terms that have only a space between
+/// them.
+fn all_words(terms: &[Term]) -> String {
+    let quoted: Vec<String> = terms
+        .iter()
+        .map(|t| format!("\"{}\"{}", t.text, if t.prefix { "*" } else { "" }))
+        .collect();
+    quoted.join(" ")
+}
+
+/// Every counted term next to the one before it, in typed order. Only the last
+/// one can be partly typed. `None` for fewer than two counted terms.
+fn words_together(terms: &[Term]) -> Option<String> {
+    let counted: Vec<&Term> = terms.iter().filter(|t| t.counts()).collect();
+    let [first, .., last] = counted.as_slice() else {
+        return None;
+    };
+    let mut phrase = format!("\"{}\"", first.text);
+    for term in &counted[1..] {
+        phrase.push_str(&format!(" + \"{}\"", term.text));
+    }
+    if last.prefix {
+        phrase.push('*');
+    }
+    Some(phrase)
+}
+
+/// All the terms, minus the `together` matches.
+fn words_apart(terms: &[Term], together: &str) -> String {
+    format!("({}) NOT ({together})", all_words(terms))
 }
 
 /// Map an FTS5 `MATCH` query failure to a generic, PII-safe `StorageError`.
@@ -650,6 +776,192 @@ mod tests {
         assert!(after.is_empty(), "the delete must have run");
     }
 
+    /// Each hit's key with its section.
+    fn sectioned(results: &[SearchResult]) -> Vec<((&'static str, i64), Option<bool>)> {
+        let sections = results.iter().map(|r| r.words_together);
+        hit_keys(results).into_iter().zip(sections).collect()
+    }
+
+    #[test]
+    fn section_queries_for_typed_input() {
+        let cases = [
+            ("deploy failed", Some(r#""deploy" + "failed"*"#)),
+            (
+                "deploy failed again",
+                Some(r#""deploy" + "failed" + "again"*"#),
+            ),
+            (
+                r#""deploy failed" prod"#,
+                Some(r#""deploy failed" + "prod"*"#),
+            ),
+            (
+                r#"prod "deploy failed""#,
+                Some(r#""prod" + "deploy failed""#),
+            ),
+            (r#"prod "deploy fai"#, Some(r#""prod" + "deploy fai"*"#)),
+            // A term with no letter or digit is left out of "words together".
+            ("deploy - failed", Some(r#""deploy" + "failed"*"#)),
+            ("deploy -", None),
+            ("deploy", None),
+            (r#""deploy failed""#, None),
+        ];
+        for (input, expected) in cases {
+            let together = words_together(&sanitize_fts5_query(input));
+            assert_eq!(together.as_deref(), expected, "input: {input:?}");
+        }
+        let terms = sanitize_fts5_query("deploy - failed");
+        let together = words_together(&terms).unwrap();
+        assert_eq!(
+            words_apart(&terms, &together),
+            r#"("deploy"* "-"* "failed"*) NOT ("deploy" + "failed"*)"#
+        );
+    }
+
+    #[test]
+    fn an_old_match_with_the_words_together_comes_first() {
+        let conn = setup_db();
+        let old = screen_at(&conn, T0, "one", "the deploy failed again");
+        let old_audio = audio_at(&conn, T0 + 1, "our deploy failed");
+        let new = screen_at(&conn, T0 + 60 * MINUTE, "two", "failed to deploy");
+        let new_audio = audio_at(&conn, T0 + 61 * MINUTE, "deploy it, it failed");
+        let results = search(&conn, "deploy failed", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(
+            sectioned(&results),
+            [
+                (("audio", old_audio), Some(true)),
+                (("screen", old), Some(true)),
+                (("audio", new_audio), Some(false)),
+                (("screen", new), Some(false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_list_without_sections_says_so() {
+        let conn = setup_db();
+        screen_at(&conn, T0, "one", "failed to deploy, cluster gone");
+        for query in [
+            "deploy",
+            r#""failed to deploy""#,
+            "deploy failed",
+            "deploy -",
+        ] {
+            let results = search(&conn, query, &SearchFilter::All, 10, 0).unwrap();
+            assert_eq!(results.len(), 1, "query: {query:?}");
+            assert_eq!(results[0].words_together, None, "query: {query:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_with_both_kinds_of_match_shows_once_under_words_together() {
+        let conn = setup_db();
+        screen_at(&conn, T0, "plan", "deploy failed");
+        let together = screen_at(&conn, T0 + MINUTE, "plan", "deploy failed");
+        screen_at(&conn, T0 + 2 * MINUTE, "plan", "failed to deploy");
+        let results = search(&conn, "deploy failed", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(sectioned(&results), [(("screen", together), Some(true))]);
+    }
+
+    #[test]
+    fn blocks_already_listed_do_not_use_up_the_limit() {
+        let conn = setup_db();
+        let old = screen_at(&conn, T0 - 60 * MINUTE, "old", "failed to deploy");
+        let mut expected = Vec::new();
+        for i in 0..30 {
+            let title = format!("window {i}");
+            let id = screen_at(&conn, T0 + 2 * i, &title, "deploy failed");
+            screen_at(&conn, T0 + 2 * i + 1, &title, "failed to deploy");
+            expected.insert(0, (("screen", id), Some(true)));
+        }
+        expected.push((("screen", old), Some(false)));
+        let results = search(&conn, "deploy failed", &SearchFilter::All, 31, 0).unwrap();
+        assert_eq!(sectioned(&results), expected);
+    }
+
+    #[test]
+    fn only_the_last_word_can_be_partial_in_words_together() {
+        let conn = setup_db();
+        let full = screen_at(&conn, T0, "one", "the deploy failed");
+        let short = screen_at(&conn, T0 - MINUTE, "two", "the dep failed");
+        let find = |query| search(&conn, query, &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(
+            sectioned(&find("deploy fai")),
+            [(("screen", full), Some(true))]
+        );
+        assert_eq!(
+            sectioned(&find("dep failed")),
+            [
+                (("screen", short), Some(true)),
+                (("screen", full), Some(false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn words_split_between_title_and_text_are_apart() {
+        let conn = setup_db();
+        let split = screen_at(&conn, T0, "failed", "deploy");
+        let together = screen_at(&conn, T0 - MINUTE, "two", "deploy failed");
+        let results = search(&conn, "deploy failed", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(
+            sectioned(&results),
+            [
+                (("screen", together), Some(true)),
+                (("screen", split), Some(false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn pages_cross_the_section_boundary() {
+        let conn = setup_db();
+        for i in 0..3 {
+            screen_at(&conn, T0 + i * MINUTE, &format!("a {i}"), "deploy failed");
+            screen_at(
+                &conn,
+                T0 + i * MINUTE,
+                &format!("b {i}"),
+                "failed to deploy",
+            );
+        }
+        let full = search(&conn, "deploy failed", &SearchFilter::All, 10, 0).unwrap();
+        let sections: Vec<_> = full.iter().map(|r| r.words_together).collect();
+        assert_eq!(sections, [[Some(true); 3], [Some(false); 3]].concat());
+        let mut joined = Vec::new();
+        for offset in [0, 2, 4, 6] {
+            let page = search(&conn, "deploy failed", &SearchFilter::All, 2, offset).unwrap();
+            joined.extend(sectioned(&page));
+        }
+        assert_eq!(joined, sectioned(&full));
+    }
+
+    #[test]
+    fn every_page_size_joins_into_the_same_sections() {
+        let conn = setup_db();
+        for i in 0..3 {
+            let time = T0 + i * MINUTE;
+            let window = format!("window {i}");
+            screen_at(&conn, time, &window, "deploy failed");
+            audio_at(&conn, time + 1, "deploy failed");
+            screen_at(&conn, time + 2, &format!("other {i}"), "failed to deploy");
+            audio_at(&conn, time + 3, "failed to deploy");
+            // Its block is already under "words together".
+            screen_at(&conn, time + 4, &window, "failed to deploy");
+        }
+        let full = search(&conn, "deploy failed", &SearchFilter::All, 100, 0).unwrap();
+        let sections: Vec<_> = full.iter().map(|r| r.words_together).collect();
+        assert_eq!(sections, [[Some(true); 6], [Some(false); 6]].concat());
+        for limit in 1..=13 {
+            let mut joined = Vec::new();
+            for offset in (0..13).step_by(limit) {
+                let page =
+                    search(&conn, "deploy failed", &SearchFilter::All, limit, offset).unwrap();
+                joined.extend(sectioned(&page));
+            }
+            assert_eq!(joined, sectioned(&full), "limit {limit}");
+        }
+    }
+
     #[test]
     fn search_finds_screenshot_by_ocr_text() {
         let conn = setup_db();
@@ -795,9 +1107,12 @@ mod tests {
 
     #[test]
     fn sanitize_fts5_query_quotes_and_prefixes_tokens() {
-        assert_eq!(sanitize_fts5_query("foo bar"), "\"foo\"* \"bar\"*");
+        assert_eq!(
+            all_words(&sanitize_fts5_query("foo bar")),
+            "\"foo\"* \"bar\"*"
+        );
         // FTS5-significant punctuation stays inside the quoted literal.
-        assert_eq!(sanitize_fts5_query("foo(bar)"), "\"foo(bar)\"*");
+        assert_eq!(all_words(&sanitize_fts5_query("foo(bar)")), "\"foo(bar)\"*");
     }
 
     #[test]
@@ -823,7 +1138,8 @@ mod tests {
             ("foo\0bar", r#""foo"* "bar"*"#),
         ];
         for (input, expected) in cases {
-            assert_eq!(sanitize_fts5_query(input), expected, "input: {input:?}");
+            let query = all_words(&sanitize_fts5_query(input));
+            assert_eq!(query, expected, "input: {input:?}");
         }
     }
 
@@ -834,8 +1150,8 @@ mod tests {
         insert_test_audio(&conn); // "discussing the kubernetes deployment strategy"
         let sources = |q| kinds(&search(&conn, q, &SearchFilter::All, 10, 0).unwrap());
 
-        // Unquoted, both records hold both words.
-        assert_eq!(sources("kubernetes deployment"), ["screen", "audio"]);
+        // Unquoted, both records hold both words. Audio has them side by side.
+        assert_eq!(sources("kubernetes deployment"), ["audio", "screen"]);
         assert_eq!(sources(r#""kubernetes deployment""#), ["audio"]);
         assert_eq!(sources(r#""deployment pipeline""#), ["screen"]);
         // Wrong order, then right order but apart.
@@ -901,6 +1217,18 @@ mod tests {
             for filter in [SearchFilter::ScreenOnly, SearchFilter::AudioOnly] {
                 let result = search(&conn, query, &filter, 10, 0);
                 assert!(result.is_ok(), "query {query:?}: {:?}", result.err());
+            }
+            // `search` runs "words apart" only after a "words together" match,
+            // so run both section queries here for every input.
+            let terms = sanitize_fts5_query(query);
+            let Some(together) = words_together(&terms) else {
+                continue;
+            };
+            let apart = words_apart(&terms, &together);
+            let tx = conn.unchecked_transaction().unwrap();
+            for section in [&together, &apart] {
+                let result = find_hits(&tx, section, &SearchFilter::All, 10, &mut HashSet::new());
+                assert!(result.is_ok(), "{query:?} as {section}: {:?}", result.err());
             }
         }
     }

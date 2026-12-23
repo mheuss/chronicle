@@ -458,8 +458,8 @@ pub struct SearchHit {
     /// FTS5 rank within this hit's own source (lower is better). Not
     /// comparable across sources.
     pub rank: f64,
-    /// `true` for "Words together" and `false` for "Words apart". Left out when
-    /// the list has no sections.
+    /// Whether the typed words are side by side in this hit. Search lists the
+    /// `true` hits first. Left out when the list has no sections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words_together: Option<bool>,
 }

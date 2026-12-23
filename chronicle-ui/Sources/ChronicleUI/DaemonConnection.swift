@@ -365,7 +365,8 @@ final class DaemonConnection {
     }
 
     /// Search screenshots, audio transcripts, or both, as `filter` says.
-    /// Returns up to `limit` hits, newest first.
+    /// Returns up to `limit` hits, newest first within each section. A list
+    /// with no sections is newest first too.
     ///
     /// `limit`/`offset` are clamped into `UInt32` — the wire protocol uses
     /// `u32`, and the unchecked `UInt32(_:)` initializer would trap on a
