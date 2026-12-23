@@ -155,6 +155,19 @@ pub(crate) fn reapply_mic_gate(
     outcome.status
 }
 
+/// Turn the mic off, store the `Status` value, then run `capture_stop`. The
+/// capture stop can wait many seconds, and the mic must not record through it.
+pub(crate) async fn mic_off_then<T>(
+    audio: &impl MicControl,
+    mic_state: &AtomicU8,
+    capture_stop: impl Future<Output = T>,
+) -> T {
+    let state = map_outcome(audio.set_microphone_enabled(false));
+    mic_state.store(state as u8, Ordering::Release);
+    log::info!("stop: disabled mic, result={state:?}");
+    capture_stop.await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +213,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         settings::write_mic_setting(dir.path(), true);
         dir
+    }
+
+    #[tokio::test]
+    async fn the_mic_is_off_before_the_stop_runs() {
+        let mic = FakeMic::new();
+        let atom = AtomicU8::new(MicState::On as u8);
+        let seen = mic_off_then(&mic, &atom, async {
+            mic.calls.borrow_mut().push("capture stop");
+            MicState::from_u8(atom.load(Ordering::Acquire))
+        })
+        .await;
+        assert_eq!(*mic.calls.borrow(), vec!["stop", "capture stop"]);
+        assert_eq!(seen, MicState::Off, "Status reads off during the stop");
     }
 
     #[test]
