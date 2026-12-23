@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn search_with_punctuation_does_not_error() {
-        // FTS5-significant punctuation (parens, quotes, `*`) must be treated as
+        // FTS5-significant punctuation (parens, `*`) must be treated as
         // literal text, not query syntax — otherwise a syntax error surfaces as
         // a misleading "No matches". Regression: CHR-68.
         let conn = setup_db();
