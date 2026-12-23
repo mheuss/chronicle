@@ -14,10 +14,7 @@ struct SearchPopoverView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var query: String = ""
-    @State private var results: [SearchHit] = []
-    @State private var isLoading: Bool = false
-    @State private var requestID: UInt64 = 0
-    @State private var searchError: Bool = false
+    @State private var paging = SearchPaging()
     /// Why the daemon turned down the last model request, if it did. Cleared
     /// on the next attempt; a rejection changes no daemon state, so nothing
     /// else would ever tell the user the click did nothing.
@@ -41,7 +38,11 @@ struct SearchPopoverView: View {
     private struct SearchKey: Equatable {
         let query: String
         let filter: SearchFilter
+
+        var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     }
+
+    private var results: [SearchHit] { paging.hits }
 
     private var searchKey: SearchKey {
         SearchKey(query: query, filter: searchFilter.filter)
@@ -127,10 +128,22 @@ struct SearchPopoverView: View {
 
     /// The selection once new results land. Only a focused list keeps one.
     nonisolated static func selectionAfterResultsChange(
-        _ key: RowKey?, in results: [SearchHit], listFocused: Bool
+        _ key: RowKey?, in results: [SearchHit], listFocused: Bool, startsOver: Bool = false
     ) -> RowKey? {
         guard listFocused else { return nil }
-        return retained(key, in: results) ?? firstKey(results)
+        let kept = startsOver ? nil : retained(key, in: results)
+        return kept ?? firstKey(results)
+    }
+
+    /// The list starts over from the top when this changes. A next page leaves
+    /// it as it is.
+    struct ListStart: Equatable {
+        let reloads: Int
+        let hasHeaders: Bool
+    }
+
+    nonisolated static func listStart(_ results: [SearchHit], reloads: Int) -> ListStart {
+        ListStart(reloads: reloads, hasHeaders: results.first?.wordsTogether != nil)
     }
 
     var body: some View {
@@ -324,7 +337,7 @@ struct SearchPopoverView: View {
                             focus = .results
                             return .handled
                         }
-                    if isLoading {
+                    if paging.isSearching {
                         ProgressView().controlSize(.small)
                     }
                 }
@@ -375,9 +388,9 @@ struct SearchPopoverView: View {
     private var content: some View {
         switch Self.searchContent(
             connected: connection.isConnected,
-            queryEmpty: query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            isLoading: isLoading,
-            searchError: searchError,
+            queryEmpty: searchKey.trimmedQuery.isEmpty,
+            isLoading: paging.isSearching,
+            searchError: paging.searchFailed,
             hasResults: !results.isEmpty
         ) {
         case .disconnected:
@@ -395,51 +408,101 @@ struct SearchPopoverView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .results:
-            List(selection: $selection) {
-                ForEach(Self.sections(results)) { section in
-                    if let title = section.title {
-                        Section {
+            ScrollViewReader { proxy in
+                List(selection: $selection) {
+                    ForEach(Self.sections(results)) { section in
+                        if let title = section.title {
+                            Section {
+                                rows(section.hits)
+                            } header: {
+                                Text(title).accessibilityAddTraits(.isHeader)
+                            }
+                        } else {
                             rows(section.hits)
-                        } header: {
-                            Text(title).accessibilityAddTraits(.isHeader)
                         }
-                    } else {
-                        rows(section.hits)
                     }
+                    pageFooter
                 }
-            }
-            .listStyle(.plain)
-            .focused($focus, equals: .results)
-            .onKeyPress(.return, phases: .down) { _ in
-                guard let hit = Self.hit(for: selection, in: results) else { return .ignored }
-                open(hit)
-                return .handled
-            }
-            .onKeyPress(.upArrow, phases: .down) { _ in
-                guard Self.isFirst(selection, in: results) else { return .ignored }
-                focus = .field
-                return .handled
+                .listStyle(.plain)
+                .focused($focus, equals: .results)
+                .onKeyPress(.return, phases: .down) { _ in
+                    guard let hit = Self.hit(for: selection, in: results) else { return .ignored }
+                    open(hit)
+                    return .handled
+                }
+                .onKeyPress(.upArrow, phases: .down) { _ in
+                    guard Self.isFirst(selection, in: results) else { return .ignored }
+                    focus = .field
+                    return .handled
+                }
+                .onChange(of: Self.listStart(results, reloads: paging.reloads)) {
+                    // The list can drop its highlighted row here and keep the
+                    // selection. A new selection only shows once the list has
+                    // its new rows, so set it in a later turn.
+                    Task { startOver(proxy) }
+                }
             }
         }
     }
 
+    private func startOver(_ proxy: ScrollViewProxy) {
+        guard let first = results.first else { return }
+        selection = Self.selectionAfterResultsChange(
+            selection, in: results, listFocused: focus == .results, startsOver: true)
+        // `.top` would leave the row under the pinned header. The list can't
+        // scroll above its start, so `.bottom` lands at the top.
+        proxy.scrollTo(first.rowKey, anchor: .bottom)
+    }
+
     private func rows(_ hits: [SearchHit]) -> some View {
         ForEach(hits, id: \.rowKey) { hit in
-            switch hit.source {
-            case .screen, .audio:
-                // Not a Button: in a selectable List a row Button's click only selects.
-                ResultRow(hit: hit)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .simultaneousGesture(TapGesture().onEnded { open(hit) })
-                    .accessibilityElement(children: .combine)
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { open(hit) }
-            case .unknown:
-                ResultRow(hit: hit)
-                    .accessibilityElement(children: .combine)
-                    .selectionDisabled()
+            let isLast = hit.rowKey == results.last?.rowKey
+            row(hit)
+                // Runs when the last row appears. It runs again when a page
+                // lands and the visible last row is still the same one.
+                .task(id: isLast ? paging.pagesLoaded : nil) {
+                    if isLast { loadNextPage() }
+                }
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ hit: SearchHit) -> some View {
+        switch hit.source {
+        case .screen, .audio:
+            // Not a Button: in a selectable List a row Button's click only selects.
+            ResultRow(hit: hit)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .simultaneousGesture(TapGesture().onEnded { open(hit) })
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { open(hit) }
+        case .unknown:
+            ResultRow(hit: hit)
+                .accessibilityElement(children: .combine)
+                .selectionDisabled()
+        }
+    }
+
+    @ViewBuilder
+    private var pageFooter: some View {
+        switch paging.footer {
+        case .none:
+            EmptyView()
+        case .loading:
+            ProgressView()
+                .controlSize(.small)
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel("Loading more results")
+                .selectionDisabled()
+        case .failed:
+            HStack {
+                Text("Couldn't load more results.").foregroundStyle(.secondary)
+                Button("Try again", action: retryPage).buttonStyle(.link)
             }
+            .frame(maxWidth: .infinity)
+            .selectionDisabled()
         }
     }
 
@@ -448,39 +511,49 @@ struct SearchPopoverView: View {
     }
 
     private func runSearch(_ key: SearchKey) async {
-        let myID = requestID &+ 1
-        requestID = myID
-        // Clear any prior error the instant the user edits, before the debounce
-        // sleep — otherwise the failure message lingers for ~200ms (CHR-68).
-        searchError = false
-        let trimmed = key.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            results = []
-            isLoading = false
+        guard !key.trimmedQuery.isEmpty else {
+            paging.clear()
             return
         }
-        // Enter the loading state before the debounce so the pending window
-        // doesn't transiently render `.noMatches` while a search is queued
-        // (CHR-68). The requestID guard in the defer ensures only the latest
-        // request clears it.
-        isLoading = true
-        defer { if requestID == myID { isLoading = false } }
+        // Start before the debounce. A failure message then goes away at the first
+        // keystroke. `.noMatches` also stays hidden while a search is queued
+        // (CHR-68).
+        let request = paging.newSearch()
         try? await Task.sleep(for: .milliseconds(200))
-        if Task.isCancelled || requestID != myID { return }
-        do {
-            let hits = try await connection.search(trimmed, limit: 50, offset: 0, filter: key.filter)
-            if requestID == myID {
-                results = hits
-            }
-        } catch is CancellationError {
-            // ignore — task cancelled before the request landed
-        } catch {
-            // A non-cancellation error means the daemon or IPC failed. Surface
-            // it instead of rendering an empty result set as a misleading
-            // "No matches". See CHR-68.
-            if requestID == myID {
-                results = []
-                searchError = true
+        guard !Task.isCancelled, paging.isPending(request) else {
+            paging.cancel(request)
+            return
+        }
+        await load(request, for: key)
+    }
+
+    private func loadNextPage() {
+        guard let request = paging.nextPage() else { return }
+        let key = searchKey
+        Task { await load(request, for: key) }
+    }
+
+    private func retryPage() {
+        guard let request = paging.retry() else { return }
+        let key = searchKey
+        Task { await load(request, for: key) }
+    }
+
+    private func load(_ first: SearchPaging.Request, for key: SearchKey) async {
+        var next: SearchPaging.Request? = first
+        while let request = next {
+            next = nil
+            do {
+                let page = try await connection.search(
+                    key.trimmedQuery, limit: SearchPaging.pageSize, offset: request.offset,
+                    filter: key.filter)
+                next = paging.receive(page, for: request)
+            } catch is CancellationError {
+                paging.cancel(request)
+            } catch {
+                // The daemon or IPC failed. Say so instead of showing an empty
+                // list as "No matches" (CHR-68).
+                paging.fail(request)
             }
         }
     }

@@ -176,4 +176,51 @@ struct SearchResultNavigationTests {
         #expect(SearchPopoverView.selectionAfterResultsChange(RowKey(source: .audio, id: 4), in: results, listFocused: true) == nil)
         #expect(SearchPopoverView.selectionAfterResultsChange(nil, in: results, listFocused: true) == nil)
     }
+
+    @Test("a list that starts over selects its first selectable row, but only with focus")
+    func startOverSelectsTheFirstRow() {
+        let results = [hit(.unknown, id: 1), hit(.screen, id: 2), hit(.screen, id: 3)]
+        let key = RowKey(source: .screen, id: 3)
+        #expect(SearchPopoverView.selectionAfterResultsChange(
+            key, in: results, listFocused: true, startsOver: true) == RowKey(source: .screen, id: 2))
+        #expect(SearchPopoverView.selectionAfterResultsChange(
+            key, in: results, listFocused: false, startsOver: true) == nil)
+    }
+
+    @Test(
+        "a list starts over when its headers come or go",
+        arguments: [(nil, true), (nil, false), (true, nil), (false, nil)] as [(Bool?, Bool?)]
+    )
+    func headerChangeStartsOver(old: Bool?, new: Bool?) {
+        let before = SearchPopoverView.listStart([hit(.screen, id: 1, together: old)], reloads: 0)
+        let after = SearchPopoverView.listStart([hit(.screen, id: 1, together: new)], reloads: 0)
+        #expect(before != after)
+    }
+
+    @Test("a list starts over when a reload lands")
+    func reloadStartsOver() {
+        let results = [hit(.screen, id: 1)]
+        #expect(
+            SearchPopoverView.listStart(results, reloads: 0)
+                != SearchPopoverView.listStart(results, reloads: 1))
+    }
+
+    @Test(
+        "the next page does not start the list over or move the selection",
+        arguments: [(nil, nil), (true, true), (true, false), (false, false)] as [(Bool?, Bool?)]
+    )
+    func nextPageKeepsTheList(listed: Bool?, page: Bool?) throws {
+        var paging = SearchPaging()
+        let first = paging.newSearch()
+        _ = paging.receive((0..<50).map { hit(.screen, id: $0, together: listed) }, for: first)
+        let before = SearchPopoverView.listStart(paging.hits, reloads: paging.reloads)
+        let request = paging.nextPage()
+        let next = try #require(request)
+        _ = paging.receive((50..<100).map { hit(.screen, id: $0, together: page) }, for: next)
+        #expect(paging.hits.count == 100)
+        #expect(SearchPopoverView.listStart(paging.hits, reloads: paging.reloads) == before)
+        let key = RowKey(source: .screen, id: 45)
+        #expect(SearchPopoverView.selectionAfterResultsChange(
+            key, in: paging.hits, listFocused: true) == key)
+    }
 }
