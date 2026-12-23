@@ -47,7 +47,7 @@ struct Term {
 
 impl Term {
     /// Whether this term counts toward the two terms that sections need. A term
-    /// with no letter or digit finds nothing, so it does not count.
+    /// with no letter or digit does not, because punctuation alone finds nothing.
     fn counts(&self) -> bool {
         self.text.chars().any(char::is_alphanumeric)
     }
@@ -62,11 +62,11 @@ pub(crate) fn search(
 ) -> Result<Vec<SearchResult>> {
     // FTS5 parses the MATCH argument as query syntax, so raw user input with
     // punctuation (parens, quotes, `*`, ...) triggers a syntax error that would
-    // otherwise surface to the user as a misleading "No matches". Convert the
-    // input into quoted terms via `sanitize_fts5_query` so arbitrary
-    // input is safe. A query with no alphanumeric characters has no search
-    // terms, so return empty rather than building a degenerate MATCH
-    // expression. See CHR-68 / CHR-63.
+    // otherwise surface to the user as a misleading "No matches". Split the
+    // input into terms with `sanitize_fts5_query`. The query builders quote
+    // each term, so arbitrary input is safe. A query with no alphanumeric
+    // characters has no search terms, so return empty rather than building a
+    // degenerate MATCH expression. See CHR-68 / CHR-63.
     if !query.chars().any(char::is_alphanumeric) {
         return Ok(Vec::new());
     }
@@ -139,7 +139,7 @@ fn load_page(tx: &Transaction, sections: &[Section]) -> rusqlite::Result<Vec<Sea
 }
 
 /// The newest `want` results, with screen and audio merged by time. Skips
-/// screenshots whose block is in `seen`, and adds the blocks it returns.
+/// screenshots whose block is in `seen`, and adds each new block it reads.
 fn find_hits(
     tx: &Transaction,
     match_query: &str,
@@ -161,7 +161,8 @@ fn find_hits(
     Ok(hits)
 }
 
-/// The newest matching screenshot of each block, newest first.
+/// The newest matching screenshot of each block that is not in `seen`, newest
+/// first.
 ///
 /// Row id stands in for capture time, so the read can stop early. A new code
 /// path that inserts old screenshots would break this order.
@@ -1106,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_fts5_query_quotes_and_prefixes_tokens() {
+    fn a_word_becomes_a_quoted_prefix_term() {
         assert_eq!(
             all_words(&sanitize_fts5_query("foo bar")),
             "\"foo\"* \"bar\"*"
