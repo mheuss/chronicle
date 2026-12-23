@@ -107,6 +107,8 @@ const LATER_LIMIT: Duration = Duration::from_secs(60);
 const BACKOFF_START: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(600);
 const REAP_LIMIT: Duration = Duration::from_secs(5);
+/// The error replies in a row that end a worker (ADR-023).
+const MAX_ERRORS: u32 = 3;
 
 /// The largest image the daemon will send, and the worker will read.
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -161,6 +163,8 @@ struct Worker {
     replies: BufReader<ChildStdout>,
     /// True once it has sent a text reply.
     has_succeeded: bool,
+    /// Error replies since its last text reply.
+    errors: u32,
 }
 
 impl Worker {
@@ -178,6 +182,7 @@ impl Worker {
             stdin,
             replies: BufReader::new(stdout),
             has_succeeded: false,
+            errors: 0,
         })
     }
 
@@ -308,11 +313,26 @@ impl OcrClient {
         match worker.ask(&bytes, limit).await {
             Ok(reply) => {
                 self.hold_down_works |= self.hold_down;
-                if matches!(reply, Reply::Text(_)) {
-                    worker.has_succeeded = true;
-                    self.barren = 0;
+                match reply {
+                    Reply::Text(_) => {
+                        worker.has_succeeded = true;
+                        worker.errors = 0;
+                        self.barren = 0;
+                    }
+                    Reply::Error(_) => worker.errors += 1,
                 }
-                self.worker = Some(worker);
+                if worker.errors < MAX_ERRORS {
+                    self.worker = Some(worker);
+                    return Ok(reply);
+                }
+                log::warn!(
+                    "the OCR worker answered {MAX_ERRORS} images in a row with errors, \
+                     so it is being replaced"
+                );
+                if !worker.has_succeeded {
+                    self.note_barren();
+                }
+                worker.end().await;
                 Ok(reply)
             }
             Err(e) => {
@@ -652,6 +672,62 @@ read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#;
             while client.extract(&p).await.is_ok() {}
             assert_eq!(client.barren, 1, "{script}");
             assert!(client.next_launch.is_some(), "{script}");
+        }
+    }
+
+    /// Answers with the worker's pid, or with an error for an image holding
+    /// `bad`.
+    const ERRS_ON_BAD: &str = r#"
+while read -r len; do
+    data=$(dd bs=1 count="$len" 2>/dev/null)
+    case "$data" in
+        *bad*) printf '{"error":"x"}\n' ;;
+        *) printf '{"text":"%s"}\n' "$$" ;;
+    esac
+done"#;
+
+    #[tokio::test]
+    async fn a_worker_that_returns_only_errors_is_replaced() {
+        let mut client = scripted(ERRS_ON_BAD, LONG, LONG);
+        let (_bad, bad) = temp_image(b"bad");
+        let (_good, good) = temp_image(b"good");
+        let first = text(client.extract(&good).await);
+        for left in [true, true, false] {
+            let reply = client.extract(&bad).await.unwrap();
+            assert_eq!(reply, Reply::Error("x".into()));
+            assert_eq!(client.worker.is_some(), left);
+        }
+        assert!(client.next_launch.is_none(), "that worker had succeeded");
+        assert_ne!(text(client.extract(&good).await), first);
+    }
+
+    #[tokio::test]
+    async fn a_text_reply_resets_the_error_count() {
+        let mut client = scripted(ERRS_ON_BAD, LONG, LONG);
+        let (_bad, bad) = temp_image(b"bad");
+        let (_good, good) = temp_image(b"good");
+        let first = text(client.extract(&good).await);
+        for errors in [1, 2, 2] {
+            for _ in 0..errors {
+                client.extract(&bad).await.unwrap();
+            }
+            assert_eq!(text(client.extract(&good).await), first);
+        }
+    }
+
+    #[tokio::test]
+    async fn workers_that_return_only_errors_back_off() {
+        let mut client = scripted(ERRS_ON_BAD, LONG, LONG);
+        let (_bad, bad) = temp_image(b"bad");
+        for barren in 1..=3 {
+            for _ in 0..3 {
+                assert!(client.next_launch.is_none());
+                client.extract(&bad).await.unwrap();
+            }
+            assert_eq!(client.barren, barren);
+            let wait = client.next_launch.take().unwrap() - Instant::now();
+            assert!(wait > backoff(barren) - LONG / 2, "{wait:?}");
+            assert!(wait <= backoff(barren), "{wait:?}");
         }
     }
 

@@ -154,6 +154,9 @@ later one in its process. A child can be killed.
 - **Limits:** a worker gets 5 minutes per image until its first text reply, then
   60 s. The first Vision call after an install takes about 27 s. A worker that
   misses its limit is killed. That screenshot stays without text.
+- **Errors:** a worker that answers 3 images in a row with an error is killed.
+  The next screenshot launches a new one. A text reply resets the count, even
+  an empty one. Those 3 screenshots stay without text.
 - **Back-off:** if a worker ends without sending one text reply, the next
   launch waits 30 s. A failed launch gets the same wait. The wait doubles each
   time, up to 10 minutes. One text reply resets it. Jobs wait in the queue

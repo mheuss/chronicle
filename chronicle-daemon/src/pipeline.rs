@@ -791,6 +791,33 @@ read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#;
         );
     }
 
+    /// The first worker sends one text and then only errors. Every later one
+    /// sends text.
+    #[tokio::test]
+    async fn ocr_loop_stores_text_after_a_worker_that_returns_only_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("launched");
+        let script = format!(
+            r#"
+marker='{}'
+if [ -e "$marker" ]; then broken=; else broken=1; : > "$marker"; fi
+n=0
+while read -r len; do
+    data=$(dd bs=1 count="$len" 2>/dev/null)
+    n=$((n + 1))
+    if [ -n "$broken" ] && [ "$n" -gt 1 ]; then
+        printf '{{"error":"x"}}\n'
+    else
+        printf '{{"text":"saw %s"}}\n' "$data"
+    fi
+done"#,
+            marker.display()
+        );
+        let texts = ocr_texts(&script, &[b"a", b"b", b"c", b"d", b"e", b"f"]).await;
+        let saw = |name: &str| Some(format!("saw {name}"));
+        assert_eq!(texts, [saw("a"), None, None, None, saw("e"), saw("f")]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn ocr_loop_takes_no_jobs_during_the_back_off() {
         let (storage, _dir) = temp_storage().await;
