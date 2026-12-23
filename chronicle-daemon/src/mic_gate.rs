@@ -228,6 +228,19 @@ mod tests {
         assert_eq!(seen, MicState::Off, "Status reads off during the stop");
     }
 
+    #[tokio::test]
+    async fn a_failed_mic_off_still_runs_the_capture_stop() {
+        let mut mic = FakeMic::new();
+        mic.stop = MicToggleOutcome::Failed { reason: "x".into() };
+        let atom = AtomicU8::new(MicState::On as u8);
+        let ran = mic_off_then(&mic, &atom, async { true }).await;
+        assert!(ran);
+        assert_eq!(
+            MicState::from_u8(atom.load(Ordering::Acquire)),
+            MicState::Error
+        );
+    }
+
     #[test]
     fn stop_never_reads_permission() {
         let dir = intent_on();

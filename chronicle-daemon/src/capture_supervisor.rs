@@ -3040,7 +3040,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn stop_capture_publishes_the_phase() {
+    async fn stop_capture_turns_the_mic_off_and_publishes_the_phase() {
         let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;
         let mut s = clear_supervisor(
@@ -3054,7 +3054,13 @@ mod tests {
         );
         s.phase_mirror
             .store(CapturePhase::Live as u8, Ordering::Release);
+        s.mic_state_atom
+            .store(MicState::On as u8, Ordering::Release);
         assert_eq!(s.stop_capture(&audio).await, ReconcileOutcome::Stopped);
         assert_eq!(phase(&s), CapturePhase::Recovering);
+        assert_eq!(
+            MicState::from_u8(s.mic_state_atom.load(Ordering::Acquire)),
+            MicState::Off
+        );
     }
 }
