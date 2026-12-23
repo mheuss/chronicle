@@ -172,6 +172,18 @@ struct SearchPagingTests {
         #expect(third.offset == 50)
     }
 
+    @Test("a short reload ends the list", arguments: [Int64(0), 3])
+    func shortReloadEndsTheList(count: Int64) throws {
+        var paging = loaded(hits(0..<50))
+        let next = try takeNext(&paging)
+        let reload = try takeFollowUp(&paging, hits(50..<100, together: true), for: next)
+        let followUp = paging.receive(hits(200..<200 + count), for: reload)
+        #expect(followUp == nil)
+        #expect(ids(paging) == Array(200..<200 + count))
+        let third = paging.nextPage()
+        #expect(third == nil)
+    }
+
     @Test("a page that moves on to words apart keeps the list")
     func togetherThenApartIsFine() throws {
         var paging = loaded(hits(0..<50, together: true))
@@ -305,5 +317,14 @@ struct SearchPagingTests {
         #expect(paging.isSearching)
         paging.cancel(new)
         #expect(!paging.isSearching)
+    }
+
+    @Test("a cancelled new search does not let the old list grow")
+    func cancelledSearchLeavesTheOldListAlone() {
+        var paging = loaded(hits(0..<50))
+        paging.cancel(paging.newSearch())
+        #expect(ids(paging) == Array(0..<50))
+        let next = paging.nextPage()
+        #expect(next == nil)
     }
 }

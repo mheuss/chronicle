@@ -45,6 +45,8 @@ struct SearchPaging {
     mutating func newSearch() -> Request {
         searchFailed = false
         failed = nil
+        // The old list belongs to another search, so it can't get more pages.
+        reachedEnd = true
         return request(.first)
     }
 
