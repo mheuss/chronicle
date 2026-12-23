@@ -1631,6 +1631,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     if let Some(code) = exit_watchdog_code(loop_poisoned, loop_exit) {
         spawn_exit_watchdog(POISON_EXIT_GRACE, code);
     }
+    // Before any shutdown wait, so the mic doesn't record through them. Nothing
+    // starts the mic once the event loop has ended.
+    mic_gate::mic_off(&audio_pipeline, &mic_state_atom);
     // Set when an owned task/thread panic is OBSERVED during shutdown — for
     // the provision join below, the panic itself may have happened much
     // earlier and only surfaces here, since nothing clears `provision_task`

@@ -155,16 +155,21 @@ pub(crate) fn reapply_mic_gate(
     outcome.status
 }
 
-/// Turn the mic off, store the `Status` value, then run `capture_stop`. The
-/// capture stop can wait many seconds, and the mic must not record through it.
+/// Turn the mic off and store the `Status` value. The saved setting stays.
+pub(crate) fn mic_off(audio: &impl MicControl, mic_state: &AtomicU8) {
+    let state = map_outcome(audio.set_microphone_enabled(false));
+    mic_state.store(state as u8, Ordering::Release);
+    log::info!("stop: disabled mic, result={state:?}");
+}
+
+/// Turn the mic off, then run `capture_stop`. The capture stop can wait many
+/// seconds, and the mic must not record through it.
 pub(crate) async fn mic_off_then<T>(
     audio: &impl MicControl,
     mic_state: &AtomicU8,
     capture_stop: impl Future<Output = T>,
 ) -> T {
-    let state = map_outcome(audio.set_microphone_enabled(false));
-    mic_state.store(state as u8, Ordering::Release);
-    log::info!("stop: disabled mic, result={state:?}");
+    mic_off(audio, mic_state);
     capture_stop.await
 }
 

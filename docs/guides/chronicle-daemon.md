@@ -169,7 +169,11 @@ Triggered by `SIGINT` (Ctrl-C) or `SIGTERM`, by a failed first start after a
 grant, or by the permission monitor or `ocr_loop` stopping (item 16). Each
 enters the same ordered teardown that cascades through the system. After a
 failed first start after a grant, an exit watchdog ends the process with status
-4 if the teardown takes longer than 15 s:
+4 if the teardown takes longer than 15 s.
+
+The mic goes off first, before any of these waits (CHR-217). The saved mic
+setting stays, so the next start turns the mic back on. The rest runs in this
+order:
 
 1. `supervisor.shutdown()` — stops SCStream and joins `capture_store_loop`. The
    join waits up to `STOP_JOIN_LIMIT` (10 s). It then logs an error and detaches
