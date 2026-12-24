@@ -28,8 +28,8 @@ pub(crate) mod search;
 pub use error::{Result, StorageError};
 pub use models::{
     APP_GROUP_ID, AudioSegment, AudioSegmentMetadata, CleanupOutcome, CleanupStats, DataRootError,
-    PendingTranscription, Screenshot, ScreenshotMetadata, SearchFilter, SearchResult, SearchSource,
-    StorageConfig, StorageStatus, data_root,
+    PendingOcr, PendingTranscription, Screenshot, ScreenshotMetadata, SearchFilter, SearchResult,
+    SearchSource, StorageConfig, StorageStatus, data_root,
 };
 pub use playback_cache::{PreparedPlayback, PreparedRange, RangeFile};
 /// Largest accepted `retention_days`. Exposed so a caller can validate or
@@ -40,6 +40,7 @@ pub use playback_cache::{PreparedPlayback, PreparedRange, RangeFile};
 /// the more precise path and says where the bound is enforced. This re-export
 /// exists for callers outside the crate, which cannot see that module.
 pub use retention::MAX_RETENTION_DAYS;
+pub use screenshots::MAX_OCR_ATTEMPTS;
 
 /// A predicate the cleanup batch loop calls to ask whether it should stop.
 ///
@@ -196,6 +197,60 @@ impl Storage {
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
             screenshots::complete_ocr(&conn, id, &image_path, &text)
+        })
+        .await?
+    }
+
+    /// Count one failed OCR attempt against the row at `id` holding
+    /// `image_path`. Returns false when nothing changed: the row is gone, holds
+    /// another image, or already has a result.
+    pub async fn record_failed_ocr(&self, id: i64, image_path: &Path) -> Result<bool> {
+        let pool = self.pool.clone();
+        let image_path = image_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            screenshots::record_failed_ocr(&conn, id, &image_path)
+        })
+        .await?
+    }
+
+    /// Stop trying OCR on the row at `id` holding `image_path`. Returns false
+    /// in the same cases as [`Storage::record_failed_ocr`].
+    pub async fn give_up_ocr(&self, id: i64, image_path: &Path) -> Result<bool> {
+        let pool = self.pool.clone();
+        let image_path = image_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            screenshots::give_up_ocr(&conn, id, &image_path)
+        })
+        .await?
+    }
+
+    /// Up to `limit` rows that need OCR and have exactly `attempts` failed
+    /// attempts, below `below_id`, newest id first. A row at
+    /// [`MAX_OCR_ATTEMPTS`] is given up, so ask for fewer.
+    pub async fn pending_ocr(
+        &self,
+        attempts: u32,
+        below_id: i64,
+        limit: u32,
+    ) -> Result<Vec<PendingOcr>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            screenshots::pending_ocr(&conn, attempts, below_id, limit)
+        })
+        .await?
+    }
+
+    /// Whether `pending_ocr` would still return the row at `id` for `attempts`,
+    /// with the same `image_path`.
+    pub async fn needs_ocr(&self, id: i64, image_path: &Path, attempts: u32) -> Result<bool> {
+        let pool = self.pool.clone();
+        let image_path = image_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            screenshots::needs_ocr(&conn, id, &image_path, attempts)
         })
         .await?
     }
