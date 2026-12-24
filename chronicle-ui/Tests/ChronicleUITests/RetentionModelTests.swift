@@ -97,14 +97,18 @@ struct RetentionModelTests {
         #expect(model.error == RetentionCopy.needsDaemonUpdate)
     }
 
-    @Test func aLostReplyIsUnconfirmedAndNeverResent() async {
-        for error in [IPCError.connectionClosed, .replyTimedOut, .notConnected] {
+    @Test func anyOtherFailureIsUnconfirmedAndNeverResent() async {
+        let failures: [IPCError] = [
+            .connectionClosed, .replyTimedOut, .notConnected, .malformedResponse("x"),
+            .daemonError("x", code: .unknown), .daemonError("x", code: nil),
+        ]
+        for error in failures {
             daemon.replies = [.failure(error)]
             await model.choose(90, using: daemon)
             #expect(model.error == RetentionCopy.unconfirmed)
             #expect(!model.isBusy)
         }
-        #expect(daemon.sent.count == 3)
+        #expect(daemon.sent.count == failures.count)
     }
 
     @Test func aLostReplyToAConfirmedRequestIsUnconfirmedToo() async throws {
@@ -126,6 +130,15 @@ struct RetentionModelTests {
         await model.choose(90, using: daemon)
         model.settingsOpened()
         #expect(model.error == nil)
+    }
+
+    @Test func reopeningSettingsDropsAnOldQuestion() async {
+        daemon.replies = [reply(ok: false, .days(30), asks: loss)]
+        await model.choose(7, using: daemon)
+        #expect(model.isAsking)
+        model.settingsOpened()
+        #expect(!model.isAsking)
+        #expect(daemon.sent.count == 1)
     }
 
     @Test func aSecondChoiceWhileOneIsOutIsIgnored() async {

@@ -39,8 +39,10 @@ final class RetentionModel {
         isAsking = false
     }
 
-    /// An error describes one attempt, so it doesn't outlive the window.
+    /// An error describes one attempt, and a question's counts go stale, so
+    /// neither outlives the window.
     func settingsOpened() {
+        isAsking = false
         error = nil
     }
 
