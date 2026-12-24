@@ -133,8 +133,8 @@ impl OcrBackfill {
         }
         loop {
             self.ocr.ready().await;
-            // Before the row check, so a live job for this row has stored its
-            // result by then.
+            // Before the row check, so a live job for this row has recorded its
+            // outcome by then.
             self.live.idle().await;
             match self
                 .storage
@@ -148,7 +148,7 @@ impl OcrBackfill {
                     return Some(OcrOutcome::Stop);
                 }
             }
-            // Checked last, so nothing waits between this and the image.
+            // Checked last. A live job that arrives later overlaps this image.
             if self.live.is_idle() {
                 break;
             }
