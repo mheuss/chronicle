@@ -155,7 +155,8 @@ where
     Ok(())
 }
 
-/// What `record_ocr` did with one result.
+/// What `record_ocr` did with one result. A row that was deleted or replaced
+/// meanwhile stays as it is, whatever the outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OcrOutcome {
     /// OCR finished and the write did not fail. The row may have kept an
@@ -173,7 +174,7 @@ pub(crate) enum OcrOutcome {
 }
 
 /// Turn one OCR result into a change to the row at `row_id`. An attempt is
-/// counted after it fails, so a shutdown costs none.
+/// counted after it fails, so a job that shutdown cancels costs none.
 pub(crate) async fn record_ocr(
     storage: &Storage,
     row_id: i64,
