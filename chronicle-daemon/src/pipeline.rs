@@ -1184,8 +1184,7 @@ done"#,
         looping.abort();
     }
 
-    /// Backfill could otherwise pick the same image up again and spend a second
-    /// attempt on it.
+    /// Until it is written, the row still reads as pending.
     #[tokio::test]
     async fn a_job_counts_until_its_row_is_written() {
         use crate::pipeline::sinks::OcrSink;
