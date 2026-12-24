@@ -55,6 +55,7 @@ final class FrameLoader {
             touch(request)
             lastDelivered = lastNumber
             onScreen = request
+            trim()
             deliver(request, image)
             return
         }
@@ -108,7 +109,10 @@ final class FrameLoader {
         if let newest = mine.last, newest.number > lastDelivered {
             lastDelivered = newest.number
             if image != nil { onScreen = request }
+            trim()
             newest.deliver(request, image)
+        } else {
+            trim()
         }
         startDecodes()
     }
@@ -117,7 +121,10 @@ final class FrameLoader {
         images[request] = image
         heldBytes += Self.bytes(image)
         order.append(request)
-        while heldBytes > limitBytes, let index = order.firstIndex(where: { $0 != onScreen && $0 != request }) {
+    }
+
+    private func trim() {
+        while heldBytes > limitBytes, let index = order.firstIndex(where: { $0 != onScreen }) {
             let oldest = order.remove(at: index)
             if let dropped = images.removeValue(forKey: oldest) { heldBytes -= Self.bytes(dropped) }
         }
@@ -141,17 +148,26 @@ final class FrameLoader {
     }
 
     nonisolated private static func decodeNow(_ request: Request) -> CGImage? {
-        let url = URL(fileURLWithPath: request.path) as CFURL
-        guard let source = CGImageSourceCreateWithURL(url, [kCGImageSourceShouldCache: false] as CFDictionary)
+        // ImageIO logs the path of a file it can't open, so it only gets the bytes.
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: request.path)),
+              let source = CGImageSourceCreateWithData(
+                  data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let maxPixels = request.maxPixels ?? longerSide(of: source)
         else { return nil }
-        guard let maxPixels = request.maxPixels else {
-            return CGImageSourceCreateImageAtIndex(
-                source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
-        }
+        // At full size too: an image from `CGImageSourceCreateImageAtIndex` is
+        // decoded again each time it is drawn.
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixels,
         ] as CFDictionary)
+    }
+
+    nonisolated private static func longerSide(of source: CGImageSource) -> Int? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int
+        else { return nil }
+        return max(width, height)
     }
 }

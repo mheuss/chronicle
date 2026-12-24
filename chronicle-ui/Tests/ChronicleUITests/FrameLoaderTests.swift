@@ -128,7 +128,7 @@ struct FrameLoaderTests {
     }
 
     @Test func thePictureOnScreenIsNeverDropped() async {
-        let loader = loader(limitBytes: 800)
+        let loader = loader(limitBytes: 850)
         show("shown", in: loader)
         await started(["shown"])
         decoder.finish("shown")
@@ -136,11 +136,76 @@ struct FrameLoaderTests {
         loader.prepare([request("n1"), request("n2")])
         await started(["shown", "n1", "n2"])
         decoder.finish("n1")
-        decoder.finish("n2")
         _ = await waitUntil { loader.heldBytes == 800 }
+        // A taller picture, so the size held shows that `n1` was dropped for it.
+        decoder.finish("n2", Self.image(height: 11))
+        #expect(await waitUntil { loader.heldBytes == 840 })
         show("shown", in: loader)
         #expect(decoder.started == ["shown", "n1", "n2"])
         #expect(shown.paths == ["shown", "shown"])
+    }
+
+    @Test func aPicturePastTheLimitGoesOnceItLeavesTheScreen() async {
+        let loader = loader(limitBytes: 1_000)
+        show("big", in: loader)
+        await started(["big"])
+        decoder.finish("big", Self.image(height: 100))
+        _ = await waitUntil { shown.paths == ["big"] }
+        #expect(loader.heldBytes == 4_000)
+        show("small", in: loader)
+        await started(["big", "small"])
+        decoder.finish("small")
+        _ = await waitUntil { shown.paths == ["big", "small"] }
+        #expect(loader.heldBytes == 400)
+    }
+
+    @Test func anOlderDecodeNeverReplacesAHeldPicture() async {
+        let loader = loader()
+        show("a", in: loader)
+        await started(["a"])
+        decoder.finish("a")
+        _ = await waitUntil { shown.paths == ["a"] }
+        show("b", in: loader)
+        await started(["a", "b"])
+        show("a", in: loader)
+        decoder.finish("b")
+        _ = await waitUntil { loader.heldBytes == 800 }
+        #expect(shown.paths == ["a", "a"])
+    }
+
+    @Test func showingAPictureThatIsDecodingDoesNotDecodeItAgain() async {
+        let loader = loader()
+        loader.prepare([request("a")])
+        await started(["a"])
+        show("a", in: loader)
+        loader.prepare([request("b")])
+        await started(["a", "b"])
+        #expect(decoder.started == ["a", "b"])
+        decoder.finish("a")
+        #expect(await waitUntil { shown.paths == ["a"] })
+        decoder.finish("b")
+    }
+
+    /// `last` starts only after anything the cancel left behind.
+    @Test(arguments: [true, false])
+    func aCancelDropsPicturesThatHaveNotStarted(ahead: Bool) async {
+        let loader = loader()
+        if ahead {
+            loader.prepare([request("a"), request("b"), request("c")])
+        } else {
+            for path in ["a", "b", "c"] { show(path, in: loader) }
+        }
+        await started(["a", "b"])
+        loader.cancel()
+        decoder.finish("a")
+        _ = await waitUntil { loader.heldBytes == 400 }
+        decoder.finish("b")
+        _ = await waitUntil { loader.heldBytes == 800 }
+        show("last", in: loader)
+        _ = await waitUntil { decoder.started.last == "last" }
+        #expect(decoder.started == ["a", "b", "last"])
+        #expect(shown.paths.isEmpty)
+        for path in ["c", "last"] { decoder.finish(path) }
     }
 
     @Test func aCancelledPictureIsNotDelivered() async {
@@ -176,6 +241,7 @@ struct FrameLoaderTests {
         #expect(small?.width == 160)
         let full = await FrameLoader.decodeFile(.init(path: url.path, maxPixels: nil))
         #expect(full?.width == 640)
+        #expect(full?.height == 320)
         let missing = await FrameLoader.decodeFile(.init(path: url.path + "x", maxPixels: nil))
         #expect(missing == nil)
     }
