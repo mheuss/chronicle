@@ -67,7 +67,7 @@ chronicle-daemon/crates/storage/src/
 ├── files.rs           Date-bucketed path generation, directory creation
 ├── screenshots.rs     Insert, get, get_timeline, update_ocr_text
 ├── audio.rs           Insert, get, transcript writes, pending-transcription queries
-├── screen_timeline.rs  Pure screen rules: when each display was recorded (ADR-027)
+├── screen_timeline.rs  Pure screen rules: recorded time, the picture for a moment, breaks, runs (ADR-027)
 ├── search.rs          Unified FTS5 search across screenshots and audio
 ├── media.rs           Path allocation, canonicalization, recursive walk, delete
 ├── retention.rs       Batch cleanup, orphan file sweep

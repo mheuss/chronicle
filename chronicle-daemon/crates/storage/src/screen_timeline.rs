@@ -1,8 +1,9 @@
-//! Rules for when each display was recorded, and which picture stands for a
-//! moment (ADR-027). No I/O.
+//! Rules for what was on each display when (ADR-027). No I/O.
 //!
 //! Times are clock milliseconds. Every interval includes its start and not its
 //! end.
+
+use crate::playback_timeline::GAP_MS;
 
 /// How long a picture from before `spans_since` stands for. Also how far after
 /// a span's end a picture still belongs to that span, as after a crash.
@@ -288,6 +289,150 @@ fn stepped(stretches: &[Stretch], placed: &[Placed], from: i64, to: i64, step: i
         }
     }
     out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakReason {
+    Ended(EndReason),
+    /// Another display was recorded in this break, and this one was not. After a
+    /// stop with a reason, it holds to the end of the break, even once the other
+    /// display stops too.
+    NotRecorded,
+}
+
+/// One reason inside a break. `None` means nothing is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BreakPart {
+    pub from: i64,
+    pub to: i64,
+    pub reason: Option<BreakReason>,
+}
+
+/// Unrecorded time on one display. `start` and `end` are the true edges, even
+/// outside the range asked for. `None` means no recorded time on that side.
+/// `parts` cover the break inside the range only, with no gap between them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Break {
+    pub start: Option<i64>,
+    pub end: Option<i64>,
+    pub parts: Vec<BreakPart>,
+}
+
+/// The breaks of one display that touch `[lo, hi)`. `others` is the recorded
+/// time of every other display. `other_spans` is their merged spans. When this
+/// display's stop has a reason, they decide when another display was recorded
+/// again.
+pub fn breaks(
+    own: &[Stretch],
+    others: &[Stretch],
+    other_spans: &[Stretch],
+    lo: i64,
+    hi: i64,
+) -> Vec<Break> {
+    uncovered(own, lo, hi)
+        .into_iter()
+        .map(|(a, b)| {
+            let next = own.partition_point(|s| s.start < b);
+            let before = own[..next].iter().rev().find(|s| s.end <= a);
+            let start = before.map(|s| s.end);
+            Break {
+                start,
+                end: own.get(next).map(|s| s.start),
+                parts: parts(before.copied(), others, other_spans, a, b),
+            }
+        })
+        .collect()
+}
+
+fn parts(
+    before: Option<Stretch>,
+    others: &[Stretch],
+    other_spans: &[Stretch],
+    a: i64,
+    b: i64,
+) -> Vec<BreakPart> {
+    let part = |from, to, reason| BreakPart { from, to, reason };
+    let elsewhere = Some(BreakReason::NotRecorded);
+    if let Some((stopped, reason)) = before.and_then(|s| Some((s.end, s.reason?))) {
+        let first = other_spans.partition_point(|s| s.start < stopped);
+        let again = other_spans[first..]
+            .iter()
+            .find(|s| s.end > s.start)
+            .map_or(b, |s| s.start.clamp(a, b));
+        return [
+            part(a, again, Some(BreakReason::Ended(reason))),
+            part(again, b, elsewhere),
+        ]
+        .into_iter()
+        .filter(|p| p.from < p.to)
+        .collect();
+    }
+    let mut out = Vec::new();
+    let mut at = a;
+    for (from, to) in uncovered(others, a, b) {
+        if at < from {
+            out.push(part(at, from, elsewhere));
+        }
+        out.push(part(from, to, None));
+        at = to;
+    }
+    if at < b {
+        out.push(part(at, b, elsewhere));
+    }
+    out
+}
+
+/// Intervals joined where they overlap, touch, or lie within `gap`.
+pub fn join(intervals: impl IntoIterator<Item = (i64, i64)>, gap: i64) -> Vec<(i64, i64)> {
+    let mut sorted: Vec<(i64, i64)> = intervals.into_iter().filter(|(a, b)| a < b).collect();
+    sorted.sort_unstable();
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for (start, end) in sorted {
+        match out.last_mut() {
+            Some(last) if start.saturating_sub(last.1) <= gap => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
+
+/// Time when a display or a sound source was recorded, breaks of `GAP_MS` or
+/// less joined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Runs {
+    /// Cut to the range asked for.
+    pub runs: Vec<(i64, i64)>,
+    /// The end of the last run before the range. `None` when a run holds the
+    /// range's start, or none came before.
+    pub previous_end: Option<i64>,
+    /// The start of the first run after the range. `None` when a run goes on
+    /// past the range's end, or none comes after.
+    pub next_start: Option<i64>,
+}
+
+/// `recorded` holds every recorded interval that touches the range, and the
+/// nearest one on each side of it.
+pub fn runs(recorded: impl IntoIterator<Item = (i64, i64)>, lo: i64, hi: i64) -> Runs {
+    let joined = join(recorded, GAP_MS);
+    let crosses = |t: i64| joined.iter().any(|&(a, b)| a < t && t < b);
+    Runs {
+        previous_end: joined
+            .iter()
+            .rev()
+            .map(|r| r.1)
+            .find(|&end| end <= lo)
+            .filter(|_| !joined.iter().any(|&(a, b)| a <= lo && lo < b)),
+        next_start: joined
+            .iter()
+            .map(|r| r.0)
+            .find(|&start| start >= hi)
+            .filter(|_| !crosses(hi)),
+        runs: joined
+            .iter()
+            .map(|&(a, b)| (a.max(lo), b.min(hi)))
+            .filter(|(a, b)| a < b)
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -694,5 +839,192 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn ended(reason: EndReason) -> Option<BreakReason> {
+        Some(BreakReason::Ended(reason))
+    }
+
+    fn part(from: i64, to: i64, reason: Option<BreakReason>) -> BreakPart {
+        BreakPart { from, to, reason }
+    }
+
+    #[test]
+    fn every_stored_reason_reaches_its_break() {
+        for reason in EndReason::ALL {
+            let own = [stretch(0, 100, Some(reason)), stretch(500, 600, None)];
+            assert_eq!(
+                breaks(&own, &[], &[], 200, 300),
+                [Break {
+                    start: Some(100),
+                    end: Some(500),
+                    parts: vec![part(200, 300, ended(reason))],
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn a_break_with_no_stored_reason_has_none() {
+        let own = [stretch(0, 100, None)];
+        assert_eq!(
+            breaks(&own, &[], &[], 50, 300),
+            [Break {
+                start: Some(100),
+                end: None,
+                parts: vec![part(100, 300, None)],
+            }]
+        );
+    }
+
+    #[test]
+    fn time_before_the_first_recording_is_a_break_with_no_start() {
+        let own = [stretch(500, 600, None)];
+        let found = breaks(&own, &[], &[], 0, 550);
+        assert_eq!((found[0].start, found[0].end), (None, Some(500)));
+    }
+
+    #[test]
+    fn a_resume_without_this_display_changes_the_reason() {
+        let own = [stretch(0, 100, Some(Paused))];
+        let other = [
+            stretch(0, 100, Some(Paused)),
+            stretch(200, 300, Some(Paused)),
+        ];
+        assert_eq!(
+            breaks(&own, &other, &other, 0, 1_000)[0].parts,
+            [
+                part(100, 200, ended(Paused)),
+                part(200, 1_000, Some(BreakReason::NotRecorded)),
+            ]
+        );
+        assert_eq!(
+            breaks(&own, &other, &other, 400, 500)[0].parts,
+            [part(400, 500, Some(BreakReason::NotRecorded))],
+            "the answer holds past the other display's own stop"
+        );
+    }
+
+    #[test]
+    fn a_display_that_froze_first_keeps_its_reason_until_a_restart() {
+        let own = [stretch(0, 100, Some(Fault))];
+        let other = [stretch(0, 115, Some(Fault)), stretch(200, 300, None)];
+        assert_eq!(
+            breaks(&own, &other, &other, 0, 300)[0].parts,
+            [
+                part(100, 200, ended(Fault)),
+                part(200, 300, Some(BreakReason::NotRecorded)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unexplained_break_follows_the_other_display() {
+        let own = [stretch(0, 100, None)];
+        let other = [stretch(150, 200, Some(Paused)), stretch(250, 260, None)];
+        assert_eq!(
+            breaks(&own, &other, &other, 0, 300)[0].parts,
+            [
+                part(100, 150, None),
+                part(150, 200, Some(BreakReason::NotRecorded)),
+                part(200, 250, None),
+                part(250, 260, Some(BreakReason::NotRecorded)),
+                part(260, 300, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn runs_join_ten_seconds_and_no_more() {
+        let found = runs([(0, 1_000), (11_000, 12_000), (22_001, 23_000)], 0, 30_000);
+        assert_eq!(found.runs, [(0, 12_000), (22_001, 23_000)]);
+    }
+
+    #[test]
+    fn a_run_goes_on_through_sound_with_no_picture() {
+        let screen = [(0, 60_000)];
+        let sound = [(50_000, 90_000)];
+        let found = runs(screen.into_iter().chain(sound), 0, 100_000);
+        assert_eq!(found.runs, [(0, 90_000)]);
+    }
+
+    #[test]
+    fn runs_outside_the_range_give_the_nearest_edges() {
+        let recorded = [(0, 1_000), (50_000, 60_000), (100_000, 110_000)];
+        let quiet = runs(recorded, 20_000, 30_000);
+        assert!(quiet.runs.is_empty());
+        assert_eq!(quiet.previous_end, Some(1_000));
+        assert_eq!(quiet.next_start, Some(50_000));
+
+        let inside = runs(recorded, 52_000, 55_000);
+        assert_eq!(inside.runs, [(52_000, 55_000)]);
+        assert_eq!((inside.previous_end, inside.next_start), (None, None));
+
+        let ends_there = runs(recorded, 50_000, 60_000);
+        assert_eq!(ends_there.previous_end, None);
+        assert_eq!(ends_there.next_start, Some(100_000));
+    }
+
+    #[test]
+    fn a_run_joined_across_the_ranges_edge_holds_it() {
+        let found = runs([(0, 1_000), (9_000, 20_000)], 5_000, 30_000);
+        assert_eq!(found.runs, [(5_000, 20_000)]);
+        assert_eq!(found.previous_end, None);
+    }
+
+    #[test]
+    fn another_display_that_starts_at_the_stop_leaves_no_time_for_its_reason() {
+        let own = [stretch(0, 100, Some(Paused))];
+        let other = [stretch(100, 300, None)];
+        assert_eq!(
+            breaks(&own, &other, &other, 0, 300)[0].parts,
+            [part(100, 300, Some(BreakReason::NotRecorded))]
+        );
+    }
+
+    #[test]
+    fn an_empty_span_elsewhere_is_no_restart() {
+        let own = [stretch(0, 100, Some(Paused))];
+        let spans = [stretch(150, 150, None), stretch(200, 300, None)];
+        assert_eq!(
+            breaks(&own, &spans[1..], &spans, 0, 300)[0].parts,
+            [
+                part(100, 200, ended(Paused)),
+                part(200, 300, Some(BreakReason::NotRecorded)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_range_can_end_while_only_another_display_is_recorded() {
+        let own = [stretch(0, 100, None)];
+        let other = [stretch(150, 300, None)];
+        assert_eq!(
+            breaks(&own, &other, &other, 0, 250)[0].parts,
+            [
+                part(100, 150, None),
+                part(150, 250, Some(BreakReason::NotRecorded)),
+            ]
+        );
+    }
+
+    #[test]
+    fn joining_takes_nested_empty_and_unsorted_intervals() {
+        let intervals = [(50, 60), (0, 100), (10, 20), (300, 300), (110, 120)];
+        assert_eq!(join(intervals, 10), [(0, 120)]);
+    }
+
+    #[test]
+    fn runs_that_touch_the_range_are_the_nearest_edges() {
+        let recorded = [
+            (0, 1_000),
+            (20_000, 30_000),
+            (60_000, 70_000),
+            (90_000, 95_000),
+        ];
+        let found = runs(recorded, 30_000, 60_000);
+        assert!(found.runs.is_empty());
+        assert_eq!(found.previous_end, Some(30_000));
+        assert_eq!(found.next_start, Some(60_000));
     }
 }
