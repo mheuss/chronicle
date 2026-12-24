@@ -202,7 +202,8 @@ pub struct Placed {
 }
 
 /// Every picture inside `stretches`, with the time it stands for. Pictures with
-/// one time collapse to the highest id, so no moment has two.
+/// one time collapse to the highest id, so no moment has two. The first and last
+/// picture given are taken as the first and last of their stretch.
 pub fn place(stretches: &[Stretch], pictures: &[Picture]) -> Vec<Placed> {
     let mut sorted = pictures.to_vec();
     sorted.sort_by_key(|p| (p.at, std::cmp::Reverse(p.id)));
@@ -234,7 +235,8 @@ pub fn place(stretches: &[Stretch], pictures: &[Picture]) -> Vec<Placed> {
 ///
 /// With a `step` of 0 each picture stands for its exact time. With a larger
 /// one, each step of the clock gets one picture for each stretch in it, or none
-/// when no picture stands there. The steps don't depend on the range.
+/// when no picture stands there. The steps don't depend on the range. `step` is
+/// never negative.
 pub fn frames(
     stretches: &[Stretch],
     placed: &[Placed],
@@ -615,8 +617,11 @@ mod tests {
         let placed = place(&s, &pics(&times));
         for step in [0, 1] {
             let (out, complete_to) = frames(&s, &placed, 0, end, step);
-            assert_eq!(out.len(), MAX_FRAMES, "step {step}");
+            assert_eq!(out, placed[..MAX_FRAMES], "step {step}");
             assert_eq!(complete_to, MAX_FRAMES as i64, "step {step}");
+            let (rest, complete_to) = frames(&s, &placed, complete_to, end, step);
+            assert_eq!(rest, placed[MAX_FRAMES..], "step {step}");
+            assert_eq!(complete_to, end, "step {step}");
         }
         let placed = place(&s, &pics(&times[..MAX_FRAMES]));
         let (out, complete_to) = frames(&s, &placed, 0, end - 1, 0);
@@ -625,6 +630,16 @@ mod tests {
             (MAX_FRAMES, end - 1),
             "a list that just fits is not cut"
         );
+    }
+
+    #[test]
+    fn a_step_is_whole_when_the_range_starts_or_ends_inside_it() {
+        let s = [stretch(0, 9_000, None)];
+        let placed = place(&s, &pics(&[0, 2_500, 5_500]));
+        let (out, complete_to) = frames(&s, &placed, 3_000, 5_000, 2_000);
+        let frame = |id, from, to| Placed { id, from, to };
+        assert_eq!(out, [frame(1, 2_000, 4_000), frame(2, 4_000, 6_000)]);
+        assert_eq!(complete_to, 5_000);
     }
 
     #[test]
