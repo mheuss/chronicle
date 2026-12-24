@@ -105,8 +105,9 @@ impl PassReport {
     }
 
     /// Passes in a row that failed, this one included. `before` is the count
-    /// before it. A completed image resets the count. A pass with neither a
-    /// completed image nor a failure leaves it as it was.
+    /// before it. A completed image resets the count. A pass that ended early
+    /// counts as failed. One with no completed image and no failure leaves the
+    /// count as it was.
     fn failing_passes(&self, before: u32) -> u32 {
         if self.completed > 0 {
             0
@@ -237,8 +238,8 @@ impl OcrBackfill {
                 break;
             }
         }
-        // A child of another build would write over the model cache that the
-        // live worker is using.
+        // A child of another build could write over the model cache that the
+        // live worker is using (ADR-023).
         if self.exe.has_changed() {
             log::warn!("OCR backfill is off until the daemon restarts: its binary has changed");
             return Some(OcrOutcome::Stop);

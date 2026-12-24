@@ -1881,11 +1881,11 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         // headroom inside the launch agent's 30s ExitTimeOut — which this was
         // never the sole consumer of, and is less so now that the provision
         // wait above can add up to 5s. The other steps between them
-        // (`ipc_server.shutdown`, the engine stop in `supervisor.shutdown`,
-        // `stop_ocr`, the bridge join, the audio-store await, the two backfill
-        // joins) have no ceiling of their own. The store loop join in
-        // `supervisor.shutdown` stops at `STOP_JOIN_LIMIT`. The loop watchdog ends
-        // the process if the whole shutdown outruns `SIGNAL_DEADLINE` or
+        // (`ipc_server.shutdown`, `stop_ocr`, the bridge join, the audio-store
+        // await, the two backfill joins) have no ceiling of their own. In
+        // `supervisor.shutdown`, the engine stop waits up to 5 s for each stream,
+        // and the store loop join stops at `STOP_JOIN_LIMIT`. The loop watchdog
+        // ends the process if the whole shutdown outruns `SIGNAL_DEADLINE` or
         // `SHUTDOWN_LIMIT`.
         // The three graces (provision, drain, cleanup) differ in what expiry
         // does. The provision wait
