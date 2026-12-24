@@ -286,8 +286,9 @@ again, up to 100 ms later. Without a pause, a run took the lock back almost at
 once. A write could then miss every gap. That is why the run sleeps for 170 ms
 after each full batch.
 
-A change of period needs the same lock. It waits for a running batch to commit,
-and the next batch uses it.
+A change of period needs the same lock. It waits for a running batch to commit.
+A longer period then applies from the next batch. A shorter one waits for the
+next run.
 
 Deleting a screenshot also removes its text from the search index. More text
 makes a batch hold the lock for longer. A test program purged synthetic

@@ -143,8 +143,8 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 ///
 /// Do not raise this to silence the "cleanup still running" warning. No
 /// value here bounds anything: `busy_timeout` is 5000 ms
-/// (`crates/storage/src/schema.rs`), so a contended commit can outlast any
-/// grace, and the timeout arm re-awaits to completion either way.
+/// (`crates/storage/src/schema.rs`), so a batch waiting for the lock can outlast
+/// any grace, and the timeout arm re-awaits to completion either way.
 const CLEANUP_GRACE: Duration = Duration::from_millis(600);
 
 /// launchd's `ExitTimeOut` for the daemon's agent: SIGKILL follows SIGTERM by
