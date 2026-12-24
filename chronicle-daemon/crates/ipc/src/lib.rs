@@ -456,7 +456,7 @@ pub struct SearchHit {
     /// FTS5 snippet with `<b>...</b>` markup around matched substrings.
     pub snippet: String,
     /// FTS5 rank within this hit's own source (lower is better). Not
-    /// comparable across sources.
+    /// comparable across sources or sections.
     pub rank: f64,
     /// Whether the typed words are side by side in this hit. Search lists the
     /// `true` hits first. Left out when the list has no sections.
