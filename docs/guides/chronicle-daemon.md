@@ -165,6 +165,15 @@ later one in its process. A child can be killed.
   stdin closes, so it can't outlive the daemon.
 - **Finding it:** it shows up as a second `chronicle-daemon` process. Find it
   with `pgrep -f -- --ocr-worker`.
+- **Model cache:** Vision keeps its compiled models in
+  `~/Library/Caches/<bundle identifier>/`. A different `HOME` doesn't move that
+  folder. On 2026-12-23 a dev build with the installed app's identifier replaced
+  the models. The app's OCR then failed on every image until a restart. The
+  cause was inferred from the times, not reproduced. So a plain cargo build
+  embeds `dev.heuss.chronicle.daemon.dev`. Only `scripts/make-app.sh` asks
+  `build.rs` for the installed app's `dev.heuss.chronicle.daemon`, through
+  `CHRONICLE_DAEMON_BUNDLE_ID`. A test in `tests/ocr_worker.rs` and a check in
+  `make-app.sh` hold each side to its identifier.
 
 ### Shutdown
 

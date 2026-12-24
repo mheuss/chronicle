@@ -37,6 +37,7 @@ if [ "$CONFIG" = "dist" ]; then
 fi
 
 GUIDE="docs/guides/signing-and-notarization.md"
+DAEMON_ID="dev.heuss.chronicle.daemon"
 
 # The app group ID is defined in five files. If one differs, the UI looks for
 # the socket in the wrong place and nothing reports it, so compare them first.
@@ -148,7 +149,7 @@ echo "Building chronicle-daemon ($BUILD_CONFIG)..."
 if [ "$BUILD_CONFIG" = "release" ]; then
     CARGO_ARGS+=(--release)
 fi
-CARGO_JSON="$(CHRONICLE_BUILD_NUMBER="$BUILD" cargo build "${CARGO_ARGS[@]}")"
+CARGO_JSON="$(CHRONICLE_BUILD_NUMBER="$BUILD" CHRONICLE_DAEMON_BUNDLE_ID="$DAEMON_ID" cargo build "${CARGO_ARGS[@]}")"
 DAEMON_BIN="$(/usr/bin/python3 -c 'import json, sys
 for line in sys.stdin:
     m = json.loads(line)
@@ -233,7 +234,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 STAGE="$WORK/app/Chronicle.app"
 CONTENTS="$STAGE/Contents"
-AGENT_PLIST="dev.heuss.chronicle.daemon.plist"
+AGENT_PLIST="$DAEMON_ID.plist"
 
 echo "Assembling Chronicle.app..."
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Library/LaunchAgents"
@@ -274,9 +275,18 @@ sign() {
 }
 
 echo "Signing Chronicle.app..."
-sign --identifier dev.heuss.chronicle.daemon --entitlements "$DAEMON_ENT" "$CONTENTS/MacOS/chronicle-daemon"
+sign --identifier "$DAEMON_ID" --entitlements "$DAEMON_ENT" "$CONTENTS/MacOS/chronicle-daemon"
 sign --entitlements "$UI_ENT" "$STAGE"
 codesign --verify --strict --deep --verbose=2 "$STAGE"
+
+embedded_id="$(launchctl plist __TEXT,__info_plist "$CONTENTS/MacOS/chronicle-daemon" | sed -nE 's/^[[:space:]]*"CFBundleIdentifier" = "(.*)";$/\1/p')"
+if [ "$embedded_id" != "$DAEMON_ID" ]; then
+    echo "The bundled daemon embeds the identifier '$embedded_id'; expected $DAEMON_ID" >&2
+    exit 1
+fi
+# Run by hand, this copy would share the installed app's Vision model cache
+# (CHR-238). The next cargo build puts a development one back.
+rm -f "$DAEMON_BIN"
 
 for code in "$CONTENTS/MacOS/chronicle-daemon" "$STAGE"; do
     name="${code#"$WORK/app/"}"
