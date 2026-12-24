@@ -1,4 +1,4 @@
-//! Rules for what was on each display when (ADR-027). No I/O.
+//! Rules for when each display was recorded (ADR-027). No I/O.
 //!
 //! Times are clock milliseconds. Every interval includes its start and not its
 //! end.
@@ -80,8 +80,9 @@ pub struct Rules {
 }
 
 /// Spans that overlap or touch, joined. A joined stretch takes the reason of
-/// the span that ends last. Empty spans stay, because a crash can leave one
-/// with pictures after it.
+/// the span that ends last. When two end together, a stored reason beats none,
+/// and of two stored ones the later start wins. Empty spans stay, because a crash
+/// can leave one with pictures after it.
 pub fn merge_spans(spans: &[Span]) -> Vec<Stretch> {
     let mut sorted = spans.to_vec();
     sorted.sort_by_key(|s| (s.start, s.end));
@@ -98,7 +99,7 @@ pub fn merge_spans(spans: &[Span]) -> Vec<Stretch> {
             }
             _ => out.push(Stretch {
                 start: s.start,
-                end: s.end.max(s.start),
+                end: s.end,
                 reason: s.reason,
             }),
         }
@@ -107,7 +108,7 @@ pub fn merge_spans(spans: &[Span]) -> Vec<Stretch> {
 }
 
 /// The parts of `[lo, hi)` that `stretches` leave open. `stretches` is sorted
-/// and disjoint.
+/// and disjoint. An empty stretch splits the open time around it.
 pub fn uncovered(stretches: &[Stretch], lo: i64, hi: i64) -> Vec<(i64, i64)> {
     let mut out = Vec::new();
     let mut at = lo;
@@ -136,8 +137,9 @@ pub fn coverage(
     let mut times: Vec<i64> = pictures.iter().map(|p| p.at).collect();
     times.sort_unstable();
     times.dedup();
-    // The flag marks a part that sets the reason. A picture within a minute of a
-    // span leaves the span's reason alone. Any other picture outside the spans clears it.
+    // The flag marks a part that sets the reason. A picture within a minute
+    // after a span leaves the span's reason alone. Any other picture outside the
+    // spans clears it.
     let mut parts: Vec<(Stretch, bool)> = spans.iter().map(|s| (*s, true)).collect();
     for (i, &at) in times.iter().enumerate() {
         let next = spans.partition_point(|s| s.start <= at);
@@ -145,7 +147,7 @@ pub fn coverage(
         if before.is_some_and(|s| at < s.end) {
             continue;
         }
-        let tail = before.filter(|s| at >= rules.spans_since && at - s.end <= PICTURE_MS);
+        let tail = before.filter(|s| at - s.end <= PICTURE_MS);
         let start = tail.map_or(at, |s| s.end);
         let len = if at < rules.spans_since {
             PICTURE_MS
@@ -245,6 +247,79 @@ mod tests {
         let a = span(0, 100, Some(Paused));
         let b = span(50, 100, None);
         assert_eq!(merge_spans(&[a, b]), [stretch(0, 100, Some(Paused))]);
+    }
+
+    #[test]
+    fn of_two_reasons_at_one_end_the_later_start_wins() {
+        let a = span(0, 100, Some(Paused));
+        let b = span(50, 100, Some(Locked));
+        for spans in [[a, b], [b, a]] {
+            assert_eq!(merge_spans(&spans), [stretch(0, 100, Some(Locked))]);
+        }
+    }
+
+    #[test]
+    fn open_time_is_cut_to_the_range() {
+        let s = [stretch(10, 20, None), stretch(30, 40, None)];
+        assert_eq!(uncovered(&s, 0, 50), [(0, 10), (20, 30), (40, 50)]);
+        assert_eq!(uncovered(&s, 15, 35), [(20, 30)]);
+        assert_eq!(uncovered(&s, 20, 30), [(20, 30)]);
+        assert_eq!(uncovered(&s, 10, 20), []);
+        assert_eq!(uncovered(&[], 0, 5), [(0, 5)]);
+        assert_eq!(uncovered(&[stretch(5, 5, None)], 0, 9), [(0, 5), (5, 9)]);
+    }
+
+    #[test]
+    fn a_picture_inside_a_span_adds_nothing() {
+        let paused = span(T, T + 100, Some(Paused));
+        let expected = [stretch(T, T + 100, Some(Paused))];
+        assert_eq!(covered(&[paused], &[T, T + 50, T + 99]), expected);
+    }
+
+    #[test]
+    fn a_picture_at_a_spans_end_is_outside_it() {
+        let expected = [stretch(T, T + 2_100, None)];
+        assert_eq!(covered(&[span(T, T + 100, None)], &[T + 100]), expected);
+    }
+
+    #[test]
+    fn a_picture_at_a_spans_start_leaves_the_break_before_it() {
+        let a = span(T, T + 100, Some(Paused));
+        let b = span(T + 1_000, T + 2_000, None);
+        let expected = [
+            stretch(T, T + 100, Some(Paused)),
+            stretch(T + 1_000, T + 2_000, None),
+        ];
+        assert_eq!(covered(&[a, b], &[T + 1_000]), expected);
+        assert_eq!(covered(&[b, a], &[T + 1_000]), expected, "in any order");
+    }
+
+    #[test]
+    fn pictures_count_in_any_order() {
+        let crashed = [span(T, T + 100, None)];
+        let times = [T + 5_000, T + 1_000, T + 90_000, T + 3_000];
+        let mut sorted = times;
+        sorted.sort_unstable();
+        assert_eq!(covered(&crashed, &times), covered(&crashed, &sorted));
+        assert_eq!(covered(&crashed, &times)[0], stretch(T, T + 7_000, None));
+    }
+
+    #[test]
+    fn an_empty_span_with_no_picture_covers_nothing() {
+        assert_eq!(covered(&[span(T, T, None)], &[]), []);
+    }
+
+    #[test]
+    fn an_old_picture_just_after_a_span_belongs_to_it_too() {
+        // Only a clock set back past the update leaves a span from before
+        // `spans_since`.
+        let since = RULES.spans_since;
+        let quit = span(since - 30_000, since - 25_000, Some(Quit));
+        let new = since + 22_000;
+        let all = covered(&[quit], &[since - 11_000, new]);
+        assert_eq!(all, [stretch(since - 30_000, new + 2_000, Some(Quit))]);
+        let later = covered(&[quit], &[new]);
+        assert_eq!(later, all, "the older picture makes no difference");
     }
 
     #[test]
