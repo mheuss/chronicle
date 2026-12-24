@@ -22,6 +22,8 @@ mod qos;
 mod retention_task;
 mod session_lock;
 mod settings;
+#[expect(dead_code, reason = "nothing calls it yet")]
+mod span_recorder;
 mod stall_watch;
 
 use std::sync::Arc;

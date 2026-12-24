@@ -1,0 +1,495 @@
+//! Records when each display was being captured (ADR-027).
+//!
+//! Updates go out on an unbounded channel, so a slow or stuck disk never holds up
+//! a capture stop.
+
+use std::time::{Duration, Instant};
+
+use chronicle_storage::screen_timeline::EndReason;
+use tokio::sync::mpsc;
+
+/// Extensions come every 30 s. The stall check runs every 5 s, so a second of
+/// slack keeps a tick that runs early from waiting for the next one.
+const EXTEND_AFTER: Duration = Duration::from_secs(29);
+/// Clocks that move more than this far apart between two checks count as a clock
+/// change. A sleep that is handled late looks the same.
+const CLOCK_STEP_MS: i64 = 2_000;
+
+/// One moment on both clocks. The uptime clock stops while the Mac sleeps.
+#[derive(Debug, Clone, Copy)]
+pub struct Moment {
+    pub wall_ms: i64,
+    pub uptime: Instant,
+}
+
+impl Moment {
+    pub fn at(uptime: Instant) -> Self {
+        Self {
+            wall_ms: chrono::Utc::now().timestamp_millis(),
+            uptime,
+        }
+    }
+}
+
+/// The state of one span. A later update with the same key replaces it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanUpdate {
+    pub key: u64,
+    pub display_id: u32,
+    pub start: i64,
+    pub end: i64,
+    /// `None` while the display is still being captured.
+    pub reason: Option<EndReason>,
+}
+
+struct Live {
+    key: u64,
+    display_id: u32,
+    start: i64,
+    /// The end sent last.
+    end: i64,
+    count: u64,
+    /// The last check that saw the buffer count move.
+    moved: Moment,
+}
+
+impl Live {
+    fn update(&self, end: i64, reason: Option<EndReason>) -> SpanUpdate {
+        SpanUpdate {
+            key: self.key,
+            display_id: self.display_id,
+            start: self.start,
+            end: end.max(self.start),
+            reason,
+        }
+    }
+}
+
+pub struct SpanRecorder {
+    updates: mpsc::UnboundedSender<Vec<SpanUpdate>>,
+    /// A display quiet for this long is frozen.
+    frozen_after: Duration,
+    live: Vec<Live>,
+    checked: Option<Moment>,
+    extended: Option<Instant>,
+    next_key: u64,
+}
+
+impl SpanRecorder {
+    pub fn new(updates: mpsc::UnboundedSender<Vec<SpanUpdate>>, frozen_after: Duration) -> Self {
+        Self {
+            updates,
+            frozen_after,
+            live: Vec::new(),
+            checked: None,
+            extended: None,
+            next_key: 0,
+        }
+    }
+
+    /// Capture started. Opens one span for each display at `began_ms`, or now if
+    /// that is earlier. A real start must pass a time from before its first stream,
+    /// because a display can send pictures while the next one is still starting.
+    pub fn started(
+        &mut self,
+        began_ms: i64,
+        now: Moment,
+        counts: impl Iterator<Item = (u32, u64)>,
+    ) {
+        self.live = counts
+            .map(|(display_id, count)| {
+                self.next_key += 1;
+                Live {
+                    key: self.next_key,
+                    display_id,
+                    start: began_ms.min(now.wall_ms),
+                    end: now.wall_ms,
+                    count,
+                    moved: now,
+                }
+            })
+            .collect();
+        self.checked = Some(now);
+        self.extended = Some(now.uptime);
+        self.send(self.live.iter().map(|l| l.update(l.end, None)).collect());
+    }
+
+    /// One stall check while capture runs.
+    pub fn observe(&mut self, now: Moment, counts: impl Iterator<Item = (u32, u64)>) {
+        if self.live.is_empty() {
+            return;
+        }
+        if self.clock_stepped(now) {
+            log::info!("the wall clock jumped; starting new capture spans");
+            self.close_at_last_end(EndReason::ClockChanged);
+            self.started(now.wall_ms, now, counts);
+            return;
+        }
+        self.checked = Some(now);
+        self.note_counts(now, counts);
+        if self
+            .extended
+            .is_some_and(|t| now.uptime.saturating_duration_since(t) < EXTEND_AFTER)
+        {
+            return;
+        }
+        self.extended = Some(now.uptime);
+        let mut moved = Vec::new();
+        for l in &mut self.live {
+            if l.moved.wall_ms > l.end {
+                l.end = l.moved.wall_ms;
+                moved.push(l.update(l.end, None));
+            }
+        }
+        self.send(moved);
+    }
+
+    /// Capture is stopping. Closes every open span. A frozen display ends where
+    /// it last made progress, and any other ends now. After a clock change,
+    /// each ends at the end sent last.
+    pub fn stopped(
+        &mut self,
+        now: Moment,
+        reason: EndReason,
+        counts: impl Iterator<Item = (u32, u64)>,
+    ) {
+        if self.live.is_empty() {
+            return;
+        }
+        log::info!(
+            "capture spans ended: displays={} reason={}",
+            self.live.len(),
+            reason.as_str()
+        );
+        // A sleep that was handled only after the wake looks like this too.
+        if self.clock_stepped(now) {
+            self.close_at_last_end(reason);
+            return;
+        }
+        self.note_counts(now, counts);
+        let frozen_after = self.frozen_after;
+        let closed = self
+            .live
+            .drain(..)
+            .map(|l| {
+                let quiet = now.uptime.saturating_duration_since(l.moved.uptime);
+                let end = if quiet >= frozen_after {
+                    l.moved.wall_ms
+                } else {
+                    now.wall_ms
+                };
+                l.update(end, Some(reason))
+            })
+            .collect();
+        self.send(closed);
+    }
+
+    fn clock_stepped(&self, now: Moment) -> bool {
+        self.checked.is_some_and(|then| {
+            let wall = now.wall_ms - then.wall_ms;
+            let uptime = now.uptime.saturating_duration_since(then.uptime);
+            (wall - uptime.as_millis() as i64).abs() > CLOCK_STEP_MS
+        })
+    }
+
+    fn note_counts(&mut self, now: Moment, counts: impl Iterator<Item = (u32, u64)>) {
+        for (l, (display_id, count)) in self.live.iter_mut().zip(counts) {
+            debug_assert_eq!(l.display_id, display_id, "counts out of start order");
+            if count != l.count {
+                l.count = count;
+                l.moved = now;
+            }
+        }
+    }
+
+    fn close_at_last_end(&mut self, reason: EndReason) {
+        let closed = self
+            .live
+            .drain(..)
+            .map(|l| l.update(l.end, Some(reason)))
+            .collect();
+        self.send(closed);
+    }
+
+    /// Never waits and never fails. With no writer left, spans are lost and
+    /// capture goes on.
+    fn send(&self, updates: Vec<SpanUpdate>) {
+        if !updates.is_empty() && self.updates.send(updates).is_err() {
+            log::debug!("no span writer; capture spans not stored");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WALL: i64 = 1_700_000_000_000;
+    const FROZEN: Duration = Duration::from_secs(10);
+
+    /// A recorder with a clock the test moves.
+    struct Rig {
+        recorder: SpanRecorder,
+        sent: mpsc::UnboundedReceiver<Vec<SpanUpdate>>,
+        now: Moment,
+        counts: Vec<(u32, u64)>,
+    }
+
+    impl Rig {
+        fn started(displays: &[u32]) -> Self {
+            let (tx, sent) = mpsc::unbounded_channel();
+            let mut rig = Self {
+                recorder: SpanRecorder::new(tx, FROZEN),
+                sent,
+                now: Moment {
+                    wall_ms: WALL,
+                    uptime: Instant::now(),
+                },
+                counts: displays.iter().map(|&d| (d, 0)).collect(),
+            };
+            rig.recorder
+                .started(WALL, rig.now, rig.counts.clone().into_iter());
+            rig
+        }
+
+        fn pass(&mut self, seconds: u64) {
+            self.now.wall_ms += seconds as i64 * 1_000;
+            self.now.uptime += Duration::from_secs(seconds);
+        }
+
+        /// One stall check 5 s on. The displays in `moving` got a buffer.
+        fn tick(&mut self, moving: &[u32]) {
+            self.pass(5);
+            for (display, count) in &mut self.counts {
+                *count += u64::from(moving.contains(display));
+            }
+            self.recorder
+                .observe(self.now, self.counts.clone().into_iter());
+        }
+
+        fn stop(&mut self, reason: EndReason) {
+            self.recorder
+                .stopped(self.now, reason, self.counts.clone().into_iter());
+        }
+
+        /// Everything sent so far, as (key, display, start, end, reason). Times
+        /// are seconds after `WALL`.
+        fn take(&mut self) -> Vec<(u64, u32, i64, i64, Option<EndReason>)> {
+            let mut out = Vec::new();
+            while let Ok(batch) = self.sent.try_recv() {
+                out.extend(batch.into_iter().map(|u| {
+                    let s = |t: i64| (t - WALL) / 1_000;
+                    (u.key, u.display_id, s(u.start), s(u.end), u.reason)
+                }));
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn a_start_opens_one_span_for_each_display() {
+        let mut rig = Rig::started(&[1, 2]);
+        assert_eq!(rig.take(), [(1, 1, 0, 0, None), (2, 2, 0, 0, None)]);
+    }
+
+    #[test]
+    fn spans_grow_every_thirty_seconds_in_one_send() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.take();
+        for _ in 0..5 {
+            rig.tick(&[1, 2]);
+        }
+        assert_eq!(rig.take(), [], "nothing before 30 s");
+        rig.tick(&[1, 2]);
+        let batch = rig.sent.try_recv().expect("one send at 30 s");
+        assert_eq!(batch.len(), 2, "both displays share it");
+        assert!(batch.iter().all(|u| u.end == WALL + 30_000));
+        assert!(rig.sent.try_recv().is_err());
+        for _ in 0..6 {
+            rig.tick(&[1, 2]);
+        }
+        assert_eq!(rig.take(), [(1, 1, 0, 60, None), (2, 2, 0, 60, None)]);
+    }
+
+    #[test]
+    fn a_quiet_display_grows_only_to_where_it_last_moved() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.take();
+        for i in 0..6 {
+            rig.tick(if i < 5 { &[1, 2] } else { &[1] });
+        }
+        assert_eq!(rig.take(), [(1, 1, 0, 30, None), (2, 2, 0, 25, None)]);
+        for _ in 0..6 {
+            rig.tick(&[1]);
+        }
+        assert_eq!(rig.take(), [(1, 1, 0, 60, None)], "nothing new to write");
+    }
+
+    #[test]
+    fn a_stop_ends_each_span_now_with_the_reason() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.pass(3);
+        rig.take();
+        rig.stop(EndReason::Paused);
+        let paused = Some(EndReason::Paused);
+        assert_eq!(rig.take(), [(1, 1, 0, 8, paused), (2, 2, 0, 8, paused)]);
+        rig.stop(EndReason::Quit);
+        assert_eq!(rig.take(), [], "the first reason stays");
+    }
+
+    #[test]
+    fn a_picture_from_a_slow_start_leaves_the_break_before_it() {
+        use chronicle_storage::screen_timeline::{BreakReason, merge_spans};
+        use chronicle_storage::screen_timeline::{Picture, Rules, Span, breaks, coverage};
+        let mut rig = Rig::started(&[1]);
+        rig.tick(&[1]);
+        rig.stop(EndReason::Paused);
+        rig.pass(20);
+        let began = rig.now.wall_ms;
+        rig.pass(3);
+        rig.recorder
+            .started(began, rig.now, rig.counts.clone().into_iter());
+        let mut spans = std::collections::BTreeMap::new();
+        while let Ok(batch) = rig.sent.try_recv() {
+            for u in batch {
+                let (start, end, reason) = (u.start, u.end, u.reason);
+                spans.insert(u.key, Span { start, end, reason });
+            }
+        }
+        let spans: Vec<Span> = spans.into_values().collect();
+        // Stamped a second before the start was over.
+        let picture = Picture {
+            id: 1,
+            at: rig.now.wall_ms - 1_000,
+        };
+        let rules = Rules {
+            spans_since: 0,
+            capture_interval_ms: 2_000,
+        };
+        let own = coverage(&merge_spans(&spans), &[picture], rules, 0);
+        let found = breaks(&own, &merge_spans(&spans), &[], &[], WALL, rig.now.wall_ms);
+        assert_eq!(found.len(), 1, "{own:?}");
+        assert_eq!(
+            (found[0].start, found[0].end),
+            (Some(WALL + 5_000), Some(began))
+        );
+        let reason = Some(BreakReason::Ended(EndReason::Paused));
+        assert!(found[0].parts.iter().all(|p| p.reason == reason));
+    }
+
+    #[test]
+    fn a_clock_set_back_during_a_start_opens_the_span_now() {
+        let mut rig = Rig::started(&[1]);
+        rig.stop(EndReason::Paused);
+        rig.take();
+        rig.recorder
+            .started(WALL + 60_000, rig.now, rig.counts.clone().into_iter());
+        assert_eq!(rig.take(), [(2, 1, 0, 0, None)]);
+    }
+
+    #[test]
+    fn a_frozen_display_ends_where_it_last_moved() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.tick(&[1]);
+        rig.tick(&[1]);
+        rig.take();
+        rig.stop(EndReason::Fault);
+        let fault = Some(EndReason::Fault);
+        assert_eq!(rig.take(), [(1, 1, 0, 15, fault), (2, 2, 0, 5, fault)]);
+    }
+
+    #[test]
+    fn a_buffer_since_the_last_check_counts_at_the_stop() {
+        let mut rig = Rig::started(&[1]);
+        rig.pass(12);
+        rig.counts[0].1 += 1;
+        rig.take();
+        rig.stop(EndReason::Paused);
+        assert_eq!(rig.take(), [(1, 1, 0, 12, Some(EndReason::Paused))]);
+    }
+
+    #[test]
+    fn a_clock_change_closes_at_the_last_end_and_opens_new_spans() {
+        for step in [3_600, -3_600, 3, -3] {
+            let mut rig = Rig::started(&[1]);
+            for _ in 0..7 {
+                rig.tick(&[1]);
+            }
+            rig.take();
+            rig.now.wall_ms += step * 1_000;
+            rig.tick(&[1]);
+            let at = 40 + step;
+            assert_eq!(
+                rig.take(),
+                [
+                    (1, 1, 0, 30, Some(EndReason::ClockChanged)),
+                    (2, 1, at, at, None),
+                ],
+                "step {step}"
+            );
+            for _ in 0..6 {
+                rig.tick(&[1]);
+            }
+            assert_eq!(rig.take(), [(2, 1, at, at + 30, None)], "step {step}");
+        }
+    }
+
+    #[test]
+    fn a_two_second_drift_is_not_a_clock_change() {
+        for drift in [2_000, -2_000] {
+            let mut rig = Rig::started(&[1]);
+            rig.take();
+            rig.now.wall_ms += drift;
+            rig.tick(&[1]);
+            assert_eq!(rig.take(), [], "drift {drift}");
+        }
+    }
+
+    #[test]
+    fn small_corrections_do_not_add_up_to_a_clock_change() {
+        let mut rig = Rig::started(&[1]);
+        rig.take();
+        for _ in 0..5 {
+            rig.now.wall_ms += 1_000;
+            rig.tick(&[1]);
+        }
+        assert_eq!(rig.take(), []);
+    }
+
+    #[test]
+    fn a_span_never_ends_before_it_starts() {
+        let mut rig = Rig::started(&[1]);
+        rig.take();
+        rig.now.wall_ms -= 1_000;
+        rig.stop(EndReason::Paused);
+        assert_eq!(rig.take(), [(1, 1, 0, 0, Some(EndReason::Paused))]);
+    }
+
+    #[test]
+    fn a_stop_after_a_clock_change_keeps_its_reason() {
+        for step in [3_600, -3_600] {
+            let mut rig = Rig::started(&[1]);
+            for _ in 0..7 {
+                rig.tick(&[1]);
+            }
+            rig.take();
+            rig.now.wall_ms += step * 1_000;
+            rig.stop(EndReason::Asleep);
+            assert_eq!(
+                rig.take(),
+                [(1, 1, 0, 30, Some(EndReason::Asleep))],
+                "step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_no_writer_nothing_fails() {
+        let mut rig = Rig::started(&[1]);
+        rig.sent.close();
+        rig.tick(&[1]);
+        rig.stop(EndReason::Quit);
+    }
+}
