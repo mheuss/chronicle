@@ -2780,6 +2780,8 @@ mod tests {
     async fn search_requests_a_refresh_and_does_not_wait_while_no_ui_is_excluded() {
         let (handler, _id, _start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
         *handler.capture_probe.lock().unwrap() = Some(probe_in(EngineState::Running));
+        search_for(&handler, "  ");
+        assert_eq!(handler.ui_refresh.target(), 0);
         let started = Instant::now();
         search_for(&handler, "kettle");
         assert!(started.elapsed() < UI_REFRESH_WAIT);
