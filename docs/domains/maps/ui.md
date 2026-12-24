@@ -34,6 +34,7 @@
 - chronicle-ui/Sources/ChronicleUI/BackgroundService.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailability.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
+- chronicle-ui/Sources/ChronicleUI/CaptureListingWindow.swift
 - chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift
 - chronicle-ui/Sources/ChronicleUI/Info.plist
 - chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift

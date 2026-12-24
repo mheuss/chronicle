@@ -70,6 +70,7 @@ chronicle-daemon/src/stall_watch.rs
 chronicle-ui/Sources/ChronicleUI/BackgroundService.swift
 chronicle-ui/Sources/ChronicleUI/CaptureAvailability.swift
 chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
+chronicle-ui/Sources/ChronicleUI/CaptureListingWindow.swift
 chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift
 chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift
 chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift
