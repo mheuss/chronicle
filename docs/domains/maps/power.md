@@ -38,7 +38,7 @@
 
 ## Seams
 
-- SEAM-power-event — pipeline — power names the transition and pipeline decides what it means. A two-variant `PowerEvent` is delivered fire-and-forget. `try_send` at `power.rs:182` logs at warn and discards its error. So an event is dropped, not queued, when the bounded `power_tx` channel in `main.rs` is full — owner: power — `chronicle-daemon/src/power.rs` — `PowerEvent`
+- SEAM-power-event — pipeline — power names the transition and pipeline decides what it means. A two-variant `PowerEvent` is delivered fire-and-forget. `try_send` at `power.rs:184` logs at warn and discards its error. So an event is dropped, not queued, when the bounded `power_tx` channel in `main.rs` is full — owner: power — `chronicle-daemon/src/power.rs` — `PowerEvent`
 - SEAM-lock-post — pipeline — a post only prompts a read of the lock state. `SessionLockWatcher::changed` drains every queued post. The event loop's lock arm then reads the state and reconciles only if the read is available and differs from the stored state. A missed lock post can't start capture while locked as long as the next read is available. An Unavailable read keeps the stored state, and boot treats an Unavailable read as unlocked. The 60 s re-read catches a missed unlock only while the screen is stored as locked — owner: power — `chronicle-daemon/src/session_lock.rs` — `SessionLockWatcher`
 
 ## How The Existing Documents Saw This
@@ -49,8 +49,8 @@
 | `docs/use-cases/INDEX.md` | Does not name `power`. Its only sleep reference is `audio-encoding`, for "sleep-gap detection" | stale by omission |
 | `docs/guides/` | `chronicle-daemon.md` lists sleep, wake, lock and unlock among the event loop's inputs, and says the permission monitor idles while asleep or locked | accurate about the reaction; no guide describes the observation |
 | `docs/decisions/` | Nothing — no ADR mentions power, sleep or wake | accurate, in that no decision was needed here |
-| `chronicle-daemon/src/power.rs:133` | A code comment justifies fire-and-forget delivery by citing "`SegmentAccumulator` gap-detection (design §5.2)" | wrong — `design §5.2` does not exist in the corpus, and `SegmentAccumulator` has since moved to `audio`. Counted in CHR-36 |
+| `chronicle-daemon/src/power.rs:135` | A code comment justifies fire-and-forget delivery by citing "`SegmentAccumulator` gap-detection (design §5.2)" | wrong — `design §5.2` does not exist in the corpus, and `SegmentAccumulator` has since moved to `audio`. Counted in CHR-36 |
 
 ## Offshoots Filed
 
-- CHR-36 — a dangling `design §5.2` citation at `power.rs:133`; the existing issue already counts this file, so it was labelled rather than duplicated
+- CHR-36 — a dangling `design §5.2` citation at `power.rs:135`; the existing issue already counts this file, so it was labelled rather than duplicated

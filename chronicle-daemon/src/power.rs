@@ -9,9 +9,10 @@
 //! Going direct to IOKit bypasses the wrapper. See the design Addendum dated
 //! 2026-05-26 for the full investigation.
 //!
-//! **The observer sees system sleep only.** `IORegisterForSystemPower` does not fire on display
-//! sleep, and `IODisplayWrangler` is absent on Apple Silicon. Screen lock is
-//! `session_lock.rs`; display sleep without a lock is StartRetry's fallback (CHR-57).
+//! **The observer sees system sleep only.** `IORegisterForSystemPower` does not
+//! fire on display sleep, and `IODisplayWrangler` is absent on Apple Silicon.
+//! Screen lock is `session_lock.rs`; display sleep without a lock is StartRetry's
+//! fallback (CHR-57).
 
 #![allow(non_upper_case_globals, non_camel_case_types)]
 
@@ -104,29 +105,30 @@ unsafe extern "C" {
 /// Whether the Mac runs on external power now. Battery and UPS power are not
 /// external. A read that fails counts as external.
 pub fn on_external_power() -> bool {
+    is_external(providing_source().as_deref())
+}
+
+/// What the Mac draws power from, such as `AC Power`. `None` if the read fails.
+fn providing_source() -> Option<String> {
     // SAFETY: takes nothing, and returns NULL or a snapshot that we own.
     let snapshot = unsafe { IOPSCopyPowerSourcesInfo() };
     if snapshot.is_null() {
-        return is_external(None);
+        return None;
     }
     // SAFETY: `snapshot` is valid until the release below. The string is NULL
     // or one that lives at least as long as the snapshot.
     let source = unsafe { IOPSGetProvidingPowerSourceType(snapshot) };
     // SAFETY: CFString and NSString are toll-free bridged.
-    let external = is_external(unsafe { source.cast::<NSString>().as_ref() });
+    let source = unsafe { source.cast::<NSString>().as_ref() }.map(|name| name.to_string());
     // SAFETY: we own `snapshot`, and nothing uses it after this.
     unsafe { CFRelease(snapshot) };
-    external
+    source
 }
 
 /// The names are `kIOPMBatteryPowerKey` and `kIOPMUPSPowerKey` in
 /// `<IOKit/ps/IOPowerSources.h>`. `None` is a source that could not be read.
-fn is_external(source: Option<&NSString>) -> bool {
-    source.is_none_or(|source| {
-        !["Battery Power", "UPS Power"]
-            .iter()
-            .any(|name| *source == *NSString::from_str(name))
-    })
+fn is_external(source: Option<&str>) -> bool {
+    !matches!(source, Some("Battery Power" | "UPS Power"))
 }
 
 /// A macOS system power transition. Fire-and-forget — the supervisor uses
@@ -307,11 +309,7 @@ mod tests {
             ("UPS Power", false),
             ("Something New", true),
         ] {
-            assert_eq!(
-                is_external(Some(&NSString::from_str(source))),
-                external,
-                "{source}"
-            );
+            assert_eq!(is_external(Some(source)), external, "{source}");
         }
     }
 
@@ -330,8 +328,9 @@ mod tests {
         .unwrap();
         let out = pmset.wait_with_output().unwrap();
         let out = String::from_utf8_lossy(&out.stdout);
-        assert!(out.contains("Now drawing from"), "{out}");
-        let external = !out.contains("'Battery Power'") && !out.contains("'UPS Power'");
-        assert_eq!(on_external_power(), external, "{out}");
+        // The first line is like: Now drawing from 'AC Power'
+        let source = out.split('\'').nth(1);
+        assert!(source.is_some(), "{out}");
+        assert_eq!(providing_source().as_deref(), source, "{out}");
     }
 }
