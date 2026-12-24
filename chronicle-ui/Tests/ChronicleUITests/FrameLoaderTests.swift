@@ -104,25 +104,27 @@ struct FrameLoaderTests {
     }
 
     @Test func theLeastRecentlyUsedPictureIsDroppedAtTheLimit() async {
-        let loader = loader(limitBytes: 800)
-        for path in ["a", "b"] {
+        let loader = loader(limitBytes: 1_200)
+        for path in ["a", "b", "c"] {
             show(path, in: loader)
             _ = await waitUntil { decoder.started.last == path }
             decoder.finish(path)
             _ = await waitUntil { shown.paths.last == path }
         }
+        // `a` is used again but leaves the screen, so only its use can save it.
         show("a", in: loader)
-        show("c", in: loader)
-        _ = await waitUntil { decoder.started.last == "c" }
-        decoder.finish("c")
-        _ = await waitUntil { shown.paths.last == "c" }
-        #expect(loader.heldBytes == 800)
-        show("a", in: loader)
-        #expect(decoder.started == ["a", "b", "c"])
         show("b", in: loader)
-        await started(["a", "b", "c", "b"])
-        #expect(decoder.started == ["a", "b", "c", "b"])
-        decoder.finish("b")
+        show("d", in: loader)
+        _ = await waitUntil { decoder.started.last == "d" }
+        decoder.finish("d")
+        _ = await waitUntil { shown.paths.last == "d" }
+        #expect(loader.heldBytes == 1_200)
+        show("a", in: loader)
+        #expect(decoder.started == ["a", "b", "c", "d"])
+        show("c", in: loader)
+        await started(["a", "b", "c", "d", "c"])
+        #expect(decoder.started == ["a", "b", "c", "d", "c"])
+        decoder.finish("c")
     }
 
     @Test func thePictureOnScreenIsNeverDropped() async {

@@ -29,7 +29,7 @@ final class FrameLoader {
     private var images: [Request: CGImage] = [:]
     /// The decoded images held, the one on screen included.
     private(set) var heldBytes = 0
-    /// The last picture delivered. It stays held, because the view still draws it.
+    /// The last picture delivered. It is never dropped, since the caller may still draw it.
     private var onScreen: Request?
     private var inFlight: Set<Request> = []
     /// The newest wanted picture that no decode has taken yet.
@@ -63,7 +63,7 @@ final class FrameLoader {
         startDecodes()
     }
 
-    /// Replaces the pictures to decode when nothing is waiting to be shown.
+    /// Replaces the pictures to decode ahead. One to show takes a free decode first.
     func prepare(_ requests: [Request]) {
         ahead = requests
         startDecodes()
