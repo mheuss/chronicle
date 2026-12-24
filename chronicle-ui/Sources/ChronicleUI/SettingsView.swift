@@ -72,7 +72,8 @@ struct SettingsView: View {
             presenting: retention.pending
         ) { asked in
             // Return cancels. Only a click or Tab and Space reaches the other
-            // button.
+            // button. Setting Return takes Escape away from Cancel, so
+            // `EscapeCancelsAlert` puts it back.
             Button("Cancel", role: .cancel) { retention.cancel() }
                 .keyboardShortcut(.defaultAction)
             let question = RetentionCopy.question(days: asked.days, loss: asked.loss)
@@ -82,6 +83,7 @@ struct SettingsView: View {
         } message: { asked in
             Text(RetentionCopy.question(days: asked.days, loss: asked.loss).message)
         }
+        .modifier(EscapeCancelsAlert(isOpen: retention.isAsking) { retention.cancel() })
     }
 
     private var retentionQuestion: RetentionCopy.Question? {
@@ -420,7 +422,7 @@ struct SettingsView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(maxWidth: 220)
+                .frame(maxWidth: 220, alignment: .leading)
                 .disabled(!Self.retentionPickerEnabled(
                     connected: connection.state == .connected,
                     hasCurrentStatus: connection.currentStatus != nil,
@@ -646,5 +648,40 @@ struct SettingsView: View {
                 // Errors surface in logs; UI shows last-known state.
             }
         }
+    }
+}
+
+/// Lets Escape cancel an alert whose Cancel button has Return as its key. A
+/// SwiftUI alert button keeps only one of the two.
+private struct EscapeCancelsAlert: ViewModifier {
+    let isOpen: Bool
+    let cancel: @MainActor () -> Void
+    @State private var monitor: Any?
+
+    private static let escapeKeyCode: UInt16 = 53
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: isOpen) { _, open in
+                if open { install() } else { remove() }
+            }
+            .onDisappear { remove() }
+    }
+
+    private func install() {
+        remove()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // The alert is a sheet. Escape in any other window is not ours.
+            guard event.keyCode == Self.escapeKeyCode, event.window?.sheetParent != nil else {
+                return event
+            }
+            MainActor.assumeIsolated { cancel() }
+            return nil
+        }
+    }
+
+    private func remove() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
     }
 }
