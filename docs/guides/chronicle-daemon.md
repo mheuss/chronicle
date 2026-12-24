@@ -158,6 +158,8 @@ later one in its process. A child can be killed.
 - **Limits:** a worker gets 5 minutes per image until its first text reply, then
   60 s. The first Vision call after an install takes about 27 s. A worker that
   misses its limit is killed. That counts as a failed attempt for the screenshot.
+  So does a file read that takes over 10 s. While that read stays stuck, the next
+  images fail without being read. Live OCR and the OCR backfill read separately.
 - **Errors:** a worker that answers 3 images in a row with an error is killed.
   The next screenshot launches a new one. A text reply resets the count, even
   an empty one. Each error counts as a failed attempt for its screenshot.
@@ -188,25 +190,27 @@ OCR.
 
 - **When it runs:** one pass starts with the daemon. The next starts 10 minutes
   after a pass ends. From the second failed pass in a row, the wait doubles each
-  time, up to an hour.
+  time, up to an hour. A pass counts as failed when it completes no image and
+  either had a failure or ended early.
 - **What it waits for:** it starts an image only on external power, and only
   while live OCR has nothing queued or running. On battery or UPS power it ends
   its worker and reads the power source again every 60 s. A Mac that can't
   report its power source counts as plugged in.
-- **An image that is already running:** it finishes when a live job arrives or
-  the Mac is unplugged. A shutdown kills its worker. None of these counts as a
-  failed attempt.
+- **An image that is already running:** it runs to its end, even if a live job
+  arrives or the Mac is unplugged. A shutdown kills its worker. None of these
+  counts as a failed attempt.
 - **Order:** screenshots with the fewest failed attempts first, then the newest.
-- **When it stops trying:** 3 failures in a row end the pass. 3 failed attempts
-  on one screenshot give that screenshot up. A file read that takes over 10 s
-  counts as a failure too. While that read stays stuck, the next images fail
-  without being read. See "OCR states of a screenshot" in
-  [the storage guide](storage-engine.md) for the reset query.
+- **When it stops trying:** 3 failures in a row end the pass. So does a missing
+  `screenshots` folder, a worker that doesn't launch, or a failed database call.
+  3 failed attempts on one screenshot give that screenshot up. See "OCR states of
+  a screenshot" in [the storage guide](storage-engine.md) for the reset query.
 - **After an app update:** it runs no image until the daemon restarts. A child of
   the new build could write over the model cache that live OCR is using. A
   binary that can't be read counts as an update.
 - **Log:** each pass that did something logs one line when it ends. The line
   starts with `OCR backfill pass:`. A pass that a shutdown cuts off logs none.
+  `OCR backfill is paused` means that the Mac is not on external power.
+  `OCR backfill is off` means that the app was updated or can't be read.
 
 ### Shutdown
 
@@ -223,7 +227,7 @@ this order:
 1. `supervisor.shutdown()` — stops SCStream and joins `capture_store_loop`. The
    join waits up to `STOP_JOIN_LIMIT` (10 s). It then logs an error and detaches
    the task
-2. `stop_ocr()` — aborts `ocr_loop`, which kills the OCR worker. Queued
+2. `stop_ocr()` — aborts `ocr_loop`, which kills the live OCR worker. Queued
    screenshots stay pending for the OCR backfill
 3. `audio_pipeline.stop()` — drops the audio handler and flushes the encoding thread
 4. `bridge_handle.join()` — bridge thread drains and exits, closing `audio_tx`

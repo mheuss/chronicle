@@ -69,6 +69,9 @@ updates correctly once the real text arrives.
 `pending_ocr` returns the pending rows, and the daemon's OCR backfill runs them.
 Only a failed attempt adds to `ocr_attempts`. A job that was dropped or cancelled
 does not. A row whose image file is gone is given up at once, with 3 attempts.
+If the whole `screenshots` folder is missing, no row changes. The backfill skips
+a row whose path is outside that folder, so the row stays pending. Paths are
+absolute. Moving the data folder does that to every old row without a result.
 
 These can give up rows whose images are fine:
 
@@ -76,9 +79,11 @@ These can give up rows whose images are fine:
 - A worker or a file read that keeps failing or timing out does the same.
 - Someone moves the `screenshots` folder while capture runs. Capture makes a new
   empty folder, and the old images look missing. The daemon logs a warning when
-  one backfill pass gives up 10 rows or more. Move the images back first.
+  one backfill pass gives up 10 rows or more.
 
-To make every given-up row pending again, run this on `chronicle.db`:
+If the folder was moved, first move the old images back into the current
+`screenshots` folder, and keep the new images there. Then make every given-up row
+pending again. Run this on `chronicle.db`:
 
     UPDATE screenshots SET ocr_attempts = 0
     WHERE ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts >= 3;
