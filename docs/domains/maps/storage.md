@@ -16,7 +16,7 @@
 - inside: row access for each capture kind — `chronicle-daemon/crates/storage/src/screenshots.rs` — `update_ocr_text`
 - inside: deleting rows past the cutoff, in batches, interruptibly — `chronicle-daemon/crates/storage/src/retention.rs` — `run_cleanup_interruptible`
 - inside: the error vocabulary every caller matches on — `chronicle-daemon/crates/storage/src/error.rs` — `StorageError`
-- inside: absorbed from the `search` candidate on 2026-09-17 — FTS5 queries over both index tables, merged into one list, with user-input sanitization and snippet extraction — `chronicle-daemon/crates/storage/src/search.rs` — `sanitize_fts5_query`
+- inside: absorbed from the `search` candidate on 2026-09-17 — FTS5 queries over both index tables, user-input sanitization and snippet extraction — `chronicle-daemon/crates/storage/src/search.rs` — `sanitize_fts5_query`
 - outside: rendering results and turning FTS5's snippet markup into styled text — `chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift` — `snippetAttributedString`
 - outside: deciding when cleanup runs and whether it is due after a restart — `chronicle-daemon/src/retention_task.rs` — `run_cleanup_loop`
 - outside: what a configured retention value means — `chronicle-daemon/crates/ipc/src/retention.rs` — `Retention`

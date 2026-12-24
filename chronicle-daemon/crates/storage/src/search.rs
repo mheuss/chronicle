@@ -53,7 +53,6 @@ impl Term {
         self.text.chars().any(char::is_alphanumeric)
     }
 
-    /// This term as FTS5 query text.
     fn quoted(&self) -> String {
         format!("\"{}\"{}", self.text, if self.prefix { "*" } else { "" })
     }
@@ -448,7 +447,6 @@ fn words_together(terms: &[Term]) -> Option<String> {
     Some(phrase)
 }
 
-/// All the terms, minus the `together` matches.
 fn words_apart(terms: &[Term], together: &str) -> String {
     format!("({}) NOT ({together})", all_words(terms))
 }
@@ -784,7 +782,6 @@ mod tests {
         assert!(after.is_empty(), "the delete must have run");
     }
 
-    /// Each hit's key with its section.
     fn sectioned(results: &[SearchResult]) -> Vec<((&'static str, i64), Option<bool>)> {
         let sections = results.iter().map(|r| r.words_together);
         hit_keys(results).into_iter().zip(sections).collect()
