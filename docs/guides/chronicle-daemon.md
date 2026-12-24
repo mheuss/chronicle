@@ -32,12 +32,14 @@ flowchart TD
         CE -->|frame_rx| CSL[capture_store_loop]
         CSL -->|ocr_tx| OCR[ocr_loop]
         OCR <-->|image bytes, text| W[OCR worker process]
+        OBF[OCR backfill] <-->|image bytes, text| W2[Second OCR worker process]
         AP -->|segment_rx| BT[Bridge Thread]
         BT -->|audio_tx| ASL[audio_store_loop]
     end
 
     CSL --> DB[(SQLite + FTS5)]
     OCR --> DB
+    DB <-->|screenshots with no OCR result| OBF
     ASL --> DB
 ```
 
@@ -49,6 +51,7 @@ flowchart TD
 | `src/instance_lock.rs` | Single-instance lock on `chronicle.lock`, held until the runtime is dropped |
 | `src/permissions.rs` | macOS TCC permission checks (Screen Recording, Microphone) |
 | `src/pipeline.rs` | Async tasks: capture-to-store, OCR, audio-to-store, bridge thread |
+| `src/pipeline/ocr_backfill.rs` | Runs OCR on stored screenshots that never got it |
 | `src/ocr_worker.rs` | Both ends of the OCR worker process |
 | `src/child_process.rs` | Launches every child process, under one lock |
 | `src/qos.rs` | Holds a thread at utility QoS for one call |
@@ -110,8 +113,8 @@ flowchart TD
     awaited, so a slow model load delays everything after it, including
     `audio_store_loop` and the event loop.
 15. Spawns the rest of the background work: `transcribe_loop`, the
-    transcription backfill, `audio_store_loop` (Task C), the storage status
-    refresher, and the retention cleanup loop.
+    transcription backfill, the OCR backfill, `audio_store_loop` (Task C), the
+    storage status refresher, and the retention cleanup loop.
 16. Runs the event loop until the shutdown signal (`SIGINT` from Ctrl-C or
     `SIGTERM`). It serves mic toggles, pause and resume, sleep and wake, and
     screen lock and unlock. While the screen is locked, it re-reads the lock
@@ -140,8 +143,9 @@ AudioPipeline → [segment_rx: std::sync::mpsc] → Bridge Thread
                                                                                  ↓ move file, insert DB
 ```
 
-Capture-to-OCR is lossy (`try_send`) because OCR is slow and screenshots are
-supplementary. Audio is lossless (`blocking_send`) because dropping a 30-second
+Capture-to-OCR drops a job when its queue is full (`try_send`). OCR is slow and
+capture must not wait. The screenshot is already stored. The OCR backfill picks
+it up later. Audio is lossless (`blocking_send`) because dropping a 30-second
 segment means data loss.
 
 ### OCR Worker
@@ -153,18 +157,19 @@ later one in its process. A child can be killed.
 
 - **Limits:** a worker gets 5 minutes per image until its first text reply, then
   60 s. The first Vision call after an install takes about 27 s. A worker that
-  misses its limit is killed. That screenshot stays without text.
+  misses its limit is killed. That counts as a failed attempt for the screenshot.
 - **Errors:** a worker that answers 3 images in a row with an error is killed.
   The next screenshot launches a new one. A text reply resets the count, even
-  an empty one. Those 3 screenshots stay without text.
+  an empty one. Each error counts as a failed attempt for its screenshot.
 - **Back-off:** if a worker ends without sending one text reply, the next
   launch waits 30 s. A failed launch gets the same wait. The wait doubles each
   time, up to 10 minutes. One text reply resets it. Jobs wait in the queue
   meanwhile.
-- **Lifetime:** the worker starts with the first screenshot. It exits when its
-  stdin closes, so it can't outlive the daemon.
+- **Lifetime:** the live worker starts with the first screenshot. A worker exits
+  when its stdin closes, so it can't outlive the daemon.
 - **Finding it:** it shows up as a second `chronicle-daemon` process. Find it
-  with `pgrep -f -- --ocr-worker`.
+  with `pgrep -f -- --ocr-worker`. The OCR backfill has one of its own, so there
+  can be two.
 - **Model cache:** Vision keeps its compiled models in
   `~/Library/Caches/<bundle identifier>/`. A different `HOME` doesn't move that
   folder. On 2026-12-23 a dev build with the installed app's identifier replaced
@@ -174,6 +179,33 @@ later one in its process. A child can be killed.
   `build.rs` for the installed app's `dev.heuss.chronicle.daemon`, through
   `CHRONICLE_DAEMON_BUNDLE_ID`. A test in `tests/ocr_worker.rs` and a check in
   `make-app.sh` hold each side to its identifier.
+
+### OCR Backfill
+
+`OcrBackfill` runs OCR on stored screenshots that have no OCR result (CHR-214).
+It has a worker process of its own. An image that hangs there can't hold up live
+OCR.
+
+- **When it runs:** one pass starts with the daemon. The next starts 10 minutes
+  after a pass ends. After a pass that fails, the wait doubles, up to an hour.
+- **What it waits for:** it starts an image only on external power, and only
+  while live OCR has nothing queued or running. On battery or UPS power it ends
+  its worker and reads the power source again every 60 s. A Mac that can't
+  report its power source counts as plugged in.
+- **An image that is already running:** it finishes when a live job arrives or
+  the Mac is unplugged. A shutdown kills its worker. None of these counts as a
+  failed attempt.
+- **Order:** screenshots with the fewest failed attempts first, then the newest.
+- **When it stops trying:** 3 failures in a row end the pass. 3 failed attempts
+  on one screenshot give that screenshot up. A file read that takes over 10 s
+  counts as a failure too. While that read stays stuck, the next images fail
+  without being read. See "OCR states of a screenshot" in
+  [the storage guide](storage-engine.md) for the reset query.
+- **After an app update:** it runs no image until the daemon restarts. A child of
+  the new build could write over the model cache that live OCR is using. A
+  binary that can't be read counts as an update.
+- **Log:** each pass that did something logs one line that starts with
+  `OCR backfill pass:`.
 
 ### Shutdown
 
@@ -191,17 +223,17 @@ this order:
    join waits up to `STOP_JOIN_LIMIT` (10 s). It then logs an error and detaches
    the task
 2. `stop_ocr()` — aborts `ocr_loop`, which kills the OCR worker. Queued
-   screenshots stay without text
+   screenshots stay pending for the OCR backfill
 3. `audio_pipeline.stop()` — drops the audio handler and flushes the encoding thread
 4. `bridge_handle.join()` — bridge thread drains and exits, closing `audio_tx`
 5. `await` all other async tasks — they exit when their input channels close,
-   except the backfill task, which stops on the cancellation token
+   except the two backfill tasks, which stop on the cancellation token
 6. `join_cleanup_task(cleanup_handle, CLEANUP_GRACE)` — the retention cleanup
    loop, joined last so it keeps winding down while steps 1-5 drain
 
-Three of the tasks these steps end do not drain on a closing channel. `ocr_loop`
-(step 2) is aborted. The backfill task (step 5) and retention cleanup (step 6)
-watch the cancellation token.
+Four of these tasks do not drain on a closing channel. `ocr_loop` (step 2) is
+aborted. The two backfill tasks (step 5) and retention cleanup
+(step 6) watch the cancellation token.
 `capture_store_loop` in step 1 does drain on a closing channel, but only until
 `STOP_JOIN_LIMIT` runs out.
 The storage status refresher watches the same token. It is spawned detached. No
@@ -265,8 +297,9 @@ Creating `hang-arm` there hangs the `StallTick` arm once. That ends in a
 code-5 exit after 120 s. Creating `hang-stop-join` makes `capture_store_loop`
 hang once, at the next capture stop that closes its frame channel. The stop
 join logs that loop and detaches it after `STOP_JOIN_LIMIT`. It causes no
-code-5 exit. A poisoned stop aborts it instead. Creating `hang-ocr` makes the
-OCR worker hang once, at its next image. The worker has no log, so nothing
+code-5 exit. A poisoned stop aborts it instead. Creating `hang-ocr` makes one
+OCR worker hang once, at its next image. The live worker or the backfill's can
+take it. A worker has no log, so nothing
 records that hang when it starts. Each file is deleted before its hang
 starts. Every debug daemon on the Mac reads the same directory. So does
 `cargo test`, where a test that takes `hang-stop-join` fails or hangs. Remove a
@@ -285,14 +318,16 @@ children run at normal priority. A throttled permission helper misses its 1 s
 limit on a busy Mac. Three misses in a row stop capture. Run heavy work
 through `qos::at_utility`, which lowers the calling thread for that call. GCD
 work that the call starts is lowered too. Plain threads are not. That is why
-whisper runs on one thread. `taskpolicy` lowers the whole OCR worker. If that
+whisper runs on one thread. `taskpolicy` lowers each whole OCR worker. If that
 fails before any lowered worker has replied, workers run at normal priority
-until the daemon restarts. The daemon logs one warning.
+until the daemon restarts. Live OCR and the OCR backfill each decide that for
+their own workers, and each logs one warning.
 
 **Two-process architecture:** The daemon and UI are separate
 processes. If the UI crashes, capture continues. The app registers the
 daemon as a login agent; see Installing in the README. The daemon also runs a
-child process for OCR; see OCR Worker.
+child process for live OCR and one for the OCR backfill; see OCR Worker and OCR
+Backfill.
 
 **Async OCR (and future transcription):** Capture and storage are the
 critical path. OCR already runs behind the main ingestion loop, and any future
