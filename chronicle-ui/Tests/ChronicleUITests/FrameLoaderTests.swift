@@ -1,0 +1,180 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import Testing
+import UniformTypeIdentifiers
+@testable import ChronicleUI
+
+@Suite("Look-back frame loader", .watchdog)
+@MainActor
+struct FrameLoaderTests {
+    /// Holds each decode until the test finishes it.
+    @MainActor
+    final class Decoder {
+        var started: [String] = []
+        private var parked: [String: CheckedContinuation<CGImage?, Never>] = [:]
+
+        func decode(_ request: FrameLoader.Request) async -> CGImage? {
+            started.append(request.path)
+            return await withCheckedContinuation { (done: CheckedContinuation<CGImage?, Never>) in
+                parked[request.path] = done
+            }
+        }
+
+        func finish(_ path: String, _ image: CGImage? = FrameLoaderTests.image()) {
+            parked.removeValue(forKey: path)?.resume(returning: image)
+        }
+    }
+
+    @MainActor
+    final class Shown { var paths: [String] = []; var missing: [String] = [] }
+
+    static func image(width: Int = 10, height: Int = 10) -> CGImage {
+        CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            .makeImage()!
+    }
+
+    let decoder = Decoder()
+    let shown = Shown()
+
+    func loader(limitBytes: Int = 10_000) -> FrameLoader {
+        FrameLoader(limitBytes: limitBytes) { [decoder] in await decoder.decode($0) }
+    }
+
+    func request(_ path: String) -> FrameLoader.Request { .init(path: path, maxPixels: 100) }
+
+    func show(_ path: String, in loader: FrameLoader) {
+        loader.show(request(path)) { [shown] request, image in
+            if image == nil { shown.missing.append(request.path) } else { shown.paths.append(request.path) }
+        }
+    }
+
+    func started(_ paths: [String]) async { _ = await waitUntil { decoder.started == paths } }
+
+    @Test func twoDecodesRunAndOnlyTheNewestWaits() async {
+        let loader = loader()
+        for path in ["a", "b", "c", "d"] { show(path, in: loader) }
+        await started(["a", "b"])
+        decoder.finish("a")
+        await started(["a", "b", "d"])
+        #expect(decoder.started == ["a", "b", "d"])
+    }
+
+    @Test func aScrubKeepsDrawingWhileNewerPicturesLoad() async {
+        let loader = loader()
+        for path in ["a", "b", "c"] { show(path, in: loader) }
+        await started(["a", "b"])
+        decoder.finish("a")
+        #expect(await waitUntil { shown.paths == ["a"] })
+    }
+
+    @Test func aLatePictureNeverReplacesANewerOne() async {
+        let loader = loader()
+        show("a", in: loader)
+        show("b", in: loader)
+        await started(["a", "b"])
+        decoder.finish("b")
+        #expect(await waitUntil { shown.paths == ["b"] })
+        decoder.finish("a")
+        show("c", in: loader)
+        await started(["a", "b", "c"])
+        decoder.finish("c")
+        #expect(await waitUntil { shown.paths.count == 2 })
+        #expect(shown.paths == ["b", "c"])
+    }
+
+    @Test func aHeldPictureIsDeliveredAtOnce() async {
+        let loader = loader()
+        show("a", in: loader)
+        await started(["a"])
+        decoder.finish("a")
+        _ = await waitUntil { shown.paths == ["a"] }
+        show("a", in: loader)
+        #expect(shown.paths == ["a", "a"])
+        #expect(decoder.started == ["a"])
+    }
+
+    @Test func aMissingFileIsDeliveredAsNil() async {
+        let loader = loader()
+        show("a", in: loader)
+        await started(["a"])
+        decoder.finish("a", nil)
+        #expect(await waitUntil { shown.missing == ["a"] })
+    }
+
+    @Test func theLeastRecentlyUsedPictureIsDroppedAtTheLimit() async {
+        let loader = loader(limitBytes: 800)
+        for path in ["a", "b"] {
+            show(path, in: loader)
+            _ = await waitUntil { decoder.started.last == path }
+            decoder.finish(path)
+            _ = await waitUntil { shown.paths.last == path }
+        }
+        show("a", in: loader)
+        show("c", in: loader)
+        _ = await waitUntil { decoder.started.last == "c" }
+        decoder.finish("c")
+        _ = await waitUntil { shown.paths.last == "c" }
+        #expect(loader.heldBytes == 800)
+        show("a", in: loader)
+        #expect(decoder.started == ["a", "b", "c"])
+        show("b", in: loader)
+        await started(["a", "b", "c", "b"])
+        #expect(decoder.started == ["a", "b", "c", "b"])
+        decoder.finish("b")
+    }
+
+    @Test func thePictureOnScreenIsNeverDropped() async {
+        let loader = loader(limitBytes: 800)
+        show("shown", in: loader)
+        await started(["shown"])
+        decoder.finish("shown")
+        _ = await waitUntil { shown.paths == ["shown"] }
+        loader.prepare([request("n1"), request("n2")])
+        await started(["shown", "n1", "n2"])
+        decoder.finish("n1")
+        decoder.finish("n2")
+        _ = await waitUntil { loader.heldBytes == 800 }
+        show("shown", in: loader)
+        #expect(decoder.started == ["shown", "n1", "n2"])
+        #expect(shown.paths == ["shown", "shown"])
+    }
+
+    @Test func aCancelledPictureIsNotDelivered() async {
+        let loader = loader()
+        show("a", in: loader)
+        await started(["a"])
+        loader.cancel()
+        decoder.finish("a")
+        _ = await waitUntil { loader.heldBytes > 0 }
+        #expect(shown.paths.isEmpty)
+    }
+
+    @Test func aPictureToShowGoesBeforeOnesDecodedAhead() async {
+        let loader = loader()
+        loader.prepare([request("n1"), request("n2"), request("n3")])
+        await started(["n1", "n2"])
+        show("now", in: loader)
+        decoder.finish("n1")
+        await started(["n1", "n2", "now"])
+        #expect(decoder.started == ["n1", "n2", "now"])
+        #expect(shown.paths.isEmpty)
+        for path in ["n2", "now", "n3"] { decoder.finish(path) }
+        loader.cancel()
+    }
+
+    @Test func aFileDecodesToTheAskedSizeAndAMissingOneIsNil() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("frame-\(UUID()).heic")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let out = try #require(CGImageDestinationCreateWithURL(url as CFURL, UTType.heic.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(out, Self.image(width: 640, height: 320), nil)
+        try #require(CGImageDestinationFinalize(out))
+        let small = await FrameLoader.decodeFile(.init(path: url.path, maxPixels: 160))
+        #expect(small?.width == 160)
+        let full = await FrameLoader.decodeFile(.init(path: url.path, maxPixels: nil))
+        #expect(full?.width == 640)
+        let missing = await FrameLoader.decodeFile(.init(path: url.path + "x", maxPixels: nil))
+        #expect(missing == nil)
+    }
+}
