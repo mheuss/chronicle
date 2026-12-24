@@ -943,6 +943,16 @@ done"#,
     }
 
     #[tokio::test]
+    async fn another_read_error_costs_one_attempt() {
+        let (storage, _dir) = temp_storage().await;
+        let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
+        let result = Err(OcrFailure::ReadImage(std::io::ErrorKind::TimedOut.into()));
+        let outcome = record_ocr(&storage, row, &path, result).await;
+        assert_eq!(outcome, OcrOutcome::Failed);
+        assert_eq!(ocr_state(&storage, row), (false, None, 1));
+    }
+
+    #[tokio::test]
     async fn a_failure_leaves_a_row_outside_the_folder_alone() {
         let (storage, _dir) = temp_storage().await;
         store_image(&storage, 1_700_000_000_000, b"x").await;
@@ -952,7 +962,14 @@ done"#,
             let outcome = record_ocr(&storage, row, path, result).await;
             assert_eq!(outcome, OcrOutcome::Skipped);
         }
+        let launch = Err(OcrFailure::Launch(std::io::Error::other("gone")));
+        let outcome = record_ocr(&storage, row, path, launch).await;
+        assert_eq!(outcome, OcrOutcome::Stop);
         assert_eq!(ocr_state(&storage, row), (false, None, 0));
+
+        let outcome = record_ocr(&storage, row, path, Ok(Reply::Text("t".into()))).await;
+        assert_eq!(outcome, OcrOutcome::Completed);
+        assert_eq!(ocr_state(&storage, row), (true, Some("t".into()), 0));
     }
 
     #[tokio::test]
@@ -1032,7 +1049,12 @@ done"#,
         );
         let ocr = ocr_worker::scripted(&script, long, long);
         let looping = tokio::spawn(ocr_loop(storage.clone(), ocr_rx, ocr));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !received.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the worker never took the job"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         enqueue(2).await; // stays in the queue

@@ -874,7 +874,11 @@ done"#;
         assert_eq!(text(client.extract(&good).await), "saw image");
         let missing = Path::new("/no/such/file.heif");
         let failure = client.extract(missing).await.unwrap_err();
-        assert!(matches!(failure, OcrFailure::ReadImage(_)), "{failure:?}");
+        // `record_ocr` gives a row up on this kind and no other.
+        assert!(
+            matches!(&failure, OcrFailure::ReadImage(e) if e.kind() == std::io::ErrorKind::NotFound),
+            "{failure:?}"
+        );
         assert!(client.worker.is_some(), "the worker is kept");
         assert_eq!(client.barren, 0);
         assert!(!format!("{failure} {failure:?}").contains("/no/such/file"));
