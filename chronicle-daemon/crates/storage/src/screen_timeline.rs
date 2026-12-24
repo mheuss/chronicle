@@ -1106,10 +1106,10 @@ mod tests {
         }
     }
 
-    /// The oldest picture or sound in the random displays.
+    /// The `oldest` that random displays use. Some of their pictures are older.
     const OLDEST: i64 = RULES.spans_since - 250_000;
 
-    /// Merged spans and picture times on one display over ten minutes. Both lie
+    /// Merged spans and picture times on one display over some eleven minutes. Both lie
     /// on both sides of `spans_since`, with overlaps, shared times and pictures
     /// outside spans.
     fn random_rows(r: &mut Random) -> (Vec<Stretch>, Vec<i64>) {
