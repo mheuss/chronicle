@@ -115,8 +115,9 @@ trigger does a delete-then-insert to replace the old entry.
    outside quotes also matches longer words that start with it.
 2. Count the terms that have a letter or digit. With two or more, look for "words
    together" matches first. In those, the counted terms are side by side in typed
-   order, and only the last can be partly typed. The other terms must still match,
-   in any place. If there are any, "words apart" matches fill the rest of the page. If
+   order, and only the last can be partly typed. The other words must still match,
+   in any place. A quoted phrase with no letter or digit is ignored. If there are any
+   "words together" matches, "words apart" matches fill the rest of the page. If
    there are none, or fewer than two terms count, run the plain "all words" query
    and return one list with no sections.
 3. For each of these queries, read the ids newest first. Screenshots are read by row id.
@@ -143,7 +144,7 @@ Updating the text of an old row is safe, because the row keeps its id.
 **Limits:**
 
 - A one-letter word is slow, because FTS5 builds the whole match list for a prefix
-  before it returns a row. A pasted paragraph of about 100 words takes seconds.
+  before it returns a row. A pasted paragraph of about 100 words can take seconds.
   CHR-241 tracks both.
 - A rare symbol, such as a circled letter, can put a result under the wrong header
   or list one that should not match.
