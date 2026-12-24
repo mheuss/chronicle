@@ -134,7 +134,8 @@ pub(crate) struct ModelCommand {
 }
 
 /// Cached storage status snapshot. Written every 30s by the storage
-/// refresher task in `run()`. Read by `RequestHandler::handle` on every
+/// refresher task in `run()`, and by `change_retention` when the period
+/// changes. Read by `RequestHandler::handle` on every
 /// `Status` request — no per-request directory walk.
 #[derive(Debug, Clone, Default)]
 pub struct StorageStatusSnapshot {
@@ -197,6 +198,8 @@ pub struct DaemonHandler {
     /// a search or playback prepare while ChronicleUI is not known to be
     /// excluded.
     ui_refresh: Arc<UiRefresh>,
+    /// Held while the retention setting changes and `storage_status` follows.
+    retention_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn decode_for_playback(path: &std::path::Path) -> Result<Vec<f32>, String> {
@@ -428,6 +431,66 @@ impl DaemonHandler {
         }
     }
 
+    /// Show `retention` in Status. Call it with `retention_lock` held, or a
+    /// refresh could store an older period after it.
+    fn publish_retention(&self, retention: chronicle_ipc::Retention) {
+        let mut snapshot = (**self.storage_status.load()).clone();
+        snapshot.retention = Some(retention);
+        self.storage_status.store(Arc::new(snapshot));
+    }
+
+    /// Store a retention period, or ask first when it is shorter. The lock
+    /// covers only database work and the snapshot.
+    async fn change_retention(&self, days: i64, confirmed: bool) -> Response {
+        use chronicle_storage::RetentionChange;
+
+        let _held = self.retention_lock.lock().await;
+        match self.storage.set_retention(days, confirmed).await {
+            Ok(RetentionChange::Stored(retention)) => {
+                self.publish_retention(retention);
+                log::info!("retention set to {retention:?}");
+                Response::SetRetention {
+                    ok: true,
+                    retention: Some(retention),
+                    needs_confirmation: None,
+                }
+            }
+            Ok(RetentionChange::NeedsConfirmation {
+                stored,
+                screenshots,
+                audio_segments,
+                cutoff_ms,
+            }) => {
+                self.publish_retention(stored);
+                log::info!(
+                    "retention of {days} days needs confirmation: {screenshots} screenshots \
+                     and {audio_segments} audio segments are older"
+                );
+                Response::SetRetention {
+                    ok: false,
+                    retention: Some(stored),
+                    needs_confirmation: Some(chronicle_ipc::RetentionLoss {
+                        screenshots,
+                        audio_segments,
+                        cutoff_ms,
+                    }),
+                }
+            }
+            Err(e) => {
+                log::warn!("retention of {days} days was not stored: {e}");
+                let retention = self.storage.retention().await.ok();
+                if let Some(retention) = retention {
+                    self.publish_retention(retention);
+                }
+                Response::SetRetention {
+                    ok: false,
+                    retention,
+                    needs_confirmation: None,
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         counters: Arc<PipelineCounters>,
@@ -465,7 +528,14 @@ impl DaemonHandler {
             model_tx,
             model_reply_timeout: Duration::from_secs(20),
             ui_refresh: UiRefresh::new(),
+            retention_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Share the storage refresher's lock instead of the handler's own.
+    pub(crate) fn with_retention_lock(mut self, lock: Arc<tokio::sync::Mutex<()>>) -> Self {
+        self.retention_lock = lock;
+        self
     }
 
     /// Share the main loop's exclusion refresh counter instead of the
@@ -867,6 +937,9 @@ impl RequestHandler for DaemonHandler {
                 }
             }
             Request::SetWhisperModel { variant } => self.set_whisper_model(&variant),
+            Request::SetRetention { days, confirmed } => tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(self.change_retention(days, confirmed))
+            }),
         }
     }
 }
@@ -3181,6 +3254,194 @@ mod tests {
             }
             other => panic!("expected PauseCapture, got {other:?}"),
         }
+    }
+
+    /// Sends one `SetRetention` and returns `(ok, retention, needs_confirmation)`.
+    fn set_retention(
+        handler: &DaemonHandler,
+        days: i64,
+        confirmed: bool,
+    ) -> (
+        bool,
+        Option<chronicle_ipc::Retention>,
+        Option<chronicle_ipc::RetentionLoss>,
+    ) {
+        match handler.handle(Request::SetRetention { days, confirmed }) {
+            Response::SetRetention {
+                ok,
+                retention,
+                needs_confirmation,
+            } => (ok, retention, needs_confirmation),
+            other => panic!("expected SetRetention, got {other:?}"),
+        }
+    }
+
+    fn status_retention(handler: &DaemonHandler) -> Option<chronicle_ipc::Retention> {
+        match handler.handle(Request::Status) {
+            Response::Status { data, .. } => data.storage.retention,
+            other => panic!("expected Status, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_retention_stores_a_longer_period_and_status_shows_it_at_once() {
+        let (handler, _mic, _atom, _cap, _paused, ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        ss.store(Arc::new(StorageStatusSnapshot {
+            screenshot_count: 50,
+            retention: Some(chronicle_ipc::Retention::Days { value: 30 }),
+            ..StorageStatusSnapshot::default()
+        }));
+
+        let stored = Some(chronicle_ipc::Retention::Days { value: 90 });
+        assert_eq!(set_retention(&handler, 90, false), (true, stored, None));
+        assert_eq!(status_retention(&handler), stored);
+        assert_eq!(ss.load().screenshot_count, 50, "the rest is left alone");
+
+        let forever = Some(chronicle_ipc::Retention::Disabled);
+        assert_eq!(set_retention(&handler, 0, false), (true, forever, None));
+        assert_eq!(status_retention(&handler), forever);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_retention_asks_before_a_shorter_period() {
+        let (handler, _mic, _atom, _cap, _paused, ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        ss.store(Arc::new(StorageStatusSnapshot {
+            retention: Some(chronicle_ipc::Retention::Days { value: 30 }),
+            ..StorageStatusSnapshot::default()
+        }));
+        handler
+            .storage_for_test()
+            .insert_audio_segment(chronicle_storage::AudioSegmentMetadata {
+                start_timestamp: 1_700_000_000_000,
+                end_timestamp: 1_700_000_030_000,
+                source: "mic".into(),
+                audio_path: "/x/a.opus".into(),
+                transcript: None,
+                whisper_model: None,
+                language: None,
+            })
+            .await
+            .unwrap();
+
+        let (ok, retention, loss) = set_retention(&handler, 7, false);
+        assert!(!ok);
+        assert_eq!(
+            retention,
+            Some(chronicle_ipc::Retention::Days { value: 30 })
+        );
+        assert_eq!(
+            status_retention(&handler),
+            retention,
+            "asking changes nothing"
+        );
+        let loss = loss.expect("a shorter period asks first");
+        assert_eq!((loss.screenshots, loss.audio_segments), (0, 1));
+
+        let stored = Some(chronicle_ipc::Retention::Days { value: 7 });
+        assert_eq!(set_retention(&handler, 7, true), (true, stored, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_retention_refuses_an_invalid_period_and_keeps_the_old_one() {
+        let (handler, _mic, _atom, _cap, _paused, ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        ss.store(Arc::new(StorageStatusSnapshot {
+            retention: Some(chronicle_ipc::Retention::Days { value: 30 }),
+            ..StorageStatusSnapshot::default()
+        }));
+        let kept = Some(chronicle_ipc::Retention::Days { value: 30 });
+        for bad in [-1, 36_501] {
+            assert_eq!(set_retention(&handler, bad, true), (false, kept, None));
+            assert_eq!(status_retention(&handler), kept);
+            assert_eq!(
+                handler.storage_for_test().retention().await.unwrap(),
+                chronicle_ipc::Retention::Days { value: 30 }
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_retention_write_is_reported_and_frees_the_lock() {
+        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_config BEFORE INSERT ON config
+             BEGIN SELECT RAISE(ABORT, 'forced write failure'); END;",
+        )
+        .unwrap();
+        let kept = Some(chronicle_ipc::Retention::Days { value: 30 });
+        assert_eq!(set_retention(&handler, 90, false), (false, kept, None));
+
+        db.execute_batch("DROP TRIGGER fail_config").unwrap();
+        let stored = Some(chronicle_ipc::Retention::Days { value: 90 });
+        assert_eq!(set_retention(&handler, 90, false), (true, stored, None));
+    }
+
+    /// The database can hold a period that Status hasn't picked up yet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_or_a_refusal_also_updates_status() {
+        for (days, asks) in [(60, true), (-1, false)] {
+            let (handler, _mic, _atom, _cap, _paused, ss, _tcell, dir) =
+                handler_with_full_channels(8, true).await;
+            ss.store(Arc::new(StorageStatusSnapshot {
+                retention: Some(chronicle_ipc::Retention::Days { value: 30 }),
+                ..StorageStatusSnapshot::default()
+            }));
+            rusqlite::Connection::open(dir.path().join("chronicle.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE config SET value = '90' WHERE key = 'retention_days'",
+                    [],
+                )
+                .unwrap();
+
+            let (ok, retention, loss) = set_retention(&handler, days, false);
+            assert!(!ok);
+            assert_eq!(loss.is_some(), asks);
+            assert_eq!(
+                retention,
+                Some(chronicle_ipc::Retention::Days { value: 90 })
+            );
+            assert_eq!(status_retention(&handler), retention, "days={days}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_period_that_cannot_be_read_back_is_unknown() {
+        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        rusqlite::Connection::open(dir.path().join("chronicle.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE config")
+            .unwrap();
+        assert_eq!(set_retention(&handler, 90, false), (false, None, None));
+    }
+
+    /// Two changes, or a change and a refresh, must not interleave.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_retention_waits_for_the_retention_lock() {
+        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let handler = Arc::new(handler.with_retention_lock(Arc::clone(&lock)));
+        let storage = handler.storage_for_test();
+
+        let held = lock.lock().await;
+        let change = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move { set_retention(&handler, 90, false).0 }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            storage.retention().await.unwrap(),
+            chronicle_ipc::Retention::Days { value: 30 },
+            "nothing is stored while another holder has the lock"
+        );
+        drop(held);
+        assert!(change.await.unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread")]

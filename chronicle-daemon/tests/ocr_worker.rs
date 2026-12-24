@@ -81,6 +81,23 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Vision's model cache folder is named after this identifier. A dev build that
+/// shares the installed app's can break the app's OCR (CHR-238).
+#[test]
+#[allow(clippy::disallowed_methods, reason = "launches from a test process")]
+fn a_plain_build_has_its_own_bundle_identifier() {
+    let out = Command::new("/bin/launchctl")
+        .args(["plist", "__TEXT,__info_plist"])
+        .arg(env!("CARGO_BIN_EXE_chronicle-daemon"))
+        .output()
+        .unwrap();
+    let plist = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        plist.contains(r#""CFBundleIdentifier" = "dev.heuss.chronicle.daemon.dev";"#),
+        "{out:?}"
+    );
+}
+
 #[test]
 fn a_path_string_gets_no_reply() {
     let home = tempfile::tempdir().unwrap();
