@@ -19,6 +19,8 @@ struct SearchPaging {
     private(set) var hits: [SearchHit] = []
     /// The first page of the current search failed.
     private(set) var searchFailed = false
+    /// Goes up each time the first page of a new search lands.
+    private(set) var searchesLoaded = 0
     /// Goes up each time a reload replaces the list.
     private(set) var reloads = 0
     /// Goes up each time a page is added or replaces the list.
@@ -93,6 +95,7 @@ struct SearchPaging {
         received = request.offset + page.count
         reachedEnd = page.count < Self.pageSize
         pagesLoaded += 1
+        if request.kind == .first { searchesLoaded += 1 }
         if request.kind == .reload { reloads += 1 }
         // No new last row will appear, so ask for the next page now.
         return fresh.isEmpty ? nextPage() : nil

@@ -85,6 +85,24 @@ struct SearchPagingTests {
         #expect(paging.pagesLoaded == 3)
     }
 
+    @Test("only the first page of a new search counts as a search")
+    func searchesAreCounted() throws {
+        var paging = loaded(hits(0..<50))
+        #expect(paging.searchesLoaded == 1)
+        let next = try takeNext(&paging)
+        _ = paging.receive(hits(50..<100), for: next)
+        let third = try takeNext(&paging)
+        let reload = try takeFollowUp(&paging, hits(100..<150, together: true), for: third)
+        _ = paging.receive(hits(0..<50), for: reload)
+        #expect(paging.searchesLoaded == 1, "a next page and a reload are not new searches")
+        let old = paging.newSearch()
+        let new = paging.newSearch()
+        _ = paging.receive(hits(0..<50), for: old)
+        #expect(paging.searchesLoaded == 1, "a late reply is not a new search")
+        _ = paging.receive(hits(0..<50), for: new)
+        #expect(paging.searchesLoaded == 2, "the same hits still count")
+    }
+
     @Test("a new search clears a failed page")
     func newSearchClearsAFailedPage() throws {
         var paging = loaded(hits(0..<50))

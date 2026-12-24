@@ -15,8 +15,8 @@ struct SearchPopoverView: View {
 
     @State private var query: String = ""
     @State private var paging = SearchPaging()
-    /// Goes up when new results make a focused list select its first row.
-    @State private var lostRows = 0
+    /// Goes up when new results must start the list over.
+    @State private var restarts = 0
     /// Why the daemon turned down the last model request, if it did. Cleared
     /// on the next attempt; a rejection changes no daemon state, so nothing
     /// else would ever tell the user the click did nothing.
@@ -141,21 +141,24 @@ struct SearchPopoverView: View {
     /// it as it is.
     struct ListStart: Equatable {
         let reloads: Int
-        let lostRows: Int
+        let restarts: Int
         let hasHeaders: Bool
     }
 
     nonisolated static func listStart(
-        _ results: [SearchHit], reloads: Int, lostRows: Int
+        _ results: [SearchHit], reloads: Int, restarts: Int
     ) -> ListStart {
         ListStart(
-            reloads: reloads, lostRows: lostRows,
+            reloads: reloads, restarts: restarts,
             hasHeaders: results.first?.wordsTogether != nil)
     }
 
     nonisolated static func isNextPage(_ new: [SearchHit], after old: [SearchHit]) -> Bool {
         !old.isEmpty && new.starts(with: old)
     }
+
+    /// A focused list keeps its place when its selected row is still there.
+    nonisolated static func newSearchStartsOver(listFocused: Bool) -> Bool { !listFocused }
 
     /// Whether new results make a focused list select its first row.
     nonisolated static func selectionMovesToFirst(
@@ -254,9 +257,12 @@ struct SearchPopoverView: View {
             // With no row selected, a next page must not select one or scroll.
             if selection == nil, Self.isNextPage(new, after: old) { return }
             if Self.selectionMovesToFirst(selection, in: new, listFocused: focus == .results) {
-                lostRows += 1
+                restarts += 1
             }
             selection = Self.selectionAfterResultsChange(selection, in: new, listFocused: focus == .results)
+        }
+        .onChange(of: paging.searchesLoaded) {
+            if Self.newSearchStartsOver(listFocused: focus == .results) { restarts += 1 }
         }
         .task {
             connection.connect()
@@ -431,38 +437,44 @@ struct SearchPopoverView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .results:
-            ScrollViewReader { proxy in
-                List(selection: $selection) {
-                    ForEach(Self.sections(results)) { section in
-                        if let title = section.title {
-                            Section {
+            VStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                    List(selection: $selection) {
+                        ForEach(Self.sections(results)) { section in
+                            if let title = section.title {
+                                Section {
+                                    rows(section.hits)
+                                } header: {
+                                    Text(title).accessibilityAddTraits(.isHeader)
+                                }
+                            } else {
                                 rows(section.hits)
-                            } header: {
-                                Text(title).accessibilityAddTraits(.isHeader)
                             }
-                        } else {
-                            rows(section.hits)
                         }
+                        if paging.footer == .loading { loadingRow }
                     }
-                    pageFooter
+                    .listStyle(.plain)
+                    .focused($focus, equals: .results)
+                    .onKeyPress(.return, phases: .down) { _ in
+                        guard let hit = Self.hit(for: selection, in: results) else { return .ignored }
+                        open(hit)
+                        return .handled
+                    }
+                    .onKeyPress(.upArrow, phases: .down) { _ in
+                        guard Self.isFirst(selection, in: results) else { return .ignored }
+                        focus = .field
+                        return .handled
+                    }
+                    .onChange(of: Self.listStart(results, reloads: paging.reloads, restarts: restarts)) {
+                        // The list can drop its highlighted row here and keep the
+                        // selection. A new selection only shows once the list has
+                        // its new rows, so set it in a later turn.
+                        Task { startOver(proxy) }
+                    }
                 }
-                .listStyle(.plain)
-                .focused($focus, equals: .results)
-                .onKeyPress(.return, phases: .down) { _ in
-                    guard let hit = Self.hit(for: selection, in: results) else { return .ignored }
-                    open(hit)
-                    return .handled
-                }
-                .onKeyPress(.upArrow, phases: .down) { _ in
-                    guard Self.isFirst(selection, in: results) else { return .ignored }
-                    focus = .field
-                    return .handled
-                }
-                .onChange(of: Self.listStart(results, reloads: paging.reloads, lostRows: lostRows)) {
-                    // The list can drop its highlighted row here and keep the
-                    // selection. A new selection only shows once the list has
-                    // its new rows, so set it in a later turn.
-                    Task { startOver(proxy) }
+                if paging.footer == .failed {
+                    Divider()
+                    failedPage
                 }
             }
         }
@@ -508,25 +520,22 @@ struct SearchPopoverView: View {
         }
     }
 
-    @ViewBuilder
-    private var pageFooter: some View {
-        switch paging.footer {
-        case .none:
-            EmptyView()
-        case .loading:
-            ProgressView()
-                .controlSize(.small)
-                .frame(maxWidth: .infinity)
-                .accessibilityLabel("Loading more results")
-                .selectionDisabled()
-        case .failed:
-            HStack {
-                Text("Couldn't load more results.").foregroundStyle(.secondary)
-                Button("Try again", action: retryPage).buttonStyle(.link)
-            }
+    private var loadingRow: some View {
+        ProgressView()
+            .controlSize(.small)
             .frame(maxWidth: .infinity)
+            .accessibilityLabel("Loading more results")
             .selectionDisabled()
+    }
+
+    /// Sits below the list. Tab skips a button inside the list.
+    private var failedPage: some View {
+        HStack {
+            Text("Couldn't load more results.").foregroundStyle(.secondary)
+            Button("Try again", action: retryPage).buttonStyle(.link)
         }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
     }
 
     private var showPausedBanner: Bool {
