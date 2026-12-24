@@ -16,7 +16,7 @@
 - outside: wiring the scheduler to its one implementation at startup — `chronicle-daemon/src/main.rs` — `run_cleanup_loop`
 
 **Placement test:** Does the file decide *when* work runs, how often, or whether it is due again after a restart? Doing the work belongs to whoever owns the work.
-**Document comparison:** deliberately matches — `docs/use-cases/background-work.md:110` locates its surviving-restarts pattern at `retention_task.rs:run_cleanup_loop`. That is this boundary exactly. It departs from `docs/use-cases/INDEX.md:8` only in excluding `src/pipeline.rs`. Register row 11 reaches `src/pipeline.rs` and this row does not.
+**Document comparison:** deliberately matches — `docs/use-cases/background-work.md:110` locates its surviving-restarts pattern at `retention_task.rs:run_cleanup_loop`. That is this boundary exactly. It departs from `docs/use-cases/INDEX.md:8` only in excluding `src/pipeline.rs` and the two backfill files beside it. Register row 11 reaches `src/pipeline.rs` and this row does not.
 
 ## Owned Files
 
