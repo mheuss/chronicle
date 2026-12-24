@@ -153,6 +153,16 @@ struct RetentionModelTests {
         #expect(!model.isAsking)
     }
 
+    @Test func aQuestionThatArrivesAfterSettingsReopensIsAsked() async {
+        daemon.replies = [reply(ok: false, .days(30), asks: loss)]
+        daemon.whileOut = { [model] in
+            model.settingsClosed()
+            model.settingsOpened()
+        }
+        await model.choose(7, using: daemon)
+        #expect(model.isAsking)
+    }
+
     @Test func aChoiceWhileAQuestionIsOpenIsIgnored() async {
         daemon.replies = [reply(ok: false, .days(30), asks: loss)]
         await model.choose(7, using: daemon)

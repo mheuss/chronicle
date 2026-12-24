@@ -229,8 +229,9 @@ rather than restarting it.
    playback cache. This happens whatever the batches return. The reconcile
    uses the earliest cutoff the run has seen, after reading the setting once
    more. "Keep forever" or an invalid value leaves no cutoff. The reconcile then
-   removes only cached files whose rows are gone. A failed WAV delete is logged
-   and retried by the next run.
+   deletes nothing for its age. It still removes cached files whose rows are gone
+   or changed, and files whose names it doesn't recognize. A failed WAV delete is
+   logged and retried by the next run.
 
 Batching at 500 rows keeps SQLite transactions short, and the DELETE triggers
 clean up FTS entries automatically. It also bounds how much work a shutdown leaves
