@@ -1184,6 +1184,42 @@ done"#,
         looping.abort();
     }
 
+    /// Backfill could otherwise pick the same image up again and spend a second
+    /// attempt on it.
+    #[tokio::test]
+    async fn a_job_counts_until_its_row_is_written() {
+        use crate::pipeline::sinks::OcrSink;
+        let (storage, dir) = temp_storage().await;
+        let (row, path) = store_image(&storage, 1, b"a").await;
+        let answered = dir.path().join("answered");
+        let script = format!(
+            r#"read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{{"text":"t"}}\n'; touch '{}'; read -r len"#,
+            answered.display()
+        );
+        let live = Arc::new(LiveOcr::new());
+        let (tx, ocr_rx) = mpsc::channel(8);
+        let sink = TokioOcrSink::new(tx, Arc::clone(&live));
+        let long = Duration::from_secs(30);
+
+        let writer = raw_connection(&dir);
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        sink.try_enqueue(ocr_job(row, &path));
+        let looping = tokio::spawn(ocr_loop(
+            storage.clone(),
+            ocr_rx,
+            ocr_worker::scripted(&script, long, long),
+            Arc::clone(&live),
+        ));
+        wait_for_file(&answered).await;
+        let early = tokio::time::timeout(Duration::from_millis(500), live.idle()).await;
+        assert!(early.is_err(), "idle before the row was written");
+
+        writer.execute_batch("COMMIT").unwrap();
+        wait_until_idle(&live).await;
+        assert_eq!(ocr_state(&storage, row), (true, Some("t".into()), 0));
+        looping.abort();
+    }
+
     #[tokio::test]
     async fn a_job_whose_row_does_not_change_still_finishes() {
         use crate::pipeline::sinks::OcrSink;

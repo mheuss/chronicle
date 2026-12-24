@@ -60,7 +60,7 @@ impl LiveOcr {
 
     /// Takes 1 off the count. `ocr_loop` calls it once before its first wait,
     /// and once after each job, whether or not a row changed.
-    pub fn finish(&self) {
+    pub(super) fn finish(&self) {
         self.0.send_modify(|jobs| *jobs -= 1);
     }
 

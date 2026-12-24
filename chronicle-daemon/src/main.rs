@@ -2005,13 +2005,16 @@ mod tests {
         let long = Duration::from_secs(600);
         let mut img = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut img, b"x").unwrap();
-        use super::pipeline::sinks::{LiveOcr, OcrJob, OcrSink, TokioOcrSink};
+        use super::pipeline::sinks::{LiveOcr, OcrEnqueueResult, OcrJob, OcrSink, TokioOcrSink};
         let live = std::sync::Arc::new(LiveOcr::new());
         let (ocr_tx, ocr_rx) = tokio::sync::mpsc::channel(8);
         let sink = TokioOcrSink::new(ocr_tx, std::sync::Arc::clone(&live));
         for row_id in 1..=3 {
             let image_path = img.path().to_owned();
-            sink.try_enqueue(OcrJob { row_id, image_path });
+            assert!(matches!(
+                sink.try_enqueue(OcrJob { row_id, image_path }),
+                OcrEnqueueResult::Enqueued
+            ));
         }
         let handle = tokio::spawn(super::pipeline::ocr_loop(
             std::sync::Arc::new(storage),
@@ -2036,7 +2039,7 @@ mod tests {
         // SAFETY: signal 0 sends nothing.
         let gone = || unsafe { libc::kill(pid, 0) } == -1;
         wait_for("the worker outlived stop_ocr", gone).await;
-        assert!(!live.is_idle(), "live OCR must not read as idle after this");
+        assert!(!live.is_idle(), "the jobs it cut off still count");
         drop(sink);
     }
 
