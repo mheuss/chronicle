@@ -1,6 +1,11 @@
 pub mod backfill;
 pub mod counters;
 pub mod metadata;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "main starts it in a later commit")
+)]
+mod ocr_backfill;
 pub mod sinks;
 
 use std::path::{Path, PathBuf};
@@ -776,7 +781,7 @@ mod tests {
     use crate::pipeline::sinks::TokioOcrSink;
 
     /// Helper: open a Storage backed by a temp directory.
-    async fn temp_storage() -> (Arc<Storage>, tempfile::TempDir) {
+    pub(crate) async fn temp_storage() -> (Arc<Storage>, tempfile::TempDir) {
         let dir = tempdir().unwrap();
         let config = StorageConfig {
             base_dir: dir.path().to_path_buf(),
@@ -787,7 +792,11 @@ mod tests {
     }
 
     /// Helper: insert a screenshot record so we have a valid row_id.
-    async fn insert_test_screenshot(storage: &Storage, image_path: &str, timestamp: i64) -> i64 {
+    pub(crate) async fn insert_test_screenshot(
+        storage: &Storage,
+        image_path: &str,
+        timestamp: i64,
+    ) -> i64 {
         storage
             .insert_screenshot(ScreenshotMetadata {
                 timestamp,

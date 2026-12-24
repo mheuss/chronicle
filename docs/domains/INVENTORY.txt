@@ -60,6 +60,7 @@ chronicle-daemon/src/pipeline.rs
 chronicle-daemon/src/pipeline/backfill.rs
 chronicle-daemon/src/pipeline/counters.rs
 chronicle-daemon/src/pipeline/metadata.rs
+chronicle-daemon/src/pipeline/ocr_backfill.rs
 chronicle-daemon/src/pipeline/sinks.rs
 chronicle-daemon/src/power.rs
 chronicle-daemon/src/provisioning.rs

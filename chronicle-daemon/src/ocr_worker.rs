@@ -310,10 +310,6 @@ impl OcrClient {
     }
 
     /// Ends the worker, if there is one. The next job launches another.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the OCR backfill calls it in a later commit")
-    )]
     pub(crate) async fn end(&mut self) {
         if let Some(worker) = self.worker.take() {
             worker.close().await;

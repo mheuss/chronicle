@@ -1,6 +1,6 @@
 # Domain: pipeline
 
-**Status:** Decided 2026-09-17, revised 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-06, revised 2026-12-08, revised 2026-12-09, revised 2026-12-10
+**Status:** Decided 2026-09-17, revised 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-06, revised 2026-12-08, revised 2026-12-09, revised 2026-12-10, revised 2026-12-23
 **Owns:** The daemon binary itself — the stage loops that move a captured item to storage, the contracts they run on, the counters they report through, and the process that wires them together.
 **Code:** `chronicle-daemon/src/pipeline.rs`, `chronicle-daemon/src/pipeline/`, `chronicle-daemon/src/main.rs`, `chronicle-daemon/src/instance_lock.rs`, `chronicle-daemon/src/logging.rs`, `chronicle-daemon/src/loop_watchdog.rs`, `chronicle-daemon/src/settings.rs`, `chronicle-daemon/src/drop_reporter.rs`, `chronicle-daemon/src/fault_hook.rs`, `chronicle-daemon/src/child_process.rs`, `chronicle-daemon/src/ocr_worker.rs`, `chronicle-daemon/src/qos.rs`, `chronicle-daemon/build.rs`
 
@@ -18,6 +18,7 @@
 - inside: ending the process when it stops making progress, so launchd starts a fresh one — `chronicle-daemon/src/loop_watchdog.rs` — `LoopBeacon`
 - inside: debug-only hangs a VM run triggers once on purpose, to exercise the loop watchdog and the OCR worker — `chronicle-daemon/src/fault_hook.rs` — `take`
 - inside: running OCR in a child process, and killing one that hangs — `chronicle-daemon/src/ocr_worker.rs` — `OcrClient`
+- inside: running OCR again on stored screenshots that never got it, while live OCR is idle — `chronicle-daemon/src/pipeline/ocr_backfill.rs` — `OcrBackfill`
 - inside: launching every child process under one lock, so no child inherits another's pipe — `chronicle-daemon/src/child_process.rs` — `spawn`
 - inside: holding heavy work at utility QoS, so it gives way to other apps — `chronicle-daemon/src/qos.rs` — `at_utility`
 - inside: persisting the daemon's process-level settings, whichever domain each key belongs to — `chronicle-daemon/src/settings.rs` — `read_capture_paused`
@@ -44,6 +45,7 @@
 - chronicle-daemon/src/pipeline/backfill.rs
 - chronicle-daemon/src/pipeline/counters.rs
 - chronicle-daemon/src/pipeline/metadata.rs
+- chronicle-daemon/src/pipeline/ocr_backfill.rs
 - chronicle-daemon/src/pipeline/sinks.rs
 - chronicle-daemon/src/qos.rs
 - chronicle-daemon/src/settings.rs
