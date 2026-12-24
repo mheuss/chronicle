@@ -438,7 +438,7 @@ mod tests {
         complete_ocr(&conn, empty, Path::new("/empty.heif"), "").unwrap();
         let text = insert_textless(&conn, "/text.heif");
         complete_ocr(&conn, text, Path::new("/text.heif"), "text").unwrap();
-        // A row from before migration 005 has text and no completion time.
+        // A row from before migration 005 can have text and no completion time.
         let old = insert(&conn, &sample_meta()).unwrap();
         for (id, path) in [
             (empty, "/empty.heif"),
