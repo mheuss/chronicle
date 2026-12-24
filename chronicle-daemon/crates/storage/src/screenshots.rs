@@ -480,6 +480,9 @@ mod tests {
 
         assert_eq!(pending_ids(&conn, 0), [ids[3], ids[2], ids[0]]);
         assert_eq!(pending_ids(&conn, 1), [ids[1]]);
+        let failed = Path::new("/1.heif");
+        assert!(!needs_ocr(&conn, ids[1], failed, 0).unwrap());
+        assert!(!needs_ocr(&conn, ids[1], failed, 2).unwrap());
         let page = pending_ocr(&conn, 0, ids[3], 1).unwrap();
         assert_eq!(
             page,
