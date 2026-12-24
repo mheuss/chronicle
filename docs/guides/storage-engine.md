@@ -128,10 +128,10 @@ trigger does a delete-then-insert to replace the old entry.
 All the reads for one request share one transaction. So a cleanup can't shorten a
 page halfway through.
 
-**Blocks:** Screenshots with the same display, app and window title in one
-10-minute clock block give one result. It is the newest match, or the newest "words
-together" match if the block has one. `BLOCK_MS` in `search.rs` sets the length. A block that is already listed under "words
-together" is skipped under "words apart". Audio is never grouped.
+**Blocks:** Screenshots with the same display, app and window title in one 10-minute
+clock block give one result. It is the newest match, or the newest "words together" match
+if the block has one. `BLOCK_MS` in `search.rs` sets the length. A block that is already
+listed under "words together" is skipped under "words apart". Audio is never grouped.
 
 **Paging:** `offset` and `limit` count results in list order, across both
 sections. Every request reads the list from the top. The popover asks for 50

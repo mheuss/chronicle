@@ -419,8 +419,8 @@ fn push_phrase(terms: &mut Vec<Term>, phrase: &str, prefix: bool) {
     }
 }
 
-/// A match has every term, in any order. FTS5 ANDs terms that have only a space between
-/// them.
+/// A match has every term, in any order. FTS5 ANDs terms with only a space
+/// between them.
 fn all_words(terms: &[Term]) -> String {
     let quoted: Vec<String> = terms.iter().map(Term::quoted).collect();
     quoted.join(" ")

@@ -202,19 +202,68 @@ struct SearchResultNavigationTests {
         let results = [hit(.screen, id: 1), hit(.screen, id: 2)]
         let gone = RowKey(source: .audio, id: 2)
         let first = RowKey(source: .screen, id: 1)
-        let moves = SearchPopoverView.selectionMovesToFirst(gone, in: results, listFocused: true)
+        let moves = SearchPopoverView.selectionMovesToFirst(gone, from: [], to: results, listFocused: true)
         #expect(moves)
         // A selected first row must not scroll the list when a page lands.
-        let firstMoves = SearchPopoverView.selectionMovesToFirst(first, in: results, listFocused: true)
+        let firstMoves = SearchPopoverView.selectionMovesToFirst(
+            first, from: results, to: results, listFocused: true)
         #expect(!firstMoves)
-        let unfocused = SearchPopoverView.selectionMovesToFirst(gone, in: results, listFocused: false)
+        let unfocused = SearchPopoverView.selectionMovesToFirst(gone, from: [], to: results, listFocused: false)
         #expect(!unfocused)
         let nothingToSelect = SearchPopoverView.selectionMovesToFirst(
-            gone, in: [hit(.unknown, id: 3)], listFocused: true)
+            gone, from: [], to: [hit(.unknown, id: 3)], listFocused: true)
         #expect(!nothingToSelect)
         let before = SearchPopoverView.listStart(results, reloads: 0, restarts: 0)
         let after = SearchPopoverView.listStart(results, reloads: 0, restarts: 1)
         #expect(before != after)
+    }
+
+    @Test("a focused list starts over when its selected row changes section")
+    func selectionMovesWhenItsRowChangesSection() {
+        let together = [hit(.screen, id: 1, together: true), hit(.screen, id: 2, together: true)]
+        let apart = [hit(.screen, id: 1, together: true), hit(.screen, id: 2, together: false)]
+        let row = RowKey(source: .screen, id: 2)
+        let down = SearchPopoverView.selectionMovesToFirst(row, from: together, to: apart, listFocused: true)
+        #expect(down)
+        let up = SearchPopoverView.selectionMovesToFirst(row, from: apart, to: together, listFocused: true)
+        #expect(up)
+        let same = SearchPopoverView.selectionMovesToFirst(row, from: apart, to: apart, listFocused: true)
+        #expect(!same)
+        let unfocused = SearchPopoverView.selectionMovesToFirst(row, from: together, to: apart, listFocused: false)
+        #expect(!unfocused)
+    }
+
+    @Test("spaces around a query do not make a new search")
+    func searchKeyIgnoresOuterSpaces() {
+        #expect(
+            SearchPopoverView.SearchKey(typed: " deploy failed ", filter: .all)
+                == SearchPopoverView.SearchKey(typed: "deploy failed", filter: .all))
+        #expect(
+            SearchPopoverView.SearchKey(typed: "deploy failed", filter: .all)
+                != SearchPopoverView.SearchKey(typed: "deployfailed", filter: .all))
+        #expect(
+            SearchPopoverView.SearchKey(typed: "deploy", filter: .all)
+                != SearchPopoverView.SearchKey(typed: "deploy", filter: .audio))
+    }
+
+    @Test("a list that gets focus from the keyboard picks its first row when none is selected")
+    func focusPicksTheFirstRow() {
+        let results = [hit(.unknown, id: 9), hit(.screen, id: 1), hit(.screen, id: 2)]
+        #expect(
+            SearchPopoverView.firstRowOnFocus(nil, in: results, byKeyboard: true)
+                == RowKey(source: .screen, id: 1))
+        // The list must not jump away from a row the user clicks.
+        #expect(SearchPopoverView.firstRowOnFocus(nil, in: results, byKeyboard: false) == nil)
+        let selected = RowKey(source: .screen, id: 2)
+        #expect(SearchPopoverView.firstRowOnFocus(selected, in: results, byKeyboard: true) == nil)
+        #expect(SearchPopoverView.firstRowOnFocus(nil, in: [], byKeyboard: true) == nil)
+    }
+
+    @Test("losing the connection clears the selection")
+    func disconnectClearsTheSelection() {
+        let row = RowKey(source: .screen, id: 1)
+        #expect(SearchPopoverView.selectionAfterConnectionChange(row, connected: false) == nil)
+        #expect(SearchPopoverView.selectionAfterConnectionChange(row, connected: true) == row)
     }
 
     @Test("only results that continue the old list count as a next page")

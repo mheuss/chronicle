@@ -15,7 +15,8 @@ struct SearchPopoverView: View {
 
     @State private var query: String = ""
     @State private var paging = SearchPaging()
-    /// Goes up when a lost selection or a new search must start the list over.
+    /// Goes up when something other than a reload or a header change must start
+    /// the list over.
     @State private var restarts = 0
     /// Why the daemon turned down the last model request, if it did. Cleared
     /// on the next attempt; a rejection changes no daemon state, so nothing
@@ -37,17 +38,21 @@ struct SearchPopoverView: View {
         case results
     }
 
-    private struct SearchKey: Hashable {
+    struct SearchKey: Hashable {
+        /// The typed text with no spaces around it, as the daemon gets it.
         let query: String
         let filter: SearchFilter
 
-        var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+        nonisolated init(typed: String, filter: SearchFilter) {
+            query = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.filter = filter
+        }
     }
 
     private var results: [SearchHit] { paging.hits }
 
     private var searchKey: SearchKey {
-        SearchKey(query: query, filter: searchFilter.filter)
+        SearchKey(typed: query, filter: searchFilter.filter)
     }
 
     // `nonisolated` for the same reason SettingsView's formatters are: `View`
@@ -161,17 +166,36 @@ struct SearchPopoverView: View {
     /// rules still apply.
     nonisolated static func newSearchStartsOver(listFocused: Bool) -> Bool { !listFocused }
 
+    /// The row a list picks when it gets focus. The caller must also scroll to
+    /// it, because the user can have scrolled away. A click gives the list focus
+    /// before it selects its row, so only the keyboard picks one.
+    nonisolated static func firstRowOnFocus(
+        _ selection: RowKey?, in results: [SearchHit], byKeyboard: Bool
+    ) -> RowKey? {
+        byKeyboard && selection == nil ? firstKey(results) : nil
+    }
+
+    /// A reconnect builds a new list at the top. An old selection would be out
+    /// of sight there, and Return would still open it.
+    nonisolated static func selectionAfterConnectionChange(_ key: RowKey?, connected: Bool) -> RowKey? {
+        connected ? key : nil
+    }
+
     /// Pressing "Try again" removes the button. Without this, a keyboard user
     /// loses the focus and then the selected row.
     nonisolated static func retryReturnsToList(_ selection: RowKey?, fieldFocused: Bool) -> Bool {
         selection != nil && !fieldFocused
     }
 
-    /// Whether new results make a focused list select its first row.
+    /// Whether new results make a focused list select its first row. The list
+    /// can drop the highlight of a row that changes section.
     nonisolated static func selectionMovesToFirst(
-        _ key: RowKey?, in results: [SearchHit], listFocused: Bool
+        _ key: RowKey?, from old: [SearchHit], to new: [SearchHit], listFocused: Bool
     ) -> Bool {
-        listFocused && retained(key, in: results) == nil && firstKey(results) != nil
+        guard listFocused, firstKey(new) != nil else { return false }
+        guard let kept = hit(for: key, in: new) else { return true }
+        guard let before = hit(for: key, in: old) else { return false }
+        return kept.wordsTogether != before.wordsTogether
     }
 
     var body: some View {
@@ -258,12 +282,22 @@ struct SearchPopoverView: View {
         .frame(width: 420, height: 520)
         .background(WindowObserver(onOpen: popoverOpened))
         .onChange(of: focus) { _, new in
-            if new == .results, selection == nil { selection = Self.firstKey(results) }
+            let byKeyboard = NSApp.currentEvent?.type == .keyDown
+            guard new == .results,
+                let first = Self.firstRowOnFocus(selection, in: results, byKeyboard: byKeyboard)
+            else { return }
+            selection = first
+            restarts += 1
+        }
+        .onChange(of: connection.isConnected) { _, connected in
+            selection = Self.selectionAfterConnectionChange(selection, connected: connected)
         }
         .onChange(of: results) { old, new in
             // With no row selected, a next page must not select one or scroll.
             if selection == nil, Self.isNextPage(new, after: old) { return }
-            if Self.selectionMovesToFirst(selection, in: new, listFocused: focus == .results) {
+            if Self.selectionMovesToFirst(
+                selection, from: old, to: new, listFocused: focus == .results
+            ) {
                 restarts += 1
             }
             selection = Self.selectionAfterResultsChange(selection, in: new, listFocused: focus == .results)
@@ -371,6 +405,7 @@ struct SearchPopoverView: View {
                             guard let first = Self.firstKey(results) else { return .ignored }
                             selection = first
                             focus = .results
+                            restarts += 1
                             return .handled
                         }
                     if paging.isSearching {
@@ -424,7 +459,7 @@ struct SearchPopoverView: View {
     private var content: some View {
         switch Self.searchContent(
             connected: connection.isConnected,
-            queryEmpty: searchKey.trimmedQuery.isEmpty,
+            queryEmpty: searchKey.query.isEmpty,
             isLoading: paging.isSearching,
             searchError: paging.searchFailed,
             hasResults: !results.isEmpty
@@ -550,7 +585,7 @@ struct SearchPopoverView: View {
     }
 
     private func runSearch(_ key: SearchKey) async {
-        guard !key.trimmedQuery.isEmpty else {
+        guard !key.query.isEmpty else {
             paging.clear()
             return
         }
@@ -585,7 +620,7 @@ struct SearchPopoverView: View {
             next = nil
             do {
                 let page = try await connection.search(
-                    key.trimmedQuery, limit: SearchPaging.pageSize, offset: request.offset,
+                    key.query, limit: SearchPaging.pageSize, offset: request.offset,
                     filter: key.filter)
                 next = paging.receive(page, for: request)
             } catch is CancellationError {
