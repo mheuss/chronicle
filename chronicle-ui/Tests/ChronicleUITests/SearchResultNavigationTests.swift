@@ -217,6 +217,17 @@ struct SearchResultNavigationTests {
         #expect(before != after)
     }
 
+    @Test("only results that continue the old list count as a next page")
+    func nextPageContinuesTheList() {
+        let old = [hit(.screen, id: 1), hit(.screen, id: 2)]
+        let longer = SearchPopoverView.isNextPage(old + [hit(.screen, id: 3)], after: old)
+        #expect(longer)
+        let replaced = SearchPopoverView.isNextPage([hit(.screen, id: 3)] + old, after: old)
+        #expect(!replaced)
+        let firstPage = SearchPopoverView.isNextPage(old, after: [])
+        #expect(!firstPage)
+    }
+
     @Test("a list starts over when a reload lands")
     func reloadStartsOver() {
         let results = [hit(.screen, id: 1)]

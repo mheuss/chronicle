@@ -15,7 +15,7 @@ struct SearchPopoverView: View {
 
     @State private var query: String = ""
     @State private var paging = SearchPaging()
-    /// Goes up when new results drop the selected row of a focused list.
+    /// Goes up when new results make a focused list select its first row.
     @State private var lostRows = 0
     /// Why the daemon turned down the last model request, if it did. Cleared
     /// on the next attempt; a rejection changes no daemon state, so nothing
@@ -153,6 +153,10 @@ struct SearchPopoverView: View {
             hasHeaders: results.first?.wordsTogether != nil)
     }
 
+    nonisolated static func isNextPage(_ new: [SearchHit], after old: [SearchHit]) -> Bool {
+        !old.isEmpty && new.starts(with: old)
+    }
+
     /// Whether new results make a focused list select its first row.
     nonisolated static func selectionMovesToFirst(
         _ key: RowKey?, in results: [SearchHit], listFocused: Bool
@@ -246,7 +250,9 @@ struct SearchPopoverView: View {
         .onChange(of: focus) { _, new in
             if new == .results, selection == nil { selection = Self.firstKey(results) }
         }
-        .onChange(of: results) { _, new in
+        .onChange(of: results) { old, new in
+            // With no row selected, a next page must not select one or scroll.
+            if selection == nil, Self.isNextPage(new, after: old) { return }
             if Self.selectionMovesToFirst(selection, in: new, listFocused: focus == .results) {
                 lostRows += 1
             }
