@@ -432,7 +432,7 @@ impl DaemonHandler {
     }
 
     /// Store a retention period, or ask first when it is shorter. The lock
-    /// covers only database work and the snapshot, and drops on every return.
+    /// covers only database work and the snapshot.
     async fn change_retention(&self, days: i64, confirmed: bool) -> Response {
         use chronicle_storage::RetentionChange;
 

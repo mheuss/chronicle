@@ -1048,11 +1048,8 @@ mod loop_tests {
             .unwrap(),
         );
 
-        // Explicit rather than riding the absent-row default in
-        // `Retention::from_stored`: this test's precondition is that the run
-        // reaches the batch loop at all, and borrowing that from another
-        // module's default would make it fail for an unrelated reason if the
-        // default ever became 0.
+        // Explicit, so a change to the absent-row default in
+        // `Retention::from_stored` can't fail this test for an unrelated reason.
         storage.set_config("retention_days", "30").await.unwrap();
 
         let ops = StorageCleanupOps::new(storage, Arc::new(|| true));

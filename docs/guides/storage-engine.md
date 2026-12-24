@@ -225,10 +225,10 @@ rather than restarting it.
    waits for the next run.
 4. Same loop for audio segments. If the screenshot pass stopped, the run
    returns without touching them.
-5. After the batches, the run drops its connection and reconciles the
-   playback cache. This happens whatever the batches return. The reconcile
-   uses the earliest cutoff the run has seen, after reading the setting once
-   more. "Keep forever" or an invalid value leaves no cutoff. The reconcile then
+5. After the batches, the run reads the setting once more. It then drops its
+   connection and reconciles the playback cache. This happens whatever the
+   batches return. The reconcile uses the earliest cutoff the run has seen.
+   "Keep forever" or an invalid value leaves no cutoff. The reconcile then
    deletes nothing for its age. It still removes cached files whose rows are gone
    or changed, and files whose names it doesn't recognize. A failed WAV delete is
    logged and retried by the next run.
@@ -276,9 +276,9 @@ period and updates the cached Status. The 30-second Status refresher takes
 the same lock. An old period therefore can't be published over a new one.
 
 A purge runs while capture goes on. A test program measured the cost on a
-synthetic database of about 420,000 screenshots, with small image files. It
-deleted 75,000 screenshots and 15,000 audio segments in 15 seconds. Meanwhile it
-wrote rows at about 20 times the live rate. The longest wait for any write was
+synthetic database. It held about 420,000 screenshots with small image files.
+The program deleted 75,000 screenshots and 15,000 audio segments in 15 seconds.
+Meanwhile it wrote rows at about 20 times the live rate. The longest wait for any write was
 122 ms.
 
 ### Stranded rows repair themselves

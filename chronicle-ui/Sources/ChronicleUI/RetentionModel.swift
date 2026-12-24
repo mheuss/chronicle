@@ -34,7 +34,6 @@ final class RetentionModel {
         await send(days, confirmed: false, using: daemon)
     }
 
-    /// The user agreed to the deletion.
     func confirm(_ asked: Pending, using daemon: any RetentionDaemonClient) async {
         await send(asked.days, confirmed: true, using: daemon)
     }

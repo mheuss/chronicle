@@ -199,7 +199,6 @@ pub struct SearchResult {
 /// valid period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetentionChange {
-    /// The period is stored.
     Stored(chronicle_ipc::Retention),
     /// The period is shorter than the stored one and was not confirmed.
     /// Nothing was stored.
