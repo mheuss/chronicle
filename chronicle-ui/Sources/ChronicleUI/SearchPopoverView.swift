@@ -15,7 +15,7 @@ struct SearchPopoverView: View {
 
     @State private var query: String = ""
     @State private var paging = SearchPaging()
-    /// Goes up when new results must start the list over.
+    /// Goes up when a lost selection or a new search must start the list over.
     @State private var restarts = 0
     /// Why the daemon turned down the last model request, if it did. Cleared
     /// on the next attempt; a rejection changes no daemon state, so nothing
@@ -157,7 +157,8 @@ struct SearchPopoverView: View {
         !old.isEmpty && new.starts(with: old)
     }
 
-    /// A focused list keeps its place when its selected row is still there.
+    /// A new search alone does not move a focused list. The other start-over
+    /// rules still apply.
     nonisolated static func newSearchStartsOver(listFocused: Bool) -> Bool { !listFocused }
 
     /// Whether new results make a focused list select its first row.
