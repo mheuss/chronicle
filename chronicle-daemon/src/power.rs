@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 //
 // Raw FFI rather than a bindings crate keeps this module self-contained and
 // avoids pulling in another dependency for what is a tiny surface area:
-// register, get run-loop source, ack sleep messages, drive a run loop.
+// register, ack sleep messages, drive a run loop, read the power source.
 
 type io_object_t = u32;
 type io_service_t = io_object_t;
@@ -120,7 +120,7 @@ pub fn on_external_power() -> bool {
 }
 
 /// The names are `kIOPMBatteryPowerKey` and `kIOPMUPSPowerKey` in
-/// `<IOKit/ps/IOPSKeys.h>`. `None` is a source that could not be read.
+/// `<IOKit/ps/IOPowerSources.h>`. `None` is a source that could not be read.
 fn is_external(source: Option<&NSString>) -> bool {
     source.is_none_or(|source| {
         !["Battery Power", "UPS Power"]

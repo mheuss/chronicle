@@ -18,7 +18,7 @@
 - inside: ending the process when it stops making progress, so launchd starts a fresh one — `chronicle-daemon/src/loop_watchdog.rs` — `LoopBeacon`
 - inside: debug-only hangs a VM run triggers once on purpose, to exercise the loop watchdog and the OCR worker — `chronicle-daemon/src/fault_hook.rs` — `take`
 - inside: running OCR in a child process, and killing one that hangs — `chronicle-daemon/src/ocr_worker.rs` — `OcrClient`
-- inside: running OCR on stored screenshots that never got it, while live OCR is idle — `chronicle-daemon/src/pipeline/ocr_backfill.rs` — `OcrBackfill`
+- inside: running OCR on stored screenshots that never got it, on external power and while live OCR is idle — `chronicle-daemon/src/pipeline/ocr_backfill.rs` — `OcrBackfill`
 - inside: launching every child process under one lock, so no child inherits another's pipe — `chronicle-daemon/src/child_process.rs` — `spawn`
 - inside: holding heavy work at utility QoS, so it gives way to other apps — `chronicle-daemon/src/qos.rs` — `at_utility`
 - inside: persisting the daemon's process-level settings, whichever domain each key belongs to — `chronicle-daemon/src/settings.rs` — `read_capture_paused`
