@@ -194,7 +194,8 @@ pub struct DaemonHandler {
     /// store, so a real accept/reject replies in microseconds.
     model_reply_timeout: Duration,
     /// Exclusion refreshes, requested on every accepted IPC connection, and by
-    /// a playback prepare while ChronicleUI is not known to be excluded.
+    /// a search or playback prepare while ChronicleUI is not known to be
+    /// excluded.
     ui_refresh: Arc<UiRefresh>,
 }
 
@@ -239,21 +240,27 @@ fn range_reply(p: chronicle_storage::PreparedRange) -> Response {
 }
 
 impl DaemonHandler {
-    /// Waits up to `UI_REFRESH_WAIT` for any requested ChronicleUI exclusion
-    /// refresh, so playback stays out of captured audio. A Play press means the
-    /// UI is up, so it asks for a refresh unless the filters already exclude it.
-    fn wait_for_ui_exclusion(&self) {
+    /// Asks for an exclusion refresh if capture is up and its filters are not
+    /// known to exclude ChronicleUI. Returns the count a waiter needs.
+    fn request_refresh_unless_excluded(&self) -> u64 {
         let look_again = self
             .capture_probe
             .lock()
             .unwrap()
             .as_ref()
             .is_some_and(|probe| !probe.ui_exclusion_known());
-        let target = if look_again {
+        if look_again {
             self.ui_refresh.request()
         } else {
             self.ui_refresh.target()
-        };
+        }
+    }
+
+    /// Waits up to `UI_REFRESH_WAIT` for any requested ChronicleUI exclusion
+    /// refresh, so playback stays out of captured audio. A Play press means the
+    /// UI is up, so it asks for a refresh unless the filters already exclude it.
+    fn wait_for_ui_exclusion(&self) {
+        let target = self.request_refresh_unless_excluded();
         let started = Instant::now();
         let waited = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(tokio::time::timeout(
@@ -596,6 +603,10 @@ impl RequestHandler for DaemonHandler {
                         hits: vec![],
                     };
                 }
+                // macOS lists ChronicleUI only once it has had a window, so the
+                // lookup at capture start can miss it. A search means the
+                // popover is open.
+                self.request_refresh_unless_excluded();
                 // Server-side clamp prevents a buggy or malicious caller from
                 // requesting huge result sets.
                 let limit = (limit.min(200)) as usize;
@@ -2753,6 +2764,36 @@ mod tests {
         let resp = prepare(&handler, id, start);
         assert!(started.elapsed() < Duration::from_millis(100));
         assert!(prepared_playback(resp).is_some());
+    }
+
+    fn search_for(handler: &DaemonHandler, query: &str) {
+        let resp = handler.handle(Request::Search {
+            query: query.into(),
+            limit: 50,
+            offset: 0,
+            filter: None,
+        });
+        assert!(matches!(resp, Response::Search { ok: true, .. }));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_requests_a_refresh_and_does_not_wait_while_no_ui_is_excluded() {
+        let (handler, _id, _start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        *handler.capture_probe.lock().unwrap() = Some(probe_in(EngineState::Running));
+        let started = Instant::now();
+        search_for(&handler, "kettle");
+        assert!(started.elapsed() < UI_REFRESH_WAIT);
+        assert_eq!(handler.ui_refresh.target(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_does_not_request_a_refresh_while_the_ui_is_excluded() {
+        let (handler, _id, _start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        let probe = probe_in(EngineState::Running);
+        probe.ui_exclusion_known.store(true, Ordering::SeqCst);
+        *handler.capture_probe.lock().unwrap() = Some(probe);
+        search_for(&handler, "kettle");
+        assert_eq!(handler.ui_refresh.target(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
