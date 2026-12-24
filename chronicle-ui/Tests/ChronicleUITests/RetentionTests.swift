@@ -253,6 +253,21 @@ struct RetentionCopyTests {
             days: 30, loss: RetentionLoss(screenshots: 0, audioSegments: 2, cutoffMs: 1), locale: us)
         #expect(audioOnly.message.contains("Right now that is 0 screenshots and 2 audio segments."))
         #expect(audioOnly.deletes)
+        let screenshotsOnly = RetentionCopy.question(
+            days: 30, loss: RetentionLoss(screenshots: 2, audioSegments: 0, cutoffMs: 1), locale: us)
+        #expect(screenshotsOnly.message.contains(
+            "Right now that is 2 screenshots and 0 audio segments."))
+        #expect(screenshotsOnly.button == "Delete Older Data")
+        #expect(screenshotsOnly.deletes)
+    }
+
+    @Test("each failure says what happened to the change")
+    func failureMessages() {
+        #expect(RetentionCopy.notChanged == "The retention period wasn't changed. Try again.")
+        #expect(RetentionCopy.needsDaemonUpdate == "Changing retention requires a daemon update.")
+        #expect(RetentionCopy.unconfirmed == """
+            Chronicle lost contact before it could confirm the change. Check the period shown here.
+            """)
     }
 
     @Test("with nothing old enough, the question says so and the button does not say delete")
