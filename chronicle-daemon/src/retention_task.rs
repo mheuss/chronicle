@@ -9,7 +9,7 @@
 //! is monotonic. On macOS that timer is `CLOCK_UPTIME_RAW`, which does not
 //! advance while the machine is asleep, so a laptop that suspends for hours
 //! runs its next cleanup that much later than the wall clock says it is due.
-//! Accepted: retention is a 30-day policy, a few hours of lateness is noise,
+//! Accepted: retention is counted in days, a few hours of lateness is noise,
 //! and every restart re-derives the deadline from the wall clock and resets
 //! the drift.
 

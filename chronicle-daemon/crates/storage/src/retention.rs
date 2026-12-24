@@ -143,7 +143,11 @@ impl RunWindow {
                 let current = compute_cutoff(now_millis, i64::from(value))?;
                 Some(earliest.min(current))
             }
-            Retention::Disabled | Retention::Invalid => None,
+            Retention::Disabled => None,
+            Retention::Invalid => {
+                log::warn!("retention_days became unusable during a cleanup run; the run ended");
+                None
+            }
         };
         Ok(self.cutoff)
     }
@@ -1596,6 +1600,21 @@ mod tests {
             .unwrap();
         }
         assert_eq!(count_expired(&conn, cutoff).unwrap(), (1, 1));
+    }
+
+    /// A time kept from the start of the run would delete rows that the period
+    /// keeps, once the clock steps back.
+    #[test]
+    fn every_batch_reads_the_clock_again() {
+        let conn = setup_db();
+        let mut window = month();
+        let mut cutoff_now = || {
+            window.cutoff = Some(i64::MAX);
+            window.next_cutoff(&conn).unwrap().unwrap()
+        };
+        let first = cutoff_now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(cutoff_now() > first);
     }
 
     #[test]
