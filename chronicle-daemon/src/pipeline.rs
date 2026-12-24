@@ -953,7 +953,7 @@ done"#,
     }
 
     #[tokio::test]
-    async fn a_failure_leaves_a_row_outside_the_folder_alone() {
+    async fn outside_the_folder_only_text_changes_a_row() {
         let (storage, _dir) = temp_storage().await;
         store_image(&storage, 1_700_000_000_000, b"x").await;
         let path = Path::new("/elsewhere/a.heif");
