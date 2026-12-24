@@ -9,7 +9,7 @@
 //! is monotonic. On macOS that timer is `CLOCK_UPTIME_RAW`, which does not
 //! advance while the machine is asleep, so a laptop that suspends for hours
 //! runs its next cleanup that much later than the wall clock says it is due.
-//! Accepted: retention is a 30-day policy, a few hours of lateness is noise,
+//! Accepted: retention is counted in days, a few hours of lateness is noise,
 //! and every restart re-derives the deadline from the wall clock and resets
 //! the drift.
 
@@ -1048,11 +1048,8 @@ mod loop_tests {
             .unwrap(),
         );
 
-        // Explicit rather than riding the `QueryReturnedNoRows => 30` fallback
-        // in `Storage::run_cleanup_interruptible`: this test's precondition is
-        // that the run reaches the batch loop at all, and borrowing that from
-        // another module's default would make it fail for an unrelated reason
-        // if the default ever became 0.
+        // Explicit, so a change to the absent-row default in
+        // `Retention::from_stored` can't fail this test for an unrelated reason.
         storage.set_config("retention_days", "30").await.unwrap();
 
         let ops = StorageCleanupOps::new(storage, Arc::new(|| true));

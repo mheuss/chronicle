@@ -17,6 +17,7 @@ struct SettingsView: View {
     /// back with nothing said.
     @State private var provisionRejection: String?
     @State private var showsMoreButton: Bool = false
+    @State private var retention = RetentionModel()
 
     var body: some View {
         TabView {
@@ -29,6 +30,7 @@ struct SettingsView: View {
             // closes Settings and comes back to a message about a click they
             // made a while ago.
             provisionRejection = nil
+            retention.settingsOpened()
             background.refreshStatus()
             connection.connect()
             if connection.currentStatus == nil {
@@ -40,6 +42,7 @@ struct SettingsView: View {
             syncSelection()
             await mic.recheck()
         }
+        .onDisappear { retention.settingsClosed() }
         // Settings runs its own 1 Hz poll (design §4.1). View-owned, like the
         // popover's: a user who opens Settings without ever opening the popover
         // still sees live progress, and closing the window stops the polling
@@ -62,6 +65,31 @@ struct SettingsView: View {
         // A rejection describes one attempt, not a state, so it goes stale the
         // moment the state moves. Same reasoning as the popover's.
         .onChange(of: pollKey) { _, _ in provisionRejection = nil }
+        .alert(
+            retentionQuestion?.title ?? "",
+            isPresented: Binding(
+                get: { retention.isAsking },
+                set: { if !$0 { retention.cancel() } }),
+            presenting: retention.pending
+        ) { asked in
+            // Return cancels. A click reaches the other button. So do Tab and
+            // Space when macOS's Keyboard navigation setting is on. Setting
+            // Return takes Escape away from Cancel, so `EscapeCancelsAlert`
+            // puts it back.
+            Button("Cancel", role: .cancel) { retention.cancel() }
+                .keyboardShortcut(.defaultAction)
+            let question = RetentionCopy.question(days: asked.days, loss: asked.loss)
+            Button(question.button, role: question.deletes ? .destructive : nil) {
+                Task { await retention.confirm(asked, using: connection) }
+            }
+        } message: { asked in
+            Text(RetentionCopy.question(days: asked.days, loss: asked.loss).message)
+        }
+        .modifier(EscapeCancelsAlert(isOpen: retention.isAsking) { retention.cancel() })
+    }
+
+    private var retentionQuestion: RetentionCopy.Question? {
+        retention.pending.map { RetentionCopy.question(days: $0.days, loss: $0.loss) }
     }
 
     /// Pause/Resume sits in a footer outside the scroll view, so it stays in
@@ -139,7 +167,7 @@ struct SettingsView: View {
                 row("Downloaded") { Text(Self.downloadedSummary(transcription.models)) }
             }
             row("Disk usage") { Text(diskUsageText) }
-            row("Retention") { Text(retentionText) }
+            row("Retention") { retentionPicker }
             row("Oldest record") { Text(oldestText) }
             row("Run at login") {
                 VStack(alignment: .leading, spacing: 4) {
@@ -373,6 +401,75 @@ struct SettingsView: View {
         }
     }
 
+    /// How long data is kept. The selection comes from Status, so a change the
+    /// daemon refuses or never confirms goes back to the stored period.
+    @ViewBuilder private var retentionPicker: some View {
+        if let storage = connection.lastStatus?.data.storage {
+            let stored = RetentionCopy.days(for: storage.retention)
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("Retention", selection: Binding<Int64?>(
+                    get: { stored },
+                    set: { days in
+                        guard let days, Self.sendsRetentionPick(
+                            days, stored: stored, afterFailure: retention.error != nil)
+                        else { return }
+                        Task { await retention.choose(days, using: connection) }
+                    })) {
+                    if stored == nil {
+                        Text(storage.retention == .invalid ? "Choose a period" : "Unavailable")
+                            .tag(Int64?.none)
+                    }
+                    ForEach(RetentionCopy.entries(for: storage.retention), id: \.self) { days in
+                        Text(RetentionCopy.periodLabel(days)).tag(Int64?.some(days))
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 220, alignment: .leading)
+                .disabled(!Self.retentionPickerEnabled(
+                    connected: connection.state == .connected,
+                    hasCurrentStatus: connection.currentStatus != nil,
+                    busy: retention.isBusy,
+                    retention: storage.retention))
+                if storage.retention == .invalid {
+                    retentionNote(RetentionCopy.invalidSetting)
+                }
+                if let error = retention.error {
+                    retentionNote(error)
+                }
+            }
+        } else {
+            Text("—")
+        }
+    }
+
+    private func retentionNote(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: 300, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// After a failed change, picking the period shown is a real choice: the
+    /// failed one may still be stored.
+    nonisolated static func sendsRetentionPick(
+        _ days: Int64, stored: Int64?, afterFailure: Bool
+    ) -> Bool {
+        days != stored || afterFailure
+    }
+
+    /// An invalid setting leaves the picker on, because choosing a period is
+    /// how the user fixes it.
+    nonisolated static func retentionPickerEnabled(
+        connected: Bool, hasCurrentStatus: Bool, busy: Bool, retention: Retention?
+    ) -> Bool {
+        guard connected, hasCurrentStatus, !busy else { return false }
+        switch retention {
+        case .days, .disabled, .invalid: return true
+        case .unknown, nil: return false
+        }
+    }
+
     // MARK: - Transcription formatting
 
     // All `nonisolated`. Conforming to `View` makes the whole type
@@ -541,11 +638,6 @@ struct SettingsView: View {
             mediaAbsent: storage.mediaAbsent)
     }
 
-    private var retentionText: String {
-        guard let storage = connection.lastStatus?.data.storage else { return "—" }
-        return RetentionCopy.text(for: storage.retention)
-    }
-
     private var oldestText: String {
         guard let storage = connection.lastStatus?.data.storage,
               let oldest = storage.oldestEntryMs else { return "—" }
@@ -566,5 +658,46 @@ struct SettingsView: View {
                 // Errors surface in logs; UI shows last-known state.
             }
         }
+    }
+}
+
+/// Lets Escape cancel an alert whose Cancel button has Return as its key. A
+/// SwiftUI alert button keeps only one of the two.
+private struct EscapeCancelsAlert: ViewModifier {
+    let isOpen: Bool
+    let cancel: @MainActor () -> Void
+    @State private var monitor: Any?
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: isOpen) { _, open in
+                if open { install() } else { remove() }
+            }
+            .onDisappear { remove() }
+    }
+
+    private func install() {
+        remove()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // The alert is the app's only sheet. Escape in any other window is
+            // not ours.
+            guard Self.isCancelKey(event), event.window?.sheetParent != nil else {
+                return event
+            }
+            MainActor.assumeIsolated { cancel() }
+            return nil
+        }
+    }
+
+    /// Escape, or Command-Period, which macOS treats the same.
+    private static func isCancelKey(_ event: NSEvent) -> Bool {
+        let escapeKeyCode: UInt16 = 53
+        return event.keyCode == escapeKeyCode
+            || (event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == ".")
+    }
+
+    private func remove() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
     }
 }

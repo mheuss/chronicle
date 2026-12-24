@@ -210,22 +210,36 @@ rather than restarting it.
    logs the offending value at `warn`. The next scheduled run retries. Grep the
    log for `retention_days is not a usable value`. There is no error-level
    line.
-3. For screenshots: select up to 500 rows older than the cutoff, oldest first,
-   delete each associated file from disk, then DELETE the rows in one
-   transaction. Repeat until no expired rows remain, or until the daemon begins
+3. For screenshots: take the write lock and select up to 500 rows older than the
+   cutoff, oldest first. Delete each file from disk, then DELETE the rows and
+   commit. Repeat until no expired rows remain, or until the daemon begins
    shutting down. A run cut short reports `CleanupOutcome::StopObserved` and
    leaves `last_cleanup_ms` alone. That makes the next boot clean early instead
    of waiting out a full period.
+   Once it has the lock, each batch works out the cutoff again from the current
+   setting and the current time. It uses the earliest cutoff the run has seen. A longer
+   period therefore applies from the next batch. "Keep forever" or an invalid
+   value ends the run. Such a run still counts as completed and writes
+   `last_cleanup_ms`. For an invalid value it also logs
+   `retention_days became unusable during a cleanup run`. A shorter period
+   waits for the next run.
+   Before every batch except its first, the run sleeps for 170 ms and holds no
+   lock. That includes the first audio batch. See
+   "Changing the period" below for why.
 4. Same loop for audio segments. If the screenshot pass stopped, the run
    returns without touching them.
-5. After the batches, the run drops its connection and reconciles the
-   playback cache. This happens whatever the batches return. A failed WAV
-   delete is logged and retried by the next run.
+5. After the batches, the run reads the setting once more. It then drops its
+   connection and reconciles the playback cache. This happens whatever the
+   batches return. The reconcile uses the earliest cutoff the run has seen.
+   "Keep forever" or an invalid value leaves no cutoff. The reconcile then
+   deletes nothing for its age. It still removes cached files whose rows are gone
+   or changed, and files whose names it doesn't recognize. A failed WAV delete is
+   logged and retried by the next run.
 
 Batching at 500 rows keeps SQLite transactions short, and the DELETE triggers
 clean up FTS entries automatically. It also bounds how much work a shutdown leaves
-in flight. A run ends within one batch of `cancel.cancel()`, plus at most one
-connection checkout and at most one `busy_timeout`, plus the reconcile. Those
+in flight. After `cancel.cancel()`, a run can still take one batch and one pause.
+It can also take one connection checkout, one `busy_timeout` and the reconcile. Those
 terms are small in the ordinary case, but a run blocked in `pool.get()` waits
 r2d2's 30 second default. The reconcile waits for the playback cache lock. A
 prepare holds that lock through its decode. A range prepare also holds it
@@ -247,9 +261,54 @@ about which:
   files, never rows looking for missing ones — but these rows are not
   permanent. See "Stranded rows repair themselves" below.
 
+A batch that can't get the lock fails before it deletes a file.
+
 So files-first does not make a batch atomic, and calling it "crash-safe" would
 overstate it. What it buys is that the *common* failure — one bad unlink — lands
 in the recoverable direction instead of the permanent one.
+
+### Changing the period (`Storage::set_retention`)
+
+Settings changes the period through the `set_retention` request. The method
+compares the new period with the stored one and writes it in one immediate
+transaction. A shorter period is stored only when the caller says the user
+confirmed it. Otherwise nothing is stored. The reply counts the rows older than
+the new cutoff. "Keep forever" ranks as the longest period. So does a refused
+stored value. Nothing is deleted under it.
+
+A change never starts a run. The daemon holds one lock while it stores the
+period and updates the cached Status. The 30-second Status refresher takes
+the same lock. An old period therefore can't be published over a new one.
+
+A purge runs while capture goes on. Both need SQLite's one write lock. A capture
+write that can't get it for 5 seconds fails. The pipeline then deletes the
+captured file. SQLite doesn't queue a waiting write. The write sleeps and tries
+again, up to 100 ms later. Without a pause, a run took the lock back almost at
+once. A write could then miss every gap. That is why the run sleeps for 170 ms
+between batches.
+
+A change of period needs the same lock. It waits for a running batch to commit.
+A longer period then applies from the next batch. A shorter one waits for the
+next run. The pause matters here too. A change that missed the gap would wait
+through another batch. That batch would still use the old period.
+
+Deleting a screenshot also removes its text from the search index. More text
+makes a batch hold the lock for longer. A test program purged synthetic
+screenshots with 2,500 words each while other tasks wrote rows. It purged 20,000
+with 1 KB files, or 8,000 with 350 KB files:
+
+| Image files | Writers | Pause | Writes | Failed | Longest wait |
+|---|---|---|---|---|---|
+| 1 KB | 16 audio writers, 50 ms apart | none | 478 | 3 | 5,396 ms |
+| 1 KB | 16 audio writers, 50 ms apart | 170 ms | 6,982 | 0 | 1,887 ms |
+| 350 KB | 16 audio writers, 50 ms apart | 170 ms | 2,116 | 0 | 1,568 ms |
+| 1 KB | 3 capture writers, 1 s apart, and 1 audio writer | none | 314 | 0 | 2,098 ms |
+| 1 KB | 3 capture writers, 1 s apart, and 1 audio writer | 170 ms | 760 | 0 | 539 ms |
+| 350 KB | 3 capture writers, 1 s apart, and 1 audio writer | 170 ms | 408 | 0 | 496 ms |
+
+The rows with no pause are from an earlier version that also deleted the files
+before it took the lock. These numbers hold for this data on one Mac. They are
+not limits. Purging the 20,000 screenshots took 19 to 20 seconds, up from 12.
 
 ### Stranded rows repair themselves
 
@@ -264,7 +323,7 @@ The exceptions are settings where cleanup never re-selects the row:
 
 - `retention_days = 0` ("keep forever") — `Storage::run_cleanup_interruptible`
   classifies the stored value and returns `Disabled` without examining anything.
-  The inner `retention::run_cleanup_interruptible` has its own `<= 0` guard.
+  The inner `retention::RunWindow::new` has its own `<= 0` guard.
   That guard has been unreachable from production since CHR-33. It exists as
   defence against a caller that skips the public boundary.
 - `retention_days > MAX_RETENTION_DAYS` (36,500), negative, or unparseable —

@@ -66,6 +66,14 @@ pub enum Request {
     SetWhisperModel {
         variant: String,
     },
+    /// Change how long data is kept. `days` of 0 keeps it forever. It is signed,
+    /// so a negative value gets this request's refusal, not a parse error.
+    ///
+    /// A period shorter than the stored one is stored only when `confirmed`.
+    SetRetention {
+        days: i64,
+        confirmed: bool,
+    },
 }
 
 /// The first message on every connection. Carries the shared secret.
@@ -245,11 +253,32 @@ pub enum Response {
         ok: bool,
         status: TranscriptionStats,
     },
+    /// Result of `SetRetention`. `ok` means the period is stored. `ok: false`
+    /// with no `needs_confirmation` means it was invalid or the database
+    /// failed. The daemon never answers a well-formed one with `Error`, so a
+    /// client can read an `Error` as a daemon too old to know it.
+    SetRetention {
+        ok: bool,
+        /// The setting in place after the decision, or `None` when it could not
+        /// be read.
+        retention: Option<Retention>,
+        /// Set when the period is shorter and was not confirmed.
+        needs_confirmation: Option<RetentionLoss>,
+    },
     Error {
         ok: bool,
         code: ErrorCode,
         message: String,
     },
+}
+
+/// What a shorter period would delete if cleanup ran now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionLoss {
+    pub screenshots: u64,
+    pub audio_segments: u64,
+    /// Unix millis. Everything before this is past the period.
+    pub cutoff_ms: i64,
 }
 
 /// Payload for a successful status response.
@@ -1383,6 +1412,47 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&invalid).unwrap()).unwrap();
         assert_eq!(v["retention"]["kind"], "invalid");
         assert!(v.get("retention_days").is_none(), "{v}");
+    }
+
+    #[test]
+    fn set_retention_request_round_trips() {
+        let json = r#"{"type":"set_retention","days":-1,"confirmed":false}"#;
+        let req: Request = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            req,
+            Request::SetRetention {
+                days: -1,
+                confirmed: false
+            }
+        );
+        assert_eq!(serde_json::to_string(&req).unwrap(), json);
+    }
+
+    #[test]
+    fn set_retention_reply_names_the_stored_period_and_the_question() {
+        let resp = Response::SetRetention {
+            ok: false,
+            retention: Some(Retention::Days { value: 30 }),
+            needs_confirmation: Some(RetentionLoss {
+                screenshots: 3,
+                audio_segments: 1,
+                cutoff_ms: 1_700_000_000_000,
+            }),
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "type": "set_retention",
+                "ok": false,
+                "retention": {"kind": "days", "value": 30},
+                "needs_confirmation": {
+                    "screenshots": 3,
+                    "audio_segments": 1,
+                    "cutoff_ms": 1_700_000_000_000_i64
+                }
+            })
+        );
     }
 
     #[test]

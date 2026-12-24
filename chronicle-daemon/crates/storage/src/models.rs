@@ -204,6 +204,26 @@ pub struct SearchResult {
 
 // --- Operational types ---
 
+/// What [`Storage::set_retention`](crate::Storage::set_retention) did with a
+/// valid period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetentionChange {
+    Stored(chronicle_ipc::Retention),
+    /// The period is shorter than the stored one and was not confirmed.
+    /// Nothing was stored.
+    NeedsConfirmation {
+        /// The setting that is still in place.
+        stored: chronicle_ipc::Retention,
+        /// Screenshots older than `cutoff_ms`.
+        screenshots: u64,
+        /// Audio segments that started before `cutoff_ms`.
+        audio_segments: u64,
+        /// Unix millis. Under the new period, cleanup would delete everything
+        /// before this.
+        cutoff_ms: i64,
+    },
+}
+
 /// How a cleanup run ended.
 ///
 /// `Completed` is the `Default`, and that attribute is load-bearing. Two paths
@@ -223,7 +243,9 @@ pub struct SearchResult {
 /// success/failure.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum CleanupOutcome {
-    /// Ran to exhaustion — no expired records remain.
+    /// Ran until each table gave a short or empty batch, or until the setting
+    /// became "keep forever" or invalid. Rows past a period that was shortened
+    /// during the run wait for the next one.
     #[default]
     Completed,
     /// `retention_days` was zero or less, so nothing was examined. Through the

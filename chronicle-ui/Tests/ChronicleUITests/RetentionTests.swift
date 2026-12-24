@@ -138,61 +138,104 @@ struct RetentionDecodingTests {
     }
 }
 
-/// What Settings says about each retention state.
-///
-/// The copy lives in a value type because a `private struct: View` is
-/// unreachable from tests, and these branches are the user-visible half of
-/// CHR-33 — zero used to render as "0 days" when it means keep forever.
+/// The Retention row's words: the picker, the confirmation and the invalid
+/// setting.
 @Suite("Retention copy", .watchdog)
 struct RetentionCopyTests {
-    @Test("a day count reads as days")
-    func daysReadsAsADayCount() {
-        #expect(RetentionCopy.text(for: .days(30)) == "30 days")
-    }
-
-    @Test("one day is singular")
-    func oneDayIsSingular() {
-        // retention_days = 1 is a valid setting, and "1 days" in the row this
-        // ticket exists to make truthful would be its own small lie.
-        #expect(RetentionCopy.text(for: .days(1)) == "1 day")
-    }
-
-    @Test("zero days would be a lie, and cannot arrive from classify")
-    func zeroDaysIsPinned() {
-        // Unreachable from today's Rust — every production path goes through
-        // classify, which maps 0 to Disabled. Days's field is public though, so
-        // this pins what would render if one ever arrived.
-        #expect(RetentionCopy.text(for: .days(0)) == "0 days")
-    }
-
-    @Test("disabled says data is kept, never a number")
-    func disabledSaysKeepForever() {
-        // The exact string is the pin; a digit check below it would be dead
-        // weight, and BR-2 is about invalid settings, not this one.
-        #expect(RetentionCopy.text(for: .disabled) == "Keep forever")
-    }
-
-    @Test("invalid names the problem and its consequence, with no number")
+    @Test("invalid names the setting, the problem and its consequence, with no number")
     func invalidSaysNothingIsBeingDeleted() {
-        let text = RetentionCopy.text(for: .invalid)
-        // BR-2: an invalid setting is never reported as a number. A digit-free
-        // assertion is what pins that.
+        let text = RetentionCopy.invalidSetting
         let hasDigit = text.contains(where: \.isNumber)
-        #expect(!hasDigit, "BR-2: an invalid setting must not read as a number — \(text)")
-        // Identifies the field, per docs/standards/accessibility.md: the row
-        // label is a sibling Text, so VoiceOver reads this string alone.
+        #expect(!hasDigit, "an invalid setting must not read as a number")
         #expect(text.contains("Retention"))
         #expect(text.contains("invalid"))
         #expect(text.contains("deleted"))
     }
 
-    @Test("an unknown state is unavailable, not a guess")
-    func unknownIsUnavailable() {
-        #expect(RetentionCopy.text(for: .unknown) == "Unavailable")
+    // MARK: - The picker
+
+    @Test("the picker offers the approved periods, forever last")
+    func periodsAreTheApprovedList() {
+        let labels = RetentionCopy.entries(for: .days(30)).map(RetentionCopy.periodLabel)
+        #expect(labels == [
+            "7 days", "14 days", "30 days", "90 days", "180 days", "1 year", "Keep forever",
+        ])
     }
 
-    @Test("a missing block is unavailable")
-    func nilIsUnavailable() {
-        #expect(RetentionCopy.text(for: nil) == "Unavailable")
+    @Test("a stored period that is not on the list gets its own entry, in order")
+    func offListPeriodIsShown() {
+        #expect(RetentionCopy.entries(for: .days(45)) == [7, 14, 30, 45, 90, 180, 365, 0])
+        #expect(RetentionCopy.entries(for: .days(1)) == [1, 7, 14, 30, 90, 180, 365, 0])
+        #expect(RetentionCopy.periodLabel(45) == "45 days")
+        #expect(RetentionCopy.periodLabel(1) == "1 day")
+    }
+
+    @Test("a setting with no period selects nothing and offers the whole list")
+    func noPeriodSelectsNothing() {
+        for retention: Retention? in [.invalid, .unknown, nil] {
+            #expect(RetentionCopy.days(for: retention) == nil)
+            #expect(RetentionCopy.entries(for: retention) == RetentionCopy.periods)
+        }
+        #expect(RetentionCopy.days(for: .disabled) == 0)
+        #expect(RetentionCopy.days(for: .days(30)) == 30)
+    }
+
+    // MARK: - The confirmation
+
+    private let us = Locale(identifier: "en_US")
+
+    @Test("the question counts what is past the new period and promises no date")
+    func questionWithLoss() {
+        let q = RetentionCopy.question(
+            days: 7,
+            loss: RetentionLoss(screenshots: 345_012, audioSegments: 69_003, cutoffMs: 1),
+            locale: us)
+        #expect(q.title == "Keep only the last 7 days?")
+        #expect(q.message == """
+            Chronicle will delete everything older than 7 days. Right now that is 345,012 \
+            screenshots and 69,003 audio segments. More will pass that age before the next \
+            cleanup, which usually runs within 6 hours. You can't get deleted data back.
+            """)
+        #expect(q.button == "Delete Older Data")
+        #expect(q.deletes)
+    }
+
+    @Test("one of each is singular, and one kind alone still counts as a loss")
+    func questionWithSmallLoss() {
+        let one = RetentionCopy.question(
+            days: 30, loss: RetentionLoss(screenshots: 1, audioSegments: 1, cutoffMs: 1), locale: us)
+        #expect(one.message.contains("Right now that is 1 screenshot and 1 audio segment."))
+        let audioOnly = RetentionCopy.question(
+            days: 30, loss: RetentionLoss(screenshots: 0, audioSegments: 2, cutoffMs: 1), locale: us)
+        #expect(audioOnly.message.contains("Right now that is 0 screenshots and 2 audio segments."))
+        #expect(audioOnly.deletes)
+        let screenshotsOnly = RetentionCopy.question(
+            days: 30, loss: RetentionLoss(screenshots: 2, audioSegments: 0, cutoffMs: 1), locale: us)
+        #expect(screenshotsOnly.message.contains(
+            "Right now that is 2 screenshots and 0 audio segments."))
+        #expect(screenshotsOnly.button == "Delete Older Data")
+        #expect(screenshotsOnly.deletes)
+    }
+
+    @Test("each failure says what happened to the change")
+    func failureMessages() {
+        #expect(RetentionCopy.notChanged == "The retention period wasn't changed. Try again.")
+        #expect(RetentionCopy.needsDaemonUpdate == "Changing retention requires a daemon update.")
+        #expect(RetentionCopy.unconfirmed == """
+            Chronicle lost contact before it could confirm the retention change. Check the period shown here.
+            """)
+    }
+
+    @Test("with nothing old enough, the question says so and the button does not say delete")
+    func questionWithNoLoss() {
+        let q = RetentionCopy.question(
+            days: 365, loss: RetentionLoss(screenshots: 0, audioSegments: 0, cutoffMs: 1), locale: us)
+        #expect(q.title == "Keep only the last year?")
+        #expect(q.message == """
+            Nothing is that old right now. From now on, Chronicle will delete data once it is \
+            more than 1 year old. You can't get deleted data back.
+            """)
+        #expect(q.button == "Change")
+        #expect(!q.deletes)
     }
 }
