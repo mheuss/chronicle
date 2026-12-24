@@ -20,7 +20,8 @@ use crate::pipeline::{OcrOutcome, record_ocr};
 const BATCH: u32 = 32;
 /// Failures in a row that end a pass.
 const MAX_FAILURES_IN_A_ROW: u32 = 3;
-/// How often to read the power source again while on battery.
+/// How often to read the power source again, on battery or in a wait for live
+/// OCR.
 const POWER_RECHECK: Duration = Duration::from_secs(60);
 /// Rows given up in one pass that are worth a warning. The screenshots folder
 /// may have been moved.
