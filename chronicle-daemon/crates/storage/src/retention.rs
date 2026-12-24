@@ -1575,6 +1575,29 @@ mod tests {
         RunWindow::new(30).unwrap()
     }
 
+    /// Cleanup keeps the row at the cutoff and dates audio by its start, so
+    /// the counts must too.
+    #[test]
+    fn the_counts_use_the_same_edge_and_column_as_cleanup() {
+        let conn = setup_db();
+        let cutoff = 1_000_000;
+        for at in [cutoff - 1, cutoff, cutoff + 1] {
+            conn.execute(
+                "INSERT INTO screenshots (timestamp, display_id, image_path)
+                 VALUES (?1, 'd1', '/x/' || ?1 || '.heif')",
+                [at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path)
+                 VALUES (?1, ?1 + 30000, 'mic', '/x/' || ?1 || '.opus')",
+                [at],
+            )
+            .unwrap();
+        }
+        assert_eq!(count_expired(&conn, cutoff).unwrap(), (1, 1));
+    }
+
     #[test]
     fn a_run_keeps_the_earliest_cutoff_it_has_seen() {
         const DAY: i64 = 86_400_000;

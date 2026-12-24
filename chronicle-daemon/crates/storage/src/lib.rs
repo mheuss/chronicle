@@ -1692,6 +1692,41 @@ mod tests {
         }
     }
 
+    /// Another writer holds an uncommitted change to forever. Comparing with
+    /// the 7 days that a plain read still shows would store 30 unasked.
+    #[tokio::test]
+    async fn a_change_in_progress_is_compared_against_not_overwritten() {
+        let dir = tempdir().unwrap();
+        let storage = open_storage(dir.path()).await;
+        seed_config(&storage, "retention_days", "7");
+        let other = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        other
+            .execute_batch(&format!("BEGIN IMMEDIATE; {}", set_to("0")))
+            .unwrap();
+        let commit = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            other.execute_batch("COMMIT").unwrap();
+        });
+
+        let change = storage.set_retention(30, false).await.unwrap();
+        commit.join().unwrap();
+
+        assert!(
+            matches!(
+                change,
+                RetentionChange::NeedsConfirmation {
+                    stored: chronicle_ipc::Retention::Disabled,
+                    ..
+                }
+            ),
+            "{change:?}"
+        );
+        assert_eq!(
+            storage.get_config("retention_days").await.unwrap(),
+            Some("0".to_string())
+        );
+    }
+
     #[tokio::test]
     async fn an_absent_period_counts_as_the_default() {
         let dir = tempdir().unwrap();
