@@ -603,9 +603,9 @@ impl RequestHandler for DaemonHandler {
                         hits: vec![],
                     };
                 }
-                // macOS lists ChronicleUI only once it has had a window, so the
-                // lookup at capture start can miss it. A search means the
-                // popover is open.
+                // A backup for a lookup that missed ChronicleUI, which macOS
+                // lists only once it has a window. A search means the popover
+                // is open.
                 self.request_refresh_unless_excluded();
                 // Server-side clamp prevents a buggy or malicious caller from
                 // requesting huge result sets.
