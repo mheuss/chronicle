@@ -166,9 +166,8 @@ struct SearchPopoverView: View {
     /// rules still apply.
     nonisolated static func newSearchStartsOver(listFocused: Bool) -> Bool { !listFocused }
 
-    /// The row a list picks when it gets focus. The caller must also scroll to
-    /// it, because the user can have scrolled away. A click gives the list focus
-    /// before it selects its row, so only the keyboard picks one.
+    /// The caller must scroll to the row, because the user can have scrolled away.
+    /// A click focuses the list before it selects a row, so only the keyboard picks one.
     nonisolated static func firstRowOnFocus(
         _ selection: RowKey?, in results: [SearchHit], byKeyboard: Bool
     ) -> RowKey? {

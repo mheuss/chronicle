@@ -197,7 +197,7 @@ struct SearchResultNavigationTests {
         #expect(before != after)
     }
 
-    @Test("a focused list's selection moves to the first row only when its own row is gone")
+    @Test("a focused list's selection moves to the first row when its own row is gone")
     func selectionMovesWhenItsRowIsGone() {
         let results = [hit(.screen, id: 1), hit(.screen, id: 2)]
         let gone = RowKey(source: .audio, id: 2)
