@@ -1395,13 +1395,13 @@ mod tests {
         // reached, so either layer alone satisfies this test. The arithmetic
         // itself is pinned by `compute_cutoff_rejects_a_window_that_overflows`.
         let conn = setup_db();
-        insert_aged_shot(&conn, 1); // yesterday — must survive
+        insert_aged_shot(&conn, 100);
         let media_mgr = dummy_media_mgr();
 
         // An error or a no-op are both acceptable. Deleting is not — and the
         // row count is the assertion that matters, since a broken counter
         // could report zero either way.
-        let _ = run_cleanup(&conn, &media_mgr, i64::MAX);
+        let _ = run_from(&conn, &media_mgr, i64::MAX);
 
         assert_eq!(
             surviving_shots(&conn),
@@ -1445,7 +1445,7 @@ mod tests {
         insert_aged_shot(&conn, 100);
         let media_mgr = dummy_media_mgr();
 
-        let stats = run_cleanup(&conn, &media_mgr, 0).unwrap();
+        let stats = run_from(&conn, &media_mgr, 0).unwrap();
 
         assert_eq!(stats.screenshots_deleted, 0);
         assert_eq!(
@@ -1457,12 +1457,12 @@ mod tests {
 
     #[test]
     fn a_negative_retention_also_deletes_nothing() {
-        // Other half of `<= 0`. Relax it to `== 0` and only this fails.
+        // Other half of `<= 0`. Relax it to `== 0` and this row is deleted.
         let conn = setup_db();
         insert_aged_shot(&conn, 100);
         let media_mgr = dummy_media_mgr();
 
-        let stats = run_cleanup(&conn, &media_mgr, -1).unwrap();
+        let stats = run_from(&conn, &media_mgr, -1).unwrap();
         assert_eq!(stats.screenshots_deleted, 0);
         assert_eq!(surviving_shots(&conn), 1);
     }
@@ -1510,19 +1510,29 @@ mod tests {
 
     // --- interruptible cleanup (CHR-30) ---
 
-    /// Run to exhaustion. Production reaches this through
-    /// `Storage::run_cleanup`, which supplies the same never-stop predicate.
+    /// Run to exhaustion with `retention_days` stored. Production reaches this
+    /// through `Storage::run_cleanup`, which supplies the same never-stop
+    /// predicate.
     fn run_cleanup(
         conn: &Connection,
         media_mgr: &MediaManager,
         retention_days: i64,
     ) -> Result<CleanupStats> {
-        // Every batch reads the stored setting too.
         conn.execute(
             "UPDATE config SET value = ?1 WHERE key = 'retention_days'",
             [retention_days.to_string()],
         )
         .unwrap();
+        run_from(conn, media_mgr, retention_days)
+    }
+
+    /// As `run_cleanup`, but leaves the stored setting alone. At the seeded 30
+    /// days, only a guard in `RunWindow::new` can spare a 100-day-old row.
+    fn run_from(
+        conn: &Connection,
+        media_mgr: &MediaManager,
+        retention_days: i64,
+    ) -> Result<CleanupStats> {
         let never: StopSignal = Arc::new(|| false);
         run_cleanup_interruptible(
             conn,

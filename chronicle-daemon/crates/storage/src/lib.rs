@@ -488,8 +488,9 @@ impl Storage {
 
     /// Delete records and media files older than the configured retention period.
     ///
-    /// Runs to exhaustion. Use [`Storage::run_cleanup_interruptible`] to let a
-    /// run end early at a batch boundary.
+    /// Only a settings change can end it early. Use
+    /// [`Storage::run_cleanup_interruptible`] to let a caller end a run at a
+    /// batch boundary.
     pub async fn run_cleanup(&self) -> Result<CleanupStats> {
         self.run_cleanup_interruptible(Arc::new(|| false)).await
     }

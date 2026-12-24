@@ -214,9 +214,9 @@ pub struct SearchResult {
 /// success/failure.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum CleanupOutcome {
-    /// Ran until a batch found nothing to delete, or until the setting became
-    /// "keep forever" or invalid. Rows past a period that was shortened during
-    /// the run wait for the next one.
+    /// Ran until each table gave a short or empty batch, or until the setting
+    /// became "keep forever" or invalid. Rows past a period that was shortened
+    /// during the run wait for the next one.
     #[default]
     Completed,
     /// `retention_days` was zero or less, so nothing was examined. Through the
