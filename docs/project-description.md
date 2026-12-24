@@ -138,7 +138,7 @@ search indexes. Media files (screenshots, audio) live on disk.
 
 - Unified full-text search across OCR text and audio transcripts
 - FTS5 virtual tables for both screenshot text and audio transcripts
-- Results ranked by relevance, ordered by timestamp
+- Newest results first, with a separate group on top for results that have the typed words side by side
 - Optional filter: screen-only or audio-only
 - Each result includes: matched text snippet, timestamp, source type, app context
 

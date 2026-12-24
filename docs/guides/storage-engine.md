@@ -111,15 +111,39 @@ trigger does a delete-then-insert to replace the old entry.
 
 **Query path (`search::search`):**
 
-1. If the filter includes screenshots, query `screenshots_fts` with `MATCH`,
-   JOIN back to `screenshots` for full row data, use `snippet()` for context,
-   and collect results with `rank`.
-2. If the filter includes audio, do the same against `audio_fts` /
-   `audio_segments`.
-3. Interleave the two result sets, then apply `limit` and `offset`. Hits
-   alternate by source, starting with screen. Each set keeps its own `rank`
-   order. The two tables' `rank` values are not comparable, so they are never
-   sorted against each other.
+1. Split the query into terms. A term is one word or one quoted phrase.
+2. With two or more terms, look for "words together" matches first. In those,
+   all the terms are side by side in typed order. If there are any, "words apart" matches
+   fill the rest of the page. If there are none, or the query has one term, run the
+   plain "all words" query and return one list with no sections.
+3. For each of these queries, read the ids newest first. Screenshots are read by row id.
+   Audio is sorted by `start_timestamp`, because a leftover segment can be saved
+   long after it started. Merge the two by time.
+4. Load full rows, `snippet()` text and `rank` for the ids on the page only.
+
+All the reads for one request share one transaction, so a cleanup can't shorten a
+page halfway through.
+
+**Blocks:** Screenshots with the same display, app and window title in one
+10-minute clock block give one result, the newest match. `BLOCK_MS` in
+`search.rs` sets the length. A block that is already listed under "words
+together" is skipped under "words apart". Audio is never grouped.
+
+**Paging:** `offset` and `limit` count results in list order, across both
+sections. Every request reads the list from the top. The popover asks for 50
+results at a time and loads the next 50 when the user scrolls to the end.
+
+**Insert order matters.** Row id stands in for capture time. Reading by row id lets
+the read stop early. A new code path that inserts old screenshots would break the order.
+Updating the text of an old row is safe, because the row keeps its id.
+
+**Limits:**
+
+- A one-letter word is slow, because FTS5 builds the whole match list for a prefix
+  before it returns a row.
+- After the clock is set back, new screenshots have earlier times but still list
+  as newer.
+- `offset` paging can skip a result when a cleanup deletes rows between two pages.
 
 **Filters:** `SearchFilter::All` queries both tables. `ScreenOnly` and
 `AudioOnly` query one.
