@@ -266,7 +266,7 @@ struct RetentionCopyTests {
         #expect(RetentionCopy.notChanged == "The retention period wasn't changed. Try again.")
         #expect(RetentionCopy.needsDaemonUpdate == "Changing retention requires a daemon update.")
         #expect(RetentionCopy.unconfirmed == """
-            Chronicle lost contact before it could confirm the change. Check the period shown here.
+            Chronicle lost contact before it could confirm the retention change. Check the period shown here.
             """)
     }
 

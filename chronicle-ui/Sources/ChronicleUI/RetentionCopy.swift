@@ -119,5 +119,6 @@ enum RetentionCopy {
     nonisolated static let notChanged = "The retention period wasn't changed. Try again."
     nonisolated static let needsDaemonUpdate = "Changing retention requires a daemon update."
     nonisolated static let unconfirmed =
-        "Chronicle lost contact before it could confirm the change. Check the period shown here."
+        "Chronicle lost contact before it could confirm the retention change. "
+            + "Check the period shown here."
 }
