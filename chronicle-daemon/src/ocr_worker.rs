@@ -207,16 +207,34 @@ impl Worker {
         parse_reply(&line).ok_or(OcrFailure::Malformed)
     }
 
-    async fn end(mut self) {
-        if let Err(e) = self.child.start_kill() {
-            log::error!("the OCR worker could not be killed: {e}");
-        }
-        match tokio::time::timeout(REAP_LIMIT, self.child.wait()).await {
-            Ok(Ok(status)) => log::warn!("the OCR worker ended: {status}"),
+    async fn end(self) {
+        kill(self.child).await;
+    }
+
+    /// Closes the worker's stdin, which makes it exit. Kills it if it is still
+    /// running after `REAP_LIMIT`.
+    async fn close(self) {
+        let Self {
+            mut child, stdin, ..
+        } = self;
+        drop(stdin);
+        match tokio::time::timeout(REAP_LIMIT, child.wait()).await {
+            Ok(Ok(_)) => log::debug!("the OCR worker exited"),
             Ok(Err(e)) => log::error!("the OCR worker could not be reaped: {e}"),
-            Err(_) => {
-                log::error!("the OCR worker was still running {REAP_LIMIT:?} after it was killed");
-            }
+            Err(_) => kill(child).await,
+        }
+    }
+}
+
+async fn kill(mut child: Child) {
+    if let Err(e) = child.start_kill() {
+        log::error!("the OCR worker could not be killed: {e}");
+    }
+    match tokio::time::timeout(REAP_LIMIT, child.wait()).await {
+        Ok(Ok(status)) => log::warn!("the OCR worker ended: {status}"),
+        Ok(Err(e)) => log::error!("the OCR worker could not be reaped: {e}"),
+        Err(_) => {
+            log::error!("the OCR worker was still running {REAP_LIMIT:?} after it was killed");
         }
     }
 }
@@ -284,6 +302,17 @@ impl OcrClient {
         if let Some(at) = self.next_launch {
             tokio::time::sleep_until(at).await;
             self.next_launch = None;
+        }
+    }
+
+    /// Ends the worker, if there is one. The next job launches another.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the OCR backfill calls it in a later commit")
+    )]
+    pub(crate) async fn end(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.close().await;
         }
     }
 
@@ -1029,5 +1058,46 @@ done"#;
         ] {
             assert!(failure.to_string().contains(cause), "{failure}");
         }
+    }
+
+    #[tokio::test]
+    async fn end_lets_a_worker_exit_at_end_of_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exited = dir.path().join("exited");
+        let script = format!("{HANGS_ON_HANG}\ntouch '{}'", exited.display());
+        let mut client = scripted(&script, LONG, LONG);
+        let (_keep, p) = temp_image(b"a");
+        text(client.extract(&p).await);
+
+        client.end().await;
+
+        assert!(exited.exists(), "it was killed before it could exit");
+        assert!(client.worker.is_none());
+        assert_eq!(client.barren, 0);
+        assert!(client.next_launch.is_none());
+        assert_eq!(text(client.extract(&p).await), "saw a");
+    }
+
+    #[tokio::test]
+    async fn end_kills_a_worker_that_ignores_end_of_file() {
+        let script = r#"read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"text":"%s"}\n' "$$"; exec sleep 600"#;
+        let mut client = scripted(script, LONG, LONG);
+        let (_keep, p) = temp_image(b"a");
+        let pid: i32 = text(client.extract(&p).await).parse().unwrap();
+
+        // It waits out `REAP_LIMIT` first.
+        tokio::time::timeout(REAP_LIMIT * 2, client.end())
+            .await
+            .expect("it was not killed");
+
+        // SAFETY: signal 0 sends nothing.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "it is still running");
+    }
+
+    #[tokio::test]
+    async fn end_without_a_worker_does_nothing() {
+        let mut client = unlaunchable();
+        client.end().await;
+        assert!(client.worker.is_none());
     }
 }
