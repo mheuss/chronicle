@@ -1574,6 +1574,63 @@ mod tests {
         assert!(cache_files(&s).is_empty());
     }
 
+    /// Forever ends the run at check 1. The 7 days that follow at check 2 must
+    /// not reach the reconcile either, or it would drop the kept row's WAV.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forever_during_a_run_keeps_the_wav_when_a_shorter_period_follows() {
+        let (_d, s) = storage(2).await;
+        retention(&s, "30").await;
+        let row = aged_with_opus(&s, 0).await;
+        prepared(&s, row.0, row.1).await;
+        let db = s.base_dir().join("chronicle.db");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let stop: crate::StopSignal = Arc::new(move || {
+            let value = match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => "0",
+                _ => "7",
+            };
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute(
+                "UPDATE config SET value = ?1 WHERE key = 'retention_days'",
+                [value],
+            )
+            .unwrap();
+            false
+        });
+        s.run_cleanup_interruptible(stop).await.unwrap();
+        assert_eq!(row_count(&s), 1);
+        assert_eq!(cache_files(&s).len(), 1);
+    }
+
+    /// The reconcile must not use the cutoff the run started with. It would
+    /// drop the WAV of a row that the new period keeps.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_longer_period_set_during_a_run_keeps_the_wav_of_a_kept_row() {
+        let (_d, s) = storage(2).await;
+        retention(&s, "30").await;
+        let total = crate::retention::CLEANUP_BATCH_SIZE as i64 + 1;
+        let mut newest = (0, 0);
+        for n in 0..total {
+            newest = aged_with_opus(&s, n).await;
+        }
+        prepared(&s, newest.0, newest.1).await;
+        let db = s.base_dir().join("chronicle.db");
+        // Once the first audio batch has committed, sets a longer period.
+        let stop: crate::StopSignal = Arc::new(move || {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute(
+                "UPDATE config SET value = '365' WHERE key = 'retention_days'
+                 AND (SELECT COUNT(*) FROM audio_segments) < ?1",
+                [total],
+            )
+            .unwrap();
+            false
+        });
+        s.run_cleanup_interruptible(stop).await.unwrap();
+        assert_eq!(row_count(&s), 1);
+        assert_eq!(cache_files(&s).len(), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_interrupted_cleanup_still_reconciles() {
         let (_d, s) = storage(2).await;

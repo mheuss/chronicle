@@ -50,7 +50,7 @@ impl Retention {
     /// build a `Retention` — a caller or `Deserialize` can still bypass it.
     ///
     /// The bound check duplicates the one in `chronicle-storage`'s
-    /// `run_cleanup_interruptible`. docs/development/storage.md, "Two guards on
+    /// `RunWindow::new`. docs/development/storage.md, "Two guards on
     /// one invariant means the outer one is untestable", argues against exactly
     /// that — but its test is whether an assertion can tell the two apart. This
     /// one is distinguishable: delete the arm and
