@@ -96,7 +96,7 @@ records who owns the file today, not who should.
 
 `media_presence.rs` appears in row 4's Roots. `audio` did not claim it. The
 revision pass placed it here on 2026-09-18. Its only production caller is
-`ipc_handler.rs:640`. It exists to fill the `media_absent` counter on the
+`count_media_presence` in `ipc_handler.rs`. It exists to fill the `media_absent` counter on the
 status response. It reads the filesystem and changes nothing. So it crosses no
 boundary that `storage` owns.
 

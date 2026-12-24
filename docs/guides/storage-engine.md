@@ -278,10 +278,10 @@ period and updates the cached Status. The 30-second Status refresher takes
 the same lock. An old period therefore can't be published over a new one.
 
 A purge runs while capture goes on. Both need SQLite's one write lock. A capture
-write that can't get it for 5 seconds fails, and the pipeline then deletes the
+write that can't get it for 5 seconds fails. The pipeline then deletes the
 captured file. SQLite doesn't queue a waiting write. The write sleeps and tries
 again, up to 100 ms later. Without a pause, a run took the lock back almost at
-once, and a write could miss every gap. That is why the run sleeps for 110 ms
+once. A write could then miss every gap. That is why the run sleeps for 110 ms
 after each full batch.
 
 Deleting a screenshot also removes its text from the search index. More text
@@ -298,7 +298,7 @@ screenshots while other tasks wrote rows:
 | 800 | 16 audio writers, 50 ms apart | 110 ms | 3,386 | 0 | 1,027 ms |
 
 These numbers hold for this data on one Mac. They are not limits. At 2,500 words
-the pause made the purge take 16 seconds, up from 12.
+the pause made the purge take 16 to 17 seconds, up from 12.
 
 ### Stranded rows repair themselves
 
