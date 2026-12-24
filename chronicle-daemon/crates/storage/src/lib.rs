@@ -22,6 +22,7 @@ pub(crate) mod playback_cache;
 pub mod playback_timeline;
 pub(crate) mod retention;
 pub(crate) mod schema;
+pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
 
