@@ -238,8 +238,8 @@ rather than restarting it.
 
 Batching at 500 rows keeps SQLite transactions short, and the DELETE triggers
 clean up FTS entries automatically. It also bounds how much work a shutdown leaves
-in flight. A run ends within one batch and one pause of `cancel.cancel()`, plus at
-most one connection checkout and at most one `busy_timeout`, plus the reconcile. Those
+in flight. After `cancel.cancel()`, a run can still take one batch and one pause.
+It can also take one connection checkout, one `busy_timeout` and the reconcile. Those
 terms are small in the ordinary case, but a run blocked in `pool.get()` waits
 r2d2's 30 second default. The reconcile waits for the playback cache lock. A
 prepare holds that lock through its decode. A range prepare also holds it
@@ -290,7 +290,7 @@ between batches.
 A change of period needs the same lock. It waits for a running batch to commit.
 A longer period then applies from the next batch. A shorter one waits for the
 next run. The pause matters here too. A change that missed the gap would wait
-through another batch, and that batch would still use the old period.
+through another batch. That batch would still use the old period.
 
 Deleting a screenshot also removes its text from the search index. More text
 makes a batch hold the lock for longer. A test program purged synthetic

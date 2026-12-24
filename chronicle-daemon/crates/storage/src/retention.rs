@@ -343,9 +343,9 @@ fn cleanup_media(
 
         // Placement is load-bearing: after the commit, so a batch whose files
         // are already unlinked always has its rows removed before the run
-        // returns. The early return saves a pause and a SELECT, and only because
-        // the daemon's predicate never flips back to false; one that did would
-        // get a whole extra batch.
+        // returns. The early return saves only a pause, and only because the
+        // daemon's predicate never flips back to false; one that did would get
+        // a whole extra batch.
         if stop() {
             return Ok(TableCleanup {
                 deleted,
@@ -2208,12 +2208,12 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_during_a_batch_skips_the_pause() {
+    fn a_stop_during_a_full_batch_skips_the_pause() {
         let conn = setup_db();
         let (_dir, mgr) = temp_media_mgr();
         aged_shots(&conn, &mgr, 2);
         run_cleanup_with_pause(&conn, &mgr, &mut month(), &stop_after(1), &|| {
-            panic!("a shutdown must not wait for the pause as well")
+            panic!("a stop seen after a full batch must end the run at once")
         })
         .unwrap();
         assert_eq!(surviving_shots(&conn) as usize, CLEANUP_BATCH_SIZE);
@@ -2237,8 +2237,7 @@ mod tests {
         assert_eq!(pauses.get(), 4);
     }
 
-    /// The other tests bring their own pause. This one covers the real one. The
-    /// run is empty, so its two batches take almost no time of their own.
+    /// The run is empty, so its two batches take almost no time of their own.
     #[test]
     fn a_real_run_sleeps_between_batches() {
         let conn = setup_db();
