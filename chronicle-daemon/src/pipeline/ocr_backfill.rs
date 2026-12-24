@@ -480,6 +480,54 @@ done"#;
     }
 
     #[tokio::test]
+    async fn a_run_of_failures_spans_attempt_counts() {
+        let (storage, _dir) = temp_storage().await;
+        let mut rows = Vec::new();
+        for (i, (bytes, tries)) in [(b"a" as &[u8], 2), (b"bad", 2), (b"bad", 1), (b"bad", 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let (row, path) = store_image(&storage, 1_700_000_000_000 + i as i64, bytes).await;
+            for _ in 0..tries {
+                storage.record_failed_ocr(row, &path).await.unwrap();
+            }
+            rows.push(row);
+        }
+        let report = backfill(&storage, SCRIPT).pass().await;
+        assert_eq!(
+            (report.completed, report.failed, report.stopped),
+            (0, 3, true)
+        );
+        assert_eq!(attempts(&storage, &rows), [2, 3, 2, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_row_no_longer_pending_does_not_end_a_run_of_failures() {
+        let (storage, _dir) = temp_storage().await;
+        let old = store_all(&storage, &[b"a", b"bad"]).await;
+        let (done, path) = store_image(&storage, 1_800_000_000_000, b"b").await;
+        store_all(&storage, &[b"bad", b"bad"]).await;
+        let live = Arc::new(LiveOcr::new());
+        let mut backfill = OcrBackfill {
+            live: Arc::clone(&live),
+            ..backfill(&storage, SCRIPT)
+        };
+        let pass = tokio::spawn(async move { backfill.pass().await });
+        wait_for("it never waited", || live.has_waiter()).await;
+        storage
+            .complete_ocr(done, &path, "live".into())
+            .await
+            .unwrap();
+        live.finish();
+        let report = pass.await.unwrap();
+        assert_eq!(
+            (report.completed, report.failed, report.stopped),
+            (0, 3, true)
+        );
+        assert_eq!(ocr_state(&storage, old[0]), (false, None, 0));
+    }
+
+    #[tokio::test]
     async fn the_next_pass_starts_with_rows_that_have_not_failed() {
         let (storage, _dir) = temp_storage().await;
         // The newest image gives text first. A worker with no text would put the
