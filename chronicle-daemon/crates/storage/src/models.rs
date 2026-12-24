@@ -210,7 +210,8 @@ pub enum RetentionChange {
         screenshots: u64,
         /// Audio segments that started before `cutoff_ms`.
         audio_segments: u64,
-        /// Unix millis. A cleanup run now would delete everything before this.
+        /// Unix millis. Under the new period, cleanup would delete everything
+        /// before this.
         cutoff_ms: i64,
     },
 }
