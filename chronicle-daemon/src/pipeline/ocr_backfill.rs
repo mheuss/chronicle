@@ -57,8 +57,12 @@ impl Exe {
         ))
     }
 
-    fn has_changed(&self) -> bool {
-        Self::id(&self.path) != self.id
+    /// Stays true once the file has changed or could not be read.
+    fn has_changed(&mut self) -> bool {
+        if Self::id(&self.path) != self.id {
+            self.id = None;
+        }
+        self.id.is_none()
     }
 }
 
@@ -241,7 +245,10 @@ impl OcrBackfill {
         // A child of another build could write over the model cache that the
         // live worker is using (ADR-023).
         if self.exe.has_changed() {
-            log::warn!("OCR backfill is off until the daemon restarts: its binary has changed");
+            log::warn!(
+                "OCR backfill is off until the daemon restarts: \
+                 its binary has changed or can't be read"
+            );
             return Some(OcrOutcome::Stop);
         }
         let result = self.ocr.extract(&row.image_path).await;
@@ -961,6 +968,35 @@ done"#;
         let task = tokio::spawn(backfill(&storage, &with_pids(&pids)).run(cancel.clone()));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_cancel_ends(task, &cancel, &pids, 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_binary_that_cannot_be_read_ends_each_pass_until_a_restart() {
+        let (storage, dir) = temp_storage().await;
+        let rows = store_all(&storage, &[b"a"]).await;
+        let pids = dir.path().join("pids");
+        let (app, away) = (dir.path().join("app"), dir.path().join("away"));
+
+        // Missing when the daemon starts.
+        let mut never_read = OcrBackfill {
+            exe: Exe::at(app.clone()),
+            ..backfill(&storage, &with_pids(&pids))
+        };
+        assert_eq!(never_read.pass().await, report(0, 0, true));
+
+        // Missing for one pass, and then the same file again.
+        std::fs::write(&app, b"old").unwrap();
+        let mut moved = OcrBackfill {
+            exe: Exe::at(app.clone()),
+            ..backfill(&storage, &with_pids(&pids))
+        };
+        std::fs::rename(&app, &away).unwrap();
+        assert_eq!(moved.pass().await, report(0, 0, true));
+        std::fs::rename(&away, &app).unwrap();
+        assert_eq!(moved.pass().await, report(0, 0, true));
+
+        assert!(!pids.exists(), "a child started");
+        assert_eq!(ocr_state(&storage, rows[0]), (false, None, 0));
     }
 
     #[tokio::test]
