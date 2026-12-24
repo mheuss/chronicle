@@ -155,6 +155,9 @@ for line in sys.stdin:
     m = json.loads(line)
     if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "chronicle-daemon" and m.get("executable"):
         print(m["executable"])' <<<"$CARGO_JSON")"
+# Run by hand, this copy would share the installed app's Vision model cache
+# (CHR-238). The next cargo build puts a development one back.
+trap 'rm -f "$DAEMON_BIN"' EXIT
 NATIVE_RLIBS="$(/usr/bin/python3 -c 'import json, re, sys
 for line in sys.stdin:
     m = json.loads(line)
@@ -230,7 +233,7 @@ if [ "$daemon_mic" != "$ui_mic" ]; then
 fi
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK"; rm -f "$DAEMON_BIN"' EXIT
 
 STAGE="$WORK/app/Chronicle.app"
 CONTENTS="$STAGE/Contents"
@@ -284,9 +287,6 @@ if [ "$embedded_id" != "$DAEMON_ID" ]; then
     echo "The bundled daemon embeds the identifier '$embedded_id'; expected $DAEMON_ID" >&2
     exit 1
 fi
-# Run by hand, this copy would share the installed app's Vision model cache
-# (CHR-238). The next cargo build puts a development one back.
-rm -f "$DAEMON_BIN"
 
 for code in "$CONTENTS/MacOS/chronicle-daemon" "$STAGE"; do
     name="${code#"$WORK/app/"}"

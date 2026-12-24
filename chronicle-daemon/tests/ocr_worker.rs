@@ -94,7 +94,7 @@ fn a_plain_build_has_its_own_bundle_identifier() {
     let plist = String::from_utf8_lossy(&out.stdout);
     assert!(
         plist.contains(r#""CFBundleIdentifier" = "dev.heuss.chronicle.daemon.dev";"#),
-        "{plist}"
+        "{out:?}"
     );
 }
 
