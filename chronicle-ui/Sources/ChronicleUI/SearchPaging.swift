@@ -12,6 +12,8 @@ struct SearchPaging {
         let id: Int
         let kind: Kind
         let offset: Int
+        /// What a first page was asked for.
+        let search: AnyHashable?
     }
 
     enum Footer: Equatable { case none, loading, failed }
@@ -19,7 +21,8 @@ struct SearchPaging {
     private(set) var hits: [SearchHit] = []
     /// The first page of the current search failed.
     private(set) var searchFailed = false
-    /// Goes up each time the first page of a new search lands.
+    /// Goes up each time the first page of a new search lands. The same search
+    /// run again, as when the popover reopens, does not count.
     private(set) var searchesLoaded = 0
     /// Goes up each time a reload replaces the list.
     private(set) var reloads = 0
@@ -28,6 +31,8 @@ struct SearchPaging {
 
     private var pending: Request?
     private var failed: Request.Kind?
+    /// The search that `hits` belongs to.
+    private var listed: AnyHashable?
     private var lastID = 0
     /// Hits received for this list, duplicates included.
     private var received = 0
@@ -44,16 +49,17 @@ struct SearchPaging {
     }
 
     /// Start a new search. The old hits stay until its first page arrives.
-    mutating func newSearch() -> Request {
+    mutating func newSearch(for search: AnyHashable? = nil) -> Request {
         searchFailed = false
         failed = nil
         // The old list belongs to another search, so it can't get more pages.
         reachedEnd = true
-        return request(.first)
+        return request(.first, for: search)
     }
 
     mutating func clear() {
         hits = []
+        listed = nil
         searchFailed = false
         pending = nil
         failed = nil
@@ -85,8 +91,8 @@ struct SearchPaging {
         pending = nil
 
         let kept = request.kind == .next ? hits : []
-        var listed = Set(kept.map(\.rowKey))
-        let fresh = page.filter { listed.insert($0.rowKey).inserted }
+        var seen = Set(kept.map(\.rowKey))
+        let fresh = page.filter { seen.insert($0.rowKey).inserted }
         if request.kind == .next, !Self.keepsShape(kept + fresh) {
             return self.request(.reload)
         }
@@ -95,7 +101,10 @@ struct SearchPaging {
         received = request.offset + page.count
         reachedEnd = page.count < Self.pageSize
         pagesLoaded += 1
-        if request.kind == .first { searchesLoaded += 1 }
+        if request.kind == .first {
+            if request.search == nil || request.search != listed { searchesLoaded += 1 }
+            listed = request.search
+        }
         if request.kind == .reload { reloads += 1 }
         // No new last row will appear, so ask for the next page now.
         return fresh.isEmpty ? nextPage() : nil
@@ -106,6 +115,7 @@ struct SearchPaging {
         pending = nil
         if request.kind == .first {
             hits = []
+            listed = nil
             searchFailed = true
         } else {
             failed = request.kind
@@ -121,9 +131,10 @@ struct SearchPaging {
         return apart.allSatisfy { $0 == false }
     }
 
-    private mutating func request(_ kind: Request.Kind) -> Request {
+    private mutating func request(_ kind: Request.Kind, for search: AnyHashable? = nil) -> Request {
         lastID += 1
-        let request = Request(id: lastID, kind: kind, offset: kind == .next ? received : 0)
+        let request = Request(
+            id: lastID, kind: kind, offset: kind == .next ? received : 0, search: search)
         pending = request
         return request
     }

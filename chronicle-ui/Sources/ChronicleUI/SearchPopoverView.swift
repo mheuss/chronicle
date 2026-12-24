@@ -37,7 +37,7 @@ struct SearchPopoverView: View {
         case results
     }
 
-    private struct SearchKey: Equatable {
+    private struct SearchKey: Hashable {
         let query: String
         let filter: SearchFilter
 
@@ -160,6 +160,12 @@ struct SearchPopoverView: View {
     /// A new search alone does not move a focused list. The other start-over
     /// rules still apply.
     nonisolated static func newSearchStartsOver(listFocused: Bool) -> Bool { !listFocused }
+
+    /// Pressing "Try again" removes the button. Without this, a keyboard user
+    /// loses the focus and then the selected row.
+    nonisolated static func retryReturnsToList(_ selection: RowKey?, fieldFocused: Bool) -> Bool {
+        selection != nil && !fieldFocused
+    }
 
     /// Whether new results make a focused list select its first row.
     nonisolated static func selectionMovesToFirst(
@@ -551,7 +557,7 @@ struct SearchPopoverView: View {
         // Start before the debounce. A failure message then goes away at the first
         // keystroke. `.noMatches` also stays hidden while a search is queued
         // (CHR-68).
-        let request = paging.newSearch()
+        let request = paging.newSearch(for: key)
         try? await Task.sleep(for: .milliseconds(200))
         guard !Task.isCancelled, paging.isPending(request) else {
             paging.cancel(request)
@@ -568,6 +574,7 @@ struct SearchPopoverView: View {
 
     private func retryPage() {
         guard let request = paging.retry() else { return }
+        if Self.retryReturnsToList(selection, fieldFocused: focus == .field) { focus = .results }
         let key = searchKey
         Task { await load(request, for: key) }
     }

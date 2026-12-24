@@ -103,6 +103,27 @@ struct SearchPagingTests {
         #expect(paging.searchesLoaded == 2, "the same hits still count")
     }
 
+    @Test("the same search run again does not count as a new one")
+    func aRepeatedSearchIsNotCounted() {
+        var paging = SearchPaging()
+        _ = paging.receive(hits(0..<50), for: paging.newSearch(for: "a"))
+        #expect(paging.searchesLoaded == 1)
+        _ = paging.receive(hits(10..<60), for: paging.newSearch(for: "a"))
+        #expect(paging.searchesLoaded == 1, "reopening the popover runs the same search")
+        #expect(ids(paging) == Array(10..<60))
+        _ = paging.receive(hits(10..<60), for: paging.newSearch(for: "b"))
+        #expect(paging.searchesLoaded == 2)
+        paging.cancel(paging.newSearch(for: "c"))
+        _ = paging.receive(hits(10..<60), for: paging.newSearch(for: "b"))
+        #expect(paging.searchesLoaded == 2, "a search that never landed changes nothing")
+        paging.clear()
+        _ = paging.receive(hits(10..<60), for: paging.newSearch(for: "b"))
+        #expect(paging.searchesLoaded == 3, "the list was empty")
+        paging.fail(paging.newSearch(for: "b"))
+        _ = paging.receive(hits(10..<60), for: paging.newSearch(for: "b"))
+        #expect(paging.searchesLoaded == 4, "a failed search empties the list")
+    }
+
     @Test("a new search clears a failed page")
     func newSearchClearsAFailedPage() throws {
         var paging = loaded(hits(0..<50))

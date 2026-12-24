@@ -236,6 +236,16 @@ struct SearchResultNavigationTests {
         #expect(!focused)
     }
 
+    @Test("a retry returns to the list only when a row is selected and the field has no focus")
+    func retryReturnsToList() {
+        let fromButton = SearchPopoverView.retryReturnsToList(hit(.screen, id: 1).rowKey, fieldFocused: false)
+        #expect(fromButton)
+        let fromField = SearchPopoverView.retryReturnsToList(hit(.screen, id: 1).rowKey, fieldFocused: true)
+        #expect(!fromField)
+        let nothingSelected = SearchPopoverView.retryReturnsToList(nil, fieldFocused: false)
+        #expect(!nothingSelected)
+    }
+
     @Test("a list starts over when a reload lands")
     func reloadStartsOver() {
         let results = [hit(.screen, id: 1)]
