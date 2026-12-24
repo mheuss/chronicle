@@ -39,6 +39,7 @@ struct ChronicleApp: App {
         } label: {
             MenuBarIcon(connection: connection, background: background)
                 .task {
+                    CaptureListingWindow.create()
                     background.onAgentRegistered = { [connection] in connection.reconnectNow() }
                     Task { await onboarding.launchCheck() }
                     connection.connect()

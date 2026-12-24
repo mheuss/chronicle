@@ -365,7 +365,8 @@ final class DaemonConnection {
     }
 
     /// Search screenshots, audio transcripts, or both, as `filter` says.
-    /// Returns up to `limit` hits. In `.all`, screen and audio hits alternate.
+    /// Returns up to `limit` hits, newest first within each section. A list
+    /// with no sections is newest first too.
     ///
     /// `limit`/`offset` are clamped into `UInt32` — the wire protocol uses
     /// `u32`, and the unchecked `UInt32(_:)` initializer would trap on a
@@ -1118,6 +1119,9 @@ struct SearchHit: Codable, Sendable, Hashable {
     let audioSource: String?
     let snippet: String
     let rank: Double
+    /// True for "Words together" and false for "Words apart". Nil when the list
+    /// has no sections or the daemon is too old to send it.
+    let wordsTogether: Bool?
 
     /// List identity. `id` is unique only within one source.
     var rowKey: RowKey { RowKey(source: source, id: id) }

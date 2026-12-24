@@ -11,6 +11,7 @@
 - inside: the classifier the menu bar, the Settings badge and the popover read — `chronicle-ui/Sources/ChronicleUI/CaptureAvailability.swift` — `CaptureAvailability`
 - inside: when the onboarding window opens, its saved progress, and its two steps — `chronicle-ui/Sources/ChronicleUI/OnboardingWindowController.swift` — `OnboardingWindowController`
 - inside: the search surface, its result list, and the banners above it — `chronicle-ui/Sources/ChronicleUI/SearchPopoverView.swift` — `SearchPopoverView`
+- inside: which page of search results to ask for next, and which replies to show — `chronicle-ui/Sources/ChronicleUI/SearchPaging.swift` — `SearchPaging`
 - inside: rendering one search hit, including bold runs parsed out of an FTS5 snippet — `chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift` — `snippetAttributedString`
 - inside: deciding whether a one-shot alert has already fired, and on which snapshot — `chronicle-ui/Sources/ChronicleUI/TranscriptionAlertState.swift` — `TranscriptionAlertState`
 - inside: what a banner or a settings row *says* about a daemon state, held apart from the view so the branches are testable — `chronicle-ui/Sources/ChronicleUI/TranscriptionBannerCopy.swift` — `TranscriptionBannerCopy`
@@ -33,6 +34,7 @@
 - chronicle-ui/Sources/ChronicleUI/BackgroundService.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailability.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
+- chronicle-ui/Sources/ChronicleUI/CaptureListingWindow.swift
 - chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift
 - chronicle-ui/Sources/ChronicleUI/Info.plist
 - chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift
@@ -56,6 +58,7 @@
 - chronicle-ui/Sources/ChronicleUI/ScreenRecordingPrompt.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenshotDetailView.swift
 - chronicle-ui/Sources/ChronicleUI/SearchFilterState.swift
+- chronicle-ui/Sources/ChronicleUI/SearchPaging.swift
 - chronicle-ui/Sources/ChronicleUI/SearchPopoverView.swift
 - chronicle-ui/Sources/ChronicleUI/SettingsView.swift
 - chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift

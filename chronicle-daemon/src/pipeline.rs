@@ -730,9 +730,16 @@ mod tests {
             .unwrap()
     }
 
+    const OCR_LIMIT: Duration = Duration::from_secs(30);
+
     /// Runs `ocr_loop` over one screenshot per path, with a worker that runs
-    /// `script`. Returns each screenshot's stored text.
-    async fn ocr_texts(script: &str, contents: &[&[u8]]) -> Vec<Option<String>> {
+    /// `script`. `later_limit` is the time limit after a worker's first text.
+    /// Returns each screenshot's stored text.
+    async fn ocr_texts(
+        script: &str,
+        contents: &[&[u8]],
+        later_limit: Duration,
+    ) -> Vec<Option<String>> {
         let (storage, _dir) = temp_storage().await;
         let (ocr_tx, ocr_rx) = mpsc::channel(32);
         let mut rows = Vec::new();
@@ -749,7 +756,7 @@ mod tests {
         }
         drop(ocr_tx); // close channel so loop exits after processing
 
-        let ocr = ocr_worker::scripted(script, Duration::from_secs(30), Duration::from_millis(500));
+        let ocr = ocr_worker::scripted(script, OCR_LIMIT, later_limit);
         ocr_loop(storage.clone(), ocr_rx, ocr).await;
 
         let mut texts = Vec::new();
@@ -761,14 +768,14 @@ mod tests {
 
     #[tokio::test]
     async fn ocr_loop_stores_extracted_text() {
-        let texts = ocr_texts(ocr_worker::HANGS_ON_HANG, &[b"a.heif"]).await;
+        let texts = ocr_texts(ocr_worker::HANGS_ON_HANG, &[b"a.heif"], OCR_LIMIT).await;
         assert_eq!(texts, [Some("saw a.heif".into())]);
     }
 
     #[tokio::test]
     async fn ocr_loop_skips_empty_text() {
         let script = r#"while read -r len; do dd bs=1 count="$len" >/dev/null 2>&1; printf '{"text":""}\n'; done"#;
-        assert_eq!(ocr_texts(script, &[b"a.heif"]).await, [None]);
+        assert_eq!(ocr_texts(script, &[b"a.heif"], OCR_LIMIT).await, [None]);
     }
 
     #[tokio::test]
@@ -777,18 +784,50 @@ mod tests {
 read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"error":"image not found"}\n'
 read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"text":"found"}\n'
 read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#;
-        let texts = ocr_texts(script, &[b"missing.heif", b"b.heif"]).await;
+        let texts = ocr_texts(script, &[b"missing.heif", b"b.heif"], OCR_LIMIT).await;
         assert_eq!(texts, [None, Some("found".into())]);
     }
 
     #[tokio::test]
     async fn ocr_loop_stores_text_after_a_hung_call() {
         let contents: [&[u8]; 3] = [b"a.heif", b"hang.heif", b"b.heif"];
-        let texts = ocr_texts(ocr_worker::HANGS_ON_HANG, &contents).await;
+        let texts = ocr_texts(
+            ocr_worker::HANGS_ON_HANG,
+            &contents,
+            Duration::from_millis(500),
+        )
+        .await;
         assert_eq!(
             texts,
             [Some("saw a.heif".into()), None, Some("saw b.heif".into())]
         );
+    }
+
+    /// The first worker sends one text and then only errors. Every later one
+    /// sends text.
+    #[tokio::test]
+    async fn ocr_loop_stores_text_after_a_worker_that_returns_only_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("launched");
+        let script = format!(
+            r#"
+marker='{}'
+if [ -e "$marker" ]; then broken=; else broken=1; : > "$marker"; fi
+n=0
+while read -r len; do
+    data=$(dd bs=1 count="$len" 2>/dev/null)
+    n=$((n + 1))
+    if [ -n "$broken" ] && [ "$n" -gt 1 ]; then
+        printf '{{"error":"x"}}\n'
+    else
+        printf '{{"text":"saw %s"}}\n' "$data"
+    fi
+done"#,
+            marker.display()
+        );
+        let texts = ocr_texts(&script, &[b"a", b"b", b"c", b"d", b"e", b"f"], OCR_LIMIT).await;
+        let saw = |name: &str| Some(format!("saw {name}"));
+        assert_eq!(texts, [saw("a"), None, None, None, saw("e"), saw("f")]);
     }
 
     #[tokio::test(start_paused = true)]
