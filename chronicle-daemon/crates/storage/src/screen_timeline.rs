@@ -125,7 +125,8 @@ pub fn uncovered(stretches: &[Stretch], lo: i64, hi: i64) -> Vec<(i64, i64)> {
 }
 
 /// Recorded time on one display: its merged spans, plus the time that pictures
-/// outside every span stand for. Time before `oldest`, the first picture or sound still stored, is dropped.
+/// outside every span stand for. Time before `oldest`, the first picture or
+/// sound still stored, is dropped.
 pub fn coverage(
     spans: &[Stretch],
     pictures: &[Picture],
