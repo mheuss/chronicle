@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 pub use chronicle_ipc::MAX_RETENTION_DAYS;
 use chronicle_ipc::Retention;
@@ -20,7 +20,8 @@ pub(crate) const CLEANUP_BATCH_SIZE: usize = 500;
 /// The sleep after each full batch, so a waiting capture write gets the lock.
 /// SQLite's busy handler retries after at most 100 ms, and a write that misses
 /// every gap for `busy_timeout` fails and loses its capture.
-const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(110);
+const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(170);
+const _: () = assert!(BATCH_PAUSE.as_millis() > 100);
 
 /// Descriptor for a media table's columns. Parameterizes generic cleanup/sweep.
 struct MediaTable {
@@ -230,14 +231,8 @@ struct TableCleanup {
 /// `audio_rows_are_deleted_only_by_cleanup_media` catches a literal one, but
 /// not a table name built at runtime.
 ///
-/// **Single-caller assumption:** This function is not safe for concurrent
-/// execution. The SELECT runs outside the transaction, so a concurrent call
-/// could select the same batch. The daemon reaches this from one scheduled
-/// task (`chronicle-daemon/src/retention_task.rs`) — one task per
-/// *process*, which is the dimension that matters now that a caller exists: two
-/// daemons against one database violate this even though each runs a single
-/// task. If it changes, wrap SELECT + file deletion + DB DELETE in a broader
-/// transaction or add row-level locking.
+/// A batch holds the write lock from its setting read to its commit. No other
+/// writer can store a new period or select the same rows in between.
 fn cleanup_media(
     conn: &Connection,
     media: &MediaTable,
@@ -260,7 +255,12 @@ fn cleanup_media(
             });
         }
 
-        let Some(cutoff) = window.next_cutoff(conn)? else {
+        // Immediate, so the batch waits for the lock before it reads the setting
+        // or deletes a file. A deferred one can fail at the `DELETE` without
+        // waiting, with the files already gone.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+
+        let Some(cutoff) = window.next_cutoff(&tx)? else {
             break;
         };
 
@@ -274,7 +274,7 @@ fn cleanup_media(
             media.path_col, media.table, media.timestamp_col, media.timestamp_col
         );
         let batch: Vec<(i64, String)> = {
-            let mut stmt = conn.prepare(&select_sql)?;
+            let mut stmt = tx.prepare(&select_sql)?;
             let rows = stmt.query_map(params![cutoff, CLEANUP_BATCH_SIZE as i64], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })?;
@@ -297,8 +297,7 @@ fn cleanup_media(
             }
         }
 
-        // 3. Delete DB rows in a transaction
-        let tx = conn.unchecked_transaction()?;
+        // 3. Delete DB rows
         let ids: Vec<i64> = batch.iter().map(|(id, _)| *id).collect();
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let delete_sql = format!("DELETE FROM {} WHERE id IN ({})", media.table, placeholders);
@@ -2117,6 +2116,51 @@ mod tests {
         assert_eq!(stats.screenshots_deleted, CLEANUP_BATCH_SIZE);
     }
 
+    /// Runs cleanup on a new connection while another one holds the write lock
+    /// and runs `held`. Returns the rows deleted and whether the file survived.
+    /// A new connection matters. A deferred transaction there fails at once.
+    fn run_behind_a_writer(held: &str) -> (usize, bool) {
+        let (dir, mgr) = temp_media_mgr();
+        let db = dir.path().join("t.db");
+        let writer = Connection::open(&db).unwrap();
+        schema::setup_connection(&writer).unwrap();
+        schema::migrate(&writer).unwrap();
+        insert_aged_shot_with_file(&writer, &mgr, 0);
+        let file = dir.path().join("screenshots/s0.heif");
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer.execute_batch(held).unwrap();
+
+        std::thread::scope(|scope| {
+            let (started, ready) = std::sync::mpsc::channel();
+            let run = scope.spawn(move || {
+                let conn = Connection::open(&db).unwrap();
+                schema::setup_connection(&conn).unwrap();
+                conn.pragma_update(None, "busy_timeout", 60_000).unwrap();
+                started.send(()).unwrap();
+                let never: StopSignal = Arc::new(|| false);
+                run_cleanup_interruptible(&conn, &mgr, &mut month(), &never)
+                    .unwrap()
+                    .screenshots_deleted
+            });
+            ready.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(file.exists(), "a file went before the run had the lock");
+            writer.execute_batch("COMMIT").unwrap();
+            (run.join().unwrap(), file.exists())
+        })
+    }
+
+    #[test]
+    fn a_batch_waits_for_the_lock_before_it_deletes_a_file() {
+        assert_eq!(run_behind_a_writer(""), (1, false));
+    }
+
+    #[test]
+    fn a_longer_period_stored_while_a_batch_waits_is_used() {
+        let longer = "UPDATE config SET value = '365' WHERE key = 'retention_days'";
+        assert_eq!(run_behind_a_writer(longer), (0, true));
+    }
+
     #[test]
     fn a_stop_during_a_batch_skips_the_pause() {
         let conn = setup_db();
@@ -2135,7 +2179,10 @@ mod tests {
     fn a_real_run_sleeps_after_every_full_batch() {
         let conn = setup_db();
         let (_dir, mgr) = temp_media_mgr();
-        aged_shots(&conn, &mgr, 5);
+        aged_shots(&conn, &mgr, 3);
+        for _ in 0..CLEANUP_BATCH_SIZE * 2 {
+            insert_aged_audio(&conn, 100);
+        }
         let never: StopSignal = Arc::new(|| false);
         let start = std::time::Instant::now();
         run_cleanup_interruptible(&conn, &mgr, &mut month(), &never).unwrap();

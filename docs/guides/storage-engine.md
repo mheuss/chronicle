@@ -210,20 +210,20 @@ rather than restarting it.
    logs the offending value at `warn`. The next scheduled run retries. Grep the
    log for `retention_days is not a usable value`. There is no error-level
    line.
-3. For screenshots: select up to 500 rows older than the cutoff, oldest first,
-   delete each associated file from disk, then DELETE the rows in one
-   transaction. Repeat until no expired rows remain, or until the daemon begins
+3. For screenshots: take the write lock and select up to 500 rows older than the
+   cutoff, oldest first. Delete each file from disk, then DELETE the rows and
+   commit. Repeat until no expired rows remain, or until the daemon begins
    shutting down. A run cut short reports `CleanupOutcome::StopObserved` and
    leaves `last_cleanup_ms` alone. That makes the next boot clean early instead
    of waiting out a full period.
-   Each batch first works out the cutoff again from the current setting and
-   the current time. It uses the earliest cutoff the run has seen. A longer
+   Once it has the lock, each batch works out the cutoff again from the current
+   setting and the current time. It uses the earliest cutoff the run has seen. A longer
    period therefore applies from the next batch. "Keep forever" or an invalid
    value ends the run. Such a run still counts as completed and writes
    `last_cleanup_ms`. For an invalid value it also logs
    `retention_days became unusable during a cleanup run`. A shorter period
    waits for the next run.
-   After each full batch the run sleeps for 110 ms and holds no lock. See
+   After each full batch the run sleeps for 170 ms and holds no lock. See
    "Changing the period" below for why.
 4. Same loop for audio segments. If the screenshot pass stopped, the run
    returns without touching them.
@@ -260,6 +260,8 @@ about which:
   files, never rows looking for missing ones — but these rows are not
   permanent. See "Stranded rows repair themselves" below.
 
+A batch that can't get the lock fails before it deletes a file.
+
 So files-first does not make a batch atomic, and calling it "crash-safe" would
 overstate it. What it buys is that the *common* failure — one bad unlink — lands
 in the recoverable direction instead of the permanent one.
@@ -281,24 +283,29 @@ A purge runs while capture goes on. Both need SQLite's one write lock. A capture
 write that can't get it for 5 seconds fails. The pipeline then deletes the
 captured file. SQLite doesn't queue a waiting write. The write sleeps and tries
 again, up to 100 ms later. Without a pause, a run took the lock back almost at
-once. A write could then miss every gap. That is why the run sleeps for 110 ms
+once. A write could then miss every gap. That is why the run sleeps for 170 ms
 after each full batch.
 
+A change of period needs the same lock. It waits for a running batch to commit,
+and the next batch uses it.
+
 Deleting a screenshot also removes its text from the search index. More text
-makes a batch hold the lock for longer. A test program purged 20,000 synthetic
-screenshots while other tasks wrote rows:
+makes a batch hold the lock for longer. A test program purged synthetic
+screenshots with 2,500 words each while other tasks wrote rows. It purged 20,000
+with 1 KB files, or 8,000 with 350 KB files:
 
-| Words per screenshot | Writers | Pause | Writes | Failed | Longest wait |
+| Image files | Writers | Pause | Writes | Failed | Longest wait |
 |---|---|---|---|---|---|
-| 2,500 | 16 audio writers, 50 ms apart | none | 478 | 3 | 5,396 ms |
-| 2,500 | 16 audio writers, 50 ms apart | 110 ms | 11,778 | 0 | 2,497 ms |
-| 2,500 | 3 capture writers, 1 s apart, and 1 audio writer | none | 314 | 0 | 2,098 ms |
-| 2,500 | 3 capture writers, 1 s apart, and 1 audio writer | 110 ms | 1,786 | 0 | 941 ms |
-| 800 | 16 audio writers, 50 ms apart | none | 687 | 0 | 2,308 ms |
-| 800 | 16 audio writers, 50 ms apart | 110 ms | 3,386 | 0 | 1,027 ms |
+| 1 KB | 16 audio writers, 50 ms apart | none | 478 | 3 | 5,396 ms |
+| 1 KB | 16 audio writers, 50 ms apart | 170 ms | 6,982 | 0 | 1,887 ms |
+| 350 KB | 16 audio writers, 50 ms apart | 170 ms | 2,116 | 0 | 1,568 ms |
+| 1 KB | 3 capture writers, 1 s apart, and 1 audio writer | none | 314 | 0 | 2,098 ms |
+| 1 KB | 3 capture writers, 1 s apart, and 1 audio writer | 170 ms | 760 | 0 | 539 ms |
+| 350 KB | 3 capture writers, 1 s apart, and 1 audio writer | 170 ms | 408 | 0 | 496 ms |
 
-These numbers hold for this data on one Mac. They are not limits. At 2,500 words
-the pause made the purge take 16 to 17 seconds, up from 12.
+The rows with no pause are from an earlier version that also deleted the files
+before it took the lock. These numbers hold for this data on one Mac. They are
+not limits. Purging the 20,000 screenshots took 19 to 20 seconds, up from 12.
 
 ### Stranded rows repair themselves
 
