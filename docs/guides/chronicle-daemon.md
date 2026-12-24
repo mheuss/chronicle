@@ -187,7 +187,8 @@ It has a worker process of its own. An image that hangs there can't hold up live
 OCR.
 
 - **When it runs:** one pass starts with the daemon. The next starts 10 minutes
-  after a pass ends. After a pass that fails, the wait doubles, up to an hour.
+  after a pass ends. From the second failed pass in a row, the wait doubles each
+  time, up to an hour.
 - **What it waits for:** it starts an image only on external power, and only
   while live OCR has nothing queued or running. On battery or UPS power it ends
   its worker and reads the power source again every 60 s. A Mac that can't
@@ -204,8 +205,8 @@ OCR.
 - **After an app update:** it runs no image until the daemon restarts. A child of
   the new build could write over the model cache that live OCR is using. A
   binary that can't be read counts as an update.
-- **Log:** each pass that did something logs one line that starts with
-  `OCR backfill pass:`.
+- **Log:** each pass that did something logs one line when it ends. The line
+  starts with `OCR backfill pass:`. A pass that a shutdown cuts off logs none.
 
 ### Shutdown
 

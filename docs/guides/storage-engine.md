@@ -68,11 +68,12 @@ updates correctly once the real text arrives.
 
 `pending_ocr` returns the pending rows, and the daemon's OCR backfill runs them.
 Only a failed attempt adds to `ocr_attempts`. A job that was dropped or cancelled
-does not. A row whose image file is gone is given up at once.
+does not. A row whose image file is gone is given up at once, with 3 attempts.
 
-Two things can give up rows whose images are fine:
+These can give up rows whose images are fine:
 
 - A long outage of Apple's Vision framework uses up their attempts.
+- A worker or a file read that keeps failing or timing out does the same.
 - Someone moves the `screenshots` folder while capture runs. Capture makes a new
   empty folder, and the old images look missing. The daemon logs a warning when
   one backfill pass gives up 10 rows or more. Move the images back first.

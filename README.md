@@ -13,7 +13,7 @@ Chronicle uses a two-process design:
 
 - **chronicle-daemon** (Rust): Background service that handles screen capture,
   OCR, audio capture, storage, and IPC. It listens on a Unix domain socket. It
-  runs OCR in a child process that it can kill if OCR hangs. It runs as a
+  runs OCR in child processes that it can kill if OCR hangs. It runs as a
   per-user login agent that the app registers. During development
   you can run it by hand. See Installing.
 
