@@ -17,9 +17,9 @@ use crate::models::{CleanupOutcome, CleanupStats};
 /// gates that — re-run the measurements.
 pub(crate) const CLEANUP_BATCH_SIZE: usize = 500;
 
-/// The sleep after each full batch, so a waiting capture write gets the lock.
-/// SQLite's busy handler retries after at most 100 ms, and a write that misses
-/// every gap for `busy_timeout` fails and loses its capture.
+/// The sleep between batches, so a waiting capture write or a change of period
+/// gets the lock. SQLite's busy handler retries after at most 100 ms, and a
+/// write that misses every gap for `busy_timeout` fails and loses its capture.
 const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(170);
 const _: () = assert!(BATCH_PAUSE.as_millis() > 100);
 
@@ -199,7 +199,22 @@ fn run_cleanup_with_pause(
 
     let mut stats = CleanupStats::default();
 
-    let shots = cleanup_media(conn, &SCREENSHOT_TABLE, media_mgr, window, stop, pause)?;
+    // One rule for the whole run, whatever table a batch is in.
+    let mut first = true;
+    let mut before_batch = || {
+        if !std::mem::replace(&mut first, false) {
+            pause();
+        }
+    };
+
+    let shots = cleanup_media(
+        conn,
+        &SCREENSHOT_TABLE,
+        media_mgr,
+        window,
+        stop,
+        &mut before_batch,
+    )?;
     stats.screenshots_deleted += shots.deleted;
     stats.bytes_freed += shots.freed;
     if shots.stopped {
@@ -207,7 +222,14 @@ fn run_cleanup_with_pause(
         return Ok(stats);
     }
 
-    let audio = cleanup_media(conn, &AUDIO_TABLE, media_mgr, window, stop, pause)?;
+    let audio = cleanup_media(
+        conn,
+        &AUDIO_TABLE,
+        media_mgr,
+        window,
+        stop,
+        &mut before_batch,
+    )?;
     stats.audio_segments_deleted += audio.deleted;
     stats.bytes_freed += audio.freed;
     if audio.stopped {
@@ -239,13 +261,16 @@ fn cleanup_media(
     media_mgr: &MediaManager,
     window: &mut RunWindow,
     stop: &StopSignal,
-    pause: &dyn Fn(),
+    before_batch: &mut dyn FnMut(),
 ) -> Result<TableCleanup> {
     let mut deleted = 0usize;
     let mut freed = 0u64;
 
     loop {
-        // The free exit. A `SELECT` has no side effects, so abandoning here
+        // The connection stays checked out here but holds no lock.
+        before_batch();
+
+        // The free exit. Nothing is locked or deleted yet, so abandoning here
         // costs nothing.
         if stop() {
             return Ok(TableCleanup {
@@ -318,9 +343,9 @@ fn cleanup_media(
 
         // Placement is load-bearing: after the commit, so a batch whose files
         // are already unlinked always has its rows removed before the run
-        // returns. The early return saves only a SELECT, and only because the
-        // daemon's predicate never flips back to false; one that did would get
-        // a whole extra batch.
+        // returns. The early return saves a pause and a SELECT, and only because
+        // the daemon's predicate never flips back to false; one that did would
+        // get a whole extra batch.
         if stop() {
             return Ok(TableCleanup {
                 deleted,
@@ -328,10 +353,6 @@ fn cleanup_media(
                 stopped: true,
             });
         }
-
-        // After the stop check, so a shutdown waits for a batch or a pause and
-        // never both. The connection stays checked out but holds no lock.
-        pause();
     }
 
     Ok(TableCleanup {
@@ -1956,7 +1977,7 @@ mod tests {
             &mgr,
             &mut up_to_now(),
             &stop_after(1),
-            &|| (),
+            &mut || (),
         )
         .unwrap();
 
@@ -2048,7 +2069,7 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_can_write_in_the_pause_after_every_full_batch() {
+    fn a_capture_can_write_in_every_pause() {
         let (dir, mgr) = temp_media_mgr();
         let open = || {
             let conn = Connection::open(dir.path().join("t.db")).unwrap();
@@ -2070,11 +2091,12 @@ mod tests {
         })
         .unwrap();
 
+        // The last two come before the empty screenshot batch and the audio one.
         assert_eq!(
             left.into_inner(),
-            [2 * CLEANUP_BATCH_SIZE, CLEANUP_BATCH_SIZE, 0]
+            [2 * CLEANUP_BATCH_SIZE, CLEANUP_BATCH_SIZE, 0, 0]
         );
-        assert_eq!(surviving_audio(&conn), 3);
+        assert_eq!(surviving_audio(&conn), 4);
     }
 
     #[test]
@@ -2094,6 +2116,29 @@ mod tests {
         .unwrap();
 
         assert_eq!(stats.screenshots_deleted, CLEANUP_BATCH_SIZE);
+    }
+
+    /// Without a pause between the tables, a change that waits on a short last
+    /// screenshot batch could miss the lock and lose a whole audio batch.
+    #[test]
+    fn a_change_made_during_a_short_screenshot_batch_spares_the_audio() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        insert_aged_shot_with_file(&conn, &mgr, 0);
+        insert_aged_audio(&conn, 100);
+        let never: StopSignal = Arc::new(|| false);
+
+        let stats = run_cleanup_with_pause(&conn, &mgr, &mut month(), &never, &|| {
+            conn.execute(
+                "UPDATE config SET value = '0' WHERE key = 'retention_days'",
+                [],
+            )
+            .unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(stats.screenshots_deleted, 1);
+        assert_eq!(surviving_audio(&conn), 1);
     }
 
     #[test]
@@ -2144,8 +2189,9 @@ mod tests {
             });
             ready.recv().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(200));
-            assert!(file.exists(), "a file went before the run had the lock");
+            let kept = file.exists();
             writer.execute_batch("COMMIT").unwrap();
+            assert!(kept, "a file went before the run had the lock");
             (run.join().unwrap(), file.exists())
         })
     }
@@ -2173,20 +2219,34 @@ mod tests {
         assert_eq!(surviving_shots(&conn) as usize, CLEANUP_BATCH_SIZE);
     }
 
-    /// The tests above bring their own pause. This one covers the real one. A
-    /// slow machine only makes the run longer, so it can't fail by chance.
     #[test]
-    fn a_real_run_sleeps_after_every_full_batch() {
+    fn a_run_pauses_before_every_batch_but_the_first() {
         let conn = setup_db();
         let (_dir, mgr) = temp_media_mgr();
-        aged_shots(&conn, &mgr, 3);
-        for _ in 0..CLEANUP_BATCH_SIZE * 2 {
+        aged_shots(&conn, &mgr, 2);
+        for _ in 0..CLEANUP_BATCH_SIZE {
             insert_aged_audio(&conn, 100);
         }
         let never: StopSignal = Arc::new(|| false);
+        let pauses = std::cell::Cell::new(0);
+        run_cleanup_with_pause(&conn, &mgr, &mut month(), &never, &|| {
+            pauses.set(pauses.get() + 1)
+        })
+        .unwrap();
+        // Three screenshot batches and two audio ones, each table's last empty.
+        assert_eq!(pauses.get(), 4);
+    }
+
+    /// The other tests bring their own pause. This one covers the real one. The
+    /// run is empty, so its two batches take almost no time of their own.
+    #[test]
+    fn a_real_run_sleeps_between_batches() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        let never: StopSignal = Arc::new(|| false);
         let start = std::time::Instant::now();
         run_cleanup_interruptible(&conn, &mgr, &mut month(), &never).unwrap();
-        assert!(start.elapsed() >= BATCH_PAUSE * 5);
+        assert!(start.elapsed() >= BATCH_PAUSE);
     }
 
     #[test]
@@ -2271,7 +2331,7 @@ mod tests {
             &mgr,
             &mut up_to_now(),
             &never,
-            &|| (),
+            &mut || (),
         )
         .unwrap();
         let elapsed = start.elapsed();
@@ -2310,8 +2370,15 @@ mod tests {
 
         let never: StopSignal = Arc::new(|| false);
         let start = std::time::Instant::now();
-        let out =
-            cleanup_media(&conn, &AUDIO_TABLE, &mgr, &mut up_to_now(), &never, &|| ()).unwrap();
+        let out = cleanup_media(
+            &conn,
+            &AUDIO_TABLE,
+            &mgr,
+            &mut up_to_now(),
+            &never,
+            &mut || (),
+        )
+        .unwrap();
         let elapsed = start.elapsed();
 
         println!(

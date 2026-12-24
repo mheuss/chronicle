@@ -223,7 +223,8 @@ rather than restarting it.
    `last_cleanup_ms`. For an invalid value it also logs
    `retention_days became unusable during a cleanup run`. A shorter period
    waits for the next run.
-   After each full batch the run sleeps for 170 ms and holds no lock. See
+   Before every batch except its first, the run sleeps for 170 ms and holds no
+   lock. That includes the first audio batch. See
    "Changing the period" below for why.
 4. Same loop for audio segments. If the screenshot pass stopped, the run
    returns without touching them.
@@ -237,7 +238,7 @@ rather than restarting it.
 
 Batching at 500 rows keeps SQLite transactions short, and the DELETE triggers
 clean up FTS entries automatically. It also bounds how much work a shutdown leaves
-in flight. A run ends within one batch or one pause of `cancel.cancel()`, plus at
+in flight. A run ends within one batch and one pause of `cancel.cancel()`, plus at
 most one connection checkout and at most one `busy_timeout`, plus the reconcile. Those
 terms are small in the ordinary case, but a run blocked in `pool.get()` waits
 r2d2's 30 second default. The reconcile waits for the playback cache lock. A
@@ -284,11 +285,12 @@ write that can't get it for 5 seconds fails. The pipeline then deletes the
 captured file. SQLite doesn't queue a waiting write. The write sleeps and tries
 again, up to 100 ms later. Without a pause, a run took the lock back almost at
 once. A write could then miss every gap. That is why the run sleeps for 170 ms
-after each full batch.
+between batches.
 
 A change of period needs the same lock. It waits for a running batch to commit.
 A longer period then applies from the next batch. A shorter one waits for the
-next run.
+next run. The pause matters here too. A change that missed the gap would wait
+through another batch, and that batch would still use the old period.
 
 Deleting a screenshot also removes its text from the search index. More text
 makes a batch hold the lock for longer. A test program purged synthetic
