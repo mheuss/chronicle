@@ -219,6 +219,37 @@ struct StatusTranscriptionSpliceTests {
     }
 }
 
+@Suite("Settings retention picker", .watchdog)
+struct SettingsRetentionPickerTests {
+    private func enabled(
+        connected: Bool = true, current: Bool = true, busy: Bool = false,
+        _ retention: Retention? = .days(30)
+    ) -> Bool {
+        SettingsView.retentionPickerEnabled(
+            connected: connected, hasCurrentStatus: current, busy: busy, retention: retention)
+    }
+
+    @Test("a known setting can be changed, and so can an invalid one")
+    func usableSettings() {
+        for retention: Retention in [.days(30), .days(45), .disabled, .invalid] {
+            #expect(enabled(retention))
+        }
+    }
+
+    @Test("an unread or unknown setting can't be changed")
+    func unavailableSettings() {
+        #expect(!enabled(.unknown))
+        #expect(!enabled(nil))
+    }
+
+    @Test("no change while disconnected, before a Status, or while one is out")
+    func blockedStates() {
+        #expect(!enabled(connected: false))
+        #expect(!enabled(current: false))
+        #expect(!enabled(busy: true))
+    }
+}
+
 /// The General tab's More button shows only while rows sit below the
 /// visible edge.
 @Suite("Settings scroll cue", .watchdog)

@@ -138,62 +138,18 @@ struct RetentionDecodingTests {
     }
 }
 
-/// What Settings says about each retention state.
-///
-/// The copy lives in a value type because a `private struct: View` is
-/// unreachable from tests, and these branches are the user-visible half of
-/// CHR-33 — zero used to render as "0 days" when it means keep forever.
+/// The Retention row's words: the picker, the confirmation and the invalid
+/// setting.
 @Suite("Retention copy", .watchdog)
 struct RetentionCopyTests {
-    @Test("a day count reads as days")
-    func daysReadsAsADayCount() {
-        #expect(RetentionCopy.text(for: .days(30)) == "30 days")
-    }
-
-    @Test("one day is singular")
-    func oneDayIsSingular() {
-        // retention_days = 1 is a valid setting, and "1 days" in the row this
-        // ticket exists to make truthful would be its own small lie.
-        #expect(RetentionCopy.text(for: .days(1)) == "1 day")
-    }
-
-    @Test("zero days would be a lie, and cannot arrive from classify")
-    func zeroDaysIsPinned() {
-        // Unreachable from today's Rust — every production path goes through
-        // classify, which maps 0 to Disabled. Days's field is public though, so
-        // this pins what would render if one ever arrived.
-        #expect(RetentionCopy.text(for: .days(0)) == "0 days")
-    }
-
-    @Test("disabled says data is kept, never a number")
-    func disabledSaysKeepForever() {
-        // The exact string is the pin; a digit check below it would be dead
-        // weight, and BR-2 is about invalid settings, not this one.
-        #expect(RetentionCopy.text(for: .disabled) == "Keep forever")
-    }
-
-    @Test("invalid names the problem and its consequence, with no number")
+    @Test("invalid names the setting, the problem and its consequence, with no number")
     func invalidSaysNothingIsBeingDeleted() {
-        let text = RetentionCopy.text(for: .invalid)
-        // BR-2: an invalid setting is never reported as a number. A digit-free
-        // assertion is what pins that.
+        let text = RetentionCopy.invalidSetting
         let hasDigit = text.contains(where: \.isNumber)
-        #expect(!hasDigit, "BR-2: an invalid setting must not read as a number — \(text)")
-        // Identifies the field, per docs/standards/accessibility.md: the row
-        // label is a sibling Text, so VoiceOver reads this string alone.
+        #expect(!hasDigit, "an invalid setting must not read as a number")
         #expect(text.contains("Retention"))
         #expect(text.contains("invalid"))
         #expect(text.contains("deleted"))
-    }
-
-    @Test("an unknown state is unavailable, not a guess")
-    func unknownIsUnavailable() {
-        #expect(RetentionCopy.text(for: .unknown) == "Unavailable")
-    }
-
-    @Test("a missing block is unavailable")
-    func nilIsUnavailable() {
-        #expect(RetentionCopy.text(for: nil) == "Unavailable")
     }
 
     // MARK: - The picker
