@@ -99,6 +99,7 @@ chronicle-ui/Sources/ChronicleUI/ScreenRecordingPrompt.swift
 chronicle-ui/Sources/ChronicleUI/ScreenshotDetailView.swift
 chronicle-ui/Sources/ChronicleUI/SearchFilterState.swift
 chronicle-ui/Sources/ChronicleUI/SearchPaging.swift
+chronicle-ui/Sources/ChronicleUI/SearchPanel.swift
 chronicle-ui/Sources/ChronicleUI/SearchPopoverView.swift
 chronicle-ui/Sources/ChronicleUI/SettingsView.swift
 chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift
