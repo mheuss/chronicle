@@ -185,8 +185,12 @@ pub struct SearchResult {
     pub source: SearchSource,
     /// Matched text excerpt from the FTS index.
     pub snippet: String,
-    /// FTS5 relevance score (lower is better).
+    /// FTS5 score for the query that found this hit (lower is better). Results
+    /// are not sorted by it.
     pub rank: f64,
+    /// Whether the typed words are side by side in this hit. `None` when the
+    /// list has no sections.
+    pub words_together: Option<bool>,
 }
 
 // --- Operational types ---

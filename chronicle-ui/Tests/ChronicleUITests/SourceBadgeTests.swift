@@ -8,7 +8,7 @@ struct SourceBadgeTests {
         SearchHit(
             id: 1, source: source, timestampMs: 0, appName: nil, appBundleId: nil,
             windowTitle: nil, imagePath: nil, endTimestampMs: nil,
-            audioSource: audioSource, snippet: "", rank: 0
+            audioSource: audioSource, snippet: "", rank: 0, wordsTogether: nil
         )
     }
 

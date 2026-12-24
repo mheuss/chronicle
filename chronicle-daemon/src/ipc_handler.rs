@@ -704,6 +704,7 @@ impl RequestHandler for DaemonHandler {
                             audio_source: None,
                             snippet: String::new(),
                             rank: 0.0,
+                            words_together: None,
                         }),
                     },
                     Ok(None) => Response::GetScreenshot {
@@ -890,6 +891,7 @@ fn search_hit_from_storage(r: chronicle_storage::SearchResult) -> chronicle_ipc:
             audio_source: None,
             snippet: r.snippet,
             rank: r.rank,
+            words_together: r.words_together,
         },
         chronicle_storage::SearchSource::Audio(a) => chronicle_ipc::SearchHit {
             id: a.id,
@@ -903,6 +905,7 @@ fn search_hit_from_storage(r: chronicle_storage::SearchResult) -> chronicle_ipc:
             audio_source: Some(a.source),
             snippet: r.snippet,
             rank: r.rank,
+            words_together: r.words_together,
         },
     }
 }
@@ -1834,7 +1837,8 @@ mod tests {
                 display_id: "display1".into(),
                 app_name: None,
                 app_bundle_id: None,
-                window_title: None,
+                // A unique title keeps search from grouping these screenshots.
+                window_title: Some(image_path.into()),
                 image_path: image_path.into(),
                 ocr_text: Some("findable marker text".into()),
                 phash: None,
@@ -1987,6 +1991,27 @@ mod tests {
             "snippet: {}",
             h.snippet
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn search_sends_the_section_of_each_hit() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        insert_screenshot_at(&handler, "/tmp/findable.heif").await;
+        insert_audio_with_transcript(&handler, "mic", "a marker that is findable").await;
+        let sections = |query: &str| match handler.handle(Request::Search {
+            query: query.into(),
+            limit: 10,
+            offset: 0,
+            filter: Some(chronicle_ipc::SearchFilter::All),
+        }) {
+            Response::Search { ok: true, hits } => {
+                hits.iter().map(|h| h.words_together).collect::<Vec<_>>()
+            }
+            other => panic!("expected Search response, got {other:?}"),
+        };
+        assert_eq!(sections("findable marker"), [Some(true), Some(false)]);
+        assert_eq!(sections("findable"), [None, None]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
