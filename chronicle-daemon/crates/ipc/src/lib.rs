@@ -255,8 +255,8 @@ pub enum Response {
     },
     /// Result of `SetRetention`. `ok` means the period is stored. `ok: false`
     /// with no `needs_confirmation` means it was invalid or the database
-    /// failed. The daemon never answers this request with `Error`, so a client
-    /// can read an `Error` as a daemon too old to know it.
+    /// failed. The daemon never answers a well-formed one with `Error`, so a
+    /// client can read an `Error` as a daemon too old to know it.
     SetRetention {
         ok: bool,
         /// The setting in place after the decision, or `None` when it could not

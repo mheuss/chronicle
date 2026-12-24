@@ -441,6 +441,8 @@ impl DaemonHandler {
             Ok(RetentionChange::Stored(retention)) => {
                 let mut snapshot = (**self.storage_status.load()).clone();
                 snapshot.retention = Some(retention);
+                // Still under the lock, or a refresh could store the old period
+                // after this.
                 self.storage_status.store(Arc::new(snapshot));
                 log::info!("retention set to {retention:?}");
                 Response::SetRetention {
@@ -457,7 +459,7 @@ impl DaemonHandler {
             }) => {
                 log::info!(
                     "retention of {days} days needs confirmation: {screenshots} screenshots \
-                     and {audio_segments} audio segments before {cutoff_ms}"
+                     and {audio_segments} audio segments are older"
                 );
                 Response::SetRetention {
                     ok: false,
@@ -3294,8 +3296,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn set_retention_asks_before_a_shorter_period() {
-        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, _dir) =
+        let (handler, _mic, _atom, _cap, _paused, ss, _tcell, _dir) =
             handler_with_full_channels(8, true).await;
+        ss.store(Arc::new(StorageStatusSnapshot {
+            retention: Some(chronicle_ipc::Retention::Days { value: 30 }),
+            ..StorageStatusSnapshot::default()
+        }));
         handler
             .storage_for_test()
             .insert_audio_segment(chronicle_storage::AudioSegmentMetadata {
@@ -3316,6 +3322,11 @@ mod tests {
             retention,
             Some(chronicle_ipc::Retention::Days { value: 30 })
         );
+        assert_eq!(
+            status_retention(&handler),
+            retention,
+            "asking changes nothing"
+        );
         let loss = loss.expect("a shorter period asks first");
         assert_eq!((loss.screenshots, loss.audio_segments), (0, 1));
 
@@ -3325,11 +3336,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn set_retention_refuses_an_invalid_period_and_keeps_the_old_one() {
-        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, _dir) =
+        let (handler, _mic, _atom, _cap, _paused, ss, _tcell, _dir) =
             handler_with_full_channels(8, true).await;
+        ss.store(Arc::new(StorageStatusSnapshot {
+            retention: Some(chronicle_ipc::Retention::Days { value: 30 }),
+            ..StorageStatusSnapshot::default()
+        }));
         let kept = Some(chronicle_ipc::Retention::Days { value: 30 });
         for bad in [-1, 36_501] {
             assert_eq!(set_retention(&handler, bad, true), (false, kept, None));
+            assert_eq!(status_retention(&handler), kept);
             assert_eq!(
                 handler.storage_for_test().retention().await.unwrap(),
                 chronicle_ipc::Retention::Days { value: 30 }
@@ -3353,6 +3369,17 @@ mod tests {
         db.execute_batch("DROP TRIGGER fail_config").unwrap();
         let stored = Some(chronicle_ipc::Retention::Days { value: 90 });
         assert_eq!(set_retention(&handler, 90, false), (true, stored, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_period_that_cannot_be_read_back_is_unknown() {
+        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        rusqlite::Connection::open(dir.path().join("chronicle.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE config")
+            .unwrap();
+        assert_eq!(set_retention(&handler, 90, false), (false, None, None));
     }
 
     /// Two changes, or a change and a refresh, must not interleave.
