@@ -660,6 +660,18 @@ mod tests {
                 (2, Some("old text".into()), None, 0, false),
             ]
         );
+        let not_null: i64 = conn
+            .query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('screenshots')
+                 WHERE name = 'ocr_attempts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            not_null, 1,
+            "a NULL count would fall out of the pending predicate"
+        );
         assert!(
             conn.execute_batch(MIGRATIONS[4]).is_err(),
             "005 fails on replay, so only migrate's transaction protects it"
