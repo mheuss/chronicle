@@ -72,9 +72,10 @@ struct SettingsView: View {
                 set: { if !$0 { retention.cancel() } }),
             presenting: retention.pending
         ) { asked in
-            // Return cancels. Only a click or Tab and Space reaches the other
-            // button. Setting Return takes Escape away from Cancel, so
-            // `EscapeCancelsAlert` puts it back.
+            // Return cancels. A click reaches the other button. So do Tab and
+            // Space when macOS's Keyboard navigation setting is on. Setting
+            // Return takes Escape away from Cancel, so `EscapeCancelsAlert`
+            // puts it back.
             Button("Cancel", role: .cancel) { retention.cancel() }
                 .keyboardShortcut(.defaultAction)
             let question = RetentionCopy.question(days: asked.days, loss: asked.loss)
