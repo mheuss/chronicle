@@ -112,10 +112,11 @@ trigger does a delete-then-insert to replace the old entry.
 **Query path (`search::search`):**
 
 1. Split the query into terms. A term is one word or one quoted phrase.
-2. With two or more terms, look for "words together" matches first. In those,
-   all the terms are side by side in typed order. If there are any, "words apart" matches
-   fill the rest of the page. If there are none, or the query has one term, run the
-   plain "all words" query and return one list with no sections.
+2. Count the terms that have a letter or digit. With two or more, look for "words
+   together" matches first. In those, the counted terms are side by side in typed
+   order. If there are any, "words apart" matches fill the rest of the page. If
+   there are none, or fewer than two terms count, run the plain "all words" query
+   and return one list with no sections.
 3. For each of these queries, read the ids newest first. Screenshots are read by row id.
    Audio is sorted by `start_timestamp`, because a leftover segment can be saved
    long after it started. Merge the two by time.
