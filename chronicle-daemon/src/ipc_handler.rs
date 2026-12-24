@@ -431,6 +431,14 @@ impl DaemonHandler {
         }
     }
 
+    /// Show `retention` in Status. Call it with `retention_lock` held, or a
+    /// refresh could store an older period after it.
+    fn publish_retention(&self, retention: chronicle_ipc::Retention) {
+        let mut snapshot = (**self.storage_status.load()).clone();
+        snapshot.retention = Some(retention);
+        self.storage_status.store(Arc::new(snapshot));
+    }
+
     /// Store a retention period, or ask first when it is shorter. The lock
     /// covers only database work and the snapshot.
     async fn change_retention(&self, days: i64, confirmed: bool) -> Response {
@@ -439,11 +447,7 @@ impl DaemonHandler {
         let _held = self.retention_lock.lock().await;
         match self.storage.set_retention(days, confirmed).await {
             Ok(RetentionChange::Stored(retention)) => {
-                let mut snapshot = (**self.storage_status.load()).clone();
-                snapshot.retention = Some(retention);
-                // Still under the lock, or a refresh could store the old period
-                // after this.
-                self.storage_status.store(Arc::new(snapshot));
+                self.publish_retention(retention);
                 log::info!("retention set to {retention:?}");
                 Response::SetRetention {
                     ok: true,
@@ -457,6 +461,7 @@ impl DaemonHandler {
                 audio_segments,
                 cutoff_ms,
             }) => {
+                self.publish_retention(stored);
                 log::info!(
                     "retention of {days} days needs confirmation: {screenshots} screenshots \
                      and {audio_segments} audio segments are older"
@@ -473,9 +478,13 @@ impl DaemonHandler {
             }
             Err(e) => {
                 log::warn!("retention of {days} days was not stored: {e}");
+                let retention = self.storage.retention().await.ok();
+                if let Some(retention) = retention {
+                    self.publish_retention(retention);
+                }
                 Response::SetRetention {
                     ok: false,
-                    retention: self.storage.retention().await.ok(),
+                    retention,
                     needs_confirmation: None,
                 }
             }
@@ -3369,6 +3378,35 @@ mod tests {
         db.execute_batch("DROP TRIGGER fail_config").unwrap();
         let stored = Some(chronicle_ipc::Retention::Days { value: 90 });
         assert_eq!(set_retention(&handler, 90, false), (true, stored, None));
+    }
+
+    /// The database can hold a period that Status hasn't picked up yet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_or_a_refusal_also_updates_status() {
+        for (days, asks) in [(60, true), (-1, false)] {
+            let (handler, _mic, _atom, _cap, _paused, ss, _tcell, dir) =
+                handler_with_full_channels(8, true).await;
+            ss.store(Arc::new(StorageStatusSnapshot {
+                retention: Some(chronicle_ipc::Retention::Days { value: 30 }),
+                ..StorageStatusSnapshot::default()
+            }));
+            rusqlite::Connection::open(dir.path().join("chronicle.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE config SET value = '90' WHERE key = 'retention_days'",
+                    [],
+                )
+                .unwrap();
+
+            let (ok, retention, loss) = set_retention(&handler, days, false);
+            assert!(!ok);
+            assert_eq!(loss.is_some(), asks);
+            assert_eq!(
+                retention,
+                Some(chronicle_ipc::Retention::Days { value: 90 })
+            );
+            assert_eq!(status_retention(&handler), retention, "days={days}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
