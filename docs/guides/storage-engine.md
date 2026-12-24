@@ -67,6 +67,7 @@ chronicle-daemon/crates/storage/src/
 ├── files.rs           Date-bucketed path generation, directory creation
 ├── screenshots.rs     Insert, get, get_timeline, update_ocr_text
 ├── audio.rs           Insert, get, transcript writes, pending-transcription queries
+├── screen_timeline.rs  Pure screen rules: when each display was recorded (ADR-027)
 ├── search.rs          Unified FTS5 search across screenshots and audio
 ├── media.rs           Path allocation, canonicalization, recursive walk, delete
 ├── retention.rs       Batch cleanup, orphan file sweep
@@ -85,9 +86,10 @@ thread pool.
 
 The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`,
 `schema`, `playback_cache`) are all `pub(crate)`. Callers interact through the
-`Storage` struct. Beside `error`, `media`, and `models`, one more module is
-public: `playback_timeline`, which holds pure playback rules and no I/O. The
-daemon reads its `StopKind` when it converts a prepared range to a wire reply.
+`Storage` struct. Beside `error`, `media`, and `models`, two more modules are
+public. `playback_timeline` and `screen_timeline` hold pure rules and no I/O. The
+daemon reads the first one's `StopKind` when it converts a prepared range to a
+wire reply.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs
 `setup_connection()` on every new connection to set PRAGMAs: `journal_mode=WAL`,

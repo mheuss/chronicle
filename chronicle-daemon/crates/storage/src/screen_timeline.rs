@@ -30,7 +30,7 @@ impl EndReason {
         Self::ClockChanged,
     ];
 
-    /// The value of `capture_spans.end_reason`.
+    /// The stored name of the reason.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Paused => "paused",
@@ -48,8 +48,8 @@ impl EndReason {
     }
 }
 
-/// One `capture_spans` row. The caller sets `end` to the present for a span the
-/// running daemon still has open.
+/// One stretch of capture on one display. The caller sets `end` to the
+/// present for a span that is still open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub start: i64,
@@ -74,7 +74,7 @@ pub struct Stretch {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rules {
-    /// When spans began to be stored.
+    /// Pictures from before this time have no spans.
     pub spans_since: i64,
     pub capture_interval_ms: i64,
 }
@@ -125,8 +125,7 @@ pub fn uncovered(stretches: &[Stretch], lo: i64, hi: i64) -> Vec<(i64, i64)> {
 }
 
 /// Recorded time on one display: its merged spans, plus the time that pictures
-/// outside every span stand for. Time before `oldest` is dropped, because
-/// cleanup has removed what was recorded then.
+/// outside every span stand for. Time before `oldest`, the first picture or sound still stored, is dropped.
 pub fn coverage(
     spans: &[Stretch],
     pictures: &[Picture],
