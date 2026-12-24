@@ -254,6 +254,13 @@ mod tests {
         .unwrap()
     }
 
+    fn assert_index_matches_table(conn: &Connection) {
+        conn.execute_batch(
+            "INSERT INTO screenshots_fts(screenshots_fts, rank) VALUES('integrity-check', 1)",
+        )
+        .unwrap();
+    }
+
     #[test]
     fn complete_ocr_makes_text_searchable() {
         let conn = setup_db();
@@ -274,10 +281,7 @@ mod tests {
             .query_row("SELECT ocr_completed_at FROM screenshots", [], |r| r.get(0))
             .unwrap();
         assert!((before..=after).contains(&completed_at), "{completed_at}");
-        conn.execute_batch(
-            "INSERT INTO screenshots_fts(screenshots_fts, rank) VALUES('integrity-check', 1)",
-        )
-        .unwrap();
+        assert_index_matches_table(&conn);
     }
 
     #[test]
@@ -297,10 +301,14 @@ mod tests {
         let id = insert_textless(&conn, "/a.heif");
         assert!(complete_ocr(&conn, id, path, "").unwrap());
         assert!(!complete_ocr(&conn, id, path, "").unwrap());
+        assert_eq!(matches(&conn, "google"), 1, "the window title stays");
+        assert_index_matches_table(&conn);
         assert!(complete_ocr(&conn, id, path, "first").unwrap());
         assert!(!complete_ocr(&conn, id, path, "second").unwrap());
         assert!(!complete_ocr(&conn, id, path, "").unwrap());
         assert_eq!(ocr_state(&conn, id), (true, Some("first".into()), 0));
+        assert_eq!(matches(&conn, "first"), 1);
+        assert_index_matches_table(&conn);
     }
 
     #[test]
