@@ -1093,4 +1093,147 @@ mod tests {
             ]
         );
     }
+
+    /// Xorshift64, so a failure repeats from its seed.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: i64) -> i64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as i64
+        }
+    }
+
+    /// The oldest picture or sound in the random displays.
+    const OLDEST: i64 = RULES.spans_since - 250_000;
+
+    /// Merged spans and picture times on one display over ten minutes. Both lie
+    /// on both sides of `spans_since`, with overlaps, shared times and pictures
+    /// outside spans.
+    fn random_rows(r: &mut Random) -> (Vec<Stretch>, Vec<i64>) {
+        let since = RULES.spans_since;
+        let spans: Vec<Span> = (0..r.below(6))
+            .map(|_| {
+                let start = since - 100_000 + r.below(400_000);
+                let reason = EndReason::ALL.get(r.below(9) as usize).copied();
+                span(start, start + r.below(90_000), reason)
+            })
+            .collect();
+        let times: Vec<i64> = (0..r.below(60))
+            .map(|_| since - 300_000 + r.below(600) * 1_000)
+            .collect();
+        (merge_spans(&spans), times)
+    }
+
+    fn random_display(r: &mut Random) -> (Vec<Stretch>, Vec<Stretch>, Vec<Placed>) {
+        let (merged, times) = random_rows(r);
+        let covered = coverage(&merged, &pics(&times), RULES, OLDEST);
+        let placed = place(&covered, &pics(&times));
+        (merged, covered, placed)
+    }
+
+    const FROM: i64 = RULES.spans_since - 300_000;
+    const TO: i64 = RULES.spans_since + 400_000;
+
+    #[test]
+    fn a_moment_has_one_picture_at_most() {
+        for seed in 1..=500 {
+            let (_, covered, placed) = random_display(&mut Random(seed));
+            for step in [0, 700, 7_000, 60_000] {
+                let (found, _) = frames(&covered, &placed, FROM, TO, step);
+                for f in &found {
+                    assert!(f.from < f.to, "seed {seed} step {step}: empty {f:?}");
+                    assert!(
+                        covered.iter().any(|s| s.start <= f.from && f.to <= s.end),
+                        "seed {seed} step {step}: {f:?} leaves recorded time"
+                    );
+                }
+                for pair in found.windows(2) {
+                    assert!(
+                        pair[0].to <= pair[1].from,
+                        "seed {seed} step {step}: {pair:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_moments_picture_is_the_same_from_any_range() {
+        for seed in 1..=500 {
+            let mut r = Random(seed);
+            let (_, covered, placed) = random_display(&mut r);
+            for step in [0, 700, 7_000, 60_000] {
+                let at = |found: &[Placed], t: i64| {
+                    found.iter().copied().find(|f| f.from <= t && t < f.to)
+                };
+                let (mut whole, mut next) = (Vec::new(), FROM);
+                while next < TO {
+                    let (page, complete_to) = frames(&covered, &placed, next, TO, step);
+                    whole.extend(page);
+                    next = complete_to;
+                }
+                let from = FROM + r.below(TO - FROM - 1);
+                let to = from + 1 + r.below(TO - from);
+                let (part, complete_to) = frames(&covered, &placed, from, to, step);
+                for _ in 0..50 {
+                    let t = from + r.below(complete_to - from);
+                    assert_eq!(
+                        at(&part, t),
+                        at(&whole, t),
+                        "seed {seed} step {step} [{from}, {to}) at {t}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_ranges_own_pictures_and_their_neighbors_are_enough() {
+        for seed in 1..=2_000 {
+            let mut r = Random(seed);
+            let (spans, times) = random_rows(&mut r);
+            let from = FROM + r.below(TO - FROM - 1);
+            let to = from + 1 + r.below(TO - from);
+            let mut some: Vec<i64> = uncovered(&spans, from, to)
+                .into_iter()
+                .flat_map(|(a, b)| times.iter().copied().filter(move |t| (a..b).contains(t)))
+                .collect();
+            some.extend(times.iter().copied().filter(|&t| t < from).max());
+            some.extend(times.iter().copied().filter(|&t| t >= to).min());
+            let found = |times: &[i64]| {
+                let own = coverage(&spans, &pics(times), RULES, OLDEST);
+                breaks(&own, &spans, &[], &[], from, to)
+            };
+            assert_eq!(found(&some), found(&times), "seed {seed} [{from}, {to})");
+        }
+    }
+
+    #[test]
+    fn a_moments_break_and_reason_are_the_same_from_any_range() {
+        for seed in 1..=500 {
+            let mut r = Random(seed);
+            let (own_spans, own, _) = random_display(&mut r);
+            let (other_spans, others, _) = random_display(&mut r);
+            let at = |found: &[Break], t: i64| {
+                found.iter().find_map(|b| {
+                    let part = b.parts.iter().find(|p| p.from <= t && t < p.to)?;
+                    Some((b.start, b.end, part.reason))
+                })
+            };
+            let whole = breaks(&own, &own_spans, &others, &starts(&other_spans), FROM, TO);
+            let from = FROM + r.below(TO - FROM - 1);
+            let to = from + 1 + r.below(TO - from);
+            let part = breaks(&own, &own_spans, &others, &starts(&other_spans), from, to);
+            for _ in 0..100 {
+                let t = from + r.below(to - from);
+                let found = at(&part, t);
+                assert_eq!(found, at(&whole, t), "seed {seed} [{from}, {to}) at {t}");
+                let recorded = own.iter().any(|s| s.start <= t && t < s.end);
+                assert_eq!(found.is_some(), !recorded, "seed {seed} at {t}");
+            }
+        }
+    }
 }
