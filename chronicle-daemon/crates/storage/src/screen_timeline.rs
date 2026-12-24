@@ -1,4 +1,5 @@
-//! Rules for when each display was recorded (ADR-027). No I/O.
+//! Rules for when each display was recorded, and which picture stands for a
+//! moment (ADR-027). No I/O.
 //!
 //! Times are clock milliseconds. Every interval includes its start and not its
 //! end.
@@ -6,6 +7,12 @@
 /// How long a picture from before `spans_since` stands for. Also how far after
 /// a span's end a picture still belongs to that span, as after a crash.
 pub const PICTURE_MS: i64 = 60_000;
+/// How far back the first picture of a stretch reaches.
+pub const LEAD_IN_MS: i64 = 10_000;
+/// Longest range to ask for at once.
+pub const MAX_RANGE_MS: i64 = 86_400_000;
+/// Most frames in one list.
+pub const MAX_FRAMES: usize = 600;
 
 /// Why capture stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +56,7 @@ impl EndReason {
 }
 
 /// One stretch of capture on one display. The caller sets `end` to the
-/// present for a span that is still open.
+/// present for a span that is still open. `end` is never before `start`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub start: i64,
@@ -183,6 +190,101 @@ pub fn coverage(
     }
     out.iter_mut().for_each(|s| s.start = s.start.max(oldest));
     out.retain(|s| s.start < s.end);
+    out
+}
+
+/// The time one picture stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    pub id: i64,
+    pub from: i64,
+    pub to: i64,
+}
+
+/// Every picture inside `stretches`, with the time it stands for. Pictures with
+/// one time collapse to the highest id, so no moment has two.
+pub fn place(stretches: &[Stretch], pictures: &[Picture]) -> Vec<Placed> {
+    let mut sorted = pictures.to_vec();
+    sorted.sort_by_key(|p| (p.at, std::cmp::Reverse(p.id)));
+    sorted.dedup_by_key(|p| p.at);
+    let mut out = Vec::with_capacity(sorted.len());
+    for s in stretches {
+        let a = sorted.partition_point(|p| p.at < s.start);
+        let b = sorted.partition_point(|p| p.at < s.end);
+        let inside = &sorted[a..b];
+        for (i, p) in inside.iter().enumerate() {
+            let from = if i == 0 {
+                s.start.max(p.at.saturating_sub(LEAD_IN_MS))
+            } else {
+                p.at
+            };
+            out.push(Placed {
+                id: p.id,
+                from,
+                to: inside.get(i + 1).map_or(s.end, |n| n.at),
+            });
+        }
+    }
+    out
+}
+
+/// The frames for `[from, to)`, at most `MAX_FRAMES`, and the time the list is
+/// complete to. `placed` holds every picture that stands anywhere in the steps
+/// that touch the range.
+///
+/// With a `step` of 0 each picture stands for its exact time. With a larger
+/// one, each step of the clock gets one picture for each stretch in it, or none
+/// when no picture stands there. The steps don't depend on the range.
+pub fn frames(
+    stretches: &[Stretch],
+    placed: &[Placed],
+    from: i64,
+    to: i64,
+    step: i64,
+) -> (Vec<Placed>, i64) {
+    let mut out = if step == 0 {
+        placed
+            .iter()
+            .copied()
+            .filter(|p| p.from < to && p.to > from)
+            .take(MAX_FRAMES + 1)
+            .collect()
+    } else {
+        stepped(stretches, placed, from, to, step)
+    };
+    let mut complete_to = to;
+    if out.len() > MAX_FRAMES {
+        out.truncate(MAX_FRAMES);
+        complete_to = out.last().map_or(to, |p| p.to);
+    }
+    (out, complete_to)
+}
+
+fn stepped(stretches: &[Stretch], placed: &[Placed], from: i64, to: i64, step: i64) -> Vec<Placed> {
+    let mut out = Vec::new();
+    for s in stretches.iter().filter(|s| s.start < to && s.end > from) {
+        let mut at = s.start.max(from);
+        while at < s.end.min(to) && out.len() <= MAX_FRAMES {
+            let cell = at.div_euclid(step) * step;
+            let start = cell.max(s.start);
+            let end = cell.saturating_add(step).min(s.end);
+            // The first picture that stands at `start` or later.
+            let i = placed.partition_point(|p| p.to <= start);
+            match placed.get(i).filter(|p| p.from < s.end) {
+                Some(p) if p.from < end => {
+                    out.push(Placed {
+                        id: p.id,
+                        from: start,
+                        to: end,
+                    });
+                    at = end;
+                }
+                // Nothing in this step. Go to the step that has the next one.
+                Some(p) => at = p.from.div_euclid(step) * step,
+                None => break,
+            }
+        }
+    }
     out
 }
 
@@ -436,6 +538,146 @@ mod tests {
         assert_eq!(
             coverage(&spans, &[], RULES, T + 250),
             [stretch(T + 250, T + 300, Some(Paused))]
+        );
+    }
+
+    #[test]
+    fn a_picture_stands_until_the_next_or_the_end() {
+        let s = [stretch(T, T + 10_000, None)];
+        assert_eq!(
+            place(&s, &pics(&[T, T + 2_000])),
+            [
+                Placed {
+                    id: 1,
+                    from: T,
+                    to: T + 2_000
+                },
+                Placed {
+                    id: 2,
+                    from: T + 2_000,
+                    to: T + 10_000
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_first_picture_reaches_back_ten_seconds_at_most() {
+        let s = [stretch(T, T + 60_000, None)];
+        assert_eq!(place(&s, &pics(&[T + 10_000]))[0].from, T);
+        assert_eq!(place(&s, &pics(&[T + 10_001]))[0].from, T + 1);
+    }
+
+    #[test]
+    fn a_span_with_no_picture_places_nothing() {
+        assert!(place(&[stretch(T, T + 60_000, None)], &[]).is_empty());
+    }
+
+    #[test]
+    fn of_pictures_with_one_time_the_highest_id_stands() {
+        let s = [stretch(T, T + 10, None)];
+        let same = [
+            Picture { id: 7, at: T },
+            Picture { id: 9, at: T },
+            Picture { id: 8, at: T },
+        ];
+        assert_eq!(
+            place(&s, &same),
+            [Placed {
+                id: 9,
+                from: T,
+                to: T + 10
+            }]
+        );
+    }
+
+    #[test]
+    fn exact_frames_keep_their_own_times() {
+        let s = [stretch(0, 10_000, None)];
+        let placed = place(&s, &pics(&[0, 2_000, 4_000]));
+        let (out, complete_to) = frames(&s, &placed, 2_500, 4_000, 0);
+        assert_eq!(
+            out,
+            [Placed {
+                id: 2,
+                from: 2_000,
+                to: 4_000
+            }]
+        );
+        assert_eq!(complete_to, 4_000);
+    }
+
+    #[test]
+    fn a_long_reply_is_cut_and_says_where() {
+        let end = 2 * MAX_FRAMES as i64;
+        let s = [stretch(0, end, None)];
+        let times: Vec<i64> = (0..end).collect();
+        let placed = place(&s, &pics(&times));
+        for step in [0, 1] {
+            let (out, complete_to) = frames(&s, &placed, 0, end, step);
+            assert_eq!(out.len(), MAX_FRAMES, "step {step}");
+            assert_eq!(complete_to, MAX_FRAMES as i64, "step {step}");
+        }
+        let placed = place(&s, &pics(&times[..MAX_FRAMES]));
+        let (out, complete_to) = frames(&s, &placed, 0, end - 1, 0);
+        assert_eq!(
+            (out.len(), complete_to),
+            (MAX_FRAMES, end - 1),
+            "a list that just fits is not cut"
+        );
+    }
+
+    #[test]
+    fn a_step_never_reaches_across_a_break() {
+        let s = [stretch(0, 1_000, None), stretch(1_500, 4_000, None)];
+        let placed = place(&s, &pics(&[0, 500, 1_500, 3_000]));
+        let (out, _) = frames(&s, &placed, 0, 4_000, 2_000);
+        assert_eq!(
+            out,
+            [
+                Placed {
+                    id: 1,
+                    from: 0,
+                    to: 1_000
+                },
+                Placed {
+                    id: 3,
+                    from: 1_500,
+                    to: 2_000
+                },
+                Placed {
+                    id: 3,
+                    from: 2_000,
+                    to: 4_000
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_step_skips_time_with_no_picture() {
+        let s = [stretch(0, 100_000, None)];
+        let placed = place(&s, &pics(&[50_000]));
+        let (out, _) = frames(&s, &placed, 0, 100_000, 30_000);
+        assert_eq!(
+            out,
+            [
+                Placed {
+                    id: 1,
+                    from: 30_000,
+                    to: 60_000
+                },
+                Placed {
+                    id: 1,
+                    from: 60_000,
+                    to: 90_000
+                },
+                Placed {
+                    id: 1,
+                    from: 90_000,
+                    to: 100_000
+                },
+            ]
         );
     }
 }
