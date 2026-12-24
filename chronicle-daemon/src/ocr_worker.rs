@@ -207,7 +207,7 @@ impl Worker {
         parse_reply(&line).ok_or(OcrFailure::Malformed)
     }
 
-    async fn end(self) {
+    async fn kill(self) {
         kill(self.child).await;
     }
 
@@ -219,9 +219,13 @@ impl Worker {
         } = self;
         drop(stdin);
         match tokio::time::timeout(REAP_LIMIT, child.wait()).await {
-            Ok(Ok(_)) => log::debug!("the OCR worker exited"),
+            Ok(Ok(status)) if status.success() => log::debug!("the OCR worker exited"),
+            Ok(Ok(status)) => log::warn!("the OCR worker ended: {status}"),
             Ok(Err(e)) => log::error!("the OCR worker could not be reaped: {e}"),
-            Err(_) => kill(child).await,
+            Err(_) => {
+                log::warn!("the OCR worker was still running {REAP_LIMIT:?} after end of file");
+                kill(child).await;
+            }
         }
     }
 }
@@ -361,7 +365,7 @@ impl OcrClient {
                 if !worker.has_succeeded {
                     self.note_barren();
                 }
-                worker.end().await;
+                worker.kill().await;
                 Ok(reply)
             }
             Err(e) => {
@@ -372,7 +376,7 @@ impl OcrClient {
                 if ended {
                     self.doubt_hold_down(&e);
                 }
-                worker.end().await;
+                worker.kill().await;
                 Err(e)
             }
         }
@@ -653,7 +657,9 @@ mod tests {
         let (_b, b) = temp_image(b"b");
         assert_eq!(text(client.extract(&a).await), "saw a");
 
+        let started = std::time::Instant::now();
         let hung = client.extract(&hang).await.unwrap_err();
+        assert!(started.elapsed() < REAP_LIMIT, "it is killed at once");
         assert!(matches!(hung, OcrFailure::Timeout(SHORT)), "{hung:?}");
         assert!(client.worker.is_none());
         assert_eq!(client.barren, 0, "that worker had succeeded");
@@ -1092,6 +1098,19 @@ done"#;
 
         // SAFETY: signal 0 sends nothing.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "it is still running");
+    }
+
+    #[tokio::test]
+    async fn end_leaves_the_back_off_alone() {
+        let mut client = scripted(ERRS_ON_BAD, LONG, LONG);
+        client.barren = 2;
+        let (_keep, bad) = temp_image(b"bad");
+        client.extract(&bad).await.unwrap();
+
+        client.end().await;
+
+        assert_eq!(client.barren, 2);
+        assert!(client.next_launch.is_none());
     }
 
     #[tokio::test]
