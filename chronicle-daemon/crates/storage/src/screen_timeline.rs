@@ -1111,14 +1111,15 @@ mod tests {
 
     /// Merged spans and picture times on one display over some eleven minutes. Both lie
     /// on both sides of `spans_since`, with overlaps, shared times and pictures
-    /// outside spans.
+    /// outside spans. All of them fall on whole seconds, so that spans touch or
+    /// are empty, and pictures land on their edges.
     fn random_rows(r: &mut Random) -> (Vec<Stretch>, Vec<i64>) {
         let since = RULES.spans_since;
         let spans: Vec<Span> = (0..r.below(6))
             .map(|_| {
-                let start = since - 100_000 + r.below(400_000);
+                let start = since - 100_000 + r.below(400) * 1_000;
                 let reason = EndReason::ALL.get(r.below(9) as usize).copied();
-                span(start, start + r.below(90_000), reason)
+                span(start, start + r.below(90) * 1_000, reason)
             })
             .collect();
         let times: Vec<i64> = (0..r.below(60))
@@ -1137,17 +1138,48 @@ mod tests {
     const FROM: i64 = RULES.spans_since - 300_000;
     const TO: i64 = RULES.spans_since + 400_000;
 
+    /// Half of the ranges start and end on whole seconds, as the rows do.
+    fn random_range(r: &mut Random) -> (i64, i64) {
+        let from = FROM + r.below(TO - FROM - 1);
+        let to = from + 1 + r.below(TO - from);
+        if r.below(2) == 0 {
+            (from, to)
+        } else {
+            (
+                from.div_euclid(1_000) * 1_000,
+                (to + 999).div_euclid(1_000) * 1_000,
+            )
+        }
+    }
+
+    /// Every frame of `[FROM, TO)`, asked for page by page.
+    fn all_frames(covered: &[Stretch], placed: &[Placed], step: i64) -> Vec<Placed> {
+        let (mut all, mut next) = (Vec::new(), FROM);
+        while next < TO {
+            let (page, complete_to) = frames(covered, placed, next, TO, step);
+            all.extend(page);
+            next = complete_to;
+        }
+        all
+    }
+
     #[test]
     fn a_moment_has_one_picture_at_most() {
         for seed in 1..=500 {
             let (_, covered, placed) = random_display(&mut Random(seed));
             for step in [0, 700, 7_000, 60_000] {
-                let (found, _) = frames(&covered, &placed, FROM, TO, step);
+                let found = all_frames(&covered, &placed, step);
                 for f in &found {
                     assert!(f.from < f.to, "seed {seed} step {step}: empty {f:?}");
                     assert!(
                         covered.iter().any(|s| s.start <= f.from && f.to <= s.end),
                         "seed {seed} step {step}: {f:?} leaves recorded time"
+                    );
+                    assert!(
+                        placed
+                            .iter()
+                            .any(|p| p.id == f.id && p.from < f.to && f.from < p.to),
+                        "seed {seed} step {step}: {f:?} stands elsewhere"
                     );
                 }
                 for pair in found.windows(2) {
@@ -1169,14 +1201,8 @@ mod tests {
                 let at = |found: &[Placed], t: i64| {
                     found.iter().copied().find(|f| f.from <= t && t < f.to)
                 };
-                let (mut whole, mut next) = (Vec::new(), FROM);
-                while next < TO {
-                    let (page, complete_to) = frames(&covered, &placed, next, TO, step);
-                    whole.extend(page);
-                    next = complete_to;
-                }
-                let from = FROM + r.below(TO - FROM - 1);
-                let to = from + 1 + r.below(TO - from);
+                let whole = all_frames(&covered, &placed, step);
+                let (from, to) = random_range(&mut r);
                 let (part, complete_to) = frames(&covered, &placed, from, to, step);
                 for _ in 0..50 {
                     let t = from + r.below(complete_to - from);
@@ -1195,17 +1221,18 @@ mod tests {
         for seed in 1..=2_000 {
             let mut r = Random(seed);
             let (spans, times) = random_rows(&mut r);
-            let from = FROM + r.below(TO - FROM - 1);
-            let to = from + 1 + r.below(TO - from);
+            let (other_spans, others, _) = random_display(&mut r);
+            let (from, to) = random_range(&mut r);
             let mut some: Vec<i64> = uncovered(&spans, from, to)
                 .into_iter()
                 .flat_map(|(a, b)| times.iter().copied().filter(move |t| (a..b).contains(t)))
                 .collect();
             some.extend(times.iter().copied().filter(|&t| t < from).max());
             some.extend(times.iter().copied().filter(|&t| t >= to).min());
+            some.extend(times.iter().copied().max());
             let found = |times: &[i64]| {
                 let own = coverage(&spans, &pics(times), RULES, OLDEST);
-                breaks(&own, &spans, &[], &[], from, to)
+                breaks(&own, &spans, &others, &starts(&other_spans), from, to)
             };
             assert_eq!(found(&some), found(&times), "seed {seed} [{from}, {to})");
         }
@@ -1224,8 +1251,7 @@ mod tests {
                 })
             };
             let whole = breaks(&own, &own_spans, &others, &starts(&other_spans), FROM, TO);
-            let from = FROM + r.below(TO - FROM - 1);
-            let to = from + 1 + r.below(TO - from);
+            let (from, to) = random_range(&mut r);
             let part = breaks(&own, &own_spans, &others, &starts(&other_spans), from, to);
             for _ in 0..100 {
                 let t = from + r.below(to - from);
