@@ -195,4 +195,76 @@ struct RetentionCopyTests {
     func nilIsUnavailable() {
         #expect(RetentionCopy.text(for: nil) == "Unavailable")
     }
+
+    // MARK: - The picker
+
+    @Test("the picker offers the approved periods, forever last")
+    func periodsAreTheApprovedList() {
+        let labels = RetentionCopy.entries(for: .days(30)).map(RetentionCopy.periodLabel)
+        #expect(labels == [
+            "7 days", "14 days", "30 days", "90 days", "180 days", "1 year", "Keep forever",
+        ])
+    }
+
+    @Test("a stored period that is not on the list gets its own entry, in order")
+    func offListPeriodIsShown() {
+        #expect(RetentionCopy.entries(for: .days(45)) == [7, 14, 30, 45, 90, 180, 365, 0])
+        #expect(RetentionCopy.entries(for: .days(1)) == [1, 7, 14, 30, 90, 180, 365, 0])
+        #expect(RetentionCopy.periodLabel(45) == "45 days")
+        #expect(RetentionCopy.periodLabel(1) == "1 day")
+    }
+
+    @Test("a setting with no period selects nothing and offers the whole list")
+    func noPeriodSelectsNothing() {
+        for retention: Retention? in [.invalid, .unknown, nil] {
+            #expect(RetentionCopy.days(for: retention) == nil)
+            #expect(RetentionCopy.entries(for: retention) == RetentionCopy.periods)
+        }
+        #expect(RetentionCopy.days(for: .disabled) == 0)
+        #expect(RetentionCopy.days(for: .days(30)) == 30)
+    }
+
+    // MARK: - The confirmation
+
+    private let us = Locale(identifier: "en_US")
+
+    @Test("the question counts what is past the new period and promises no date")
+    func questionWithLoss() {
+        let q = RetentionCopy.question(
+            days: 7,
+            loss: RetentionLoss(screenshots: 345_012, audioSegments: 69_003, cutoffMs: 1),
+            locale: us)
+        #expect(q.title == "Keep only the last 7 days?")
+        #expect(q.message == """
+            Chronicle will delete everything older than 7 days. Right now that is 345,012 \
+            screenshots and 69,003 audio segments. More will pass that age before the next \
+            cleanup, which usually runs within 6 hours. You can't get deleted data back.
+            """)
+        #expect(q.button == "Delete Older Data")
+        #expect(q.deletes)
+    }
+
+    @Test("one of each is singular, and one kind alone still counts as a loss")
+    func questionWithSmallLoss() {
+        let one = RetentionCopy.question(
+            days: 30, loss: RetentionLoss(screenshots: 1, audioSegments: 1, cutoffMs: 1), locale: us)
+        #expect(one.message.contains("Right now that is 1 screenshot and 1 audio segment."))
+        let audioOnly = RetentionCopy.question(
+            days: 30, loss: RetentionLoss(screenshots: 0, audioSegments: 2, cutoffMs: 1), locale: us)
+        #expect(audioOnly.message.contains("Right now that is 0 screenshots and 2 audio segments."))
+        #expect(audioOnly.deletes)
+    }
+
+    @Test("with nothing old enough, the question says so and the button does not say delete")
+    func questionWithNoLoss() {
+        let q = RetentionCopy.question(
+            days: 365, loss: RetentionLoss(screenshots: 0, audioSegments: 0, cutoffMs: 1), locale: us)
+        #expect(q.title == "Keep only the last year?")
+        #expect(q.message == """
+            Nothing is that old right now. From now on, Chronicle will delete data once it is \
+            more than 1 year old. You can't get deleted data back.
+            """)
+        #expect(q.button == "Change")
+        #expect(!q.deletes)
+    }
 }
