@@ -156,7 +156,7 @@ for line in sys.stdin:
     if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "chronicle-daemon" and m.get("executable"):
         print(m["executable"])' <<<"$CARGO_JSON")"
 # Run by hand, this copy would share the installed app's Vision model cache
-# (CHR-238). The next cargo build puts a development one back.
+# (CHR-238). The next cargo build of this profile puts a development one back.
 trap 'rm -f "$DAEMON_BIN"' EXIT
 NATIVE_RLIBS="$(/usr/bin/python3 -c 'import json, re, sys
 for line in sys.stdin:
