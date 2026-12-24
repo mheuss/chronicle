@@ -8,7 +8,7 @@ struct PlayerBar: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button {
-                    controller.isPlaying ? controller.pause() : controller.play()
+                    controller.isPlaying ? controller.pause() : controller.continuePlaying()
                 } label: {
                     Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                 }
@@ -33,7 +33,7 @@ struct PlayerBar: View {
                 Text(PlaybackTime.clockTime(span.upperBound)).monospacedDigit()
             }
             if case .stopped(let stop) = controller.state {
-                StopNoticeRow(stop: stop) { controller.play() }
+                StopNoticeRow(stop: stop) { controller.continuePlaying() }
             }
             if let text = controller.state.errorText {
                 Label(text, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
