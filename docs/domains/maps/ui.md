@@ -17,6 +17,7 @@
 - inside: what a banner or a settings row *says* about a daemon state, held apart from the view so the branches are testable — `chronicle-ui/Sources/ChronicleUI/TranscriptionBannerCopy.swift` — `TranscriptionBannerCopy`
 - inside: carrying out the person's background-capture switch by registering the daemon's login agent and the app's login item, and showing what went wrong when that fails — `chronicle-ui/Sources/ChronicleUI/BackgroundService.swift` — `BackgroundService`
 - inside: running every microphone operation one at a time: toggles, the consent request and re-checks — `chronicle-ui/Sources/ChronicleUI/MicController.swift` — `MicController`
+- inside: changing the retention period one request at a time, asking before a shorter one, and saying why a change failed — `chronicle-ui/Sources/ChronicleUI/RetentionModel.swift` — `RetentionModel`
 - inside: what the Microphone row shows, chosen from the permission read, Status and the connection — `chronicle-ui/Sources/ChronicleUI/MicRowState.swift` — `MicRowState`
 - inside: playing a Transcript window's audio as back-to-back clock-time ranges, holding stops, and recovering when a file goes away — `chronicle-ui/Sources/ChronicleUI/PlaybackController.swift` — `PlaybackController`
 - inside: asking macOS for microphone access — `chronicle-ui/Sources/ChronicleUI/MicrophonePermission.swift` — `MicrophonePermission`
@@ -54,6 +55,7 @@
 - chronicle-ui/Sources/ChronicleUI/PlayerBar.swift
 - chronicle-ui/Sources/ChronicleUI/ResultRow.swift
 - chronicle-ui/Sources/ChronicleUI/RetentionCopy.swift
+- chronicle-ui/Sources/ChronicleUI/RetentionModel.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenRecordingPermission.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenRecordingPrompt.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenshotDetailView.swift
@@ -93,7 +95,7 @@
 | `.claude/audit/frontend-ui.md:13` | "The menu bar scene only renders a title, a health badge, and Quit", against `docs/project-description.md:167-178` | stale as a measurement, and the disagreement it names has since inverted — the code grew a search popover and the description is the older artifact. Recorded on CHR-79, which already proposes refreshing that file |
 | `.claude/audit/frontend-ui.md:17, 27, 33` | Three findings, all located at `DaemonConnection.swift` | accurate as findings, and all three are IPC's file rather than this domain's. Open as CHR-87 |
 | `docs/use-cases/ipc-compat.md:76-92` | The one-shot-latch pattern, located at `TranscriptionAlertState.swift:evaluate(status:)` | accurate — and that file is this domain's, which is why the pattern reads as a UI rule about when an alert fires rather than a wire rule |
-| `docs/use-cases/ipc-compat.md:94-112` | The wire-copy pattern, located at `TranscriptionBannerCopy.swift` | accurate — `RetentionCopy.swift:9-10` names it as the model it follows, and both files are this domain's |
+| `docs/use-cases/ipc-compat.md:94-112` | The wire-copy pattern, located at `TranscriptionBannerCopy.swift` | accurate — `RetentionCopy.swift:6-8` names it as the model it follows, and both files are this domain's |
 | `docs/use-cases/INDEX.md` | Names six use-case domains, none of them the UI | accurate as an absence. Control: a case-insensitive search for `ui\|menu\|popover\|view` matches exactly one line, `:12` — row `ipc-compat`, on "Daemon/UI version skew" and the `chronicle-ui/Sources/ChronicleUI/` path. So the search could have matched a UI row and did not |
 
 Two facts about the walk rather than about the code, recorded because nothing

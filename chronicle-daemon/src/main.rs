@@ -52,10 +52,10 @@ use crate::stall_watch::StallCheck;
 /// ticket removes, on the error path.
 ///
 /// The unparseable-value warning that `parse_retention_days` used to log here
-/// every 30 seconds now fires once per cleanup run, in
-/// `Storage::run_cleanup_interruptible`, which still has the raw string. That
-/// first run is `CLEANUP_START_DELAY` after boot, so a daemon that lives under
-/// three minutes never mentions a corrupt setting at all.
+/// every 30 seconds now fires at most once per cleanup run, in
+/// `chronicle-storage`. The first run is no sooner than `CLEANUP_START_DELAY`
+/// after boot, so a daemon that lives under three minutes never mentions a
+/// corrupt setting at all.
 async fn retention_for_snapshot(
     storage: &Storage,
     previous: Option<chronicle_ipc::Retention>,
@@ -79,6 +79,33 @@ async fn retention_for_snapshot(
             }
         },
     }
+}
+
+/// Publish a refreshed storage snapshot.
+///
+/// `retention_lock` is held while the setting is read and published, so this
+/// can't put an old period back over a change that holds the same lock. Take
+/// `s` before calling, because `Storage::status` walks the media folders.
+async fn publish_storage_status(
+    storage: &Storage,
+    snapshot: &ArcSwap<ipc_handler::StorageStatusSnapshot>,
+    retention_lock: &tokio::sync::Mutex<()>,
+    s: chronicle_storage::StorageStatus,
+) {
+    let _held = retention_lock.lock().await;
+    // Fall back to what is already published rather than to the default: a
+    // transient read failure must not flip a configured 90 to 30 and back on
+    // the next tick.
+    let previous = snapshot.load().retention;
+    let retention = retention_for_snapshot(storage, previous).await;
+    snapshot.store(Arc::new(ipc_handler::StorageStatusSnapshot {
+        db_size_bytes: s.db_size_bytes,
+        total_disk_usage_bytes: s.total_disk_usage_bytes,
+        screenshot_count: s.screenshot_count,
+        audio_segment_count: s.audio_segment_count,
+        oldest_entry_ms: s.oldest_entry,
+        retention,
+    }));
 }
 
 /// Detached one-shot: after `delay`, nudge the event loop to re-run
@@ -112,12 +139,12 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// runs per table of 500 rows (`CLEANUP_BATCH_SIZE`) spanned 29-49 ms idle
 /// and 131 ms under load, so 4 x 131.2 = 524.8, rounded up to 600 ms. Sized
 /// to the loaded figure, because a machine shutting down is often a busy
-/// one.
+/// one. A stop can also wait out one pause between batches, which still fits.
 ///
 /// Do not raise this to silence the "cleanup still running" warning. No
 /// value here bounds anything: `busy_timeout` is 5000 ms
-/// (`crates/storage/src/schema.rs`), so a contended commit can outlast any
-/// grace, and the timeout arm re-awaits to completion either way.
+/// (`crates/storage/src/schema.rs`), so a batch waiting for the lock can outlast
+/// any grace, and the timeout arm re-awaits to completion either way.
 const CLEANUP_GRACE: Duration = Duration::from_millis(600);
 
 /// launchd's `ExitTimeOut` for the daemon's agent: SIGKILL follows SIGTERM by
@@ -712,6 +739,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // so `DaemonHandler::new` can borrow them). The metadata provider is
     // kept here as well so the `capture_store_loop` spawn can pass it in.
     let counters = crate::pipeline::counters::PipelineCounters::new();
+    // Held while `retention_days` is read or changed and the snapshot follows.
+    // The boot store below needs no lock, because no other writer exists yet.
+    let retention_lock = Arc::new(tokio::sync::Mutex::new(()));
     let storage_status_snapshot = Arc::new(ArcSwap::from_pointee(
         crate::ipc_handler::StorageStatusSnapshot::default(),
     ));
@@ -866,7 +896,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     )
     .with_permissions(Arc::clone(&permissions_snapshot))
     .with_capture_phase(Arc::clone(&capture_phase_mirror))
-    .with_ui_refresh(Arc::clone(&ui_refresh));
+    .with_ui_refresh(Arc::clone(&ui_refresh))
+    .with_retention_lock(Arc::clone(&retention_lock));
     // Next to the socket, so the secret shares the socket's data root (§6).
     let secret_path = socket_path
         .parent()
@@ -1077,6 +1108,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
 
     let storage_refresher_storage = Arc::clone(&storage);
     let storage_refresher_snapshot = Arc::clone(&storage_status_snapshot);
+    let storage_refresher_lock = Arc::clone(&retention_lock);
     let storage_refresher_cancel = cancel.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
@@ -1089,25 +1121,13 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 _ = ticker.tick() => {
                     match storage_refresher_storage.status().await {
                         Ok(s) => {
-                            // Fall back to what is already published rather
-                            // than to the default: a transient read failure
-                            // must not flip a configured 90 to 30 and back on
-                            // the next tick.
-                            let previous = storage_refresher_snapshot.load().retention;
-                            let retention = retention_for_snapshot(
+                            publish_storage_status(
                                 &storage_refresher_storage,
-                                previous,
+                                &storage_refresher_snapshot,
+                                &storage_refresher_lock,
+                                s,
                             )
                             .await;
-                            let snap = crate::ipc_handler::StorageStatusSnapshot {
-                                db_size_bytes: s.db_size_bytes,
-                                total_disk_usage_bytes: s.total_disk_usage_bytes,
-                                screenshot_count: s.screenshot_count,
-                                audio_segment_count: s.audio_segment_count,
-                                oldest_entry_ms: s.oldest_entry,
-                                retention,
-                            };
-                            storage_refresher_snapshot.store(Arc::new(snap));
                         }
                         Err(e) => log::warn!("storage status refresh failed: {e}"),
                     }
@@ -2007,6 +2027,91 @@ mod tests {
         let gone = || unsafe { libc::kill(pid, 0) } == -1;
         wait_for("the worker outlived stop_ocr", gone).await;
         drop(ocr_tx);
+    }
+
+    /// Reading the setting before taking the lock would publish the old period
+    /// over the change that held it.
+    #[tokio::test]
+    async fn a_status_refresh_waits_for_a_retention_change_and_then_reads_it() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = Arc::new(super::Storage::open(config).await.unwrap());
+        let snapshot = Arc::new(super::ArcSwap::from_pointee(
+            super::ipc_handler::StorageStatusSnapshot::default(),
+        ));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        let change = lock.lock().await;
+        let status = storage.status().await.unwrap();
+        let refresh = tokio::spawn({
+            let (storage, snapshot, lock) = (
+                Arc::clone(&storage),
+                Arc::clone(&snapshot),
+                Arc::clone(&lock),
+            );
+            async move { super::publish_storage_status(&storage, &snapshot, &lock, status).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!refresh.is_finished(), "the refresh must wait for the lock");
+        storage.set_config("retention_days", "90").await.unwrap();
+        drop(change);
+
+        refresh.await.unwrap();
+        assert_eq!(
+            snapshot.load().retention,
+            Some(chronicle_ipc::Retention::Days { value: 90 })
+        );
+    }
+
+    /// The fallback is what is published once the lock is free, not what was
+    /// there before the change that held it.
+    #[tokio::test]
+    async fn a_refresh_that_cannot_read_the_period_keeps_the_published_one() {
+        use std::sync::Arc;
+
+        use chronicle_ipc::Retention;
+
+        let with = |value| super::ipc_handler::StorageStatusSnapshot {
+            retention: Some(Retention::Days { value }),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = Arc::new(super::Storage::open(config).await.unwrap());
+        let snapshot = Arc::new(super::ArcSwap::from_pointee(with(45)));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        let change = lock.lock().await;
+        let status = storage.status().await.unwrap();
+        let refresh = tokio::spawn({
+            let (storage, snapshot, lock) = (
+                Arc::clone(&storage),
+                Arc::clone(&snapshot),
+                Arc::clone(&lock),
+            );
+            async move { super::publish_storage_status(&storage, &snapshot, &lock, status).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        snapshot.store(Arc::new(with(90)));
+        rusqlite::Connection::open(dir.path().join("chronicle.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE config")
+            .unwrap();
+        drop(change);
+
+        refresh.await.unwrap();
+        assert_eq!(
+            snapshot.load().retention,
+            Some(Retention::Days { value: 90 })
+        );
     }
 
     #[tokio::test]

@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 pub use chronicle_ipc::MAX_RETENTION_DAYS;
+use chronicle_ipc::Retention;
 
 use crate::StopSignal;
 use crate::error::{Result, StorageError};
@@ -15,6 +16,12 @@ use crate::models::{CleanupOutcome, CleanupStats};
 /// size, and the row counts quoted in the `measure_one_*` tests below. Nothing
 /// gates that — re-run the measurements.
 pub(crate) const CLEANUP_BATCH_SIZE: usize = 500;
+
+/// The sleep between batches, so a waiting capture write or a change of period
+/// gets the lock. SQLite's busy handler retries after at most 100 ms, and a
+/// write that misses every gap for `busy_timeout` fails and loses its capture.
+const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(170);
+const _: () = assert!(BATCH_PAUSE.as_millis() > 100);
 
 /// Descriptor for a media table's columns. Parameterizes generic cleanup/sweep.
 struct MediaTable {
@@ -41,9 +48,9 @@ const AUDIO_TABLE: MediaTable = MediaTable {
 /// Timestamp before which records are expired, or an error if the window does
 /// not fit in an `i64`.
 ///
-/// Its error branch is unreachable from both production callers. This file's
-/// `run_cleanup_interruptible` checks the value against `MAX_RETENTION_DAYS`,
-/// and `Storage::run_cleanup_interruptible` takes it from a parsed `Retention`. The arithmetic stays checked anyway, because a future caller
+/// Its error branch is unreachable in production, because every caller passes a
+/// day count that `Retention::classify` or the `MAX_RETENTION_DAYS` check has
+/// accepted. The arithmetic stays checked anyway, because a future caller
 /// that skips the bound must not be able to turn a wrap into data loss. It is a
 /// separate `fn` so that guard can be called — and therefore pinned — directly;
 /// see
@@ -60,6 +67,98 @@ pub(crate) fn compute_cutoff(now_millis: i64, retention_days: i64) -> Result<i64
         })
 }
 
+/// The stored `retention_days` value, exactly as written.
+pub(crate) fn stored_setting(conn: &Connection) -> Result<Option<String>> {
+    match conn.query_row(
+        "SELECT value FROM config WHERE key = 'retention_days'",
+        [],
+        |row| row.get(0),
+    ) {
+        Ok(value) => Ok(Some(value)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// True when `new` would let cleanup delete rows that `stored` keeps. Nothing
+/// is deleted under `Invalid`, so it ranks with "keep forever".
+pub(crate) fn is_shorter(new: Retention, stored: Retention) -> bool {
+    fn kept_days(r: Retention) -> u64 {
+        match r {
+            Retention::Days { value } => u64::from(value),
+            Retention::Disabled | Retention::Invalid => u64::MAX,
+        }
+    }
+    kept_days(new) < kept_days(stored)
+}
+
+/// How many screenshots and audio segments are older than `cutoff`.
+pub(crate) fn count_expired(conn: &Connection, cutoff: i64) -> Result<(u64, u64)> {
+    let count = |sql: &str| conn.query_row(sql, [cutoff], |row| row.get::<_, i64>(0));
+    let screenshots = count("SELECT COUNT(*) FROM screenshots WHERE timestamp < ?1")?;
+    let audio = count("SELECT COUNT(*) FROM audio_segments WHERE start_timestamp < ?1")?;
+    Ok((screenshots as u64, audio as u64))
+}
+
+/// What one cleanup run may delete. A setting or a clock that changes during
+/// the run can only make its later batches delete less.
+pub(crate) struct RunWindow {
+    /// The earliest cutoff so far, or `None` once the run has to end.
+    cutoff: Option<i64>,
+}
+
+impl RunWindow {
+    /// `retention_days` of `0` or less is "keep forever" and gives a window that
+    /// has already ended. Above [`MAX_RETENTION_DAYS`] is an error.
+    ///
+    /// Neither is reachable from production. `Storage::run_cleanup_interruptible`
+    /// builds a window only from a parsed `Retention::Days`.
+    pub(crate) fn new(retention_days: i64) -> Result<Self> {
+        if retention_days <= 0 {
+            return Ok(Self { cutoff: None });
+        }
+        if retention_days > MAX_RETENTION_DAYS {
+            // Logged too, because a caller that swallows the `Err` would leave
+            // cleanup silently never running while the disk fills.
+            log::warn!(
+                "retention_days {retention_days} exceeds maximum {MAX_RETENTION_DAYS}; \
+                 skipping cleanup"
+            );
+            return Err(StorageError::Other(format!(
+                "retention_days {retention_days} exceeds maximum {MAX_RETENTION_DAYS}"
+            )));
+        }
+        let cutoff = compute_cutoff(chrono::Utc::now().timestamp_millis(), retention_days)?;
+        Ok(Self {
+            cutoff: Some(cutoff),
+        })
+    }
+
+    /// The cutoff for a batch that starts now, or `None` when the run deletes
+    /// nothing more.
+    pub(crate) fn next_cutoff(&mut self, conn: &Connection) -> Result<Option<i64>> {
+        self.next_cutoff_at(conn, chrono::Utc::now().timestamp_millis())
+    }
+
+    fn next_cutoff_at(&mut self, conn: &Connection, now_millis: i64) -> Result<Option<i64>> {
+        let Some(earliest) = self.cutoff else {
+            return Ok(None);
+        };
+        self.cutoff = match Retention::from_stored(stored_setting(conn)?.as_deref()) {
+            Retention::Days { value } => {
+                let current = compute_cutoff(now_millis, i64::from(value))?;
+                Some(earliest.min(current))
+            }
+            Retention::Disabled => None,
+            Retention::Invalid => {
+                log::warn!("retention_days became unusable during a cleanup run; the run ended");
+                None
+            }
+        };
+        Ok(self.cutoff)
+    }
+}
+
 /// Delete expired records and their media files in batches.
 /// Order: delete files first, then DB rows. That is not atomic. What it buys is
 /// that the common failure, one bad unlink, lands in the recoverable direction
@@ -70,49 +169,52 @@ pub(crate) fn compute_cutoff(now_millis: i64, retention_days: i64) -> Result<i64
 /// this file's test module: `Storage::run_cleanup` supplies one, so a second
 /// would have no production caller.
 ///
-/// `retention_days` of `0` or less is "keep forever" and returns an empty
-/// result; above [`MAX_RETENTION_DAYS`] is an error.
-///
-/// Neither branch is reachable from production since CHR-33 — the public
-/// boundary in `Storage::run_cleanup_interruptible` refuses both cases before
-/// calling in, so only the test module reaches them. `0` is "keep forever"
-/// rather than an error because it is a legitimate setting; a negative here can
-/// only be a caller bug.
+/// Reads the stored setting before each batch, through `window`. A window that
+/// has already ended deletes nothing and reports [`CleanupOutcome::Disabled`].
 pub(crate) fn run_cleanup_interruptible(
     conn: &Connection,
     media_mgr: &MediaManager,
-    retention_days: i64,
+    window: &mut RunWindow,
     stop: &StopSignal,
 ) -> Result<CleanupStats> {
-    if retention_days <= 0 {
+    run_cleanup_with_pause(conn, media_mgr, window, stop, &|| {
+        std::thread::sleep(BATCH_PAUSE)
+    })
+}
+
+/// [`run_cleanup_interruptible`] with the pause passed in, for tests.
+fn run_cleanup_with_pause(
+    conn: &Connection,
+    media_mgr: &MediaManager,
+    window: &mut RunWindow,
+    stop: &StopSignal,
+    pause: &dyn Fn(),
+) -> Result<CleanupStats> {
+    if window.cutoff.is_none() {
         return Ok(CleanupStats {
             outcome: CleanupOutcome::Disabled,
             ..CleanupStats::default()
         });
     }
-    if retention_days > MAX_RETENTION_DAYS {
-        // Defence in depth; the `Err` below is the primary signal. Kept
-        // because a caller that swallows the `Err` would otherwise leave
-        // retention silently never running while disk grows.
-        //
-        // Unreachable from the scheduled path since CHR-33:
-        // `Storage::run_cleanup_interruptible` refuses an above-bound value
-        // before calling in, and logs it there. Only a caller that skips that
-        // boundary reaches this line.
-        log::warn!(
-            "retention_days {retention_days} exceeds maximum {MAX_RETENTION_DAYS}; \
-             skipping cleanup"
-        );
-        return Err(StorageError::Other(format!(
-            "retention_days {retention_days} exceeds maximum {MAX_RETENTION_DAYS}"
-        )));
-    }
-
-    let cutoff = compute_cutoff(chrono::Utc::now().timestamp_millis(), retention_days)?;
 
     let mut stats = CleanupStats::default();
 
-    let shots = cleanup_media(conn, &SCREENSHOT_TABLE, media_mgr, cutoff, stop)?;
+    // One rule for the whole run, whatever table a batch is in.
+    let mut first = true;
+    let mut before_batch = || {
+        if !std::mem::replace(&mut first, false) {
+            pause();
+        }
+    };
+
+    let shots = cleanup_media(
+        conn,
+        &SCREENSHOT_TABLE,
+        media_mgr,
+        window,
+        stop,
+        &mut before_batch,
+    )?;
     stats.screenshots_deleted += shots.deleted;
     stats.bytes_freed += shots.freed;
     if shots.stopped {
@@ -120,7 +222,14 @@ pub(crate) fn run_cleanup_interruptible(
         return Ok(stats);
     }
 
-    let audio = cleanup_media(conn, &AUDIO_TABLE, media_mgr, cutoff, stop)?;
+    let audio = cleanup_media(
+        conn,
+        &AUDIO_TABLE,
+        media_mgr,
+        window,
+        stop,
+        &mut before_batch,
+    )?;
     stats.audio_segments_deleted += audio.deleted;
     stats.bytes_freed += audio.freed;
     if audio.stopped {
@@ -144,26 +253,24 @@ struct TableCleanup {
 /// `audio_rows_are_deleted_only_by_cleanup_media` catches a literal one, but
 /// not a table name built at runtime.
 ///
-/// **Single-caller assumption:** This function is not safe for concurrent
-/// execution. The SELECT runs outside the transaction, so a concurrent call
-/// could select the same batch. The daemon reaches this from one scheduled
-/// task (`chronicle-daemon/src/retention_task.rs`) — one task per
-/// *process*, which is the dimension that matters now that a caller exists: two
-/// daemons against one database violate this even though each runs a single
-/// task. If it changes, wrap SELECT + file deletion + DB DELETE in a broader
-/// transaction or add row-level locking.
+/// A batch holds the write lock from its setting read to its commit. No other
+/// writer can store a new period or select the same rows in between.
 fn cleanup_media(
     conn: &Connection,
     media: &MediaTable,
     media_mgr: &MediaManager,
-    cutoff: i64,
+    window: &mut RunWindow,
     stop: &StopSignal,
+    before_batch: &mut dyn FnMut(),
 ) -> Result<TableCleanup> {
     let mut deleted = 0usize;
     let mut freed = 0u64;
 
     loop {
-        // The free exit. A `SELECT` has no side effects, so abandoning here
+        // The connection stays checked out here but holds no lock.
+        before_batch();
+
+        // The free exit. Nothing is locked or deleted yet, so abandoning here
         // costs nothing.
         if stop() {
             return Ok(TableCleanup {
@@ -172,6 +279,15 @@ fn cleanup_media(
                 stopped: true,
             });
         }
+
+        // Immediate, so the batch waits for the lock before it reads the setting
+        // or deletes a file. A deferred one can fail at the `DELETE` without
+        // waiting, with the files already gone.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+
+        let Some(cutoff) = window.next_cutoff(&tx)? else {
+            break;
+        };
 
         // 1. Select batch of expired rows
         // `ORDER BY` so an interrupted run removes the oldest data first; the
@@ -183,7 +299,7 @@ fn cleanup_media(
             media.path_col, media.table, media.timestamp_col, media.timestamp_col
         );
         let batch: Vec<(i64, String)> = {
-            let mut stmt = conn.prepare(&select_sql)?;
+            let mut stmt = tx.prepare(&select_sql)?;
             let rows = stmt.query_map(params![cutoff, CLEANUP_BATCH_SIZE as i64], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })?;
@@ -206,8 +322,7 @@ fn cleanup_media(
             }
         }
 
-        // 3. Delete DB rows in a transaction
-        let tx = conn.unchecked_transaction()?;
+        // 3. Delete DB rows
         let ids: Vec<i64> = batch.iter().map(|(id, _)| *id).collect();
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let delete_sql = format!("DELETE FROM {} WHERE id IN ({})", media.table, placeholders);
@@ -228,7 +343,7 @@ fn cleanup_media(
 
         // Placement is load-bearing: after the commit, so a batch whose files
         // are already unlinked always has its rows removed before the run
-        // returns. The early return saves only a SELECT, and only because the
+        // returns. The early return saves only a pause, and only because the
         // daemon's predicate never flips back to false; one that did would get
         // a whole extra batch.
         if stop() {
@@ -1347,13 +1462,13 @@ mod tests {
         // reached, so either layer alone satisfies this test. The arithmetic
         // itself is pinned by `compute_cutoff_rejects_a_window_that_overflows`.
         let conn = setup_db();
-        insert_aged_shot(&conn, 1); // yesterday — must survive
+        insert_aged_shot(&conn, 100);
         let media_mgr = dummy_media_mgr();
 
         // An error or a no-op are both acceptable. Deleting is not — and the
         // row count is the assertion that matters, since a broken counter
         // could report zero either way.
-        let _ = run_cleanup(&conn, &media_mgr, i64::MAX);
+        let _ = run_from(&conn, &media_mgr, i64::MAX);
 
         assert_eq!(
             surviving_shots(&conn),
@@ -1397,7 +1512,7 @@ mod tests {
         insert_aged_shot(&conn, 100);
         let media_mgr = dummy_media_mgr();
 
-        let stats = run_cleanup(&conn, &media_mgr, 0).unwrap();
+        let stats = run_from(&conn, &media_mgr, 0).unwrap();
 
         assert_eq!(stats.screenshots_deleted, 0);
         assert_eq!(
@@ -1409,12 +1524,12 @@ mod tests {
 
     #[test]
     fn a_negative_retention_also_deletes_nothing() {
-        // Other half of `<= 0`. Relax it to `== 0` and only this fails.
+        // Other half of `<= 0`. Relax it to `== 0` and this row is deleted.
         let conn = setup_db();
         insert_aged_shot(&conn, 100);
         let media_mgr = dummy_media_mgr();
 
-        let stats = run_cleanup(&conn, &media_mgr, -1).unwrap();
+        let stats = run_from(&conn, &media_mgr, -1).unwrap();
         assert_eq!(stats.screenshots_deleted, 0);
         assert_eq!(surviving_shots(&conn), 1);
     }
@@ -1462,15 +1577,119 @@ mod tests {
 
     // --- interruptible cleanup (CHR-30) ---
 
-    /// Run to exhaustion. Production reaches this through
-    /// `Storage::run_cleanup`, which supplies the same never-stop predicate.
+    /// Run to exhaustion with `retention_days` stored. Production reaches this
+    /// through `Storage::run_cleanup`, which supplies the same never-stop
+    /// predicate.
     fn run_cleanup(
         conn: &Connection,
         media_mgr: &MediaManager,
         retention_days: i64,
     ) -> Result<CleanupStats> {
+        conn.execute(
+            "UPDATE config SET value = ?1 WHERE key = 'retention_days'",
+            [retention_days.to_string()],
+        )
+        .unwrap();
+        run_from(conn, media_mgr, retention_days)
+    }
+
+    /// As `run_cleanup`, but leaves the stored setting alone. At the seeded 30
+    /// days, only a guard in `RunWindow::new` can spare a 100-day-old row.
+    fn run_from(
+        conn: &Connection,
+        media_mgr: &MediaManager,
+        retention_days: i64,
+    ) -> Result<CleanupStats> {
         let never: StopSignal = Arc::new(|| false);
-        run_cleanup_interruptible(conn, media_mgr, retention_days, &never)
+        run_cleanup_interruptible(
+            conn,
+            media_mgr,
+            &mut RunWindow::new(retention_days)?,
+            &never,
+        )
+    }
+
+    /// A window whose own cutoff is now. The seeded 30-day setting still
+    /// applies.
+    fn up_to_now() -> RunWindow {
+        RunWindow {
+            cutoff: Some(now_millis()),
+        }
+    }
+
+    /// The window of a run at the seeded 30-day setting.
+    fn month() -> RunWindow {
+        RunWindow::new(30).unwrap()
+    }
+
+    /// Cleanup keeps the row at the cutoff and dates audio by its start, so
+    /// the counts must too.
+    #[test]
+    fn the_counts_use_the_same_edge_and_column_as_cleanup() {
+        let conn = setup_db();
+        let cutoff = 1_000_000;
+        for at in [cutoff - 1, cutoff, cutoff + 1] {
+            conn.execute(
+                "INSERT INTO screenshots (timestamp, display_id, image_path)
+                 VALUES (?1, 'd1', '/x/' || ?1 || '.heif')",
+                [at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path)
+                 VALUES (?1, ?1 + 30000, 'mic', '/x/' || ?1 || '.opus')",
+                [at],
+            )
+            .unwrap();
+        }
+        assert_eq!(count_expired(&conn, cutoff).unwrap(), (1, 1));
+    }
+
+    /// A time kept from the start of the run would delete rows that the period
+    /// keeps, once the clock steps back.
+    #[test]
+    fn every_batch_reads_the_clock_again() {
+        let conn = setup_db();
+        let mut window = month();
+        let mut cutoff_now = || {
+            window.cutoff = Some(i64::MAX);
+            window.next_cutoff(&conn).unwrap().unwrap()
+        };
+        let first = cutoff_now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(cutoff_now() > first);
+    }
+
+    #[test]
+    fn a_run_keeps_the_earliest_cutoff_it_has_seen() {
+        const DAY: i64 = 86_400_000;
+        const HOUR: i64 = 3_600_000;
+        let conn = setup_db();
+        let set = |value: &str| {
+            conn.execute(
+                "UPDATE config SET value = ?1 WHERE key = 'retention_days'",
+                [value],
+            )
+            .unwrap();
+        };
+        let start = 1_000 * DAY;
+        let mut window = RunWindow {
+            cutoff: Some(start - 30 * DAY),
+        };
+        let mut next = |now: i64| window.next_cutoff_at(&conn, now).unwrap();
+
+        assert_eq!(next(start + HOUR), Some(start - 30 * DAY));
+        // The clock steps back an hour, with the same period stored.
+        assert_eq!(next(start - HOUR), Some(start - HOUR - 30 * DAY));
+        set("90");
+        assert_eq!(next(start - HOUR), Some(start - HOUR - 90 * DAY));
+        // Shorter again: the rows this allows wait for the next run.
+        set("7");
+        assert_eq!(next(start), Some(start - HOUR - 90 * DAY));
+        set("0");
+        assert_eq!(next(start), None);
+        set("7");
+        assert_eq!(next(start), None, "forever ends the run for good");
     }
 
     /// A `StopSignal` that is true from the first call.
@@ -1508,7 +1727,8 @@ mod tests {
         insert_aged_shot(&conn, 100);
         insert_aged_audio(&conn, 100);
 
-        let stats = run_cleanup_interruptible(&conn, &media_mgr, 30, &stop_now()).unwrap();
+        let stats =
+            run_cleanup_interruptible(&conn, &media_mgr, &mut month(), &stop_now()).unwrap();
 
         assert_eq!(stats.screenshots_deleted, 0);
         assert_eq!(stats.audio_segments_deleted, 0);
@@ -1526,7 +1746,8 @@ mod tests {
         insert_aged_audio(&conn, 100);
 
         // False once (the screenshot table's first pre-batch check), then true.
-        let stats = run_cleanup_interruptible(&conn, &media_mgr, 30, &stop_after(1)).unwrap();
+        let stats =
+            run_cleanup_interruptible(&conn, &media_mgr, &mut month(), &stop_after(1)).unwrap();
 
         assert_eq!(stats.outcome, CleanupOutcome::StopObserved);
         assert_eq!(
@@ -1555,7 +1776,8 @@ mod tests {
         insert_aged_shot(&conn, 100);
         insert_aged_audio(&conn, 100);
 
-        let stats = run_cleanup_interruptible(&conn, &media_mgr, 30, &stop_once()).unwrap();
+        let stats =
+            run_cleanup_interruptible(&conn, &media_mgr, &mut month(), &stop_once()).unwrap();
 
         assert_eq!(stats.outcome, CleanupOutcome::StopObserved);
         assert_eq!(
@@ -1575,7 +1797,8 @@ mod tests {
 
         // False for the screenshot table's one check (it selects nothing and
         // breaks), false for the audio table's first, then true.
-        let stats = run_cleanup_interruptible(&conn, &media_mgr, 30, &stop_after(2)).unwrap();
+        let stats =
+            run_cleanup_interruptible(&conn, &media_mgr, &mut month(), &stop_after(2)).unwrap();
 
         assert_eq!(stats.outcome, CleanupOutcome::StopObserved);
     }
@@ -1661,7 +1884,7 @@ mod tests {
 
         // False for the first pre-batch check, false for the first post-commit
         // check, true from the second pre-batch check on.
-        let stats = run_cleanup_interruptible(&conn, &mgr, 30, &stop_after(2)).unwrap();
+        let stats = run_cleanup_interruptible(&conn, &mgr, &mut month(), &stop_after(2)).unwrap();
 
         assert_eq!(stats.outcome, CleanupOutcome::StopObserved);
 
@@ -1698,7 +1921,7 @@ mod tests {
             insert_aged_shot_with_file(&conn, &mgr, i);
         }
 
-        let stats = run_cleanup_interruptible(&conn, &mgr, 30, &stop_after(1)).unwrap();
+        let stats = run_cleanup_interruptible(&conn, &mgr, &mut month(), &stop_after(1)).unwrap();
 
         assert_eq!(stats.outcome, CleanupOutcome::StopObserved);
 
@@ -1748,8 +1971,15 @@ mod tests {
 
         // True from the second call on. The first pre-batch check passes, the
         // batch commits, and the exhaustion break fires before any second check.
-        let out =
-            cleanup_media(&conn, &SCREENSHOT_TABLE, &mgr, now_millis(), &stop_after(1)).unwrap();
+        let out = cleanup_media(
+            &conn,
+            &SCREENSHOT_TABLE,
+            &mgr,
+            &mut up_to_now(),
+            &stop_after(1),
+            &mut || (),
+        )
+        .unwrap();
 
         assert!(
             !out.stopped,
@@ -1780,7 +2010,7 @@ mod tests {
         // Call 1: screenshots pre-batch, false. The table exhausts on its short
         // batch, so no post-commit check runs there. Call 2: audio pre-batch,
         // false. Call 3: audio post-commit, true.
-        let stats = run_cleanup_interruptible(&conn, &mgr, 30, &stop_after(2)).unwrap();
+        let stats = run_cleanup_interruptible(&conn, &mgr, &mut month(), &stop_after(2)).unwrap();
 
         assert_eq!(stats.outcome, CleanupOutcome::StopObserved);
         assert_eq!(
@@ -1818,7 +2048,7 @@ mod tests {
             })
         };
 
-        let stats = run_cleanup_interruptible(&conn, &mgr, 30, &stop).unwrap();
+        let stats = run_cleanup_interruptible(&conn, &mgr, &mut month(), &stop).unwrap();
 
         assert_eq!(stats.outcome, CleanupOutcome::Completed);
         // Two committed full batches at two calls each, then one pre-batch
@@ -1830,6 +2060,192 @@ mod tests {
             "two calls per committed batch, plus one per empty probe — pinned \
              exactly, because an upper bound would admit a cached predicate"
         );
+    }
+
+    fn aged_shots(conn: &Connection, mgr: &MediaManager, batches: usize) {
+        for i in 0..CLEANUP_BATCH_SIZE * batches {
+            insert_aged_shot_with_file(conn, mgr, i);
+        }
+    }
+
+    #[test]
+    fn a_capture_can_write_in_every_pause() {
+        let (dir, mgr) = temp_media_mgr();
+        let open = || {
+            let conn = Connection::open(dir.path().join("t.db")).unwrap();
+            schema::setup_connection(&conn).unwrap();
+            conn
+        };
+        let conn = open();
+        schema::migrate(&conn).unwrap();
+        aged_shots(&conn, &mgr, 3);
+        let capture = open();
+        // Fail at once if the run still holds a lock.
+        capture.pragma_update(None, "busy_timeout", 0).unwrap();
+
+        let left = std::cell::RefCell::new(Vec::new());
+        let never: StopSignal = Arc::new(|| false);
+        run_cleanup_with_pause(&conn, &mgr, &mut month(), &never, &|| {
+            insert_aged_audio(&capture, 1);
+            left.borrow_mut().push(surviving_shots(&capture) as usize);
+        })
+        .unwrap();
+
+        // The last two come before the empty screenshot batch and the audio one.
+        assert_eq!(
+            left.into_inner(),
+            [2 * CLEANUP_BATCH_SIZE, CLEANUP_BATCH_SIZE, 0, 0]
+        );
+        assert_eq!(surviving_audio(&conn), 4);
+    }
+
+    #[test]
+    fn a_change_made_in_the_pause_applies_to_the_next_batch() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        aged_shots(&conn, &mgr, 3);
+        let never: StopSignal = Arc::new(|| false);
+
+        let stats = run_cleanup_with_pause(&conn, &mgr, &mut month(), &never, &|| {
+            conn.execute(
+                "UPDATE config SET value = '365' WHERE key = 'retention_days'",
+                [],
+            )
+            .unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(stats.screenshots_deleted, CLEANUP_BATCH_SIZE);
+    }
+
+    /// Without a pause between the tables, a change that waits on a short last
+    /// screenshot batch could miss the lock and lose a whole audio batch.
+    #[test]
+    fn a_change_in_the_pause_between_tables_spares_the_audio() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        insert_aged_shot_with_file(&conn, &mgr, 0);
+        insert_aged_audio(&conn, 100);
+        let never: StopSignal = Arc::new(|| false);
+
+        let stats = run_cleanup_with_pause(&conn, &mgr, &mut month(), &never, &|| {
+            conn.execute(
+                "UPDATE config SET value = '0' WHERE key = 'retention_days'",
+                [],
+            )
+            .unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(stats.screenshots_deleted, 1);
+        assert_eq!(surviving_audio(&conn), 1);
+    }
+
+    #[test]
+    fn a_stop_in_the_pause_deletes_nothing_more() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        aged_shots(&conn, &mgr, 3);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop: StopSignal = {
+            let stopped = Arc::clone(&stopped);
+            Arc::new(move || stopped.load(AtomicOrdering::Relaxed))
+        };
+
+        let stats = run_cleanup_with_pause(&conn, &mgr, &mut month(), &stop, &|| {
+            stopped.store(true, AtomicOrdering::Relaxed);
+        })
+        .unwrap();
+
+        assert_eq!(stats.outcome, CleanupOutcome::StopObserved);
+        assert_eq!(stats.screenshots_deleted, CLEANUP_BATCH_SIZE);
+    }
+
+    /// Runs cleanup on a new connection while another one holds the write lock
+    /// and runs `held`. Returns the rows deleted and whether the file survived.
+    /// A new connection matters. A deferred transaction there fails at once.
+    fn run_behind_a_writer(held: &str) -> (usize, bool) {
+        let (dir, mgr) = temp_media_mgr();
+        let db = dir.path().join("t.db");
+        let writer = Connection::open(&db).unwrap();
+        schema::setup_connection(&writer).unwrap();
+        schema::migrate(&writer).unwrap();
+        insert_aged_shot_with_file(&writer, &mgr, 0);
+        let file = dir.path().join("screenshots/s0.heif");
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer.execute_batch(held).unwrap();
+
+        std::thread::scope(|scope| {
+            let (started, ready) = std::sync::mpsc::channel();
+            let run = scope.spawn(move || {
+                let conn = Connection::open(&db).unwrap();
+                schema::setup_connection(&conn).unwrap();
+                conn.pragma_update(None, "busy_timeout", 60_000).unwrap();
+                started.send(()).unwrap();
+                let never: StopSignal = Arc::new(|| false);
+                run_cleanup_interruptible(&conn, &mgr, &mut month(), &never)
+                    .unwrap()
+                    .screenshots_deleted
+            });
+            ready.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let kept = file.exists();
+            writer.execute_batch("COMMIT").unwrap();
+            assert!(kept, "a file went before the run had the lock");
+            (run.join().unwrap(), file.exists())
+        })
+    }
+
+    #[test]
+    fn a_batch_waits_for_the_lock_before_it_deletes_a_file() {
+        assert_eq!(run_behind_a_writer(""), (1, false));
+    }
+
+    #[test]
+    fn a_longer_period_stored_while_a_batch_waits_is_used() {
+        let longer = "UPDATE config SET value = '365' WHERE key = 'retention_days'";
+        assert_eq!(run_behind_a_writer(longer), (0, true));
+    }
+
+    #[test]
+    fn a_stop_during_a_full_batch_skips_the_pause() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        aged_shots(&conn, &mgr, 2);
+        run_cleanup_with_pause(&conn, &mgr, &mut month(), &stop_after(1), &|| {
+            panic!("a stop seen after a full batch must end the run at once")
+        })
+        .unwrap();
+        assert_eq!(surviving_shots(&conn) as usize, CLEANUP_BATCH_SIZE);
+    }
+
+    #[test]
+    fn a_run_pauses_before_every_batch_but_the_first() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        aged_shots(&conn, &mgr, 2);
+        for _ in 0..CLEANUP_BATCH_SIZE {
+            insert_aged_audio(&conn, 100);
+        }
+        let never: StopSignal = Arc::new(|| false);
+        let pauses = std::cell::Cell::new(0);
+        run_cleanup_with_pause(&conn, &mgr, &mut month(), &never, &|| {
+            pauses.set(pauses.get() + 1)
+        })
+        .unwrap();
+        // Three screenshot batches and two audio ones, each table's last empty.
+        assert_eq!(pauses.get(), 4);
+    }
+
+    /// The run is empty, so its two batches take almost no time of their own.
+    #[test]
+    fn a_real_run_sleeps_between_batches() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        let never: StopSignal = Arc::new(|| false);
+        let start = std::time::Instant::now();
+        run_cleanup_interruptible(&conn, &mgr, &mut month(), &never).unwrap();
+        assert!(start.elapsed() >= BATCH_PAUSE);
     }
 
     #[test]
@@ -1853,7 +2269,8 @@ mod tests {
                 insert_aged_shot_with_file(&conn, &mgr, i);
             }
 
-            let stats = run_cleanup_interruptible(&conn, &mgr, 30, &stop_after(n)).unwrap();
+            let stats =
+                run_cleanup_interruptible(&conn, &mgr, &mut month(), &stop_after(n)).unwrap();
 
             let expected = CLEANUP_BATCH_SIZE * ((n - 1) / CHECKS_PER_BATCH + 1);
             assert_eq!(stats.outcome, CleanupOutcome::StopObserved, "n={n}");
@@ -1907,7 +2324,15 @@ mod tests {
 
         let never: StopSignal = Arc::new(|| false);
         let start = std::time::Instant::now();
-        let out = cleanup_media(&conn, &SCREENSHOT_TABLE, &mgr, now_millis(), &never).unwrap();
+        let out = cleanup_media(
+            &conn,
+            &SCREENSHOT_TABLE,
+            &mgr,
+            &mut up_to_now(),
+            &never,
+            &mut || (),
+        )
+        .unwrap();
         let elapsed = start.elapsed();
 
         // `freed` too: `cleanup_media` swallows unlink failures as warnings,
@@ -1944,7 +2369,15 @@ mod tests {
 
         let never: StopSignal = Arc::new(|| false);
         let start = std::time::Instant::now();
-        let out = cleanup_media(&conn, &AUDIO_TABLE, &mgr, now_millis(), &never).unwrap();
+        let out = cleanup_media(
+            &conn,
+            &AUDIO_TABLE,
+            &mgr,
+            &mut up_to_now(),
+            &never,
+            &mut || (),
+        )
+        .unwrap();
         let elapsed = start.elapsed();
 
         println!(
@@ -1991,7 +2424,7 @@ mod tests {
                         && (declaration
                             || matches!(
                                 enclosing.as_deref(),
-                                Some("run_cleanup_interruptible" | "sweep_orphans")
+                                Some("run_cleanup_with_pause" | "sweep_orphans")
                             ));
                     if !allowed {
                         hits.push(format!(

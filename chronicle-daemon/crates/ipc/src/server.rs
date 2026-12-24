@@ -555,6 +555,11 @@ mod tests {
                     ok: true,
                     status: TranscriptionStats::default(),
                 },
+                Request::SetRetention { .. } => Response::SetRetention {
+                    ok: true,
+                    retention: Some(crate::Retention::Days { value: 90 }),
+                    needs_confirmation: None,
+                },
             }
         }
     }
@@ -705,6 +710,81 @@ mod tests {
             value["status"].is_object(),
             "the reply carries the transcription block, not just a flag"
         );
+
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn server_responds_to_set_retention_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("test.sock");
+        let cancel = CancellationToken::new();
+
+        let _server = IpcServer::start(
+            &sock,
+            MockHandler,
+            Arc::new(FixedSecret("s".into())),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        assert!(hello(&mut stream, "s").await.contains("\"ok\":true"));
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut buf_reader = BufReader::new(reader);
+
+        writer
+            .write_all(b"{\"type\":\"set_retention\",\"days\":90,\"confirmed\":false}\n")
+            .await
+            .unwrap();
+
+        let mut line = String::new();
+        buf_reader.read_line(&mut line).await.unwrap();
+
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["type"], "set_retention");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["retention"]["value"], 90);
+
+        cancel.cancel();
+    }
+
+    /// What a daemon does with a request it has never heard of. This is how a
+    /// client can tell that the daemon is too old for a request.
+    #[tokio::test]
+    async fn server_answers_an_unknown_request_and_keeps_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("test.sock");
+        let cancel = CancellationToken::new();
+
+        let _server = IpcServer::start(
+            &sock,
+            MockHandler,
+            Arc::new(FixedSecret("s".into())),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        assert!(hello(&mut stream, "s").await.contains("\"ok\":true"));
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut buf_reader = BufReader::new(reader);
+
+        for (request, reply) in [
+            ("{\"type\":\"from_the_future\",\"days\":7}\n", "error"),
+            ("{\"type\":\"status\"}\n", "status"),
+        ] {
+            writer.write_all(request.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            buf_reader.read_line(&mut line).await.unwrap();
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(value["type"], reply);
+            if reply == "error" {
+                assert_eq!(value["code"], "invalid_request");
+            }
+        }
 
         cancel.cancel();
     }

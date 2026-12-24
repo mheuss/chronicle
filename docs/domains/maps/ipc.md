@@ -52,9 +52,9 @@
 - pipeline — `chronicle-daemon/src/main.rs` — `IpcServer`
 - capture — `chronicle-daemon/src/mic_gate.rs` — `map_outcome`
 - capture — `chronicle-daemon/src/permission_gate.rs` — `MicState`
-- capture — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:565`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`
+- capture — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:594`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`
 - storage — `chronicle-daemon/crates/storage/src/lib.rs` — `Retention`
-- background-work — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:565`, not the wire — `chronicle-daemon/src/retention_task.rs` — `CancellationToken`
+- background-work — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:594`, not the wire — `chronicle-daemon/src/retention_task.rs` — `CancellationToken`
 - transcription — `chronicle-daemon/src/provisioning.rs` — `TranscriptionStats`
 - UI — `chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift` — `DaemonConnection`
 
@@ -96,7 +96,7 @@ records who owns the file today, not who should.
 
 `media_presence.rs` appears in row 4's Roots. `audio` did not claim it. The
 revision pass placed it here on 2026-09-18. Its only production caller is
-`ipc_handler.rs:640`. It exists to fill the `media_absent` counter on the
+`count_media_presence` in `ipc_handler.rs`. It exists to fill the `media_absent` counter on the
 status response. It reads the filesystem and changes nothing. So it crosses no
 boundary that `storage` owns.
 
@@ -104,4 +104,4 @@ boundary that `storage` owns.
 
 - CHR-56 — `ipc_handler.rs` mixes protocol dispatch with daemon runtime wiring; labelled `needs-domain` with the measurement added as a comment rather than a duplicate ticket
 - CHR-154 — `DaemonConnection.swift` holds the transport class and the 25 wire types in one file
-- CHR-155 — this crate's bare re-export of `tokio_util`'s `CancellationToken` at `crates/ipc/src/lib.rs:565` is the daemon's only path to the type. So the map shows a background-work dependency on IPC that is a build artifact rather than a protocol edge
+- CHR-155 — this crate's bare re-export of `tokio_util`'s `CancellationToken` at `crates/ipc/src/lib.rs:594` is the daemon's only path to the type. So the map shows a background-work dependency on IPC that is a build artifact rather than a protocol edge

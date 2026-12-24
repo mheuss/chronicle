@@ -364,6 +364,33 @@ final class DaemonConnection {
         return response
     }
 
+    /// Change how long data is kept, where 0 days keeps it forever. The daemon
+    /// stores a shorter period only when `confirmed`, and otherwise replies with
+    /// what it would delete. An `invalid_request` error means the daemon is too
+    /// old to know the request.
+    ///
+    /// The reply's stored period goes into `lastStatus`, so views show it
+    /// before the next Status.
+    func setRetention(days: Int64, confirmed: Bool) async throws -> SetRetentionResponse {
+        struct Req: Codable, Sendable {
+            let type: String
+            let days: Int64
+            let confirmed: Bool
+        }
+        let requestSession = session
+        let response = try await sendRequest(
+            Req(type: "set_retention", days: days, confirmed: confirmed),
+            expecting: SetRetentionResponse.self
+        )
+        // A reply from a replaced session must not reach the new session's
+        // snapshot.
+        if let stored = response.retention, let requestSession,
+           requestSession === session, let last = lastStatus {
+            lastStatus = last.replacingRetention(stored)
+        }
+        return response
+    }
+
     /// Search screenshots, audio transcripts, or both, as `filter` says.
     /// Returns up to `limit` hits, newest first within each section. A list
     /// with no sections is newest first too.
@@ -883,6 +910,32 @@ struct StatusResponse: Decodable, Sendable {
                 transcription: stats,
                 permissions: data.permissions))
     }
+
+    /// A copy with a new retention setting, leaving every other field alone.
+    /// Without a storage block there is nothing to change.
+    func replacingRetention(_ retention: Retention) -> StatusResponse {
+        guard let storage = data.storage else { return self }
+        return StatusResponse(
+            type: type,
+            ok: ok,
+            data: StatusData(
+                uptimeSecs: data.uptimeSecs,
+                version: data.version,
+                capture: data.capture,
+                ocr: data.ocr,
+                audio: data.audio,
+                storage: StorageStats(
+                    dbSizeBytes: storage.dbSizeBytes,
+                    totalDiskUsageBytes: storage.totalDiskUsageBytes,
+                    screenshotCount: storage.screenshotCount,
+                    audioSegmentCount: storage.audioSegmentCount,
+                    oldestEntryMs: storage.oldestEntryMs,
+                    retention: retention,
+                    mediaServed: storage.mediaServed,
+                    mediaAbsent: storage.mediaAbsent),
+                transcription: data.transcription,
+                permissions: data.permissions))
+    }
 }
 
 struct StatusData: Decodable, Sendable {
@@ -1070,6 +1123,24 @@ struct SetWhisperModelResponse: Codable, Sendable {
     let type: String
     let ok: Bool
     let status: TranscriptionStats
+}
+
+/// What a shorter retention period would delete if cleanup ran now.
+struct RetentionLoss: Decodable, Sendable, Equatable {
+    let screenshots: UInt64
+    let audioSegments: UInt64
+    let cutoffMs: Int64
+}
+
+/// The reply to `set_retention`. `ok: false` with no `needsConfirmation` means
+/// the daemon refused the period or could not store it.
+struct SetRetentionResponse: Decodable, Sendable {
+    let type: String
+    let ok: Bool
+    /// The setting in place after the decision, or `nil` when the daemon could
+    /// not read it.
+    let retention: Retention?
+    let needsConfirmation: RetentionLoss?
 }
 
 /// A stable, machine-readable failure reason from the daemon.
