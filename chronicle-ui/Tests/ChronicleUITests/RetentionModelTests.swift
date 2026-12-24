@@ -141,6 +141,28 @@ struct RetentionModelTests {
         #expect(daemon.sent.count == 1)
     }
 
+    @Test func aQuestionThatArrivesAfterSettingsClosesIsDropped() async {
+        daemon.replies = [reply(ok: false, .days(30), asks: loss), reply(ok: false, .days(30), asks: loss)]
+        daemon.whileOut = { [model] in model.settingsClosed() }
+        await model.choose(7, using: daemon)
+        #expect(!model.isAsking)
+
+        model.settingsOpened()
+        await model.choose(7, using: daemon)
+        #expect(model.isAsking, "a reopened window can ask again")
+        model.settingsClosed()
+        #expect(!model.isAsking)
+    }
+
+    @Test func aChoiceWhileAQuestionIsOpenIsIgnored() async {
+        daemon.replies = [reply(ok: false, .days(30), asks: loss)]
+        await model.choose(7, using: daemon)
+        await model.choose(14, using: daemon)
+        #expect(daemon.sent == [.init(days: 7, confirmed: false)])
+        #expect(model.pending?.days == 7)
+        #expect(model.isAsking)
+    }
+
     @Test func aSecondChoiceWhileOneIsOutIsIgnored() async {
         daemon.replies = [reply(ok: true, .days(90))]
         daemon.whileOut = { [model, daemon] in

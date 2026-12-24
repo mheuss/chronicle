@@ -236,6 +236,14 @@ struct SettingsRetentionPickerTests {
         }
     }
 
+    @Test("picking the period shown is sent only after a failed change")
+    func picksThatAreSent() {
+        #expect(SettingsView.sendsRetentionPick(90, stored: 30, afterFailure: false))
+        #expect(SettingsView.sendsRetentionPick(90, stored: nil, afterFailure: false))
+        #expect(!SettingsView.sendsRetentionPick(30, stored: 30, afterFailure: false))
+        #expect(SettingsView.sendsRetentionPick(30, stored: 30, afterFailure: true))
+    }
+
     @Test("an unread or unknown setting can't be changed")
     func unavailableSettings() {
         #expect(!enabled(.unknown))

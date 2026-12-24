@@ -42,6 +42,7 @@ struct SettingsView: View {
             syncSelection()
             await mic.recheck()
         }
+        .onDisappear { retention.settingsClosed() }
         // Settings runs its own 1 Hz poll (design §4.1). View-owned, like the
         // popover's: a user who opens Settings without ever opening the popover
         // still sees live progress, and closing the window stops the polling
@@ -408,9 +409,9 @@ struct SettingsView: View {
                 Picker("Retention", selection: Binding<Int64?>(
                     get: { stored },
                     set: { days in
-                        // After a failed change, picking the period shown is
-                        // a real choice: the failed one may still be stored.
-                        guard let days, days != stored || retention.error != nil else { return }
+                        guard let days, Self.sendsRetentionPick(
+                            days, stored: stored, afterFailure: retention.error != nil)
+                        else { return }
                         Task { await retention.choose(days, using: connection) }
                     })) {
                     if stored == nil {
@@ -446,6 +447,14 @@ struct SettingsView: View {
             .foregroundStyle(.secondary)
             .frame(maxWidth: 300, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// After a failed change, picking the period shown is a real choice: the
+    /// failed one may still be stored.
+    nonisolated static func sendsRetentionPick(
+        _ days: Int64, stored: Int64?, afterFailure: Bool
+    ) -> Bool {
+        days != stored || afterFailure
     }
 
     /// An invalid setting leaves the picker on, because choosing a period is
@@ -658,8 +667,6 @@ private struct EscapeCancelsAlert: ViewModifier {
     let cancel: @MainActor () -> Void
     @State private var monitor: Any?
 
-    private static let escapeKeyCode: UInt16 = 53
-
     func body(content: Content) -> some View {
         content
             .onChange(of: isOpen) { _, open in
@@ -671,13 +678,21 @@ private struct EscapeCancelsAlert: ViewModifier {
     private func install() {
         remove()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // The alert is a sheet. Escape in any other window is not ours.
-            guard event.keyCode == Self.escapeKeyCode, event.window?.sheetParent != nil else {
+            // The alert is the app's only sheet. Escape in any other window is
+            // not ours.
+            guard Self.isCancelKey(event), event.window?.sheetParent != nil else {
                 return event
             }
             MainActor.assumeIsolated { cancel() }
             return nil
         }
+    }
+
+    /// Escape, or Command-Period, which macOS treats the same.
+    private static func isCancelKey(_ event: NSEvent) -> Bool {
+        let escapeKeyCode: UInt16 = 53
+        return event.keyCode == escapeKeyCode
+            || (event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == ".")
     }
 
     private func remove() {

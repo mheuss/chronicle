@@ -24,9 +24,12 @@ final class RetentionModel {
     /// Kept after the alert closes, so its text doesn't change as it goes.
     private(set) var pending: Pending?
     private(set) var error: String?
+    private var isWindowOpen = true
 
-    /// The user picked a period.
+    /// The user picked a period. Ignored while a question is open, so its title
+    /// can't change to another period.
     func choose(_ days: Int64, using daemon: any RetentionDaemonClient) async {
+        guard !isAsking else { return }
         await send(days, confirmed: false, using: daemon)
     }
 
@@ -42,8 +45,15 @@ final class RetentionModel {
     /// An error describes one attempt, and a question's counts go stale, so
     /// neither outlives the window.
     func settingsOpened() {
+        isWindowOpen = true
         isAsking = false
         error = nil
+    }
+
+    /// With no window to ask in, a question that arrives late is dropped.
+    func settingsClosed() {
+        isWindowOpen = false
+        isAsking = false
     }
 
     private func send(
@@ -59,7 +69,7 @@ final class RetentionModel {
             if reply.ok { return }
             if let loss = reply.needsConfirmation, !confirmed {
                 pending = Pending(days: days, loss: loss)
-                isAsking = true
+                isAsking = isWindowOpen
             } else {
                 error = RetentionCopy.notChanged
             }
