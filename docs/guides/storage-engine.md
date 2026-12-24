@@ -219,15 +219,18 @@ rather than restarting it.
    Each batch first works out the cutoff again from the current setting and
    the current time. It uses the earliest cutoff the run has seen. A longer
    period therefore applies from the next batch. "Keep forever" or an invalid
-   value ends the run, and an invalid one also logs a warning. A shorter
-   period waits for the next run.
+   value ends the run. Such a run still counts as completed and writes
+   `last_cleanup_ms`. For an invalid value it also logs
+   `retention_days became unusable during a cleanup run`. A shorter period
+   waits for the next run.
 4. Same loop for audio segments. If the screenshot pass stopped, the run
    returns without touching them.
 5. After the batches, the run drops its connection and reconciles the
    playback cache. This happens whatever the batches return. The reconcile
-   uses the earliest cutoff the run has seen. A run that ended early for "keep
-   forever" or an invalid value has no cutoff. A failed WAV delete is logged and
-   retried by the next run.
+   uses the earliest cutoff the run has seen, after reading the setting once
+   more. "Keep forever" or an invalid value leaves no cutoff. The reconcile then
+   removes only cached files whose rows are gone. A failed WAV delete is logged
+   and retried by the next run.
 
 Batching at 500 rows keeps SQLite transactions short, and the DELETE triggers
 clean up FTS entries automatically. It also bounds how much work a shutdown leaves
@@ -263,7 +266,7 @@ in the recoverable direction instead of the permanent one.
 Settings changes the period through the `set_retention` request. The method
 compares the new period with the stored one and writes it in one immediate
 transaction. A shorter period is stored only when the caller says the user
-confirmed it. Otherwise nothing is stored. The reply counts the rows past
+confirmed it. Otherwise nothing is stored. The reply counts the rows older than
 the new cutoff. "Keep forever" ranks as the longest period. So does a refused
 stored value. Nothing is deleted under it.
 
@@ -271,9 +274,11 @@ A change never starts a run. The daemon holds one lock while it stores the
 period and updates the cached Status. The 30-second Status refresher takes
 the same lock. An old period therefore can't be published over a new one.
 
-A purge runs with capture on. On a synthetic database of about 420,000
-screenshots, deleting 90,000 rows took 15 seconds. The longest wait for any
-write was 122 ms.
+A purge runs while capture goes on. A test program measured the cost on a
+synthetic database of about 420,000 screenshots, with small image files. It
+deleted 75,000 screenshots and 15,000 audio segments in 15 seconds. Meanwhile it
+wrote rows at about 20 times the live rate. The longest wait for any write was
+122 ms.
 
 ### Stranded rows repair themselves
 
