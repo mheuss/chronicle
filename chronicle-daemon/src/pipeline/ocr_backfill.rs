@@ -20,6 +20,8 @@ use crate::pipeline::{OcrOutcome, record_ocr};
 const BATCH: u32 = 32;
 /// Failures in a row that end a pass.
 const MAX_FAILURES_IN_A_ROW: u32 = 3;
+/// How often to read the power source again while on battery.
+const POWER_RECHECK: Duration = Duration::from_secs(60);
 /// Rows given up in one pass that are worth a warning. The screenshots folder
 /// may have been moved.
 const MANY_GIVEN_UP: usize = 10;
@@ -73,6 +75,8 @@ pub(crate) struct OcrBackfill {
     ocr: OcrClient,
     exe: Exe,
     live: Arc<LiveOcr>,
+    on_external_power: Box<dyn Fn() -> bool + Send + Sync>,
+    power_recheck: Duration,
 }
 
 /// What one pass did.
@@ -130,6 +134,8 @@ impl OcrBackfill {
             ocr: OcrClient::new(),
             exe: Exe::at(std::env::current_exe().unwrap_or_default()),
             live,
+            on_external_power: Box::new(crate::power::on_external_power),
+            power_recheck: POWER_RECHECK,
         }
     }
 
@@ -210,6 +216,20 @@ impl OcrBackfill {
         }
     }
 
+    /// Returns once the Mac is on external power. Ends the child before it
+    /// waits.
+    async fn external_power(&mut self) {
+        if (self.on_external_power)() {
+            return;
+        }
+        log::info!("OCR backfill is paused on battery power");
+        self.ocr.end().await;
+        while !(self.on_external_power)() {
+            tokio::time::sleep(self.power_recheck).await;
+        }
+        log::info!("OCR backfill resumes on external power");
+    }
+
     /// Runs OCR on one row and records the outcome. `None` means that the row
     /// is no longer pending at `attempts`.
     async fn try_row(&mut self, row: &PendingOcr, attempts: u32) -> Option<OcrOutcome> {
@@ -222,6 +242,7 @@ impl OcrBackfill {
         }
         loop {
             self.ocr.ready().await;
+            self.external_power().await;
             // Before the row check, so a live job for this row has recorded its
             // outcome by then.
             self.live.idle().await;
@@ -238,7 +259,7 @@ impl OcrBackfill {
                 }
             }
             // Checked last. A live job that arrives later overlaps this image.
-            if self.live.is_idle() {
+            if (self.on_external_power)() && self.live.is_idle() {
                 break;
             }
         }
@@ -317,6 +338,8 @@ done"#;
             ocr: ocr_worker::scripted(script, LONG, LONG),
             exe: Exe::at(std::env::current_exe().unwrap()),
             live: Arc::new(live),
+            on_external_power: Box::new(|| true),
+            power_recheck: POWER_RECHECK,
         }
     }
 
@@ -1017,5 +1040,222 @@ done"#;
         assert_eq!(backfill.pass().await, report(0, 0, true));
         assert!(!pids.exists(), "a child started from the new app");
         assert_eq!(ocr_state(&storage, rows[0]), (false, None, 0));
+    }
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn no_image_starts_on_battery_power() {
+        let (storage, dir) = temp_storage().await;
+        store_all(&storage, &[b"a"]).await;
+        let pids = dir.path().join("pids");
+        let plugged_in = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let (source, count) = (Arc::clone(&plugged_in), Arc::clone(&checks));
+        let mut backfill = OcrBackfill {
+            on_external_power: Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                source.load(Ordering::SeqCst)
+            }),
+            power_recheck: Duration::from_millis(50),
+            ..backfill(&storage, &with_pids(&pids))
+        };
+        let pass = tokio::spawn(async move { backfill.pass().await });
+
+        wait_for("it never checked again", || {
+            checks.load(Ordering::SeqCst) >= 4
+        })
+        .await;
+        assert!(!pids.exists(), "a child started on battery power");
+
+        plugged_in.store(true, Ordering::SeqCst);
+        assert_eq!(pass.await.unwrap().completed, 1);
+    }
+
+    #[tokio::test]
+    async fn power_lost_during_the_row_check_stops_the_image() {
+        let (storage, _dir) = temp_storage().await;
+        store_all(&storage, &[b"a"]).await;
+        let checks = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&checks);
+        let mut backfill = OcrBackfill {
+            // Check 1 is before the row check, and check 2 is after it.
+            on_external_power: Box::new(move || count.fetch_add(1, Ordering::SeqCst) != 1),
+            ..backfill(&storage, SCRIPT)
+        };
+        assert_eq!(backfill.pass().await.completed, 1);
+        assert_eq!(checks.load(Ordering::SeqCst), 4, "it checked both again");
+    }
+
+    #[tokio::test]
+    async fn a_live_job_during_the_row_check_holds_the_image() {
+        let (storage, dir) = temp_storage().await;
+        store_all(&storage, &[b"a"]).await;
+        let pids = dir.path().join("pids");
+        let live = Arc::new(LiveOcr::new());
+        live.finish();
+        let (tx, _queue) = mpsc::channel(1);
+        let sink = TokioOcrSink::new(tx, Arc::clone(&live));
+        let checks = AtomicUsize::new(0);
+        let mut backfill = OcrBackfill {
+            live: Arc::clone(&live),
+            // Check 2 is after the row check.
+            on_external_power: Box::new(move || {
+                if checks.fetch_add(1, Ordering::SeqCst) == 1 {
+                    sink.try_enqueue(OcrJob {
+                        row_id: 99,
+                        image_path: PathBuf::from("/a.heif"),
+                    });
+                }
+                true
+            }),
+            ..backfill(&storage, &with_pids(&pids))
+        };
+        let pass = tokio::spawn(async move { backfill.pass().await });
+
+        wait_for("it never waited for the live job", || live.has_waiter()).await;
+        assert!(!pids.exists(), "a child started during a live job");
+        live.finish();
+        assert_eq!(pass.await.unwrap().completed, 1);
+    }
+
+    #[tokio::test]
+    async fn unplugging_ends_the_child_and_the_pass_resumes_later() {
+        let (storage, dir) = temp_storage().await;
+        let rows = store_all(&storage, &[b"a", b"b"]).await;
+        let pids = dir.path().join("pids");
+        let replugged = Arc::new(AtomicBool::new(false));
+        let (source, db, newest) = (Arc::clone(&replugged), Arc::clone(&storage), rows[1]);
+        let mut backfill = OcrBackfill {
+            // Unplugged once the first image is done.
+            on_external_power: Box::new(move || {
+                source.load(Ordering::SeqCst) || !ocr_state(&db, newest).0
+            }),
+            power_recheck: Duration::from_millis(50),
+            ..backfill(&storage, &with_pids(&pids))
+        };
+        let pass = tokio::spawn(async move { backfill.pass().await });
+
+        wait_for("the first child never ended", || {
+            read_pids(&pids)
+                .first()
+                .is_some_and(|&pid| !is_running(pid))
+        })
+        .await;
+        assert_eq!(ocr_state(&storage, rows[0]), (false, None, 0));
+        assert_eq!(read_pids(&pids).len(), 1);
+
+        replugged.store(true, Ordering::SeqCst);
+        assert_eq!(pass.await.unwrap().completed, 2);
+        assert_eq!(read_pids(&pids).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn unplugging_during_an_image_lets_it_finish_each_time() {
+        let (storage, dir) = temp_storage().await;
+        let rows = store_all(&storage, &[b"c", b"b", b"a"]).await;
+        let (pids, order) = (dir.path().join("pids"), dir.path().join("order"));
+        // Each image waits for a file with its own name.
+        let script = with_pids(&pids).replace(
+            "    case",
+            &format!(
+                "    echo \"$data\" >> '{}'\n    while [ ! -e '{}'/go-\"$data\" ]; do sleep 0.02; done\n    case",
+                order.display(),
+                dir.path().display()
+            ),
+        );
+        let started = || std::fs::read_to_string(&order).unwrap_or_default();
+        let plugged_in = Arc::new(AtomicBool::new(true));
+        let source = Arc::clone(&plugged_in);
+        let mut backfill = OcrBackfill {
+            on_external_power: Box::new(move || source.load(Ordering::SeqCst)),
+            power_recheck: Duration::from_millis(50),
+            ..backfill(&storage, &script)
+        };
+        let pass = tokio::spawn(async move { backfill.pass().await });
+
+        for (image, row, order) in [("a", rows[2], "a\n"), ("b", rows[1], "a\nb\n")] {
+            wait_for("the image never started", || started() == order).await;
+            plugged_in.store(false, Ordering::SeqCst);
+            std::fs::write(dir.path().join(format!("go-{image}")), b"").unwrap();
+            wait_for("the child never ended", || {
+                read_pids(&pids).last().is_some_and(|&pid| !is_running(pid))
+            })
+            .await;
+            assert_eq!(
+                ocr_state(&storage, row),
+                (true, Some(format!("saw {image}")), 0)
+            );
+            assert_eq!(started(), order, "no image starts on battery power");
+            plugged_in.store(true, Ordering::SeqCst);
+        }
+
+        std::fs::write(dir.path().join("go-c"), b"").unwrap();
+        assert_eq!(pass.await.unwrap(), report(3, 0, false));
+        assert_eq!(read_pids(&pids).len(), 3, "one child each time");
+    }
+
+    #[tokio::test]
+    async fn a_failed_row_check_ends_the_pass() {
+        let (storage, _dir) = temp_storage().await;
+        store_all(&storage, &[b"a", b"b"]).await;
+        let (checks, db) = (AtomicUsize::new(0), Arc::clone(&storage));
+        let mut backfill = OcrBackfill {
+            // Only the first row's check fails.
+            on_external_power: Box::new(move || {
+                match checks.fetch_add(1, Ordering::SeqCst) {
+                    0 => rename_table(&db, "screenshots", "moved"),
+                    1 => rename_table(&db, "moved", "screenshots"),
+                    _ => {}
+                }
+                true
+            }),
+            ..backfill(&storage, SCRIPT)
+        };
+        assert_eq!(backfill.pass().await, report(0, 0, true));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_on_battery_power_ends_the_task() {
+        let (storage, dir) = temp_storage().await;
+        store_all(&storage, &[b"a"]).await;
+        let pids = dir.path().join("pids");
+        let checks = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&checks);
+        let backfill = OcrBackfill {
+            on_external_power: Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                false
+            }),
+            ..backfill(&storage, &with_pids(&pids))
+        };
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(backfill.run(cancel.clone()));
+        wait_for("it never waited", || checks.load(Ordering::SeqCst) >= 2).await;
+        assert_cancel_ends(task, &cancel, &pids, 0).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failing_passes_start_further_and_further_apart() {
+        let (storage, dir) = temp_storage().await;
+        store_all(&storage, &[b"a"]).await;
+        std::fs::remove_dir_all(dir.path().join("screenshots")).unwrap();
+        let checks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&checks);
+        let start = tokio::time::Instant::now();
+        let backfill = OcrBackfill {
+            ocr: ocr_worker::unlaunchable().read_in_process(),
+            on_external_power: Box::new(move || {
+                log.lock().unwrap().push(start.elapsed().as_secs() / 60);
+                true
+            }),
+            ..backfill(&storage, SCRIPT)
+        };
+        let task = tokio::spawn(backfill.run(CancellationToken::new()));
+        tokio::time::sleep(Duration::from_secs(200 * 60)).await;
+        task.abort();
+        let mut minutes = checks.lock().unwrap().clone();
+        minutes.dedup();
+        assert_eq!(minutes, [0, 10, 30, 70, 130, 190]);
     }
 }

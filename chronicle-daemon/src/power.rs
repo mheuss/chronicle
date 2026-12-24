@@ -1,4 +1,5 @@
-//! macOS system sleep/wake observer using IOKit `IORegisterForSystemPower`.
+//! macOS system sleep/wake observer using IOKit `IORegisterForSystemPower`, and
+//! the check for external power.
 //!
 //! `NSWorkspace.willSleepNotification` is a thin wrapper around this same
 //! IOKit API, but its dispatch goes through main-thread Cocoa run-loop
@@ -8,7 +9,7 @@
 //! Going direct to IOKit bypasses the wrapper. See the design Addendum dated
 //! 2026-05-26 for the full investigation.
 //!
-//! **System sleep only.** `IORegisterForSystemPower` does not fire on display
+//! **The observer sees system sleep only.** `IORegisterForSystemPower` does not fire on display
 //! sleep, and `IODisplayWrangler` is absent on Apple Silicon. Screen lock is
 //! `session_lock.rs`; display sleep without a lock is StartRetry's fallback (CHR-57).
 
@@ -20,6 +21,7 @@ use std::ptr;
 use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 
+use objc2_foundation::NSString;
 use tokio::sync::mpsc;
 
 // --- IOKit / CoreFoundation raw FFI ---
@@ -87,6 +89,45 @@ unsafe extern "C" {
 const kIOMessageCanSystemSleep: u32 = 0xe000_0270;
 const kIOMessageSystemWillSleep: u32 = 0xe000_0280;
 const kIOMessageSystemHasPoweredOn: u32 = 0xe000_0300;
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+    fn IOPSGetProvidingPowerSourceType(snapshot: *const c_void) -> CFStringRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(object: *const c_void);
+}
+
+/// Whether the Mac runs on external power now. Battery and UPS power are not
+/// external. A read that fails counts as external.
+pub fn on_external_power() -> bool {
+    // SAFETY: takes nothing, and returns NULL or a snapshot that we own.
+    let snapshot = unsafe { IOPSCopyPowerSourcesInfo() };
+    if snapshot.is_null() {
+        return is_external(None);
+    }
+    // SAFETY: `snapshot` is valid until the release below. The string is NULL
+    // or one that lives at least as long as the snapshot.
+    let source = unsafe { IOPSGetProvidingPowerSourceType(snapshot) };
+    // SAFETY: CFString and NSString are toll-free bridged.
+    let external = is_external(unsafe { source.cast::<NSString>().as_ref() });
+    // SAFETY: we own `snapshot`, and nothing uses it after this.
+    unsafe { CFRelease(snapshot) };
+    external
+}
+
+/// The names are `kIOPMBatteryPowerKey` and `kIOPMUPSPowerKey` in
+/// `<IOKit/ps/IOPSKeys.h>`. `None` is a source that could not be read.
+fn is_external(source: Option<&NSString>) -> bool {
+    source.is_none_or(|source| {
+        !["Battery Power", "UPS Power"]
+            .iter()
+            .any(|name| *source == *NSString::from_str(name))
+    })
+}
 
 /// A macOS system power transition. Fire-and-forget — the supervisor uses
 /// `SegmentAccumulator` gap-detection (design §5.2) as the timeline-
@@ -256,5 +297,41 @@ mod tests {
             result.is_ok(),
             "spawn_power_observer should return Ok(handle): {result:?}"
         );
+    }
+
+    #[test]
+    fn only_battery_and_ups_are_not_external_power() {
+        for (source, external) in [
+            ("AC Power", true),
+            ("Battery Power", false),
+            ("UPS Power", false),
+            ("Something New", true),
+        ] {
+            assert_eq!(
+                is_external(Some(&NSString::from_str(source))),
+                external,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_read_counts_as_external() {
+        assert!(is_external(None));
+    }
+
+    #[test]
+    fn the_power_source_agrees_with_pmset() {
+        let pmset = crate::child_process::spawn(
+            std::process::Command::new("/usr/bin/pmset")
+                .args(["-g", "ps"])
+                .stdout(std::process::Stdio::piped()),
+        )
+        .unwrap();
+        let out = pmset.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert!(out.contains("Now drawing from"), "{out}");
+        let external = !out.contains("'Battery Power'") && !out.contains("'UPS Power'");
+        assert_eq!(on_external_power(), external, "{out}");
     }
 }
