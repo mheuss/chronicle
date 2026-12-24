@@ -940,10 +940,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
 
     // Outlives every capture runtime, so a capture stop never waits for OCR.
     let (ocr_tx, ocr_rx) = tokio::sync::mpsc::channel(1024);
+    let live_ocr = Arc::new(pipeline::sinks::LiveOcr::new());
     let mut ocr_handle = tokio::spawn(pipeline::ocr_loop(
         Arc::clone(&storage),
         ocr_rx,
         ocr_worker::OcrClient::new(),
+        Arc::clone(&live_ocr),
     ));
 
     let mut supervisor: CaptureSupervisor<
@@ -954,7 +956,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::clone(&storage),
         Arc::clone(&metadata_provider),
         Arc::clone(&counters),
-        Arc::new(pipeline::sinks::TokioOcrSink(ocr_tx)),
+        Arc::new(pipeline::sinks::TokioOcrSink::new(
+            ocr_tx,
+            Arc::clone(&live_ocr),
+        )),
         Arc::clone(&capture_probe_holder),
         Arc::clone(&capture_paused),
         Arc::clone(&mic_state_atom),
@@ -2000,14 +2005,19 @@ mod tests {
         let long = Duration::from_secs(600);
         let mut img = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut img, b"x").unwrap();
+        use super::pipeline::sinks::{LiveOcr, OcrJob, OcrSink, TokioOcrSink};
+        let live = std::sync::Arc::new(LiveOcr::new());
         let (ocr_tx, ocr_rx) = tokio::sync::mpsc::channel(8);
+        let sink = TokioOcrSink::new(ocr_tx, std::sync::Arc::clone(&live));
         for row_id in 1..=3 {
-            ocr_tx.try_send((row_id, img.path().to_owned())).unwrap();
+            let image_path = img.path().to_owned();
+            sink.try_enqueue(OcrJob { row_id, image_path });
         }
         let handle = tokio::spawn(super::pipeline::ocr_loop(
             std::sync::Arc::new(storage),
             ocr_rx,
             super::ocr_worker::scripted(&hang, long, long),
+            std::sync::Arc::clone(&live),
         ));
         let pid = || {
             std::fs::read_to_string(&pid_file)
@@ -2026,7 +2036,8 @@ mod tests {
         // SAFETY: signal 0 sends nothing.
         let gone = || unsafe { libc::kill(pid, 0) } == -1;
         wait_for("the worker outlived stop_ocr", gone).await;
-        drop(ocr_tx);
+        assert!(!live.is_idle(), "live OCR must not read as idle after this");
+        drop(sink);
     }
 
     /// Reading the setting before taking the lock would publish the old period
@@ -2124,7 +2135,12 @@ mod tests {
         let storage = std::sync::Arc::new(super::Storage::open(config).await.unwrap());
         let (ocr_tx, ocr_rx) = tokio::sync::mpsc::channel(1);
         drop(ocr_tx);
-        let ended = super::pipeline::ocr_loop(storage, ocr_rx, super::ocr_worker::unlaunchable());
+        let ended = super::pipeline::ocr_loop(
+            storage,
+            ocr_rx,
+            super::ocr_worker::unlaunchable(),
+            std::sync::Arc::new(super::pipeline::sinks::LiveOcr::new()),
+        );
         let panicked = async { panic!("on purpose") };
         for mut handle in [tokio::spawn(ended), tokio::spawn(panicked)] {
             let stopped = super::ocr_loop_stopped(&mut handle).await;

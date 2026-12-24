@@ -208,7 +208,7 @@ impl<M: AppMetadataProvider + 'static + ?Sized> Drop for CaptureRuntime<'_, M> {
 mod tests {
     use super::*;
     use crate::ocr_worker;
-    use crate::pipeline::sinks::TokioOcrSink;
+    use crate::pipeline::sinks::{LiveOcr, OcrJob, TokioOcrSink};
     use chronicle_capture::AppMetadata;
     use chronicle_storage::StorageConfig;
     use std::time::{Duration, Instant};
@@ -361,12 +361,18 @@ mod tests {
         let long = Duration::from_secs(600);
         let mut img = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut img, b"x").unwrap();
+        let live = Arc::new(LiveOcr::new());
         let (ocr_tx, ocr_rx) = mpsc::channel(1);
-        ocr_tx.try_send((1, img.path().to_owned())).unwrap();
+        let sink = TokioOcrSink::new(ocr_tx, Arc::clone(&live));
+        sink.try_enqueue(OcrJob {
+            row_id: 1,
+            image_path: img.path().to_owned(),
+        });
         let ocr = tokio::spawn(pipeline::ocr_loop(
             Arc::clone(&storage),
             ocr_rx,
             ocr_worker::scripted(&hang, long, long),
+            live,
         ));
         let deadline = Instant::now() + Duration::from_secs(30);
         while !taken.exists() {
@@ -378,7 +384,7 @@ mod tests {
         let store = tokio::spawn(pipeline::capture_store_loop(
             storage,
             frame_rx,
-            Arc::new(TokioOcrSink(ocr_tx)),
+            Arc::new(sink),
             Arc::new(NoApp),
             PipelineCounters::new(),
         ));

@@ -2,17 +2,17 @@
 //!
 //! These traits let `insert_and_enqueue` be unit-tested without touching
 //! SQLite or the OCR channel. Production code uses the concrete impls
-//! (`ScreenshotSink` for `Storage`, `TokioOcrSink` for
-//! `mpsc::Sender<(i64, PathBuf)>`).
+//! (`ScreenshotSink` for `Storage`, and `TokioOcrSink`).
 
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chronicle_capture::AppMetadata;
 use chronicle_storage::{ScreenshotMetadata, Storage};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Persists screenshot metadata and cleans up staged files on failure.
 #[async_trait]
@@ -45,16 +45,65 @@ pub trait AppMetadataProvider: Send + Sync {
     fn frontmost(&self) -> AppMetadata;
 }
 
+/// Unfinished live OCR jobs. Live OCR is idle at 0. Starts at 1, for an
+/// `ocr_loop` that has not yet waited on its queue.
+pub struct LiveOcr(watch::Sender<usize>);
+
+impl LiveOcr {
+    pub fn new() -> Self {
+        Self(watch::Sender::new(1))
+    }
+
+    fn add(&self) {
+        self.0.send_modify(|jobs| *jobs += 1);
+    }
+
+    /// Takes 1 off the count. `ocr_loop` calls it once before its first wait,
+    /// and once after each job, whether or not a row changed.
+    pub fn finish(&self) {
+        self.0.send_modify(|jobs| *jobs -= 1);
+    }
+
+    pub fn is_idle(&self) -> bool {
+        *self.0.borrow() == 0
+    }
+
+    /// Whether a task waits in `idle`.
+    #[cfg(test)]
+    pub(crate) fn has_waiter(&self) -> bool {
+        self.0.receiver_count() > 0
+    }
+
+    /// Waits until the count is 0.
+    pub async fn idle(&self) {
+        // Fails only when the sender is gone, and `self` holds it.
+        let _ = self.0.subscribe().wait_for(|jobs| *jobs == 0).await;
+    }
+}
+
 /// `tokio::mpsc`-backed `OcrSink`.
-pub struct TokioOcrSink(pub mpsc::Sender<(i64, PathBuf)>);
+pub struct TokioOcrSink {
+    tx: mpsc::Sender<(i64, PathBuf)>,
+    live: Arc<LiveOcr>,
+}
+
+impl TokioOcrSink {
+    pub fn new(tx: mpsc::Sender<(i64, PathBuf)>, live: Arc<LiveOcr>) -> Self {
+        Self { tx, live }
+    }
+}
 
 impl OcrSink for TokioOcrSink {
     fn try_enqueue(&self, job: OcrJob) -> OcrEnqueueResult {
-        match self.0.try_send((job.row_id, job.image_path)) {
-            Ok(()) => OcrEnqueueResult::Enqueued,
+        // Counted first, so the job is never in the queue uncounted.
+        self.live.add();
+        let refused = match self.tx.try_send((job.row_id, job.image_path)) {
+            Ok(()) => return OcrEnqueueResult::Enqueued,
             Err(mpsc::error::TrySendError::Full(_)) => OcrEnqueueResult::ChannelFull,
             Err(mpsc::error::TrySendError::Closed(_)) => OcrEnqueueResult::ChannelClosed,
-        }
+        };
+        self.live.finish();
+        refused
     }
 }
 
