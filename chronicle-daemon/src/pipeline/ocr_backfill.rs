@@ -4,8 +4,12 @@
 //! resumes with nothing extra stored.
 
 use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+use chronicle_ipc::CancellationToken;
 use chronicle_storage::{MAX_OCR_ATTEMPTS, PendingOcr, Storage};
 
 use crate::ocr_worker::OcrClient;
@@ -20,11 +24,50 @@ const MAX_FAILURES_IN_A_ROW: u32 = 3;
 /// may have been moved.
 const MANY_GIVEN_UP: usize = 10;
 
+const FIRST_PASS_WAIT: Duration = Duration::from_secs(600);
+const MAX_PASS_WAIT: Duration = Duration::from_secs(3600);
+
+/// The wait after a pass, when the last `failing_passes` passes failed.
+fn pass_wait(failing_passes: u32) -> Duration {
+    FIRST_PASS_WAIT
+        .saturating_mul(2u32.saturating_pow(failing_passes.saturating_sub(1)))
+        .min(MAX_PASS_WAIT)
+}
+
+/// The daemon's binary, as it was on disk when this was made.
+struct Exe {
+    path: PathBuf,
+    id: Option<(u64, u64, u64, i64, i64)>,
+}
+
+impl Exe {
+    fn at(path: PathBuf) -> Self {
+        let id = Self::id(&path);
+        Self { path, id }
+    }
+
+    fn id(path: &Path) -> Option<(u64, u64, u64, i64, i64)> {
+        let file = std::fs::metadata(path).ok()?;
+        Some((
+            file.dev(),
+            file.ino(),
+            file.size(),
+            file.mtime(),
+            file.mtime_nsec(),
+        ))
+    }
+
+    fn has_changed(&self) -> bool {
+        Self::id(&self.path) != self.id
+    }
+}
+
 /// The task that runs OCR on pending rows. It has its own OCR child, so an
 /// image that hangs here can't hold up live OCR.
 pub(crate) struct OcrBackfill {
     storage: Arc<Storage>,
     ocr: OcrClient,
+    exe: Exe,
     live: Arc<LiveOcr>,
 }
 
@@ -60,9 +103,50 @@ impl PassReport {
             );
         }
     }
+
+    /// Passes in a row that failed, this one included. `before` is the count
+    /// before it. A completed image resets the count. A pass with neither a
+    /// completed image nor a failure leaves it as it was.
+    fn failing_passes(&self, before: u32) -> u32 {
+        if self.completed > 0 {
+            0
+        } else if self.failed > 0 || self.stopped {
+            before.saturating_add(1)
+        } else {
+            before
+        }
+    }
 }
 
 impl OcrBackfill {
+    pub(crate) fn new(storage: Arc<Storage>, live: Arc<LiveOcr>) -> Self {
+        Self {
+            storage,
+            ocr: OcrClient::new(),
+            exe: Exe::at(std::env::current_exe().unwrap_or_default()),
+            live,
+        }
+    }
+
+    /// Runs passes until `cancel` fires. The first starts at once. Returning
+    /// drops the OCR call in progress and the client, which kills the child.
+    pub(crate) async fn run(mut self, cancel: CancellationToken) {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            _ = self.passes() => {}
+        }
+        log::info!("OCR backfill exiting");
+    }
+
+    async fn passes(&mut self) {
+        let mut failing_passes = 0;
+        loop {
+            failing_passes = self.pass().await.failing_passes(failing_passes);
+            tokio::time::sleep(pass_wait(failing_passes)).await;
+        }
+    }
+
     /// One walk over the pending rows, then ends the child.
     async fn pass(&mut self) -> PassReport {
         let mut report = PassReport::default();
@@ -153,6 +237,12 @@ impl OcrBackfill {
                 break;
             }
         }
+        // A child of another build would write over the model cache that the
+        // live worker is using.
+        if self.exe.has_changed() {
+            log::warn!("OCR backfill is off until the daemon restarts: its binary has changed");
+            return Some(OcrOutcome::Stop);
+        }
         let result = self.ocr.extract(&row.image_path).await;
         Some(record_ocr(&self.storage, row.id, &row.image_path, result).await)
     }
@@ -161,8 +251,6 @@ impl OcrBackfill {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
-    use std::time::Duration;
 
     use chronicle_storage::StorageConfig;
     use tokio::sync::mpsc;
@@ -219,6 +307,7 @@ done"#;
         OcrBackfill {
             storage: Arc::clone(storage),
             ocr: ocr_worker::scripted(script, LONG, LONG),
+            exe: Exe::at(std::env::current_exe().unwrap()),
             live: Arc::new(live),
         }
     }
@@ -701,5 +790,195 @@ done"#;
         let (storage, _dir) = temp_storage().await;
         rename_table(&storage, "screenshots", "moved");
         assert!(backfill(&storage, SCRIPT).pass().await.stopped);
+    }
+
+    fn report(completed: usize, failed: usize, stopped: bool) -> PassReport {
+        PassReport {
+            completed,
+            failed,
+            stopped,
+            ..PassReport::default()
+        }
+    }
+
+    #[test]
+    fn the_wait_doubles_to_an_hour_and_a_completed_image_resets_it() {
+        let mut failing_passes = 0;
+        let mut wait_after = |report: PassReport| {
+            failing_passes = report.failing_passes(failing_passes);
+            pass_wait(failing_passes).as_secs() / 60
+        };
+        assert_eq!(wait_after(report(0, 0, false)), 10);
+        for minutes in [10, 20, 40, 60, 60] {
+            assert_eq!(wait_after(report(0, 3, true)), minutes);
+        }
+        assert_eq!(wait_after(report(1, 3, true)), 10);
+        assert_eq!(wait_after(report(0, 1, false)), 10);
+        assert_eq!(wait_after(report(0, 0, true)), 20, "an early end counts");
+        let only_gave_up = PassReport {
+            gave_up: 2,
+            outside: 1,
+            ..PassReport::default()
+        };
+        assert_eq!(wait_after(only_gave_up), 20, "the wait stays as it was");
+        assert_eq!(wait_after(report(0, 0, false)), 20);
+        assert_eq!(wait_after(report(0, 1, false)), 40);
+        assert_eq!(pass_wait(u32::MAX), MAX_PASS_WAIT);
+    }
+
+    /// The task and its `launched` workers share one 1 s deadline.
+    async fn assert_cancel_ends(
+        task: tokio::task::JoinHandle<()>,
+        cancel: &CancellationToken,
+        pids: &Path,
+        launched: usize,
+    ) {
+        assert!(!task.is_finished());
+        let pids = read_pids(pids);
+        assert_eq!(pids.len(), launched);
+        cancel.cancel();
+        let limit = tokio::time::Instant::now() + Duration::from_secs(1);
+        tokio::time::timeout_at(limit, task)
+            .await
+            .expect("the task outlived the cancel")
+            .unwrap();
+        let gone = async {
+            while pids.iter().any(|&pid| is_running(pid)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout_at(limit, gone)
+            .await
+            .expect("a worker outlived the task");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_ocr_ends_the_task_and_costs_no_attempt() {
+        let (storage, dir) = temp_storage().await;
+        let rows = store_all(&storage, &[b"a"]).await;
+        let pids = dir.path().join("pids");
+        // Adds its pid once it holds the image, and never replies.
+        let script = format!(
+            "read -r len; dd bs=1 count=\"$len\" >/dev/null 2>&1; echo $$ >> '{}'; exec sleep 600",
+            pids.display()
+        );
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(backfill(&storage, &script).run(cancel.clone()));
+        wait_for("no worker took the image", || !read_pids(&pids).is_empty()).await;
+        assert_cancel_ends(task, &cancel, &pids, 1).await;
+        assert_eq!(ocr_state(&storage, rows[0]), (false, None, 0));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_the_image_read_ends_the_task() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let (storage, dir) = temp_storage().await;
+        let (_, stuck) = store_image(&storage, 1, b"").await;
+        std::fs::remove_file(&stuck).unwrap();
+        let fifo = std::ffi::CString::new(stuck.to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a valid C string for its call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        store_image(&storage, 2, b"a").await;
+        let pids = dir.path().join("pids");
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(backfill(&storage, &with_pids(&pids)).run(cancel.clone()));
+        // This open works only while a reader has the FIFO open. The read then
+        // blocks until `writer` drops.
+        let mut writer = None;
+        wait_for("the read never started", || {
+            writer = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&stuck)
+                .ok();
+            writer.is_some()
+        })
+        .await;
+        assert_cancel_ends(task, &cancel, &pids, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_live_ocr_is_busy_ends_the_task() {
+        let (storage, dir) = temp_storage().await;
+        store_all(&storage, &[b"a"]).await;
+        let pids = dir.path().join("pids");
+        let live = Arc::new(LiveOcr::new());
+        let backfill = OcrBackfill {
+            live: Arc::clone(&live),
+            ..backfill(&storage, &with_pids(&pids))
+        };
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(backfill.run(cancel.clone()));
+        wait_for("it never waited", || live.has_waiter()).await;
+        assert_cancel_ends(task, &cancel, &pids, 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_the_back_off_ends_the_task() {
+        let (storage, dir) = temp_storage().await;
+        let rows = store_all(&storage, &[b"a", b"b"]).await;
+        let pids = dir.path().join("pids");
+        // Exits before any text, so the next launch waits 30 s.
+        let script = format!(
+            "echo $$ >> '{}'; read -r len; dd bs=1 count=\"$len\" >/dev/null 2>&1",
+            pids.display()
+        );
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(backfill(&storage, &script).run(cancel.clone()));
+        wait_for("the first image never failed", || {
+            ocr_state(&storage, rows[1]).2 == 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_cancel_ends(task, &cancel, &pids, 1).await;
+        assert_eq!(attempts(&storage, &rows), [0, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_the_child_is_being_ended_ends_the_task() {
+        let (storage, dir) = temp_storage().await;
+        let rows = store_all(&storage, &[b"a"]).await;
+        let pids = dir.path().join("pids");
+        // Ignores end of file, so ending it takes 5 s.
+        let script = format!(
+            "echo $$ >> '{}'; read -r len; dd bs=1 count=\"$len\" >/dev/null 2>&1; printf '{{\"text\":\"t\"}}\\n'; exec sleep 600",
+            pids.display()
+        );
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(backfill(&storage, &script).run(cancel.clone()));
+        wait_for("the image never ran", || ocr_state(&storage, rows[0]).0).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(is_running(read_pids(&pids)[0]));
+        assert_cancel_ends(task, &cancel, &pids, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_between_passes_ends_the_task() {
+        let (storage, dir) = temp_storage().await;
+        let pids = dir.path().join("pids");
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(backfill(&storage, &with_pids(&pids)).run(cancel.clone()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_cancel_ends(task, &cancel, &pids, 0).await;
+    }
+
+    #[tokio::test]
+    async fn an_app_update_ends_each_pass_and_changes_no_row() {
+        let (storage, dir) = temp_storage().await;
+        let rows = store_all(&storage, &[b"a"]).await;
+        let pids = dir.path().join("pids");
+        let (app, update) = (dir.path().join("app"), dir.path().join("update"));
+        std::fs::write(&app, b"old").unwrap();
+        std::fs::write(&update, b"new").unwrap();
+        let mut backfill = OcrBackfill {
+            exe: Exe::at(app.clone()),
+            ..backfill(&storage, &with_pids(&pids))
+        };
+        std::fs::rename(&update, &app).unwrap();
+        assert_eq!(backfill.pass().await, report(0, 0, true));
+        std::fs::remove_file(&app).unwrap();
+        assert_eq!(backfill.pass().await, report(0, 0, true));
+        assert!(!pids.exists(), "a child started from the new app");
+        assert_eq!(ocr_state(&storage, rows[0]), (false, None, 0));
     }
 }

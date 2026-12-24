@@ -1,11 +1,7 @@
 pub mod backfill;
 pub mod counters;
 pub mod metadata;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "main starts it in a later commit")
-)]
-mod ocr_backfill;
+pub(crate) mod ocr_backfill;
 pub mod sinks;
 
 use std::path::{Path, PathBuf};

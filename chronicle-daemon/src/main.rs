@@ -1104,6 +1104,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         backfill_tx,
         cancel.clone(),
     ));
+    let ocr_backfill =
+        pipeline::ocr_backfill::OcrBackfill::new(Arc::clone(&storage), Arc::clone(&live_ocr));
+    let ocr_backfill_handle = tokio::spawn(ocr_backfill.run(cancel.clone()));
     let audio_store_handle = tokio::spawn(pipeline::audio_store_loop(
         audio_storage,
         audio_rx,
@@ -1854,6 +1857,11 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         shutdown_failed = true;
         log::error!("Backfill task failed: {e}");
     }
+    // It ended when `cancel` fired, and its OCR child with it.
+    if let Err(e) = ocr_backfill_handle.await {
+        shutdown_failed = true;
+        log::error!("OCR backfill task failed: {e}");
+    }
 
     // Transcription drains LAST, and that ordering is load-bearing.
     // `audio_pipeline.stop()` above flushed the session's final partial segments
@@ -1874,10 +1882,11 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         // never the sole consumer of, and is less so now that the provision
         // wait above can add up to 5s. The other steps between them
         // (`ipc_server.shutdown`, the engine stop in `supervisor.shutdown`,
-        // `stop_ocr`, the bridge join, the audio-store await, the backfill
-        // join) have no ceiling of their own. The store loop join in `supervisor.shutdown`
-        // stops at `STOP_JOIN_LIMIT`. The loop watchdog ends the process if the
-        // whole shutdown outruns `SIGNAL_DEADLINE` or `SHUTDOWN_LIMIT`.
+        // `stop_ocr`, the bridge join, the audio-store await, the two backfill
+        // joins) have no ceiling of their own. The store loop join in
+        // `supervisor.shutdown` stops at `STOP_JOIN_LIMIT`. The loop watchdog ends
+        // the process if the whole shutdown outruns `SIGNAL_DEADLINE` or
+        // `SHUTDOWN_LIMIT`.
         // The three graces (provision, drain, cleanup) differ in what expiry
         // does. The provision wait
         // aborts its task, though not a `spawn_blocking` load already running.
