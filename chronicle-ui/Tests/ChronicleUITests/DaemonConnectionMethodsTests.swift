@@ -173,10 +173,15 @@ struct DaemonConnectionMethodsTests {
         _ = try await conn.requestStatus()
         let session = try #require(conn.sessionForTesting)
         let change = Task { try await conn.setRetention(days: 90, confirmed: false) }
-        await waitUntil { session.isAwaitingReply }
+        try #require(await waitUntil { session.isAwaitingReply })
+        // Stays on the main queue, so it runs before the caller resumes.
+        // `Task.yield()` leaves the main actor and can lose that race.
+        @MainActor func disconnectOnceDelivered() {
+            guard session.isAwaitingReply else { return conn.disconnect() }
+            DispatchQueue.main.async { disconnectOnceDelivered() }
+        }
+        disconnectOnceDelivered()
         sendReply.signal()
-        while session.isAwaitingReply { await Task.yield() }
-        conn.disconnect()
 
         let response = try await change.value
         _ = await daemonTask.value
