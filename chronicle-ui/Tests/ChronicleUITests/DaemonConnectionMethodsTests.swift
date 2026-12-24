@@ -124,11 +124,18 @@ struct DaemonConnectionMethodsTests {
         {"type":"set_retention","ok":false,"retention":{"kind":"days","value":30},\
         "needs_confirmation":{"screenshots":3,"audio_segments":1,"cutoff_ms":1700000000000}}
         """
+        let status = """
+        {"type":"status","ok":true,"data":{"uptime_secs":1,"version":"t",\
+        "storage":{"db_size_bytes":1,"total_disk_usage_bytes":2,"screenshot_count":3,\
+        "audio_segment_count":4,"oldest_entry_ms":null,"retention":{"kind":"days","value":30}}}}
+        """
         let daemonTask = blockingServer {
+            respondToOneRequest(on: serverFD, with: status)
             respondToOneRequest(on: serverFD, with: reply)
             Darwin.close(serverFD)
         }
 
+        _ = try await conn.requestStatus()
         let response = try await conn.setRetention(days: 7, confirmed: false)
         _ = await daemonTask.value
 
@@ -136,6 +143,74 @@ struct DaemonConnectionMethodsTests {
         #expect(response.retention == .days(30))
         #expect(response.needsConfirmation
             == RetentionLoss(screenshots: 3, audioSegments: 1, cutoffMs: 1_700_000_000_000))
+        #expect(conn.lastStatus?.data.storage?.retention == .days(30))
+    }
+
+    /// The session ends after the reply lands but before the caller resumes.
+    @Test("a setRetention reply from an ended session leaves Status alone")
+    func setRetentionReplyFromAnEndedSession() async throws {
+        let pair = try SocketPairHelper.make()
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let serverFD = pair.serverFD
+
+        let status = """
+        {"type":"status","ok":true,"data":{"uptime_secs":1,"version":"t",\
+        "storage":{"db_size_bytes":1,"total_disk_usage_bytes":2,"screenshot_count":3,\
+        "audio_segment_count":4,"oldest_entry_ms":null,"retention":{"kind":"days","value":30}}}}
+        """
+        let reply = """
+        {"type":"set_retention","ok":true,"retention":{"kind":"days","value":90},"needs_confirmation":null}
+        """
+        let sendReply = DispatchSemaphore(value: 0)
+        let daemonTask = blockingServer {
+            respondToOneRequest(on: serverFD, with: status)
+            _ = readLineSync(from: serverFD)
+            _ = sendReply.wait(timeout: .now() + 10)
+            writeAll(reply + "\n", to: serverFD)
+            Darwin.close(serverFD)
+        }
+
+        _ = try await conn.requestStatus()
+        let session = try #require(conn.sessionForTesting)
+        let change = Task { try await conn.setRetention(days: 90, confirmed: false) }
+        await waitUntil { session.isAwaitingReply }
+        sendReply.signal()
+        while session.isAwaitingReply { await Task.yield() }
+        conn.disconnect()
+
+        let response = try await change.value
+        _ = await daemonTask.value
+        #expect(response.retention == .days(90), "the reply did arrive")
+        #expect(conn.lastStatus?.data.storage?.retention == .days(30))
+    }
+
+    @Test("replacingRetention changes the period and nothing else")
+    func replacingRetentionKeepsEveryOtherField() {
+        func status(_ retention: Retention) -> StatusResponse {
+            StatusResponse(
+                type: "status", ok: true,
+                data: StatusData(
+                    uptimeSecs: 1, version: "v",
+                    capture: CaptureStats(
+                        state: "running", activeDisplays: 2, framesCaptured: 3,
+                        framesDropped: 4, framesProcessed: 5, framesFailed: 6, paused: true),
+                    ocr: OcrStats(enqueued: 7, dropped: 8),
+                    audio: AudioStats(segmentsPersisted: 9, micState: .on),
+                    storage: StorageStats(
+                        dbSizeBytes: 10, totalDiskUsageBytes: 11, screenshotCount: 12,
+                        audioSegmentCount: 13, oldestEntryMs: 14, retention: retention,
+                        mediaServed: 15, mediaAbsent: 16),
+                    transcription: TranscriptionStats(
+                        state: .ready, variant: "small", loadedVariant: "base", error: "e",
+                        downloadBytes: 17, downloadTotalBytes: 18, models: []),
+                    permissions: Permissions(
+                        screenRecording: .denied, screenRecordingCheckedAtMs: 19,
+                        microphone: .authorized, microphoneCheckedAtMs: 20)))
+        }
+        // The types aren't Equatable. Their descriptions name every field.
+        let changed = String(describing: status(.days(30)).replacingRetention(.days(90)))
+        #expect(changed == String(describing: status(.days(90))))
+        #expect(changed != String(describing: status(.days(30))), "the text shows the period")
     }
 
     @Test("getScreenshot returns a hit when daemon finds the id")
