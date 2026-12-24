@@ -294,8 +294,8 @@ fn stepped(stretches: &[Stretch], placed: &[Placed], from: i64, to: i64, step: i
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakReason {
     Ended(EndReason),
-    /// Another display was recorded in this break, and this one was not. After a
-    /// stop with a reason, it holds to the end of the break, even once the other
+    /// Another display was recorded after this one stopped. After a stop with a
+    /// reason, it holds to the end of the break, even once the other
     /// display stops too.
     NotRecorded,
 }
@@ -318,7 +318,8 @@ pub struct Break {
     pub parts: Vec<BreakPart>,
 }
 
-/// When spans began, sorted. An empty span recorded nothing, so it doesn't count.
+/// When spans began, sorted. Empty spans are left out, though pictures after a
+/// crash can still give one recorded time.
 pub fn starts<'a>(spans: impl IntoIterator<Item = &'a Stretch>) -> Vec<i64> {
     let mut out: Vec<i64> = spans
         .into_iter()
