@@ -30,6 +30,7 @@ final class RetentionModel {
     /// can't change to another period.
     func choose(_ days: Int64, using daemon: any RetentionDaemonClient) async {
         guard !isAsking else { return }
+        isWindowOpen = true
         await send(days, confirmed: false, using: daemon)
     }
 

@@ -147,9 +147,8 @@ struct RetentionModelTests {
         await model.choose(7, using: daemon)
         #expect(!model.isAsking)
 
-        model.settingsOpened()
         await model.choose(7, using: daemon)
-        #expect(model.isAsking, "a reopened window can ask again")
+        #expect(model.isAsking, "a pick means the window is open again")
         model.settingsClosed()
         #expect(!model.isAsking)
     }
