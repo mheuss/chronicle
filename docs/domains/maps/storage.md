@@ -13,7 +13,7 @@
 - inside: decoded WAV copies of audio segments for playback, and their cleanup — `chronicle-daemon/crates/storage/src/playback_cache.rs` — `PlaybackCache`
 - inside: the rules for playing stored audio on one clock timeline: runs, range plans, silence, and mixing — `chronicle-daemon/crates/storage/src/playback_timeline.rs` — `plan_range`
 - inside: where a captured file lands, bucketed by date — `chronicle-daemon/crates/storage/src/files.rs` — `screenshot_path`
-- inside: row access for each capture kind — `chronicle-daemon/crates/storage/src/screenshots.rs` — `update_ocr_text`
+- inside: row access for each capture kind — `chronicle-daemon/crates/storage/src/screenshots.rs` — `complete_ocr`
 - inside: deleting rows past the cutoff, in batches, interruptibly — `chronicle-daemon/crates/storage/src/retention.rs` — `run_cleanup_interruptible`
 - inside: the error vocabulary every caller matches on — `chronicle-daemon/crates/storage/src/error.rs` — `StorageError`
 - inside: absorbed from the `search` candidate on 2026-09-17 — FTS5 queries over both index tables, user-input sanitization and snippet extraction — `chronicle-daemon/crates/storage/src/search.rs` — `sanitize_fts5_query`

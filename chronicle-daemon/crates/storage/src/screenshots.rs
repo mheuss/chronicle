@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use rusqlite::{Connection, Row, params};
 
 use crate::error::Result;
@@ -79,18 +81,23 @@ pub(crate) fn get_timeline(
     Ok(results)
 }
 
-pub(crate) fn update_ocr_text(conn: &Connection, id: i64, ocr_text: &str) -> Result<()> {
-    let rows_affected = conn.execute(
-        "UPDATE screenshots SET ocr_text = ?1 WHERE id = ?2",
-        params![ocr_text, id],
+/// Text applies only to a row without text, and an empty result only to a row
+/// that has not completed. False when nothing changed.
+pub(crate) fn complete_ocr(
+    conn: &Connection,
+    id: i64,
+    image_path: &Path,
+    text: &str,
+) -> Result<bool> {
+    let text = Some(text).filter(|t| !t.trim().is_empty());
+    let changed = conn.execute(
+        "UPDATE screenshots
+         SET ocr_text = ?1, ocr_completed_at = unixepoch('subsec') * 1000
+         WHERE id = ?2 AND image_path = ?3 AND ocr_text IS NULL
+           AND (?1 IS NOT NULL OR ocr_completed_at IS NULL)",
+        params![text, id, image_path.to_string_lossy()],
     )?;
-    if rows_affected == 0 {
-        return Err(crate::error::StorageError::Other(format!(
-            "not found: id {}",
-            id
-        )));
-    }
-    Ok(())
+    Ok(changed > 0)
 }
 
 #[cfg(test)]
@@ -176,18 +183,6 @@ mod tests {
     }
 
     #[test]
-    fn update_ocr_text_updates_existing_row() {
-        let conn = setup_db();
-        let meta = sample_meta();
-        let id = insert(&conn, &meta).unwrap();
-
-        update_ocr_text(&conn, id, "Updated OCR content").unwrap();
-
-        let screenshot = get(&conn, id).unwrap();
-        assert_eq!(screenshot.ocr_text.as_deref(), Some("Updated OCR content"));
-    }
-
-    #[test]
     fn insert_triggers_fts_index() {
         let conn = setup_db();
         let meta = sample_meta(); // ocr_text = "Hello world login button"
@@ -210,41 +205,123 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn update_ocr_text_nonexistent_id_returns_error() {
-        let conn = setup_db();
-        let result = update_ocr_text(&conn, 9999, "some text");
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("not found: id 9999"));
+    /// Insert a row with no text, as capture does.
+    fn insert_textless(conn: &Connection, image_path: &str) -> i64 {
+        let meta = ScreenshotMetadata {
+            image_path: image_path.into(),
+            ocr_text: None,
+            ..sample_meta()
+        };
+        insert(conn, &meta).unwrap()
+    }
+
+    fn now_ms() -> i64 {
+        let now = std::time::SystemTime::now();
+        let since = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+        since.as_millis() as i64
+    }
+
+    /// Whether OCR completed, the stored text, and the failed attempts.
+    fn ocr_state(conn: &Connection, id: i64) -> (bool, Option<String>, i64) {
+        conn.query_row(
+            "SELECT ocr_completed_at IS NOT NULL, ocr_text, ocr_attempts
+             FROM screenshots WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// Replace the row at `id` with a different image at `new_path`, as SQLite
+    /// does when it reuses a deleted row's id.
+    fn replace_row(conn: &Connection, id: i64, new_path: &str) {
+        conn.execute("DELETE FROM screenshots WHERE id = ?1", params![id])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO screenshots (id, timestamp, display_id, image_path)
+             VALUES (?1, 1, 'd', ?2)",
+            params![id, new_path],
+        )
+        .unwrap();
+    }
+
+    fn matches(conn: &Connection, word: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM screenshots_fts WHERE screenshots_fts MATCH ?1",
+            params![word],
+            |r| r.get(0),
+        )
+        .unwrap()
     }
 
     #[test]
-    fn update_ocr_triggers_fts_reindex() {
+    fn complete_ocr_makes_text_searchable() {
         let conn = setup_db();
-        let meta = sample_meta(); // ocr_text = "Hello world login button"
+        let path = Path::new("/a.heif");
+        let id = insert_textless(&conn, "/a.heif");
+        assert_eq!(matches(&conn, "dashboard"), 0);
+
+        let before = now_ms();
+        assert!(complete_ocr(&conn, id, path, "Dashboard settings").unwrap());
+        let after = now_ms();
+
+        assert_eq!(
+            ocr_state(&conn, id),
+            (true, Some("Dashboard settings".into()), 0)
+        );
+        assert_eq!(matches(&conn, "dashboard"), 1);
+        let completed_at: i64 = conn
+            .query_row("SELECT ocr_completed_at FROM screenshots", [], |r| r.get(0))
+            .unwrap();
+        assert!((before..=after).contains(&completed_at), "{completed_at}");
+        conn.execute_batch(
+            "INSERT INTO screenshots_fts(screenshots_fts, rank) VALUES('integrity-check', 1)",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn complete_ocr_records_blank_text_as_no_text() {
+        let conn = setup_db();
+        for (path, text) in [("/a.heif", ""), ("/b.heif", " \n\t")] {
+            let id = insert_textless(&conn, path);
+            assert!(complete_ocr(&conn, id, Path::new(path), text).unwrap());
+            assert_eq!(ocr_state(&conn, id), (true, None, 0), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_text_stays_and_replaces_an_empty_result() {
+        let conn = setup_db();
+        let path = Path::new("/a.heif");
+        let id = insert_textless(&conn, "/a.heif");
+        assert!(complete_ocr(&conn, id, path, "").unwrap());
+        assert!(!complete_ocr(&conn, id, path, "").unwrap());
+        assert!(complete_ocr(&conn, id, path, "first").unwrap());
+        assert!(!complete_ocr(&conn, id, path, "second").unwrap());
+        assert!(!complete_ocr(&conn, id, path, "").unwrap());
+        assert_eq!(ocr_state(&conn, id), (true, Some("first".into()), 0));
+    }
+
+    #[test]
+    fn complete_ocr_keeps_text_from_before_migration_005() {
+        let conn = setup_db();
+        let meta = sample_meta();
         let id = insert(&conn, &meta).unwrap();
+        for text in ["new", ""] {
+            assert!(!complete_ocr(&conn, id, Path::new(&meta.image_path), text).unwrap());
+        }
+        assert_eq!(ocr_state(&conn, id), (false, meta.ocr_text, 0));
+    }
 
-        update_ocr_text(&conn, id, "Dashboard settings panel").unwrap();
-
-        // Old term should be gone
-        let old_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM screenshots_fts WHERE screenshots_fts MATCH 'login'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(old_count, 0);
-
-        // New term should be present
-        let new_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM screenshots_fts WHERE screenshots_fts MATCH 'dashboard'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(new_count, 1);
+    #[test]
+    fn complete_ocr_ignores_a_missing_row_and_another_image() {
+        let conn = setup_db();
+        let old = Path::new("/old.heif");
+        let id = insert_textless(&conn, "/old.heif");
+        assert!(!complete_ocr(&conn, id + 1, old, "text").unwrap());
+        replace_row(&conn, id, "/new.heif");
+        assert!(!complete_ocr(&conn, id, old, "text").unwrap());
+        assert_eq!(ocr_state(&conn, id), (false, None, 0));
     }
 }

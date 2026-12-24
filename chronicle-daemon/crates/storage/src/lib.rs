@@ -187,12 +187,15 @@ impl Storage {
         .await?
     }
 
-    /// Attach or replace the OCR text for a screenshot.
-    pub async fn update_ocr_text(&self, id: i64, ocr_text: String) -> Result<()> {
+    /// Record that OCR finished for the row at `id` holding `image_path`.
+    /// Blank text means OCR found none. Returns false when nothing changed: the
+    /// row is gone, holds another image, or already has a result that stays.
+    pub async fn complete_ocr(&self, id: i64, image_path: &Path, text: String) -> Result<bool> {
         let pool = self.pool.clone();
+        let image_path = image_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            screenshots::update_ocr_text(&conn, id, &ocr_text)
+            screenshots::complete_ocr(&conn, id, &image_path, &text)
         })
         .await?
     }

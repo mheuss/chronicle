@@ -170,13 +170,13 @@ pub async fn ocr_loop(
             break;
         };
         match ocr.extract(&image_path).await {
-            Ok(Reply::Text(text)) => {
-                if !text.is_empty()
-                    && let Err(e) = storage.update_ocr_text(row_id, text).await
-                {
-                    log::error!("Failed to store OCR text for screenshot {row_id}: {e}");
+            Ok(Reply::Text(text)) => match storage.complete_ocr(row_id, &image_path, text).await {
+                Ok(true) => {}
+                Ok(false) => log::debug!("OCR result for screenshot {row_id} not stored"),
+                Err(e) => {
+                    log::error!("Failed to store the OCR result for screenshot {row_id}: {e}");
                 }
-            }
+            },
             Ok(Reply::Error(e)) => log::warn!("OCR failed for screenshot {row_id}: {e}"),
             Err(e) => log::warn!("OCR failed for screenshot {row_id}: {e}"),
         }
@@ -732,50 +732,68 @@ mod tests {
 
     const OCR_LIMIT: Duration = Duration::from_secs(30);
 
-    /// Runs `ocr_loop` over one screenshot per path, with a worker that runs
-    /// `script`. `later_limit` is the time limit after a worker's first text.
-    /// Returns each screenshot's stored text.
-    async fn ocr_texts(
-        script: &str,
-        contents: &[&[u8]],
-        later_limit: Duration,
-    ) -> Vec<Option<String>> {
+    /// Writes `contents` as an image in the screenshots folder, and inserts a
+    /// row for it with no text.
+    pub(crate) async fn store_image(
+        storage: &Storage,
+        timestamp: i64,
+        contents: &[u8],
+    ) -> (i64, PathBuf) {
+        let path = storage
+            .allocate_screenshot_path(timestamp, "display1")
+            .await
+            .unwrap();
+        std::fs::write(&path, contents).unwrap();
+        let row_id = insert_test_screenshot(storage, path.to_str().unwrap(), timestamp).await;
+        (row_id, path)
+    }
+
+    /// Whether OCR completed, the stored text, and the failed attempts.
+    pub(crate) type OcrState = (bool, Option<String>, i64);
+
+    pub(crate) fn ocr_state(storage: &Storage, row_id: i64) -> OcrState {
+        rusqlite::Connection::open(storage.base_dir().join("chronicle.db"))
+            .unwrap()
+            .query_row(
+                "SELECT ocr_completed_at IS NOT NULL, ocr_text, ocr_attempts
+                 FROM screenshots WHERE id = ?1",
+                [row_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    /// Runs `ocr_loop` over one screenshot per item of `contents`, with a
+    /// worker that runs `script`. `later_limit` is the time limit after a
+    /// worker's first text. Returns each row's state afterwards.
+    async fn ocr_states(script: &str, contents: &[&[u8]], later_limit: Duration) -> Vec<OcrState> {
         let (storage, _dir) = temp_storage().await;
         let (ocr_tx, ocr_rx) = mpsc::channel(32);
         let mut rows = Vec::new();
-        let mut keep = Vec::new();
         for (i, bytes) in contents.iter().enumerate() {
-            let mut f = tempfile::NamedTempFile::new().unwrap();
-            std::io::Write::write_all(&mut f, bytes).unwrap();
-            let path = f.path().to_str().unwrap().to_owned();
-            let row_id =
-                insert_test_screenshot(&storage, &path, 1_700_000_000_000 + i as i64).await;
-            ocr_tx.try_send((row_id, PathBuf::from(&path))).unwrap();
+            let (row_id, path) = store_image(&storage, 1_700_000_000_000 + i as i64, bytes).await;
+            ocr_tx.try_send((row_id, path)).unwrap();
             rows.push(row_id);
-            keep.push(f);
         }
         drop(ocr_tx); // close channel so loop exits after processing
 
         let ocr = ocr_worker::scripted(script, OCR_LIMIT, later_limit);
         ocr_loop(storage.clone(), ocr_rx, ocr).await;
 
-        let mut texts = Vec::new();
-        for row_id in rows {
-            texts.push(storage.get_screenshot(row_id).await.unwrap().ocr_text);
-        }
-        texts
+        rows.into_iter().map(|id| ocr_state(&storage, id)).collect()
     }
 
     #[tokio::test]
     async fn ocr_loop_stores_extracted_text() {
-        let texts = ocr_texts(ocr_worker::HANGS_ON_HANG, &[b"a.heif"], OCR_LIMIT).await;
-        assert_eq!(texts, [Some("saw a.heif".into())]);
+        let states = ocr_states(ocr_worker::HANGS_ON_HANG, &[b"a.heif"], OCR_LIMIT).await;
+        assert_eq!(states, [(true, Some("saw a.heif".into()), 0)]);
     }
 
     #[tokio::test]
-    async fn ocr_loop_skips_empty_text() {
+    async fn ocr_loop_completes_an_image_with_no_text() {
         let script = r#"while read -r len; do dd bs=1 count="$len" >/dev/null 2>&1; printf '{"text":""}\n'; done"#;
-        assert_eq!(ocr_texts(script, &[b"a.heif"], OCR_LIMIT).await, [None]);
+        let states = ocr_states(script, &[b"a.heif"], OCR_LIMIT).await;
+        assert_eq!(states, [(true, None, 0)]);
     }
 
     #[tokio::test]
@@ -784,22 +802,22 @@ mod tests {
 read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"error":"image not found"}\n'
 read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"text":"found"}\n'
 read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#;
-        let texts = ocr_texts(script, &[b"missing.heif", b"b.heif"], OCR_LIMIT).await;
-        assert_eq!(texts, [None, Some("found".into())]);
+        let states = ocr_states(script, &[b"missing.heif", b"b.heif"], OCR_LIMIT).await;
+        assert_eq!(states, [(false, None, 0), (true, Some("found".into()), 0)]);
     }
 
     #[tokio::test]
     async fn ocr_loop_stores_text_after_a_hung_call() {
         let contents: [&[u8]; 3] = [b"a.heif", b"hang.heif", b"b.heif"];
-        let texts = ocr_texts(
-            ocr_worker::HANGS_ON_HANG,
-            &contents,
-            Duration::from_millis(500),
-        )
-        .await;
+        let limit = Duration::from_millis(500);
+        let states = ocr_states(ocr_worker::HANGS_ON_HANG, &contents, limit).await;
         assert_eq!(
-            texts,
-            [Some("saw a.heif".into()), None, Some("saw b.heif".into())]
+            states,
+            [
+                (true, Some("saw a.heif".into()), 0),
+                (false, None, 0),
+                (true, Some("saw b.heif".into()), 0),
+            ]
         );
     }
 
@@ -825,9 +843,14 @@ while read -r len; do
 done"#,
             marker.display()
         );
-        let texts = ocr_texts(&script, &[b"a", b"b", b"c", b"d", b"e", b"f"], OCR_LIMIT).await;
-        let saw = |name: &str| Some(format!("saw {name}"));
-        assert_eq!(texts, [saw("a"), None, None, None, saw("e"), saw("f")]);
+        let contents: [&[u8]; 6] = [b"a", b"b", b"c", b"d", b"e", b"f"];
+        let states = ocr_states(&script, &contents, OCR_LIMIT).await;
+        let saw = |name: &str| (true, Some(format!("saw {name}")), 0);
+        let failed = || (false, None, 0);
+        assert_eq!(
+            states,
+            [saw("a"), failed(), failed(), failed(), saw("e"), saw("f")]
+        );
     }
 
     #[tokio::test(start_paused = true)]
