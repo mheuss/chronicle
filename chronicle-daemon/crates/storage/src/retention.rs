@@ -17,6 +17,11 @@ use crate::models::{CleanupOutcome, CleanupStats};
 /// gates that — re-run the measurements.
 pub(crate) const CLEANUP_BATCH_SIZE: usize = 500;
 
+/// The sleep after each full batch, so a waiting capture write gets the lock.
+/// SQLite's busy handler retries after at most 100 ms, and a write that misses
+/// every gap for `busy_timeout` fails and loses its capture.
+const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(110);
+
 /// Descriptor for a media table's columns. Parameterizes generic cleanup/sweep.
 struct MediaTable {
     table: &'static str,
@@ -171,6 +176,19 @@ pub(crate) fn run_cleanup_interruptible(
     window: &mut RunWindow,
     stop: &StopSignal,
 ) -> Result<CleanupStats> {
+    run_cleanup_with_pause(conn, media_mgr, window, stop, &|| {
+        std::thread::sleep(BATCH_PAUSE)
+    })
+}
+
+/// [`run_cleanup_interruptible`] with the pause passed in, for tests.
+fn run_cleanup_with_pause(
+    conn: &Connection,
+    media_mgr: &MediaManager,
+    window: &mut RunWindow,
+    stop: &StopSignal,
+    pause: &dyn Fn(),
+) -> Result<CleanupStats> {
     if window.cutoff.is_none() {
         return Ok(CleanupStats {
             outcome: CleanupOutcome::Disabled,
@@ -180,7 +198,7 @@ pub(crate) fn run_cleanup_interruptible(
 
     let mut stats = CleanupStats::default();
 
-    let shots = cleanup_media(conn, &SCREENSHOT_TABLE, media_mgr, window, stop)?;
+    let shots = cleanup_media(conn, &SCREENSHOT_TABLE, media_mgr, window, stop, pause)?;
     stats.screenshots_deleted += shots.deleted;
     stats.bytes_freed += shots.freed;
     if shots.stopped {
@@ -188,7 +206,7 @@ pub(crate) fn run_cleanup_interruptible(
         return Ok(stats);
     }
 
-    let audio = cleanup_media(conn, &AUDIO_TABLE, media_mgr, window, stop)?;
+    let audio = cleanup_media(conn, &AUDIO_TABLE, media_mgr, window, stop, pause)?;
     stats.audio_segments_deleted += audio.deleted;
     stats.bytes_freed += audio.freed;
     if audio.stopped {
@@ -226,6 +244,7 @@ fn cleanup_media(
     media_mgr: &MediaManager,
     window: &mut RunWindow,
     stop: &StopSignal,
+    pause: &dyn Fn(),
 ) -> Result<TableCleanup> {
     let mut deleted = 0usize;
     let mut freed = 0u64;
@@ -310,6 +329,10 @@ fn cleanup_media(
                 stopped: true,
             });
         }
+
+        // After the stop check, so a shutdown waits for a batch or a pause and
+        // never both. The connection stays checked out but holds no lock.
+        pause();
     }
 
     Ok(TableCleanup {
@@ -1934,6 +1957,7 @@ mod tests {
             &mgr,
             &mut up_to_now(),
             &stop_after(1),
+            &|| (),
         )
         .unwrap();
 
@@ -2018,6 +2042,106 @@ mod tests {
         );
     }
 
+    fn aged_shots(conn: &Connection, mgr: &MediaManager, batches: usize) {
+        for i in 0..CLEANUP_BATCH_SIZE * batches {
+            insert_aged_shot_with_file(conn, mgr, i);
+        }
+    }
+
+    #[test]
+    fn a_capture_can_write_in_the_pause_after_every_full_batch() {
+        let (dir, mgr) = temp_media_mgr();
+        let open = || {
+            let conn = Connection::open(dir.path().join("t.db")).unwrap();
+            schema::setup_connection(&conn).unwrap();
+            conn
+        };
+        let conn = open();
+        schema::migrate(&conn).unwrap();
+        aged_shots(&conn, &mgr, 3);
+        let capture = open();
+        // Fail at once if the run still holds a lock.
+        capture.pragma_update(None, "busy_timeout", 0).unwrap();
+
+        let left = std::cell::RefCell::new(Vec::new());
+        let never: StopSignal = Arc::new(|| false);
+        run_cleanup_with_pause(&conn, &mgr, &mut month(), &never, &|| {
+            insert_aged_audio(&capture, 1);
+            left.borrow_mut().push(surviving_shots(&capture) as usize);
+        })
+        .unwrap();
+
+        assert_eq!(
+            left.into_inner(),
+            [2 * CLEANUP_BATCH_SIZE, CLEANUP_BATCH_SIZE, 0]
+        );
+        assert_eq!(surviving_audio(&conn), 3);
+    }
+
+    #[test]
+    fn a_change_made_in_the_pause_applies_to_the_next_batch() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        aged_shots(&conn, &mgr, 3);
+        let never: StopSignal = Arc::new(|| false);
+
+        let stats = run_cleanup_with_pause(&conn, &mgr, &mut month(), &never, &|| {
+            conn.execute(
+                "UPDATE config SET value = '365' WHERE key = 'retention_days'",
+                [],
+            )
+            .unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(stats.screenshots_deleted, CLEANUP_BATCH_SIZE);
+    }
+
+    #[test]
+    fn a_stop_in_the_pause_deletes_nothing_more() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        aged_shots(&conn, &mgr, 3);
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop: StopSignal = {
+            let stopped = Arc::clone(&stopped);
+            Arc::new(move || stopped.load(AtomicOrdering::Relaxed))
+        };
+
+        let stats = run_cleanup_with_pause(&conn, &mgr, &mut month(), &stop, &|| {
+            stopped.store(true, AtomicOrdering::Relaxed);
+        })
+        .unwrap();
+
+        assert_eq!(stats.outcome, CleanupOutcome::StopObserved);
+        assert_eq!(stats.screenshots_deleted, CLEANUP_BATCH_SIZE);
+    }
+
+    #[test]
+    fn a_stop_during_a_batch_skips_the_pause() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        aged_shots(&conn, &mgr, 2);
+        run_cleanup_with_pause(&conn, &mgr, &mut month(), &stop_after(1), &|| {
+            panic!("a shutdown must not wait for the pause as well")
+        })
+        .unwrap();
+        assert_eq!(surviving_shots(&conn) as usize, CLEANUP_BATCH_SIZE);
+    }
+
+    /// The tests above bring their own pause. This one covers the real one. A
+    /// slow machine only makes the run longer, so it can't fail by chance.
+    #[test]
+    fn a_real_run_sleeps_after_every_full_batch() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        aged_shots(&conn, &mgr, 5);
+        let never: StopSignal = Arc::new(|| false);
+        let start = std::time::Instant::now();
+        run_cleanup_interruptible(&conn, &mgr, &mut month(), &never).unwrap();
+        assert!(start.elapsed() >= BATCH_PAUSE * 5);
+    }
+
     #[test]
     fn a_run_stops_within_one_batch_of_the_signal() {
         // NFR-1, stated executably: a run never deletes more than the batches
@@ -2094,7 +2218,15 @@ mod tests {
 
         let never: StopSignal = Arc::new(|| false);
         let start = std::time::Instant::now();
-        let out = cleanup_media(&conn, &SCREENSHOT_TABLE, &mgr, &mut up_to_now(), &never).unwrap();
+        let out = cleanup_media(
+            &conn,
+            &SCREENSHOT_TABLE,
+            &mgr,
+            &mut up_to_now(),
+            &never,
+            &|| (),
+        )
+        .unwrap();
         let elapsed = start.elapsed();
 
         // `freed` too: `cleanup_media` swallows unlink failures as warnings,
@@ -2131,7 +2263,8 @@ mod tests {
 
         let never: StopSignal = Arc::new(|| false);
         let start = std::time::Instant::now();
-        let out = cleanup_media(&conn, &AUDIO_TABLE, &mgr, &mut up_to_now(), &never).unwrap();
+        let out =
+            cleanup_media(&conn, &AUDIO_TABLE, &mgr, &mut up_to_now(), &never, &|| ()).unwrap();
         let elapsed = start.elapsed();
 
         println!(
@@ -2178,7 +2311,7 @@ mod tests {
                         && (declaration
                             || matches!(
                                 enclosing.as_deref(),
-                                Some("run_cleanup_interruptible" | "sweep_orphans")
+                                Some("run_cleanup_with_pause" | "sweep_orphans")
                             ));
                     if !allowed {
                         hits.push(format!(

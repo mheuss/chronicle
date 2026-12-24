@@ -223,6 +223,8 @@ rather than restarting it.
    `last_cleanup_ms`. For an invalid value it also logs
    `retention_days became unusable during a cleanup run`. A shorter period
    waits for the next run.
+   After each full batch the run sleeps for 110 ms and holds no lock. See
+   "Changing the period" below for why.
 4. Same loop for audio segments. If the screenshot pass stopped, the run
    returns without touching them.
 5. After the batches, the run reads the setting once more. It then drops its
@@ -235,8 +237,8 @@ rather than restarting it.
 
 Batching at 500 rows keeps SQLite transactions short, and the DELETE triggers
 clean up FTS entries automatically. It also bounds how much work a shutdown leaves
-in flight. A run ends within one batch of `cancel.cancel()`, plus at most one
-connection checkout and at most one `busy_timeout`, plus the reconcile. Those
+in flight. A run ends within one batch or one pause of `cancel.cancel()`, plus at
+most one connection checkout and at most one `busy_timeout`, plus the reconcile. Those
 terms are small in the ordinary case, but a run blocked in `pool.get()` waits
 r2d2's 30 second default. The reconcile waits for the playback cache lock. A
 prepare holds that lock through its decode. A range prepare also holds it
@@ -275,11 +277,28 @@ A change never starts a run. The daemon holds one lock while it stores the
 period and updates the cached Status. The 30-second Status refresher takes
 the same lock. An old period therefore can't be published over a new one.
 
-A purge runs while capture goes on. A test program measured the cost on a
-synthetic database. It held about 420,000 screenshots with small image files.
-The program deleted 75,000 screenshots and 15,000 audio segments in 15 seconds.
-Meanwhile it wrote rows at about 20 times the live rate. The longest wait for any write was
-122 ms.
+A purge runs while capture goes on. Both need SQLite's one write lock. A capture
+write that can't get it for 5 seconds fails, and the pipeline then deletes the
+captured file. SQLite doesn't queue a waiting write. The write sleeps and tries
+again, up to 100 ms later. Without a pause, a run took the lock back almost at
+once, and a write could miss every gap. That is why the run sleeps for 110 ms
+after each full batch.
+
+Deleting a screenshot also removes its text from the search index. More text
+makes a batch hold the lock for longer. A test program purged 20,000 synthetic
+screenshots while other tasks wrote rows:
+
+| Words per screenshot | Writers | Pause | Writes | Failed | Longest wait |
+|---|---|---|---|---|---|
+| 2,500 | 16 audio writers, 50 ms apart | none | 478 | 3 | 5,396 ms |
+| 2,500 | 16 audio writers, 50 ms apart | 110 ms | 11,778 | 0 | 2,497 ms |
+| 2,500 | 3 capture writers, 1 s apart, and 1 audio writer | none | 314 | 0 | 2,098 ms |
+| 2,500 | 3 capture writers, 1 s apart, and 1 audio writer | 110 ms | 1,786 | 0 | 941 ms |
+| 800 | 16 audio writers, 50 ms apart | none | 687 | 0 | 2,308 ms |
+| 800 | 16 audio writers, 50 ms apart | 110 ms | 3,386 | 0 | 1,027 ms |
+
+These numbers hold for this data on one Mac. They are not limits. At 2,500 words
+the pause made the purge take 16 seconds, up from 12.
 
 ### Stranded rows repair themselves
 
