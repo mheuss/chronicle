@@ -53,9 +53,9 @@ use crate::stall_watch::StallCheck;
 ///
 /// The unparseable-value warning that `parse_retention_days` used to log here
 /// every 30 seconds now fires at most once per cleanup run, in
-/// `chronicle-storage`. The first run is `CLEANUP_START_DELAY` after boot, so a
-/// daemon that lives under three minutes never mentions a corrupt setting at
-/// all.
+/// `chronicle-storage`. The first run is no sooner than `CLEANUP_START_DELAY`
+/// after boot, so a daemon that lives under three minutes never mentions a
+/// corrupt setting at all.
 async fn retention_for_snapshot(
     storage: &Storage,
     previous: Option<chronicle_ipc::Retention>,
