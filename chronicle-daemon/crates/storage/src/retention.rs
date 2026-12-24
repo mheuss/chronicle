@@ -2121,7 +2121,7 @@ mod tests {
     /// Without a pause between the tables, a change that waits on a short last
     /// screenshot batch could miss the lock and lose a whole audio batch.
     #[test]
-    fn a_change_made_during_a_short_screenshot_batch_spares_the_audio() {
+    fn a_change_in_the_pause_between_tables_spares_the_audio() {
         let conn = setup_db();
         let (_dir, mgr) = temp_media_mgr();
         insert_aged_shot_with_file(&conn, &mgr, 0);

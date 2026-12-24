@@ -139,7 +139,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// runs per table of 500 rows (`CLEANUP_BATCH_SIZE`) spanned 29-49 ms idle
 /// and 131 ms under load, so 4 x 131.2 = 524.8, rounded up to 600 ms. Sized
 /// to the loaded figure, because a machine shutting down is often a busy
-/// one.
+/// one. A stop can also wait out one pause between batches, which still fits.
 ///
 /// Do not raise this to silence the "cleanup still running" warning. No
 /// value here bounds anything: `busy_timeout` is 5000 ms
