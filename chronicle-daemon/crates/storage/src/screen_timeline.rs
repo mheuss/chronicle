@@ -318,14 +318,29 @@ pub struct Break {
     pub parts: Vec<BreakPart>,
 }
 
-/// The breaks of one display that touch `[lo, hi)`. `others` is the recorded
-/// time of every other display. `other_spans` is their merged spans. When this
-/// display's stop has a reason, they decide when another display was recorded
-/// again.
+/// When spans began, sorted. An empty span recorded nothing, so it doesn't count.
+pub fn starts<'a>(spans: impl IntoIterator<Item = &'a Stretch>) -> Vec<i64> {
+    let mut out: Vec<i64> = spans
+        .into_iter()
+        .filter(|s| s.start < s.end)
+        .map(|s| s.start)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// The breaks of one display that touch `[lo, hi)`.
+///
+/// `own` is its recorded time, with the nearest stretch on each side of the
+/// range. `own_spans` is its merged spans. `others` is the recorded time of every
+/// other display, merged. `other_starts` holds the [`starts`] of their spans,
+/// back to this display's last stop. When that stop has a reason, they decide
+/// when another display was recorded again.
 pub fn breaks(
     own: &[Stretch],
+    own_spans: &[Stretch],
     others: &[Stretch],
-    other_spans: &[Stretch],
+    other_starts: &[i64],
     lo: i64,
     hi: i64,
 ) -> Vec<Break> {
@@ -333,12 +348,12 @@ pub fn breaks(
         .into_iter()
         .map(|(a, b)| {
             let next = own.partition_point(|s| s.start < b);
-            let before = own[..next].iter().rev().find(|s| s.end <= a);
+            let before = next.checked_sub(1).map(|i| own[i]);
             let start = before.map(|s| s.end);
             Break {
                 start,
                 end: own.get(next).map(|s| s.start),
-                parts: parts(before.copied(), others, other_spans, a, b),
+                parts: parts(before, own_spans, others, other_starts, a, b),
             }
         })
         .collect()
@@ -346,19 +361,20 @@ pub fn breaks(
 
 fn parts(
     before: Option<Stretch>,
+    own_spans: &[Stretch],
     others: &[Stretch],
-    other_spans: &[Stretch],
+    other_starts: &[i64],
     a: i64,
     b: i64,
 ) -> Vec<BreakPart> {
     let part = |from, to, reason| BreakPart { from, to, reason };
     let elsewhere = Some(BreakReason::NotRecorded);
-    if let Some((stopped, reason)) = before.and_then(|s| Some((s.end, s.reason?))) {
-        let first = other_spans.partition_point(|s| s.start < stopped);
-        let again = other_spans[first..]
-            .iter()
-            .find(|s| s.end > s.start)
-            .map_or(b, |s| s.start.clamp(a, b));
+    if let Some((end, reason)) = before.and_then(|s| Some((s.end, s.reason?))) {
+        // A picture just after the stop can end the recorded time later than the span.
+        let ended = own_spans.partition_point(|s| s.end <= end);
+        let stopped = own_spans[..ended].last().map_or(end, |s| s.end);
+        let first = other_starts.partition_point(|&t| t < stopped);
+        let again = other_starts.get(first).map_or(b, |&t| t.clamp(a, b));
         return [
             part(a, again, Some(BreakReason::Ended(reason))),
             part(again, b, elsewhere),
@@ -383,7 +399,7 @@ fn parts(
 }
 
 /// Intervals joined where they overlap, touch, or lie within `gap`.
-pub fn join(intervals: impl IntoIterator<Item = (i64, i64)>, gap: i64) -> Vec<(i64, i64)> {
+fn join(intervals: impl IntoIterator<Item = (i64, i64)>, gap: i64) -> Vec<(i64, i64)> {
     let mut sorted: Vec<(i64, i64)> = intervals.into_iter().filter(|(a, b)| a < b).collect();
     sorted.sort_unstable();
     let mut out: Vec<(i64, i64)> = Vec::new();
@@ -414,7 +430,6 @@ pub struct Runs {
 /// nearest one on each side of it.
 pub fn runs(recorded: impl IntoIterator<Item = (i64, i64)>, lo: i64, hi: i64) -> Runs {
     let joined = join(recorded, GAP_MS);
-    let crosses = |t: i64| joined.iter().any(|&(a, b)| a < t && t < b);
     Runs {
         previous_end: joined
             .iter()
@@ -426,7 +441,7 @@ pub fn runs(recorded: impl IntoIterator<Item = (i64, i64)>, lo: i64, hi: i64) ->
             .iter()
             .map(|r| r.0)
             .find(|&start| start >= hi)
-            .filter(|_| !crosses(hi)),
+            .filter(|_| !joined.iter().any(|&(a, b)| a < hi && hi < b)),
         runs: joined
             .iter()
             .map(|&(a, b)| (a.max(lo), b.min(hi)))
@@ -854,7 +869,7 @@ mod tests {
         for reason in EndReason::ALL {
             let own = [stretch(0, 100, Some(reason)), stretch(500, 600, None)];
             assert_eq!(
-                breaks(&own, &[], &[], 200, 300),
+                breaks(&own, &own, &[], &[], 200, 300),
                 [Break {
                     start: Some(100),
                     end: Some(500),
@@ -868,7 +883,7 @@ mod tests {
     fn a_break_with_no_stored_reason_has_none() {
         let own = [stretch(0, 100, None)];
         assert_eq!(
-            breaks(&own, &[], &[], 50, 300),
+            breaks(&own, &own, &[], &[], 50, 300),
             [Break {
                 start: Some(100),
                 end: None,
@@ -880,7 +895,7 @@ mod tests {
     #[test]
     fn time_before_the_first_recording_is_a_break_with_no_start() {
         let own = [stretch(500, 600, None)];
-        let found = breaks(&own, &[], &[], 0, 550);
+        let found = breaks(&own, &own, &[], &[], 0, 550);
         assert_eq!((found[0].start, found[0].end), (None, Some(500)));
     }
 
@@ -892,14 +907,14 @@ mod tests {
             stretch(200, 300, Some(Paused)),
         ];
         assert_eq!(
-            breaks(&own, &other, &other, 0, 1_000)[0].parts,
+            breaks(&own, &own, &other, &starts(&other), 0, 1_000)[0].parts,
             [
                 part(100, 200, ended(Paused)),
                 part(200, 1_000, Some(BreakReason::NotRecorded)),
             ]
         );
         assert_eq!(
-            breaks(&own, &other, &other, 400, 500)[0].parts,
+            breaks(&own, &own, &other, &starts(&other), 400, 500)[0].parts,
             [part(400, 500, Some(BreakReason::NotRecorded))],
             "the answer holds past the other display's own stop"
         );
@@ -910,7 +925,7 @@ mod tests {
         let own = [stretch(0, 100, Some(Fault))];
         let other = [stretch(0, 115, Some(Fault)), stretch(200, 300, None)];
         assert_eq!(
-            breaks(&own, &other, &other, 0, 300)[0].parts,
+            breaks(&own, &own, &other, &starts(&other), 0, 300)[0].parts,
             [
                 part(100, 200, ended(Fault)),
                 part(200, 300, Some(BreakReason::NotRecorded)),
@@ -923,7 +938,7 @@ mod tests {
         let own = [stretch(0, 100, None)];
         let other = [stretch(150, 200, Some(Paused)), stretch(250, 260, None)];
         assert_eq!(
-            breaks(&own, &other, &other, 0, 300)[0].parts,
+            breaks(&own, &own, &other, &starts(&other), 0, 300)[0].parts,
             [
                 part(100, 150, None),
                 part(150, 200, Some(BreakReason::NotRecorded)),
@@ -977,7 +992,7 @@ mod tests {
         let own = [stretch(0, 100, Some(Paused))];
         let other = [stretch(100, 300, None)];
         assert_eq!(
-            breaks(&own, &other, &other, 0, 300)[0].parts,
+            breaks(&own, &own, &other, &starts(&other), 0, 300)[0].parts,
             [part(100, 300, Some(BreakReason::NotRecorded))]
         );
     }
@@ -987,7 +1002,7 @@ mod tests {
         let own = [stretch(0, 100, Some(Paused))];
         let spans = [stretch(150, 150, None), stretch(200, 300, None)];
         assert_eq!(
-            breaks(&own, &spans[1..], &spans, 0, 300)[0].parts,
+            breaks(&own, &own, &spans[1..], &starts(&spans), 0, 300)[0].parts,
             [
                 part(100, 200, ended(Paused)),
                 part(200, 300, Some(BreakReason::NotRecorded)),
@@ -1000,7 +1015,7 @@ mod tests {
         let own = [stretch(0, 100, None)];
         let other = [stretch(150, 300, None)];
         assert_eq!(
-            breaks(&own, &other, &other, 0, 250)[0].parts,
+            breaks(&own, &own, &other, &starts(&other), 0, 250)[0].parts,
             [
                 part(100, 150, None),
                 part(150, 250, Some(BreakReason::NotRecorded)),
@@ -1026,5 +1041,55 @@ mod tests {
         assert!(found.runs.is_empty());
         assert_eq!(found.previous_end, Some(30_000));
         assert_eq!(found.next_start, Some(60_000));
+    }
+
+    #[test]
+    fn a_restart_elsewhere_just_before_a_late_picture_counts() {
+        let own_spans = [stretch(T, T + 100_000, Some(Fault))];
+        let other = [
+            stretch(T, T + 100_000, Some(Fault)),
+            stretch(T + 101_000, T + 900_000, None),
+        ];
+        let own = coverage(&own_spans, &pics(&[T + 100_300]), RULES, 0);
+        assert_eq!(own[0].end, T + 102_300);
+        assert_eq!(
+            breaks(&own, &own_spans, &other, &starts(&other), T, T + 900_000)[0].parts,
+            [part(
+                T + 102_300,
+                T + 900_000,
+                Some(BreakReason::NotRecorded)
+            )]
+        );
+    }
+
+    #[test]
+    fn a_third_display_can_start_while_the_second_is_recorded() {
+        let own = [stretch(0, 100, Some(Paused))];
+        let (second, third) = (stretch(0, 500, None), stretch(200, 400, None));
+        let spans = [third, second, stretch(150, 150, None)];
+        assert_eq!(starts(&spans), [0, 200]);
+        assert_eq!(
+            breaks(&own, &own, &[second], &starts(&spans), 0, 500)[0].parts,
+            [
+                part(100, 200, ended(Paused)),
+                part(200, 500, Some(BreakReason::NotRecorded)),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_restart_after_the_last_stop_counts() {
+        let own = [
+            stretch(0, 100, Some(Paused)),
+            stretch(500, 600, Some(Locked)),
+        ];
+        let other = [stretch(300, 400, None), stretch(800, 900, None)];
+        assert_eq!(
+            breaks(&own, &own, &other, &starts(&other), 600, 900)[0].parts,
+            [
+                part(600, 800, ended(Locked)),
+                part(800, 900, Some(BreakReason::NotRecorded)),
+            ]
+        );
     }
 }
