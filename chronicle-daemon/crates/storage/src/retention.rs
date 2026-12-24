@@ -74,6 +74,26 @@ pub(crate) fn stored_setting(conn: &Connection) -> Result<Option<String>> {
     }
 }
 
+/// True when `new` would let cleanup delete rows that `stored` keeps. Nothing
+/// is deleted under `Invalid`, so it ranks with "keep forever".
+pub(crate) fn is_shorter(new: Retention, stored: Retention) -> bool {
+    fn kept_days(r: Retention) -> u64 {
+        match r {
+            Retention::Days { value } => u64::from(value),
+            Retention::Disabled | Retention::Invalid => u64::MAX,
+        }
+    }
+    kept_days(new) < kept_days(stored)
+}
+
+/// How many screenshots and audio segments are older than `cutoff`.
+pub(crate) fn count_expired(conn: &Connection, cutoff: i64) -> Result<(u64, u64)> {
+    let count = |sql: &str| conn.query_row(sql, [cutoff], |row| row.get::<_, i64>(0));
+    let screenshots = count("SELECT COUNT(*) FROM screenshots WHERE timestamp < ?1")?;
+    let audio = count("SELECT COUNT(*) FROM audio_segments WHERE start_timestamp < ?1")?;
+    Ok((screenshots as u64, audio as u64))
+}
+
 /// What one cleanup run may delete. A setting or a clock that changes during
 /// the run can only make its later batches delete less.
 pub(crate) struct RunWindow {

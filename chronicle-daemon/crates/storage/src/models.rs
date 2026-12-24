@@ -195,6 +195,26 @@ pub struct SearchResult {
 
 // --- Operational types ---
 
+/// What [`Storage::set_retention`](crate::Storage::set_retention) did with a
+/// valid period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetentionChange {
+    /// The period is stored.
+    Stored(chronicle_ipc::Retention),
+    /// The period is shorter than the stored one and was not confirmed.
+    /// Nothing was stored.
+    NeedsConfirmation {
+        /// The setting that is still in place.
+        stored: chronicle_ipc::Retention,
+        /// Screenshots older than `cutoff_ms`.
+        screenshots: u64,
+        /// Audio segments that started before `cutoff_ms`.
+        audio_segments: u64,
+        /// Unix millis. Cleanup would delete everything before this now.
+        cutoff_ms: i64,
+    },
+}
+
 /// How a cleanup run ended.
 ///
 /// `Completed` is the `Default`, and that attribute is load-bearing. Two paths

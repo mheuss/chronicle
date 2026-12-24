@@ -28,8 +28,8 @@ pub(crate) mod search;
 pub use error::{Result, StorageError};
 pub use models::{
     APP_GROUP_ID, AudioSegment, AudioSegmentMetadata, CleanupOutcome, CleanupStats, DataRootError,
-    PendingTranscription, Screenshot, ScreenshotMetadata, SearchFilter, SearchResult, SearchSource,
-    StorageConfig, StorageStatus, data_root,
+    PendingTranscription, RetentionChange, Screenshot, ScreenshotMetadata, SearchFilter,
+    SearchResult, SearchSource, StorageConfig, StorageStatus, data_root,
 };
 pub use playback_cache::{PreparedPlayback, PreparedRange, RangeFile};
 /// Largest accepted `retention_days`. Exposed so a caller can validate or
@@ -486,6 +486,40 @@ impl Storage {
         ))
     }
 
+    /// Store a new retention period, where 0 keeps data forever. A period
+    /// shorter than the stored one is stored only when `confirmed`. Otherwise
+    /// the reply counts what cleanup would delete.
+    ///
+    /// An invalid period is an error, and the stored value stays.
+    pub async fn set_retention(&self, days: i64, confirmed: bool) -> Result<RetentionChange> {
+        let value = days.to_string();
+        let wanted = check_retention(&value)?;
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = pool.get()?;
+            // Immediate, so no other writer can change the setting between the
+            // compare and the write.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let stored =
+                chronicle_ipc::Retention::from_stored(retention::stored_setting(&tx)?.as_deref());
+            if confirmed || !retention::is_shorter(wanted, stored) {
+                write_config(&tx, "retention_days", &value)?;
+                tx.commit()?;
+                return Ok(RetentionChange::Stored(wanted));
+            }
+            tx.rollback()?;
+            let cutoff_ms = retention::compute_cutoff(chrono::Utc::now().timestamp_millis(), days)?;
+            let (screenshots, audio_segments) = retention::count_expired(&conn, cutoff_ms)?;
+            Ok(RetentionChange::NeedsConfirmation {
+                stored,
+                screenshots,
+                audio_segments,
+                cutoff_ms,
+            })
+        })
+        .await?
+    }
+
     /// Delete records and media files older than the configured retention period.
     ///
     /// Only a settings change can end it early. Use
@@ -662,14 +696,10 @@ impl Storage {
 
     /// Write a configuration value, creating or replacing the key.
     ///
-    /// `retention_days` is validated here and nowhere else on the write path,
-    /// so an out-of-range value cannot reach the table and break the scheduled
-    /// cleanup silently. Every other key keeps the untyped passthrough.
-    ///
-    /// `Retention::classify` owns the rules; this guard calls it and turns the
-    /// reason into a message, each keeping the substring
-    /// `set_config_rejects_an_out_of_range_retention` pins. Every reader goes
-    /// through `Retention::from_stored`, so the rules are stated once.
+    /// `retention_days` goes through `check_retention`, so an out-of-range value
+    /// cannot reach the table and break the scheduled cleanup silently. Every
+    /// other key keeps the untyped passthrough. This stores a shorter period
+    /// without asking. [`Storage::set_retention`] is the one that asks.
     ///
     /// The read-time check is not redundant with this one: a database written
     /// by an earlier build, or by hand, can hold a value this guard never saw.
@@ -677,19 +707,8 @@ impl Storage {
     /// Delete this guard and `set_config_rejects_an_out_of_range_retention`
     /// fails.
     pub async fn set_config(&self, key: &str, value: &str) -> Result<()> {
-        if key == "retention_days"
-            && let Err(reason) = chronicle_ipc::Retention::classify(value)
-        {
-            return Err(StorageError::Other(match reason {
-                chronicle_ipc::Rejected::NotANumber => {
-                    format!("invalid retention_days value: {value:?}")
-                }
-                chronicle_ipc::Rejected::Negative => "retention_days must be non-negative".into(),
-                chronicle_ipc::Rejected::AboveMax => format!(
-                    "retention_days {value:?} exceeds maximum {}",
-                    retention::MAX_RETENTION_DAYS
-                ),
-            }));
+        if key == "retention_days" {
+            check_retention(value)?;
         }
         // Store `retention_days` trimmed. `classify` trims to decide, so a
         // padded value is accepted at write time. Every reader goes through
@@ -706,15 +725,37 @@ impl Storage {
         };
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            conn.execute(
-                "INSERT INTO config (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![key, value],
-            )?;
-            Ok(())
+            write_config(&conn, &key, &value)
         })
         .await?
     }
+}
+
+/// Parse a period on its way into the table. `Retention::classify` owns the
+/// rules. The messages keep the substrings that
+/// `set_config_rejects_an_out_of_range_retention` pins.
+fn check_retention(value: &str) -> Result<chronicle_ipc::Retention> {
+    chronicle_ipc::Retention::classify(value).map_err(|reason| {
+        StorageError::Other(match reason {
+            chronicle_ipc::Rejected::NotANumber => {
+                format!("invalid retention_days value: {value:?}")
+            }
+            chronicle_ipc::Rejected::Negative => "retention_days must be non-negative".into(),
+            chronicle_ipc::Rejected::AboveMax => format!(
+                "retention_days {value:?} exceeds maximum {}",
+                retention::MAX_RETENTION_DAYS
+            ),
+        })
+    })
+}
+
+fn write_config(conn: &rusqlite::Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO config (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![key, value],
+    )?;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1572,6 +1613,113 @@ mod tests {
             Some("0".to_string()),
             "an accepted value must actually be stored"
         );
+    }
+
+    fn days(value: u32) -> chronicle_ipc::Retention {
+        chronicle_ipc::Retention::Days { value }
+    }
+
+    #[tokio::test]
+    async fn a_longer_or_equal_period_is_stored_without_asking() {
+        use chronicle_ipc::Retention::Disabled;
+        for (stored, wanted, expect) in [
+            ("30", 90, days(90)),
+            ("30", 30, days(30)),
+            ("30", 0, Disabled),
+            ("0", 0, Disabled),
+            // Nothing is deleted under a refused value either.
+            ("soon", 0, Disabled),
+        ] {
+            let dir = tempdir().unwrap();
+            let storage = open_storage(dir.path()).await;
+            seed_config(&storage, "retention_days", stored);
+
+            let change = storage.set_retention(wanted, false).await.unwrap();
+
+            assert_eq!(change, RetentionChange::Stored(expect), "{stored}");
+            assert_eq!(
+                storage.get_config("retention_days").await.unwrap(),
+                Some(wanted.to_string())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shorter_period_is_stored_only_once_confirmed() {
+        for (stored, current) in [
+            ("30", days(30)),
+            ("0", chronicle_ipc::Retention::Disabled),
+            ("soon", chronicle_ipc::Retention::Invalid),
+        ] {
+            let dir = tempdir().unwrap();
+            let storage = open_storage(dir.path()).await;
+            seed_config(&storage, "retention_days", stored);
+            seed_one_expired_row_per_table(&storage, dir.path()).await;
+            seed_aged_shots(&storage, 10, 2);
+            seed_aged_shots(&storage, 1, 4);
+
+            let before = chrono::Utc::now().timestamp_millis();
+            let change = storage.set_retention(7, false).await.unwrap();
+
+            let RetentionChange::NeedsConfirmation {
+                stored: kept,
+                screenshots,
+                audio_segments,
+                cutoff_ms,
+            } = change
+            else {
+                panic!("{stored}: expected a question, got {change:?}");
+            };
+            assert_eq!(kept, current);
+            assert_eq!((screenshots, audio_segments), (3, 1), "{stored}");
+            assert!(cutoff_ms >= before - 7 * 86_400_000, "{stored}");
+            assert!(cutoff_ms <= chrono::Utc::now().timestamp_millis() - 7 * 86_400_000);
+            assert_eq!(
+                storage.get_config("retention_days").await.unwrap(),
+                Some(stored.to_string()),
+                "asking stores nothing"
+            );
+
+            let change = storage.set_retention(7, true).await.unwrap();
+            assert_eq!(change, RetentionChange::Stored(days(7)));
+            assert_eq!(storage.retention().await.unwrap(), days(7));
+            let stats = storage.run_cleanup().await.unwrap();
+            assert_eq!(
+                (stats.screenshots_deleted, stats.audio_segments_deleted),
+                (3, 1),
+                "cleanup deletes what the question counted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_absent_period_counts_as_the_default() {
+        let dir = tempdir().unwrap();
+        let storage = open_storage(dir.path()).await;
+        storage
+            .pool
+            .get()
+            .unwrap()
+            .execute("DELETE FROM config WHERE key = 'retention_days'", [])
+            .unwrap();
+
+        let change = storage.set_retention(29, false).await.unwrap();
+        assert!(matches!(change, RetentionChange::NeedsConfirmation { .. }));
+        let change = storage.set_retention(30, false).await.unwrap();
+        assert_eq!(change, RetentionChange::Stored(days(30)));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_period_is_refused_even_when_confirmed() {
+        let dir = tempdir().unwrap();
+        let storage = open_storage(dir.path()).await;
+
+        for bad in [-1, retention::MAX_RETENTION_DAYS + 1, i64::MAX, i64::MIN] {
+            assert!(storage.set_retention(bad, true).await.is_err(), "{bad}");
+            assert_eq!(storage.retention().await.unwrap(), days(30), "{bad}");
+        }
+        let max = retention::MAX_RETENTION_DAYS;
+        assert!(storage.set_retention(max, false).await.is_ok());
     }
 
     #[tokio::test]
