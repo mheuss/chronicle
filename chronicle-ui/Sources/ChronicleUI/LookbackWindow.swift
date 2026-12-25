@@ -19,6 +19,7 @@ final class LookbackRequests {
 /// The "Look Back" window: one player, and the timers that drive it.
 struct LookbackWindow: View {
     static let id = "lookback"
+    private nonisolated static let defaultSize = CGSize(width: 1_200, height: 900)
     private static let tickEvery: Duration = .milliseconds(100)
     private static let refreshEvery: Duration = .seconds(30)
 
@@ -72,6 +73,11 @@ struct LookbackWindow: View {
                 tookRequest = false
                 model.close()
             }
+    }
+
+    /// The size a window gets when macOS remembers none.
+    nonisolated static func defaultSize(within visible: CGSize) -> CGSize {
+        CGSize(width: min(defaultSize.width, visible.width), height: min(defaultSize.height, visible.height))
     }
 
     private func openPending() {

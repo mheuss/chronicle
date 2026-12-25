@@ -73,6 +73,9 @@ struct ChronicleApp: App {
                 .frame(minWidth: 640, minHeight: 480)
         }
         .windowResizability(.contentMinSize)
+        .defaultWindowPlacement { _, context in
+            WindowPlacement(size: LookbackWindow.defaultSize(within: context.defaultDisplay.visibleRect.size))
+        }
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
 
