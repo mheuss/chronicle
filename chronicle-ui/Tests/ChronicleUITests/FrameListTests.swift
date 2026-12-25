@@ -86,6 +86,7 @@ struct FrameListTests {
         let list = list()
         try await list.load(fromMs: 1_000, toMs: 2_000, stepMs: 0)
         try await list.load(fromMs: 0, toMs: 5_000, stepMs: 1_000)
+        #expect(list.upcoming(after: 500, count: 3).map(\.shownFromMs) == [1_000, 1_500, 2_000])
         try await list.load(fromMs: 3_250, toMs: 3_750, stepMs: 0)
         let frames = list.upcoming(after: 500, count: 6)
         #expect(frames.map(\.shownFromMs) == [1_000, 1_500, 2_000, 3_000, 3_500, 4_000])
