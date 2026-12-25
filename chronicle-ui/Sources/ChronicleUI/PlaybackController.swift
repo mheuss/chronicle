@@ -39,10 +39,7 @@ final class PlaybackController {
         case preparing
         case ready
         case stopped(PlaybackStop)
-        case removed
         case failed(String)
-
-        var showsPlayerBar: Bool { self != .removed }
 
         var errorText: String? {
             if case .failed(let text) = self { text } else { nil }
@@ -63,7 +60,7 @@ final class PlaybackController {
         case .ready, .stopped: true
         // Play retries the same spot, so a seek is the way past a bad one.
         case .failed: run != nil
-        case .idle, .preparing, .removed: false
+        case .idle, .preparing: false
         }
     }
 
@@ -79,8 +76,6 @@ final class PlaybackController {
     /// The current item first.
     private var items: [Item] = []
     private var nextItemId = 0
-    /// Only the first reply can mean the audio was removed.
-    private var hasReplied = false
     /// Bumped by each fresh prepare, by a stop, by a failure that ends
     /// playback, and by teardown. Work tagged with an older value is dropped.
     private var generation = 0
@@ -152,11 +147,15 @@ final class PlaybackController {
             isPlaying = true
         case .ready where player != nil && items.isEmpty && prefetchPending:
             isPlaying = true
-        case .stopped(let stop):
-            freshStart(from: stop.resumeAtMs ?? positionMs)
-        case .idle, .ready, .removed, .failed:
+        case .idle, .ready, .stopped, .failed:
             freshStart(from: positionMs)
         }
+    }
+
+    /// Plays from the resume time at a stop, and is `play()` anywhere else.
+    func continuePlaying() {
+        if case .stopped(let stop) = state, let resumeAt = stop.resumeAtMs { positionMs = resumeAt }
+        play()
     }
 
     func pause() {
@@ -234,14 +233,10 @@ final class PlaybackController {
     private func applyLoad(_ result: Result<PlaybackRangeReply, any Error>) {
         switch result {
         case .success(let reply):
-            let first = !hasReplied
-            hasReplied = true
             if let run = reply.run { self.run = run }
             if let range = reply.range {
                 load(range)
                 if let stop = reply.stop { heldStop = (items[items.count - 1].id, stop) }
-            } else if first && reply.run == nil {
-                state = .removed
             } else if let stop = reply.stop {
                 applyStop(stop)
             } else {
