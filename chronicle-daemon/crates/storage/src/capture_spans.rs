@@ -7,7 +7,8 @@ use rusqlite::{Connection, params};
 use crate::error::Result;
 use crate::screen_timeline::EndReason;
 
-/// One span as it should be stored. `id` is `None` until the first write.
+/// One span to store. `id` is `None` until the first write. A later write changes
+/// only the end and the reason. Times are clock milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpanWrite {
     pub id: Option<i64>,
@@ -30,6 +31,7 @@ pub(crate) fn write(conn: &Connection, spans: &[SpanWrite]) -> Result<Vec<i64>> 
                     "UPDATE capture_spans SET end_timestamp = ?1, end_reason = ?2 WHERE id = ?3",
                 )?
                 .execute(params![s.end, reason, id])?;
+                // Cleanup may have deleted the row. That is not an error.
                 id
             }
             None => {
@@ -84,6 +86,12 @@ mod tests {
             span(Some(ids[1]), 4_000, None),
         ];
         assert_eq!(write(&conn, &again).unwrap(), ids);
+        let display: String = conn
+            .query_row("SELECT DISTINCT display_id FROM capture_spans", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(display, "1");
         let mut stmt = conn
             .prepare(
                 "SELECT id, start_timestamp, end_timestamp, end_reason
@@ -120,6 +128,22 @@ mod tests {
             .query_row("SELECT count(*) FROM capture_spans", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn a_span_can_be_closed_from_the_first_write_or_deleted_before_the_last() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::setup_connection(&conn).unwrap();
+        crate::schema::migrate(&conn).unwrap();
+        let paused = Some(EndReason::Paused);
+        let ids = write(&conn, &[span(None, 2_000, paused)]).unwrap();
+        let reason: String = conn
+            .query_row("SELECT end_reason FROM capture_spans", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reason, "paused");
+        conn.execute("DELETE FROM capture_spans", []).unwrap();
+        let again = [span(Some(ids[0]), 3_000, paused)];
+        assert_eq!(write(&conn, &again).unwrap(), ids);
     }
 
     #[test]
