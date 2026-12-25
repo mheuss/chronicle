@@ -58,8 +58,8 @@ impl LiveOcr {
         self.0.send_modify(|jobs| *jobs += 1);
     }
 
-    /// Takes 1 off the count. `ocr_loop` calls it once before its first wait,
-    /// and once after each job, whether or not a row changed.
+    /// `ocr_loop` calls this once before its first wait, and once after each
+    /// job, whether or not a row changed.
     pub(super) fn finish(&self) {
         self.0.send_modify(|jobs| *jobs -= 1);
     }
@@ -74,7 +74,6 @@ impl LiveOcr {
         self.0.receiver_count() > 0
     }
 
-    /// Waits until the count is 0.
     pub async fn idle(&self) {
         // Fails only when the sender is gone, and `self` holds it.
         let _ = self.0.subscribe().wait_for(|jobs| *jobs == 0).await;

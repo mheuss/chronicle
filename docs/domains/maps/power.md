@@ -53,4 +53,4 @@
 
 ## Offshoots Filed
 
-- CHR-36 — a dangling `design §5.2` citation at `power.rs:135`; the existing issue already counts this file, so it was labelled rather than duplicated
+- CHR-36 — a dangling `design §5.2` citation at `power.rs:135`; the existing issue already counts this file, so it was labeled rather than duplicated

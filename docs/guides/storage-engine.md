@@ -66,7 +66,7 @@ updates correctly once the real text arrives.
 | Completed, no text found | Set | NULL | Any |
 | Completed, with text | Set, or NULL on a row from before migration 005 | Set | Any |
 
-`pending_ocr` returns the pending rows, and the daemon's OCR backfill runs them.
+`pending_ocr` returns the pending rows. The daemon's OCR backfill runs them.
 Only a failed attempt adds to `ocr_attempts`. A job that was dropped or cancelled
 does not. A row whose image file is gone is given up at once, with 3 attempts.
 If the whole `screenshots` folder is missing, no row changes. The backfill skips
@@ -78,11 +78,11 @@ These can give up rows whose images are fine:
 - A long outage of Apple's Vision framework uses up their attempts.
 - A worker or a file read that keeps failing or timing out does the same.
 - Someone moves the `screenshots` folder while capture runs. Capture makes a new
-  empty folder, and the old images look missing. The daemon logs a warning when
+  empty folder. The old images then look missing. The daemon logs a warning when
   one backfill pass gives up 10 rows or more.
 
 If the folder was moved, first move the old images back into the current
-`screenshots` folder, and keep the new images there. Then make every given-up row
+`screenshots` folder. Keep the new images there. Then make every given-up row
 pending again. Run this on `chronicle.db`:
 
     UPDATE screenshots SET ocr_attempts = 0

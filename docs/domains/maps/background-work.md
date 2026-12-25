@@ -41,7 +41,7 @@
 |---|---|---|
 | `docs/use-cases/background-work.md:96-110` | "Recurring Background Work That Survives Restarts", located at `retention_task.rs:run_cleanup_loop` | accurate, and the closest existing statement of this boundary |
 | `docs/use-cases/background-work.md:20, 43` | Files two other solutions under the same name, located in `main.rs` + `capture_supervisor.rs` and in `pipeline.rs:transcribe_loop` | stale as a boundary claim — those files belong to `capture` and to row 11. The patterns are real; the grouping is by shape, not by ownership |
-| `docs/use-cases/INDEX.md:8` | Code Location `chronicle-daemon/src/retention_task.rs`, `chronicle-daemon/src/pipeline.rs`, `chronicle-daemon/src/pipeline/backfill.rs`, `chronicle-daemon/src/pipeline/ocr_backfill.rs` | partly right — the first path is this domain, the other three are row 11's. The column is superseded regardless; see CHR-151 |
+| `docs/use-cases/INDEX.md:8` | Code Location `chronicle-daemon/src/retention_task.rs`, `chronicle-daemon/src/pipeline.rs`, `chronicle-daemon/src/pipeline/backfill.rs`, `chronicle-daemon/src/pipeline/ocr_backfill.rs` | partly right — the first path is this domain. The other three are row 11's. The column is superseded regardless; see CHR-151 |
 | `docs/guides/storage-engine.md:107, 122` | Lists `retention.rs` as an inner module of the storage crate, beside `screenshots`, `audio` and `search` | accurate — and it is why `crates/storage/src/retention.rs` is outside this domain |
 | `docs/guides/storage-engine.md:226-227` | "Retention cleanup and orphan sweeping are two independent operations in `retention.rs`, with different callers. They are not two phases of one pass." | accurate — both callers are outside this domain |
 | `docs/use-cases/storage.md:89-99` | Files "Batched Cleanup for SQLite Variable Limits" under `storage` | accurate |
@@ -50,7 +50,7 @@
 
 The design's §3.1 manifest and `docs/use-cases/INDEX.md:8` disagree about
 `src/pipeline.rs` and the two backfill files beside it. The index gives them to
-this domain, the manifest to `pipeline`.
+this domain. The manifest gives them to `pipeline`.
 Surfaced here because this is the first of the two rows to be walked. The
 register already follows the manifest. `src/pipeline.rs` is reachable from
 row 11's Roots and from no other row. This sitting does not reopen it.

@@ -231,8 +231,8 @@ this order:
    screenshots stay pending for the OCR backfill
 3. `audio_pipeline.stop()` — drops the audio handler and flushes the encoding thread
 4. `bridge_handle.join()` — bridge thread drains and exits, closing `audio_tx`
-5. `await` all other async tasks — they exit when their input channels close,
-   except the two backfill tasks, which stop on the cancellation token
+5. `await` all other async tasks — they exit when their input channels close.
+   The two backfill tasks stop on the cancellation token instead
 6. `join_cleanup_task(cleanup_handle, CLEANUP_GRACE)` — the retention cleanup
    loop, joined last so it keeps winding down while steps 1-5 drain
 
@@ -326,12 +326,12 @@ work that the call starts is lowered too. Plain threads are not. That is why
 whisper runs on one thread. `taskpolicy` lowers each whole OCR worker. If that
 fails before any lowered worker has replied, workers run at normal priority
 until the daemon restarts. Live OCR and the OCR backfill each decide that for
-their own workers, and each logs one warning.
+their own workers. Each logs one warning.
 
 **Two-process architecture:** The daemon and UI are separate
 processes. If the UI crashes, capture continues. The app registers the
 daemon as a login agent; see Installing in the README. The daemon also runs a
-child process for live OCR and one for the OCR backfill; see OCR Worker and OCR
+child process for live OCR and one for the OCR backfill. See OCR Worker and OCR
 Backfill.
 
 **Async OCR (and future transcription):** Capture and storage are the

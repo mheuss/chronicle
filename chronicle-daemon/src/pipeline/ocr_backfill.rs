@@ -114,9 +114,7 @@ impl PassReport {
     }
 
     /// Passes in a row that failed, this one included. `before` is the count
-    /// before it. A completed image resets the count. A pass that ended early
-    /// counts as failed. One with no completed image and no failure leaves the
-    /// count as it was.
+    /// before it. A completed image resets it, even in a pass that ended early.
     fn failing_passes(&self, before: u32) -> u32 {
         if self.completed > 0 {
             0
