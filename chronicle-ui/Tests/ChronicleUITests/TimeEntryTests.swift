@@ -52,8 +52,8 @@ struct TimeEntryTests {
         #expect(read(text) == at(2026, 12, 20, 9))
     }
 
-    /// As in macOS's reader when a date stands beside the time. The time of day
-    /// it is typed must not matter.
+    /// As in macOS's reader when a date stands beside the time. For a day already
+    /// past, the time of day it is typed must not matter.
     @Test(arguments: [3, 12, 17, 22]) func aTimeWithNoAmOrPmIsTheSameAllDay(hour: Int) {
         func read(_ text: String) -> Date? {
             TimeEntry.time(text, now: at(2026, 12, 24, hour), dayInView: dayInView, calendar: calendar)
@@ -70,7 +70,7 @@ struct TimeEntryTests {
         #expect(read("0:15 am") == at(2026, 12, 20, 0, 15))
     }
 
-    @Test func aGuessedAfternoonStillToComeMeansTheMorning() {
+    @Test func aGuessedAfternoonStillToComeMeansAMorningThatHasPassed() {
         func read(_ text: String, hour: Int) -> Date? {
             TimeEntry.time(text, now: at(2026, 12, 24, hour), dayInView: at(2026, 12, 24, 1), calendar: calendar)
         }
