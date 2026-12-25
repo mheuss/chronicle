@@ -72,7 +72,7 @@ final class PlaybackController {
     private let ref: TranscriptRef
     private let prepare: @MainActor (Int64) async throws -> PlaybackRangeReply
     private let makePlayer: @MainActor () -> any AudioPlaying
-    /// The time sound must match when it starts. Nil starts each range at its
+    /// The clock that sound joins when it starts. Nil starts each range at its
     /// beginning, as a Transcript window does.
     private let joinAt: (@MainActor () -> Int64)?
     private var player: (any AudioPlaying)?
@@ -83,10 +83,10 @@ final class PlaybackController {
     /// playback, and by teardown. Work tagged with an older value is dropped.
     private var generation = 0
     private var wantsPlaying = false
-    /// False once a failure uses the retry. Progress 1 s past that failure,
-    /// or a fresh Play or seek, restores it.
+    /// False once a failure uses the retry. Progress 1 s past that failure, or
+    /// past a later join, restores it. So does a fresh Play or seek.
     private var retryAvailable = true
-    /// The clock time of the last retried failure.
+    /// The clock time of the last retried failure, or of a later join.
     private var lastFailureAtMs: Int64?
 
     static let prefetchLeadMs: Int64 = 20_000
