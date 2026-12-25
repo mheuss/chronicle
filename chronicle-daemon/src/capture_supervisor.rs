@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use chronicle_audio::{AudioPipeline, CHANNEL_COUNT, SAMPLE_RATE};
 use chronicle_capture::{CaptureConfig, CaptureError, EngineStatusProbe, StopCause, StreamStopped};
 use chronicle_storage::Storage;
+use chronicle_storage::screen_timeline::EndReason;
 use tokio::sync::mpsc;
 
 use crate::capture_runtime::{CaptureRuntime, CaptureRuntimeError, engine_poisoned};
@@ -22,6 +23,7 @@ use crate::pipeline::counters::PipelineCounters;
 use crate::pipeline::sinks::{AppMetadataProvider, OcrSink};
 use crate::session_lock::LockReading;
 use crate::settings;
+use crate::span_recorder::{Moment, SpanRecorder, SpanUpdate};
 use crate::stall_watch::{self, StallCheck, StallWatch};
 
 /// Reads the published screen lock state. Production passes `session_lock::read`.
@@ -129,6 +131,22 @@ pub fn capture_phase(g: Gates, running: bool) -> CapturePhase {
         return CapturePhase::Live;
     }
     CapturePhase::Recovering
+}
+
+/// Why capture stops, from the gates at the stop. With none of these four set, a
+/// stream failed.
+fn end_reason(g: Gates) -> EndReason {
+    if g.sr_denied {
+        EndReason::Permission
+    } else if g.user_paused {
+        EndReason::Paused
+    } else if g.screen_locked {
+        EndReason::Locked
+    } else if g.system_asleep {
+        EndReason::Asleep
+    } else {
+        EndReason::Fault
+    }
 }
 
 /// Retry schedule for failed capture starts at boot, wake, unlock or resume.
@@ -328,6 +346,7 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     frame_interval_secs: f64,
     /// Reset on every successful start and cleared when the runtime stops.
     stall: StallWatch,
+    spans: SpanRecorder,
 }
 
 impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
@@ -348,6 +367,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         capture_drops: Arc<chronicle_capture::CaptureDropCounters>,
     ) -> Self {
         let frame_interval_secs = chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS;
+        let (stall_after, heartbeat) = stall_watch::stall_timing(frame_interval_secs);
         Self {
             user_paused,
             system_asleep: false,
@@ -377,7 +397,9 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             deaths: DeathBudget::default(),
             hold: false,
             frame_interval_secs,
-            stall: StallWatch::new(stall_watch::stall_timing(frame_interval_secs).0),
+            stall: StallWatch::new(stall_after),
+            // Closed until `with_span_updates`, so an update sent here is dropped.
+            spans: SpanRecorder::new(mpsc::unbounded_channel().0, heartbeat),
         }
     }
 
@@ -404,6 +426,29 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     pub fn with_stop_notices(mut self, tx: mpsc::Sender<StreamStopped>) -> Self {
         self.stop_notices = tx;
         self
+    }
+
+    pub fn with_span_updates(mut self, tx: mpsc::UnboundedSender<Vec<SpanUpdate>>) -> Self {
+        let heartbeat = stall_watch::stall_timing(self.frame_interval_secs).1;
+        self.spans = SpanRecorder::new(tx, heartbeat);
+        self
+    }
+
+    /// Why capture stops now. It reads the lock itself, because a lock that turns
+    /// the display off can end the stream before the daemon has seen the lock.
+    fn stop_reason(&self) -> EndReason {
+        let mut gates = self.gates();
+        gates.screen_locked |= (self.lock_reader)() == LockReading::Locked;
+        end_reason(gates)
+    }
+
+    /// Close the open capture spans. Call it before any teardown await, so a
+    /// stop that hangs still has its end and reason.
+    fn note_stopping(&mut self, reason: EndReason) {
+        let probe = self.runtime.as_ref().map(|rt| rt.status_probe());
+        let counts = probe.iter().flat_map(stall_watch::buffer_counts);
+        self.spans
+            .stopped(Moment::at(Instant::now()), reason, counts);
     }
 
     /// Set the lock reader and take the boot lock state from it. Unavailable
@@ -605,6 +650,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// `partial_teardown`.
     fn start(&mut self, audio: &'a AudioPipeline, quiet: bool) -> ReconcileOutcome {
         let capture_config = self.start_config(audio.token(SAMPLE_RATE, CHANNEL_COUNT), quiet);
+        let began = Moment::at(Instant::now());
         match CaptureRuntime::start(
             capture_config,
             Arc::clone(&self.storage),
@@ -616,6 +662,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
                 let probe = rt.status_probe();
                 let now = Instant::now();
                 self.stall.reset(now, stall_watch::buffer_counts(&probe));
+                self.spans
+                    .started(began, Moment::at(now), stall_watch::buffer_counts(&probe));
                 *self.probe_holder.lock().unwrap() = Some(probe);
                 self.runtime = Some(rt);
                 self.publish_phase();
@@ -746,6 +794,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             return StallCheck::Quiet;
         };
         let probe = rt.status_probe();
+        self.spans
+            .observe(Moment::at(now), stall_watch::buffer_counts(&probe));
         stall_watch::decide_stall(&probe, &mut self.stall, self.run, now)
     }
 
@@ -798,6 +848,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// Returns `true` if teardown poisoned the engine; `run` escalates this to
     /// `exit(3)`.
     pub async fn shutdown(mut self) -> bool {
+        self.note_stopping(EndReason::Quit);
         let Some(rt) = self.detach_runtime() else {
             return false;
         };
@@ -836,6 +887,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// Persisted `capture_paused` is NOT written here. `mark_user_paused`
     /// writes it, for the IPC pause path and a -3817 user stop.
     async fn stop_capture(&mut self, audio: &'a AudioPipeline) -> ReconcileOutcome {
+        self.note_stopping(self.stop_reason());
         let runtime = self.detach_runtime();
         let on_stop_poisoned = self.on_stop_poisoned;
         // ADR-010: stopping the SCStream doesn't release the mic. Only an
@@ -3065,5 +3117,115 @@ mod tests {
             MicState::from_u8(s.mic_state_atom.load(Ordering::Acquire)),
             MicState::Off
         );
+    }
+
+    #[test]
+    fn the_end_reason_follows_the_gate_precedence() {
+        let mut g = Gates {
+            sr_denied: true,
+            user_paused: true,
+            screen_locked: true,
+            system_asleep: true,
+            sr_stale: true,
+            hold: true,
+            idle_epoch: 0,
+        };
+        assert_eq!(end_reason(g), EndReason::Permission);
+        g.sr_denied = false;
+        assert_eq!(end_reason(g), EndReason::Paused);
+        g.user_paused = false;
+        assert_eq!(end_reason(g), EndReason::Locked);
+        g.screen_locked = false;
+        assert_eq!(end_reason(g), EndReason::Asleep);
+        g.system_asleep = false;
+        assert_eq!(end_reason(g), EndReason::Fault, "a hold is a stream fault");
+        assert_eq!(end_reason(Gates::default()), EndReason::Fault);
+    }
+
+    type Updates = mpsc::UnboundedReceiver<Vec<SpanUpdate>>;
+
+    /// Stops capture with two spans open, by a user pause or a shutdown. With
+    /// `writer` off, the receiving end is gone before the stop.
+    async fn stop_with_open_spans(shutdown: bool, writer: bool) -> Option<Updates> {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_span_updates(tx);
+        let now = Moment::at(Instant::now());
+        s.spans.started(now, now, [(1, 0), (2, 0)].into_iter());
+        let rx = writer.then_some(rx);
+        let stop = async {
+            if shutdown {
+                assert!(!s.shutdown().await);
+            } else {
+                s.mark_user_paused(true);
+                assert_eq!(s.stop_capture(&audio).await, ReconcileOutcome::Stopped);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .expect("the span recorder must never hold up a stop");
+        rx
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_ends_the_spans_with_a_writer_that_is_stuck() {
+        for (shutdown, reason) in [(false, EndReason::Paused), (true, EndReason::Quit)] {
+            // Nothing reads the channel until the stop is over.
+            let mut rx = stop_with_open_spans(shutdown, true).await.unwrap();
+            assert_eq!(rx.try_recv().unwrap().len(), 2, "the start");
+            let closed = rx.try_recv().unwrap();
+            assert_eq!(closed.len(), 2);
+            assert!(closed.iter().all(|u| u.reason == Some(reason)));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_succeeds_with_no_writer_left() {
+        for shutdown in [false, true] {
+            stop_with_open_spans(shutdown, false).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_death_under_a_lock_the_daemon_has_not_seen_ends_with_locked() {
+        for (reading, reason) in [
+            (LockReading::Locked, EndReason::Locked),
+            (LockReading::Unlocked, EndReason::Fault),
+            (LockReading::Unavailable, EndReason::Fault),
+        ] {
+            let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+                supervisor_fixtures().await;
+            let (lock, reader) = lock_cell(LockReading::Unlocked);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut s = clear_supervisor(
+                &dir,
+                capture_paused,
+                storage,
+                metadata,
+                counters,
+                probe_holder,
+                mic_atom,
+            )
+            .with_lock_reader(reader)
+            .with_span_updates(tx);
+            let now = Moment::at(Instant::now());
+            s.spans.started(now, now, [(1, 0)].into_iter());
+            *lock.lock().unwrap() = reading;
+            s.record_failure(StopCause::Other, Instant::now());
+            assert_eq!(s.stop_capture(&audio).await, ReconcileOutcome::Stopped);
+            rx.try_recv().unwrap();
+            assert_eq!(rx.try_recv().unwrap()[0].reason, Some(reason));
+            assert!(!s.gates().screen_locked, "the stop leaves the gate alone");
+        }
     }
 }
