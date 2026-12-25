@@ -76,7 +76,7 @@ final class LookbackModel {
     private static let longestStepMs: Int64 = 1_800_000
 
     private(set) var phase: Phase = .opening
-    /// The display in view. Side by side, it is the pane last clicked or focused.
+    /// The display in view. Side by side, a click or the focus chooses it.
     private(set) var displayId: String?
     /// Never empty.
     private(set) var panes = [Pane(displayId: nil)]
@@ -150,7 +150,7 @@ final class LookbackModel {
     @ObservationIgnored private let now: @MainActor () -> Date
 
     @ObservationIgnored private var clock = LookbackClock(positionMs: 0)
-    /// By display, one for each pane.
+    /// By display, one for each pane once a display is chosen.
     @ObservationIgnored private var frameLists: [String: FrameList] = [:]
     private var frames: FrameList? { displayId.flatMap { frameLists[$0] } }
     /// Raised by each open, lost connection and close. A reply for an older
@@ -808,7 +808,7 @@ final class LookbackModel {
 
     // MARK: Displays
 
-    /// Shows every display recorded nearby, or only the one in view.
+    /// Shows the displays recorded nearby, at most four, or only the one in view.
     func setSideBySide(_ on: Bool) {
         guard isAtATime, on != isSideBySide else { return }
         isSideBySide = on

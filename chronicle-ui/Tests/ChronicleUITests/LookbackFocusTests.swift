@@ -193,6 +193,8 @@ struct LookbackFocusTests {
         await w.openScreen()
         w.model.setSideBySide(true)
         await settle()
+        try await press("l", code: 37, .command)
+        #expect(await waitUntil { isTyping })
         func panes(in view: NSView) -> [StripEventView] {
             if let view = view as? StripEventView { return view.takesClicks ? [] : [view] }
             return view.subviews.flatMap { panes(in: $0) }

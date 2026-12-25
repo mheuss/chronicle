@@ -55,7 +55,7 @@ enum LookbackKey: Equatable {
     }
 }
 
-/// The look-back player: the picture, what it shows, the strip and the controls.
+/// The look-back player: the pictures, what the one in view shows, the strip and the controls.
 struct LookbackView: View {
     let model: LookbackModel
     /// Nothing can load or play without the daemon.
@@ -335,7 +335,7 @@ private struct LookbackPaneView: View {
     let resized: @MainActor (CGSize) -> Void
     let pressed: @MainActor () -> Void
 
-    /// Nil with one pane, where the line under the picture has the name.
+    /// Nil with one pane. The line under the picture can name it then.
     private var name: String? {
         model.panes.count > 1 ? model.displayNames[pane.id] ?? "Display" : nil
     }
@@ -392,7 +392,7 @@ private struct LookbackPaneView: View {
         }
     }
 
-    /// Moves through time over the picture too. A click there only moves the focus.
+    /// Moves through time over the picture too. A click there doesn't move the time.
     private var timeEvents: some View {
         StripEvents(takesClicks: false, pressed: pressed, handle: strip.handle, dragEnded: strip.endPan)
             .accessibilityHidden(true)

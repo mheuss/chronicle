@@ -28,8 +28,8 @@ final class FrameLoader {
         /// The newest wanted picture that no decode has taken yet.
         var next: Wanted?
         var ahead: [Request] = []
-        /// The last picture delivered. The size limit never drops it, since the
-        /// caller may still draw it. `empty` and `remove` do.
+        /// The last picture delivered. The size limit doesn't drop it, since the
+        /// caller may still draw it.
         var onScreen: Request?
         var lastDelivered = 0
     }
