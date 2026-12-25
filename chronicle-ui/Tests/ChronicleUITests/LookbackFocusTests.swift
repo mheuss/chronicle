@@ -91,19 +91,20 @@ struct LookbackFocusTests {
         window.contentView = nil
     }
 
-    @Test func theKeysWorkAgainAfterAReconnect() async throws {
+    /// The failure takes the strip off the window, and its focus with it.
+    @Test func theKeysWorkAgainAfterAFailedReopen() async throws {
         await show()
         state.wanted = .strip
         await w.openScreen()
         await settle()
+        let timeline = w.source.timeline
+        w.source.timeline = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
         await w.model.connectionChanged(false)
-        let held = HeldRead()
-        w.source.heldTimelines = [w.source.timelineAsks.count: held]
-        let opening = Task { await w.model.connectionChanged(true) }
+        await w.model.connectionChanged(true)
         await settle()
-        #expect(w.model.phase == .opening)
-        await held.release()
-        await opening.value
+        #expect(w.model.phase == .failed(LookbackCopy.couldNotOpen))
+        w.source.timeline = timeline
+        await w.model.tryAgain()
         await settle()
         try await pressRight()
         #expect(await waitUntil { w.at == 2_000 })
