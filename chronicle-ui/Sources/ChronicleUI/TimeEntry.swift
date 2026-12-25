@@ -35,7 +35,10 @@ enum TimeEntry {
             return calendar.date(byAdding: .year, value: -1, to: reading.date)
         }
         if namesWeekday(text, calendar: calendar) {
-            return calendar.date(byAdding: .day, value: -7, to: reading.date)
+            // macOS's reader skips to next week for today's weekday.
+            let last = calendar.date(byAdding: .day, value: -7, to: reading.date)
+            guard let last, last > now else { return last }
+            return calendar.date(byAdding: .day, value: -14, to: reading.date)
         }
         return reading.date
     }

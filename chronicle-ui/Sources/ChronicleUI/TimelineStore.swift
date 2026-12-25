@@ -95,7 +95,9 @@ final class TimelineStore {
         }
         guard let whole, request > blocks[n]?.request ?? 0 else { return }
         blocks[n] = Block(timeline: whole, request: request)
-        while blocks.count > Self.maxBlocks, let farthest = blocks.keys.max(by: { isNearer($0, than: $1) }) {
+        // The one that just came stays, since its caller reads it next.
+        while blocks.count > Self.maxBlocks,
+              let farthest = blocks.keys.filter({ $0 != n }).max(by: { isNearer($0, than: $1) }) {
             blocks[farthest] = nil
         }
     }

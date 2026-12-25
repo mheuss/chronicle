@@ -41,6 +41,7 @@ struct LookbackCopyTests {
         let newYork = try #require(TimeZone(identifier: "America/New_York"))
         let first: Int64 = 1_793_509_800_000  // 2026-11-01 05:10 UTC
         #expect(times(first, first + 3_600_000, in: newYork) == "1:10 AM EDT to 1:10 AM EST")
+        #expect(times(first, first + 70 * 60_000, in: newYork) == "1:10 AM EDT to 1:20 AM EST")
         #expect(times(first, first + 20_000, in: newYork) == "At 1:10 AM")
     }
 
@@ -83,6 +84,15 @@ struct LookbackCopyTests {
         #expect(try utc {
             LookbackCopy.timeNotice(typedMs: Self.start, openedMs: Self.start - 86_400_000, timeZone: $0, locale: $1)
         } == "Nothing was recorded at Dec 24, 2026 at 2:10:00 PM. Showing Dec 23, 2026 at 2:10:00 PM.")
+    }
+
+    @Test func theNoticeNamesTheZonesWhenTheClocksChange() throws {
+        let newYork = try #require(TimeZone(identifier: "America/New_York"))
+        let first: Int64 = 1_793_509_800_000  // 2026-11-01 05:10 UTC
+        let notice = LookbackCopy.timeNotice(
+            typedMs: first, openedMs: first + 3_600_000, timeZone: newYork, locale: Locale(identifier: "en_US"))
+        #expect(notice.replacingOccurrences(of: "\u{202F}", with: " ")
+            == "Nothing was recorded at 1:10:00 AM EDT. Showing 1:10:00 AM EST.")
     }
 
     @Test func theTimeBoxSaysWhatItUnderstood() throws {

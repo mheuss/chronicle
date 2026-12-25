@@ -1613,6 +1613,27 @@ struct LookbackTypedTimeTests {
         #expect(w.model.timeNotice == notice(150_000, 99_999))
     }
 
+    /// The player's own requests go on around the old time while the typed day loads.
+    @Test func aFarDayTypedWhilePlayingKeepsItsNotice() async {
+        let day = LookbackWorld.day
+        w.runs = [range(-9 * day, -9 * day + 100_000), range(-9 * day + 400_000, -9 * day + 500_000), range(-600_000, 600_000)]
+        await w.openAudio()
+        for n in Int64(1)...4 { w.model.move(to: B - n * day, scrubbing: false); await w.settle() }
+        w.model.move(to: B, scrubbing: false)
+        w.model.play()
+        await w.settle()
+        #expect(w.model.phase == .playing)
+        let held = HeldRead()
+        w.source.heldTimelines = [w.source.timelineAsks.count: held]
+        w.model.goTo(B - 9 * day + 380_000)
+        await w.settle()
+        await w.advance(0)
+        await w.advance(100)
+        await held.release()
+        #expect(await waitUntil { w.model.timeNotice != nil })
+        #expect(w.at == -9 * day + 400_000)
+    }
+
     @Test func aTieGoesToTheEarlierEdge() async {
         await openWithABreak()
         await go(250_000)
@@ -1837,6 +1858,16 @@ struct LookBackTests {
         #expect(w.model.phase == .paused)
         #expect(w.at == 599_999)
         #expect(w.isNotRecorded)
+    }
+
+    @Test func lookBackAfterFiveOldDaysFindsTheNewestPicture() async {
+        w.displays["2"] = w.runs
+        w.newestPictures = ["1": B + 100_000, "2": B + 200_000]
+        await lookBack(pointer: "2")
+        for n in Int64(1)...5 { w.model.move(to: B - n * LookbackWorld.day, scrubbing: false); await w.settle() }
+        await lookBack(pointer: "2")
+        #expect(w.model.displayId == "2")
+        #expect(w.at == 200_000)
     }
 
     @Test func aFailedLookBackAsksToBeLeftOutAgain() async {

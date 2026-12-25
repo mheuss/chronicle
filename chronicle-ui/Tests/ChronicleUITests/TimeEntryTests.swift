@@ -107,6 +107,12 @@ struct TimeEntryTests {
         #expect(read("fri 2.30 pm", as: at(2026, 12, 25, 14, 30)) == at(2026, 12, 18, 14, 30))
     }
 
+    /// It is Thursday, 17:00. macOS's reader gives next Thursday.
+    @Test func todaysWeekdayWithALaterTimeMeansLastWeek() {
+        #expect(read("thursday 6pm", as: at(2026, 12, 31, 18)) == at(2026, 12, 17, 18))
+        #expect(read("thursday 4pm", as: at(2026, 12, 31, 16)) == at(2026, 12, 24, 16))
+    }
+
     @Test func aWeekdayBesideADateDoesNotCount() {
         #expect(read("fri mar 6", as: at(2027, 3, 6, 12)) == at(2026, 3, 6, 12))
         #expect(read("wed 12/30", as: at(2026, 12, 30, 12)) == at(2025, 12, 30, 12))
