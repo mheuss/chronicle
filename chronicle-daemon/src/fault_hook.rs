@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 pub(crate) const HANG_STOP_JOIN: &str = "hang-stop-join";
 /// Makes the `StallTick` arm hang once.
 pub(crate) const HANG_ARM: &str = "hang-arm";
-/// Makes the OCR worker hang once, before its next Vision call.
+/// Makes one OCR worker hang once, before its next Vision call.
 pub(crate) const HANG_OCR: &str = "hang-ocr";
 
 fn trigger_dir(home: &OsStr) -> Option<PathBuf> {
