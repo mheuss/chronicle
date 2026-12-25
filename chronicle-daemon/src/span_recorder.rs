@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chronicle_storage::screen_timeline::EndReason;
-use chronicle_storage::{SpanWrite, Storage, StorageError};
+use chronicle_storage::{SpanWrite, Storage};
 use tokio::sync::mpsc;
 
 /// Extensions come every 30 s. The stall check runs every 5 s, so a second of
@@ -232,19 +232,6 @@ impl SpanRecorder {
     }
 }
 
-/// What went wrong, for the log. The full text of an error can hold the path of
-/// the database.
-fn failure(e: &StorageError) -> String {
-    match e {
-        StorageError::Database(e) => match e.sqlite_error_code() {
-            Some(code) => format!("{code:?}"),
-            None => "database error".into(),
-        },
-        StorageError::Pool(_) => "no connection".into(),
-        _ => "task failed".into(),
-    }
-}
-
 /// Writes span updates in order until the recorder is dropped. A failed write
 /// stays pending, and goes out with the next update or after `RETRY_AFTER`. Only
 /// the first failure in a row is logged.
@@ -298,7 +285,7 @@ pub async fn write_spans(
             }
             Err(e) => {
                 if !std::mem::replace(&mut failing, true) {
-                    log::warn!("capture spans not stored ({}); trying again", failure(&e));
+                    log::warn!("capture spans not stored ({}); trying again", e.for_log());
                 }
             }
         }
@@ -671,22 +658,6 @@ mod tests {
                 ("7".into(), WALL + 40_000, None),
             ]
         );
-    }
-
-    #[test]
-    fn a_logged_failure_never_holds_a_path() {
-        let path = "/Users/someone/chronicle.db";
-        let full = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL);
-        let errors = [
-            StorageError::Database(rusqlite::Error::SqliteFailure(full, Some(path.into()))),
-            StorageError::Database(rusqlite::Error::InvalidPath(path.into())),
-            StorageError::Io(std::io::Error::other(path)),
-            StorageError::Other(path.into()),
-        ];
-        for e in &errors {
-            assert!(!failure(e).contains('/'), "{}", failure(e));
-        }
-        assert_eq!(failure(&errors[0]), "DiskFull");
     }
 
     #[tokio::test(start_paused = true)]

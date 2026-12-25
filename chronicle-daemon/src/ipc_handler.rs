@@ -242,6 +242,145 @@ fn range_reply(p: chronicle_storage::PreparedRange) -> Response {
     }
 }
 
+/// The time between two pictures, which decides how long a crash's last one
+/// stands.
+const CAPTURE_INTERVAL_MS: i64 = (chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS * 1_000.0) as i64;
+
+/// Longest reply to a screen request, in bytes of JSON. ChronicleUI ends the
+/// connection on a line longer than its limit.
+const MAX_SCREEN_REPLY: usize = 512 * 1024;
+/// Room for a frames reply around its list.
+const FRAMES_ENVELOPE: usize = 128;
+/// Longest app name or window title in a frame. macOS sets no limit, and one
+/// frame must always fit.
+const MAX_TITLE_CHARS: usize = 1_000;
+
+fn json_len(json: serde_json::Result<Vec<u8>>) -> usize {
+    json.map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// True for a range the screen requests accept: inside the clock, not empty,
+/// and at most 24 h.
+fn screen_range_ok(from_ms: i64, to_ms: i64) -> bool {
+    CLOCK_MS.contains(&from_ms)
+        && CLOCK_MS.contains(&to_ms)
+        && from_ms < to_ms
+        && to_ms - from_ms <= chronicle_storage::screen_timeline::MAX_RANGE_MS
+}
+
+/// The one reply for any failed screen request. The cause goes to the log.
+fn screen_failed() -> Response {
+    Response::Error {
+        ok: false,
+        code: chronicle_ipc::ErrorCode::InvalidRequest,
+        message: "the screen timeline could not be read".into(),
+    }
+}
+
+fn wire_reason(
+    reason: chronicle_storage::screen_timeline::BreakReason,
+) -> chronicle_ipc::BreakReason {
+    use chronicle_ipc::BreakReason as W;
+    use chronicle_storage::screen_timeline::{BreakReason, EndReason};
+    match reason {
+        BreakReason::NotRecorded => W::DisplayNotRecorded,
+        BreakReason::Ended(end) => match end {
+            EndReason::Paused => W::Paused,
+            EndReason::Asleep => W::Asleep,
+            EndReason::Locked => W::Locked,
+            EndReason::Permission => W::Permission,
+            EndReason::Fault => W::Fault,
+            EndReason::Quit => W::Quit,
+            EndReason::ClockChanged => W::ClockChanged,
+        },
+    }
+}
+
+/// Storage's timeline as a wire reply (ADR-018: no third shared type).
+fn timeline_reply(t: chronicle_storage::ScreenTimeline, more: bool) -> Response {
+    let ranges = |v: Vec<(i64, i64)>| {
+        v.into_iter()
+            .map(|(from_ms, to_ms)| chronicle_ipc::TimeRange { from_ms, to_ms })
+            .collect()
+    };
+    Response::GetScreenTimeline {
+        ok: true,
+        timeline: chronicle_ipc::ScreenTimeline {
+            complete_to_ms: t.complete_to,
+            more,
+            displays: t
+                .displays
+                .into_iter()
+                .map(|d| chronicle_ipc::DisplayTimeline {
+                    display_id: d.display_id,
+                    recorded: ranges(d.recorded),
+                    breaks: d
+                        .breaks
+                        .into_iter()
+                        .map(|b| chronicle_ipc::RecordingBreak {
+                            start_ms: b.start,
+                            end_ms: b.end,
+                            reasons: b
+                                .parts
+                                .into_iter()
+                                .map(|p| chronicle_ipc::BreakPart {
+                                    from_ms: p.from,
+                                    to_ms: p.to,
+                                    reason: p.reason.map(wire_reason),
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                    newest_picture_ms: d.newest_picture,
+                })
+                .collect(),
+            runs: ranges(t.runs.runs),
+            previous_run_end_ms: t.runs.previous_end,
+            next_run_start_ms: t.runs.next_start,
+            oldest_ms: t.oldest,
+            newest_ms: t.newest,
+        },
+    }
+}
+
+/// Storage's frames as a wire reply, cut where the next one would pass
+/// `MAX_SCREEN_REPLY`.
+fn frames_reply(found: chronicle_storage::Frames) -> Response {
+    let short = |s: Option<String>| s.map(|s| s.chars().take(MAX_TITLE_CHARS).collect());
+    let mut frames: Vec<chronicle_ipc::Frame> = Vec::with_capacity(found.frames.len());
+    let mut complete_to_ms = found.complete_to;
+    let mut more = found.more;
+    let mut size = FRAMES_ENVELOPE;
+    for f in found.frames {
+        let frame = chronicle_ipc::Frame {
+            path: f.path,
+            media_offset_ms: 0,
+            shown_from_ms: f.shown_from,
+            shown_to_ms: f.shown_to,
+            captured_at_ms: f.captured_at,
+            screenshot_id: f.screenshot_id,
+            app_name: short(f.app_name),
+            window_title: short(f.window_title),
+        };
+        // One more for the comma.
+        size += json_len(serde_json::to_vec(&frame)) + 1;
+        if size > MAX_SCREEN_REPLY
+            && let Some(last) = frames.last()
+        {
+            complete_to_ms = last.shown_to_ms;
+            more = true;
+            break;
+        }
+        frames.push(frame);
+    }
+    Response::GetFrames {
+        ok: true,
+        frames,
+        complete_to_ms,
+        more,
+    }
+}
+
 impl DaemonHandler {
     /// Asks for an exclusion refresh if capture is up and its filters are not
     /// known to exclude ChronicleUI. Returns the count a waiter needs.
@@ -260,8 +399,9 @@ impl DaemonHandler {
     }
 
     /// Waits up to `UI_REFRESH_WAIT` for any requested ChronicleUI exclusion
-    /// refresh, so playback stays out of captured audio. A Play press means the
-    /// UI is up, so it asks for a refresh unless the filters already exclude it.
+    /// refresh, so the player stays out of captured pictures and audio. A Play
+    /// press or an opening player means the UI is up, so it asks for a refresh
+    /// unless the filters already exclude it.
     fn wait_for_ui_exclusion(&self) {
         let target = self.request_refresh_unless_excluded();
         let started = Instant::now();
@@ -273,7 +413,30 @@ impl DaemonHandler {
         });
         log::debug!("ui refresh wait {} ms", started.elapsed().as_millis());
         if waited.is_err() {
-            log::warn!("exclusion refresh took over 500 ms; playing anyway");
+            log::warn!("exclusion refresh took over 500 ms; going on anyway");
+        }
+    }
+
+    /// The timeline from `from_ms`, as a reply no longer than
+    /// `MAX_SCREEN_REPLY`. Halves the range until it fits. The answer for a
+    /// moment doesn't depend on the range, so the parts join up.
+    fn fitting_timeline(&self, from_ms: i64, to_ms: i64) -> chronicle_storage::Result<Response> {
+        let mut end = to_ms;
+        loop {
+            let found = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(self.storage.screen_timeline(
+                    from_ms,
+                    end,
+                    CAPTURE_INTERVAL_MS,
+                ))
+            })?;
+            // A shorter range that still reaches now holds as much as the whole
+            // one, so it never fits. A cut always ends before now.
+            let reply = timeline_reply(found, end < to_ms);
+            if end - from_ms <= 1 || json_len(serde_json::to_vec(&reply)) <= MAX_SCREEN_REPLY {
+                return Ok(reply);
+            }
+            end = from_ms + (end - from_ms) / 2;
         }
     }
 
@@ -875,6 +1038,60 @@ impl RequestHandler for DaemonHandler {
                     Err(e) => {
                         log::warn!("prepare_playback_range {from_ms} failed: {e}");
                         playback_failed()
+                    }
+                }
+            }
+            Request::GetScreenTimeline {
+                from_ms,
+                to_ms,
+                opening,
+            } => {
+                if !screen_range_ok(from_ms, to_ms) {
+                    log::warn!("get_screen_timeline {from_ms}..{to_ms} is not a valid range");
+                    return screen_failed();
+                }
+                if opening {
+                    self.wait_for_ui_exclusion();
+                } else {
+                    self.request_refresh_unless_excluded();
+                }
+                match self.fitting_timeline(from_ms, to_ms) {
+                    Ok(reply) => reply,
+                    Err(e) => {
+                        let why = e.for_log();
+                        log::warn!("get_screen_timeline {from_ms}..{to_ms} failed: {why}");
+                        screen_failed()
+                    }
+                }
+            }
+            // No exclusion refresh. A scrub sends many of these, and each would
+            // ask the main loop for another lookup.
+            Request::GetFrames {
+                display_id,
+                from_ms,
+                to_ms,
+                step_ms,
+            } => {
+                let step_ok =
+                    (0..=chronicle_storage::screen_timeline::MAX_RANGE_MS).contains(&step_ms);
+                if !screen_range_ok(from_ms, to_ms) || !step_ok {
+                    log::warn!("get_frames {from_ms}..{to_ms} step {step_ms} is not valid");
+                    return screen_failed();
+                }
+                let storage = Arc::clone(&self.storage);
+                let result = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        storage
+                            .screen_frames(display_id, from_ms, to_ms, step_ms, CAPTURE_INTERVAL_MS)
+                            .await
+                    })
+                });
+                match result {
+                    Ok(f) => frames_reply(f),
+                    Err(e) => {
+                        let why = e.for_log();
+                        log::warn!("get_frames {from_ms}..{to_ms} failed: {why}");
+                        screen_failed()
                     }
                 }
             }
@@ -2847,6 +3064,391 @@ mod tests {
             filter: None,
         });
         assert!(matches!(resp, Response::Search { ok: true, .. }));
+    }
+
+    const PICTURE_AT: i64 = 1_700_000_000_000;
+
+    /// A store with one stored picture on display "7" and one paused span.
+    async fn handler_with_a_picture() -> (DaemonHandler, tempfile::TempDir) {
+        let (handler, _id, _start, dir) = handler_with_a_row_and_no_refresh_runner().await;
+        let storage = handler.storage_for_test();
+        storage
+            .insert_screenshot(chronicle_storage::ScreenshotMetadata {
+                timestamp: PICTURE_AT,
+                display_id: "7".into(),
+                app_name: Some("App".into()),
+                app_bundle_id: None,
+                window_title: Some("Window".into()),
+                image_path: "/nowhere/a.heif".into(),
+                ocr_text: Some("kettle".into()),
+                phash: None,
+                resolution: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .write_capture_spans(vec![chronicle_storage::SpanWrite {
+                id: None,
+                display_id: "7".into(),
+                start: PICTURE_AT,
+                end: PICTURE_AT + 60_000,
+                reason: Some(chronicle_storage::screen_timeline::EndReason::Paused),
+            }])
+            .await
+            .unwrap();
+        (handler, dir)
+    }
+
+    fn timeline_request(from_ms: i64, to_ms: i64, opening: bool) -> Request {
+        Request::GetScreenTimeline {
+            from_ms,
+            to_ms,
+            opening,
+        }
+    }
+
+    fn frames_request(from_ms: i64, to_ms: i64, step_ms: i64) -> Request {
+        Request::GetFrames {
+            display_id: "7".into(),
+            from_ms,
+            to_ms,
+            step_ms,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_screen_timeline_sends_a_breaks_true_start_and_its_reason() {
+        let (handler, _dir) = handler_with_a_picture().await;
+        let (from, to) = (PICTURE_AT + 100_000, PICTURE_AT + 200_000);
+        let resp = handler.handle(timeline_request(from, to, false));
+        let Response::GetScreenTimeline { ok: true, timeline } = resp else {
+            panic!("expected a timeline, got {resp:?}");
+        };
+        let display = &timeline.displays[0];
+        assert_eq!(display.display_id, "7");
+        assert_eq!(display.newest_picture_ms, Some(PICTURE_AT));
+        assert!(display.recorded.is_empty());
+        assert_eq!(
+            display.breaks,
+            [chronicle_ipc::RecordingBreak {
+                start_ms: Some(PICTURE_AT + 60_000),
+                end_ms: None,
+                reasons: vec![chronicle_ipc::BreakPart {
+                    from_ms: from,
+                    to_ms: to,
+                    reason: Some(chronicle_ipc::BreakReason::Paused),
+                }],
+            }]
+        );
+        assert_eq!(timeline.previous_run_end_ms, Some(PICTURE_AT + 60_000));
+        assert_eq!(timeline.oldest_ms, Some(PICTURE_AT));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_frames_sends_the_file_and_the_time_it_stands_for() {
+        let (handler, _dir) = handler_with_a_picture().await;
+        for (step, shown_to) in [(0, 60_000), (20_000, 20_000)] {
+            let resp = handler.handle(frames_request(PICTURE_AT, PICTURE_AT + 10_000, step));
+            let Response::GetFrames {
+                ok: true,
+                frames,
+                complete_to_ms,
+                more: false,
+            } = resp
+            else {
+                panic!("expected frames, got {resp:?}");
+            };
+            assert_eq!(complete_to_ms, PICTURE_AT + 10_000);
+            assert_eq!(frames.len(), 1);
+            let f = &frames[0];
+            assert_eq!((f.path.as_str(), f.media_offset_ms), ("/nowhere/a.heif", 0));
+            assert_eq!(f.captured_at_ms, PICTURE_AT);
+            assert_eq!(
+                (f.shown_from_ms, f.shown_to_ms),
+                (PICTURE_AT, PICTURE_AT + shown_to)
+            );
+            assert_eq!(f.app_name.as_deref(), Some("App"));
+        }
+        assert_eq!(handler.counters.snapshot().media_served, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_store_has_a_timeline_with_nothing_in_it() {
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let resp = handler.handle(timeline_request(PICTURE_AT, PICTURE_AT + 1_000, false));
+        let expected = chronicle_ipc::ScreenTimeline {
+            complete_to_ms: PICTURE_AT + 1_000,
+            more: false,
+            displays: vec![],
+            runs: vec![],
+            previous_run_end_ms: None,
+            next_run_start_ms: None,
+            oldest_ms: None,
+            newest_ms: None,
+        };
+        assert_eq!(
+            resp,
+            Response::GetScreenTimeline {
+                ok: true,
+                timeline: expected
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_past_now_is_short_but_not_cut() {
+        let (handler, _dir) = handler_with_a_picture().await;
+        let now = chrono::Utc::now().timestamp_millis();
+        let end = now + 3_600_000;
+        for step in [0, 60_000] {
+            let resp = handler.handle(frames_request(now - 1_000, end, step));
+            let Response::GetFrames {
+                complete_to_ms,
+                more,
+                ..
+            } = resp
+            else {
+                panic!("expected frames");
+            };
+            assert!((now..end).contains(&complete_to_ms) && !more, "step {step}");
+        }
+        let resp = handler.handle(timeline_request(now - 1_000, end, false));
+        let Response::GetScreenTimeline { timeline: t, .. } = resp else {
+            panic!("expected a timeline");
+        };
+        assert!((now..end).contains(&t.complete_to_ms) && !t.more);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_frames_for_an_unknown_display_is_empty() {
+        let (handler, _dir) = handler_with_a_picture().await;
+        let resp = handler.handle(Request::GetFrames {
+            display_id: "8".into(),
+            from_ms: PICTURE_AT,
+            to_ms: PICTURE_AT + 1,
+            step_ms: 0,
+        });
+        assert!(
+            matches!(&resp, Response::GetFrames { ok: true, frames, .. } if frames.is_empty()),
+            "{resp:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn screen_requests_accept_24_hours_and_no_more() {
+        const DAY: i64 = 86_400_000;
+        let (handler, _dir) = handler_with_a_picture().await;
+        let t = PICTURE_AT;
+        let last = CLOCK_MS.end - 1;
+        for (from, to, valid) in [
+            (t, t + DAY, true),
+            (t, t + DAY + 1, false),
+            (t, t, false),
+            (t, t - 1, false),
+            (0, 1, true),
+            (-1, 1, false),
+            (last - 1, last, true),
+            (last, last + 1, false),
+            (i64::MIN, i64::MAX, false),
+        ] {
+            for request in [
+                timeline_request(from, to, false),
+                frames_request(from, to, 0),
+            ] {
+                let resp = handler.handle(request);
+                assert_eq!(resp != screen_failed(), valid, "{from}..{to}: {resp:?}");
+            }
+        }
+        for (step, valid) in [(-1, false), (DAY, true), (DAY + 1, false)] {
+            let resp = handler.handle(frames_request(t, t + 1, step));
+            assert_eq!(resp != screen_failed(), valid, "step {step}: {resp:?}");
+        }
+    }
+
+    /// Adds rows straight to the store, many at a time.
+    fn seed(dir: &tempfile::TempDir, sql: &str) {
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch(sql).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn frames_with_the_longest_names_come_in_parts_that_fit() {
+        let (handler, dir) = handler_with_a_picture().await;
+        // Every character of a name takes six bytes of JSON, the most there is.
+        seed(
+            &dir,
+            &format!(
+                "WITH RECURSIVE n(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n WHERE n < 300)
+                 INSERT INTO screenshots
+                     (timestamp, display_id, app_name, window_title, image_path)
+                 SELECT {PICTURE_AT} + n * 100, '7', replace(hex(zeroblob(1000)), '0', char(1)),
+                        replace(hex(zeroblob(1000)), '0', char(1)), '/b'
+                 FROM n;"
+            ),
+        );
+        let end = PICTURE_AT + 60_000;
+        let (mut from, mut ids, mut parts) = (PICTURE_AT, Vec::new(), 0);
+        while from < end {
+            let resp = handler.handle(frames_request(from, end, 0));
+            assert!(json_len(serde_json::to_vec(&resp)) <= MAX_SCREEN_REPLY);
+            let Response::GetFrames {
+                frames,
+                complete_to_ms,
+                more,
+                ..
+            } = resp
+            else {
+                panic!("expected frames");
+            };
+            assert_eq!(more, complete_to_ms < end);
+            assert_eq!(frames.last().unwrap().shown_to_ms, complete_to_ms);
+            assert!(complete_to_ms > from, "every part moves on");
+            assert!(frames.iter().all(|f| f.shown_from_ms >= from), "no repeats");
+            for f in frames.iter().filter(|f| f.path == "/b") {
+                for name in [&f.app_name, &f.window_title] {
+                    let length = name.as_ref().map(|n| n.chars().count());
+                    assert_eq!(length, Some(MAX_TITLE_CHARS));
+                }
+            }
+            ids.extend(frames.iter().map(|f| f.screenshot_id));
+            from = complete_to_ms;
+            parts += 1;
+        }
+        assert_eq!(ids.len(), 301);
+        assert!(ids.is_sorted());
+        assert!(
+            parts > 1,
+            "the titles were meant to fill more than one reply"
+        );
+    }
+
+    #[test]
+    fn one_frame_goes_out_even_past_the_limit() {
+        let frame = |id| chronicle_storage::Frame {
+            screenshot_id: id,
+            path: "x".repeat(MAX_SCREEN_REPLY),
+            shown_from: id,
+            shown_to: id + 1,
+            captured_at: id,
+            app_name: None,
+            window_title: Some("é".repeat(5_000)),
+        };
+        let resp = frames_reply(chronicle_storage::Frames {
+            frames: vec![frame(1), frame(2)],
+            complete_to: 9,
+            more: false,
+        });
+        let Response::GetFrames {
+            frames,
+            complete_to_ms,
+            more,
+            ..
+        } = resp
+        else {
+            panic!("expected frames");
+        };
+        assert_eq!((frames.len(), complete_to_ms, more), (1, 2, true));
+        let title = frames[0].window_title.as_ref().unwrap();
+        assert_eq!(title.chars().count(), MAX_TITLE_CHARS);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_day_of_short_spans_comes_in_parts_that_fit() {
+        const DAY: i64 = 86_400_000;
+        let (handler, dir) = handler_with_a_picture().await;
+        // Two displays, stopped for 6 s in every 15 s, at different times. The
+        // breaks of display 8 have no reason, so they follow display 7.
+        seed(
+            &dir,
+            &format!(
+                "DELETE FROM capture_spans;
+                 WITH RECURSIVE n(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM n WHERE n < 5759)
+                 INSERT INTO capture_spans (display_id, start_timestamp, end_timestamp, end_reason)
+                 SELECT '7', {PICTURE_AT} + n * 15000, {PICTURE_AT} + n * 15000 + 9000, 'clock_changed'
+                 FROM n
+                 UNION ALL
+                 SELECT '8', {PICTURE_AT} + n * 15000 + 3000, {PICTURE_AT} + n * 15000 + 12000, NULL
+                 FROM n;"
+            ),
+        );
+        let whole = handler
+            .storage_for_test()
+            .screen_timeline(PICTURE_AT, PICTURE_AT + DAY, CAPTURE_INTERVAL_MS)
+            .await
+            .unwrap();
+        let end = PICTURE_AT + DAY;
+        let (mut from, mut parts) = (PICTURE_AT, 0);
+        let mut recorded = [Vec::new(), Vec::new()];
+        let mut reasons = [Vec::new(), Vec::new()];
+        while from < end {
+            let resp = handler.handle(timeline_request(from, end, false));
+            assert!(json_len(serde_json::to_vec(&resp)) <= MAX_SCREEN_REPLY);
+            let Response::GetScreenTimeline { timeline: t, .. } = resp else {
+                panic!("expected a timeline");
+            };
+            assert!(t.complete_to_ms > from, "every part moves on");
+            assert_eq!(t.more, t.complete_to_ms < end);
+            for (i, d) in t.displays.into_iter().enumerate() {
+                recorded[i].extend(d.recorded.iter().map(|r| (r.from_ms, r.to_ms)));
+                for b in d.breaks {
+                    reasons[i].extend(b.reasons.iter().map(|p| (p.from_ms, p.to_ms, p.reason)));
+                }
+            }
+            from = t.complete_to_ms;
+            parts += 1;
+        }
+        assert!(
+            parts > 1,
+            "the spans were meant to fill more than one reply"
+        );
+        for (i, d) in whole.displays.iter().enumerate() {
+            let time = |v: &[(i64, i64)]| v.iter().map(|(a, b)| b - a).sum::<i64>();
+            assert_eq!(time(&recorded[i]), time(&d.recorded), "display {i}");
+            let held: Vec<(i64, i64)> = reasons[i].iter().map(|&(a, b, _)| (a, b)).collect();
+            assert_eq!(time(&held) + time(&recorded[i]), DAY, "display {i}");
+            let parts: Vec<_> = d.breaks.iter().flat_map(|b| &b.parts).collect();
+            for (from, to, reason) in &reasons[i] {
+                let p = parts[parts.partition_point(|p| p.to <= *from)];
+                assert!(p.from <= *from && *to <= p.to, "display {i}: {from}..{to}");
+                assert_eq!(p.reason.map(wire_reason), *reason, "display {i}: {from}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_screen_request_sends_the_fixed_message() {
+        let (handler, dir) = handler_with_a_picture().await;
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("DROP TABLE capture_spans").unwrap();
+        for request in [
+            timeline_request(PICTURE_AT, PICTURE_AT + 1, false),
+            frames_request(PICTURE_AT, PICTURE_AT + 1, 0),
+        ] {
+            assert_eq!(handler.handle(request), screen_failed());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_an_opening_player_waits_for_the_exclusion() {
+        let (handler, _dir) = handler_with_a_picture().await;
+        *handler.capture_probe.lock().unwrap() = Some(probe_in(EngineState::Running));
+        let timed = |request: Request| {
+            let started = Instant::now();
+            assert_ne!(handler.handle(request), screen_failed());
+            (started.elapsed(), handler.ui_refresh.target())
+        };
+        let (t, end) = (PICTURE_AT, PICTURE_AT + 1);
+        let (took, asked) = timed(frames_request(t, end, 0));
+        assert!(took < UI_REFRESH_WAIT);
+        assert_eq!(asked, 0, "frames ask for no lookup");
+        let (took, asked) = timed(timeline_request(t, end, false));
+        assert!(took < UI_REFRESH_WAIT);
+        assert_eq!(asked, 1, "a timeline asks and does not wait");
+        // Nothing runs the lookup, so the wait goes to its limit.
+        let (took, asked) = timed(timeline_request(t, end, true));
+        assert!(took >= UI_REFRESH_WAIT);
+        assert_eq!(asked, 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]

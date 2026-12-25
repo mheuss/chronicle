@@ -50,6 +50,25 @@ pub enum Request {
     PreparePlaybackRange {
         from_ms: i64,
     },
+    /// What was recorded on every display in `[from_ms, to_ms)`, at most 24 h.
+    /// A reply that would be too long covers less, and says so with `more`.
+    GetScreenTimeline {
+        from_ms: i64,
+        to_ms: i64,
+        /// Set once, by a player that is opening. The reply then waits up to
+        /// 500 ms for the daemon to leave ChronicleUI out of its captures.
+        #[serde(default)]
+        opening: bool,
+    },
+    /// The pictures of one display in `[from_ms, to_ms)`, at most 24 h.
+    GetFrames {
+        display_id: String,
+        from_ms: i64,
+        to_ms: i64,
+        /// One picture for each step of the clock. 0 asks for every picture.
+        #[serde(default)]
+        step_ms: i64,
+    },
     /// Pause screen + audio capture. Persists across daemon restarts via
     /// the settings file. Mic toggle (CHR-103) remains a separate granular
     /// control; pause is the master switch.
@@ -425,8 +444,9 @@ pub struct StorageStats {
     /// setting and is not claiming a policy. The UI renders that as
     /// "Unavailable" rather than a number. See CHR-33 and ADR-015.
     pub retention: Option<Retention>,
-    /// Screenshot rows served over IPC this process lifetime. Audio hits carry
-    /// no file path and are not counted. The denominator for
+    /// Screenshot rows served to `search` and `get_screenshot` this process
+    /// lifetime. Audio hits carry no file path, and `get_frames` sends too many
+    /// rows to check, so neither is counted. The denominator for
     /// `media_absent` — a bare absent count cannot be interpreted without it.
     ///
     /// The pair is sampled, not read atomically: `snapshot()` loads the two
@@ -1166,6 +1186,29 @@ mod tests {
             assert_eq!(v["words_together"], value);
             assert_eq!(serde_json::from_value::<SearchHit>(v).unwrap(), hit);
         }
+    }
+
+    #[test]
+    fn screen_requests_decode_with_their_defaults() {
+        let timeline = r#"{"type":"get_screen_timeline","from_ms":1,"to_ms":2}"#;
+        assert_eq!(
+            serde_json::from_str::<Request>(timeline).unwrap(),
+            Request::GetScreenTimeline {
+                from_ms: 1,
+                to_ms: 2,
+                opening: false,
+            }
+        );
+        let frames = r#"{"type":"get_frames","display_id":"7","from_ms":1,"to_ms":2}"#;
+        assert_eq!(
+            serde_json::from_str::<Request>(frames).unwrap(),
+            Request::GetFrames {
+                display_id: "7".into(),
+                from_ms: 1,
+                to_ms: 2,
+                step_ms: 0,
+            }
+        );
     }
 
     #[test]
