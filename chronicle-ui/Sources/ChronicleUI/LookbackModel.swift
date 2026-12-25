@@ -461,7 +461,7 @@ final class LookbackModel {
         }
     }
 
-    /// Follows the sound and applies the rules at breaks. The view calls it 10
+    /// Follows the sound and applies the rules at breaks. The window calls it 10
     /// times a second while the player plays.
     func tick() {
         guard phase == .playing, !isScrubbing, !isCheckingEnd else { return }

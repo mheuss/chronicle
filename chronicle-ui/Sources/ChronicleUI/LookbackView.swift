@@ -169,7 +169,8 @@ struct LookbackView: View {
         }
     }
 
-    /// Moves through time over the picture too. A click there does nothing.
+    /// Moves through time over the picture too. A click there only gives the strip
+    /// the focus.
     private var timeEvents: some View {
         StripEvents(takesClicks: false, pressed: focusStrip, handle: strip.handle, dragEnded: strip.endPan)
             .accessibilityHidden(true)

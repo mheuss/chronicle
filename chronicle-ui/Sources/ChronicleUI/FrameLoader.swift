@@ -29,7 +29,8 @@ final class FrameLoader {
     private var images: [Request: CGImage] = [:]
     /// The decoded images held, the one on screen included.
     private(set) var heldBytes = 0
-    /// The last picture delivered. It is never dropped, since the caller may still draw it.
+    /// The last picture delivered. The size limit never drops it, since the caller
+    /// may still draw it. `empty` does.
     private var onScreen: Request?
     private var inFlight: Set<Request> = []
     /// Decodes that were running at an `empty` and have not been asked for since.

@@ -153,8 +153,9 @@ final class PlaybackController {
         isPlaying = false
     }
 
-    /// For a closing window. In-flight replies and events are dropped. A later
-    /// `play()` prepares from the play head.
+    /// Lets go of the sound, as when a window closes or the connection is lost.
+    /// In-flight replies and events are dropped. A later `play()` prepares from the
+    /// play head.
     func teardown() {
         generation += 1
         wantsPlaying = false
