@@ -52,6 +52,7 @@ flowchart TD
 | `src/ocr_worker.rs` | Both ends of the OCR worker process |
 | `src/child_process.rs` | Launches every child process, under one lock |
 | `src/qos.rs` | Holds a thread at utility QoS for one call |
+| `src/span_recorder.rs` | Records when each display was being captured, and why it stopped |
 
 ### Startup Sequence
 
@@ -187,20 +188,22 @@ The mic goes off first, before any shutdown wait (CHR-217). The saved mic
 setting stays, so the next start applies it again. The main steps then run in
 this order:
 
-1. `supervisor.shutdown()` — stops SCStream and joins `capture_store_loop`. The
-   join waits up to `STOP_JOIN_LIMIT` (10 s). It then logs an error and detaches
-   the task
+1. `supervisor.shutdown()` — closes the open capture spans with the reason
+   `quit`, stops SCStream and joins `capture_store_loop`. The join waits up to
+   `STOP_JOIN_LIMIT` (10 s). It then logs an error and detaches the task
 2. `stop_ocr()` — aborts `ocr_loop`, which kills the OCR worker. Queued
    screenshots stay without text
 3. `audio_pipeline.stop()` — drops the audio handler and flushes the encoding thread
 4. `bridge_handle.join()` — bridge thread drains and exits, closing `audio_tx`
 5. `await` all other async tasks — they exit when their input channels close,
    except the backfill task, which stops on the cancellation token
-6. `join_cleanup_task(cleanup_handle, CLEANUP_GRACE)` — the retention cleanup
-   loop, joined last so it keeps winding down while steps 1-5 drain
+6. `join_span_writer(span_writer, SPAN_GRACE)` — the task that stores the capture
+   spans. It has worked since step 1, so this wait is normally over already
+7. `join_cleanup_task(cleanup_handle, CLEANUP_GRACE)` — the retention cleanup
+   loop, joined last so it keeps winding down while steps 1-6 drain
 
 Three of the tasks these steps end do not drain on a closing channel. `ocr_loop`
-(step 2) is aborted. The backfill task (step 5) and retention cleanup (step 6)
+(step 2) is aborted. The backfill task (step 5) and retention cleanup (step 7)
 watch the cancellation token.
 `capture_store_loop` in step 1 does drain on a closing channel, but only until
 `STOP_JOIN_LIMIT` runs out.
@@ -212,10 +215,11 @@ token before each batch and again after each commit. An in-flight run therefore
 ends at the next batch boundary instead of running to completion.
 
 `CLEANUP_GRACE` is not a deadline. When it expires the join logs that cleanup
-is running long, then keeps waiting. Two other waits do force work to stop.
+is running long, then keeps waiting. Three other waits do force work to stop.
 The provisioning wait, earlier in teardown, aborts its task. `DRAIN_GRACE` in
 step 5 raises `stop_transcription`, and the transcribe loop then abandons what
-is still queued. `CLEANUP_GRACE` is the only one whose expiry raises nothing,
+is still queued. `SPAN_GRACE` (2 s) in step 6 aborts the span writer, and spans
+that are still queued are lost. `CLEANUP_GRACE` is the only one whose expiry raises nothing,
 because `cancel.cancel()` already raised its signal.
 
 On a normal return, `instance_lock::run_holding` drops the Tokio runtime and
@@ -255,9 +259,9 @@ A signal that arrives during boot is held and starts the normal shutdown on
 the loop's first pass.
 
 Const assertions in `main.rs` keep both shutdown deadlines above the sum of
-`LAND_GRACE`, `STOP_JOIN_LIMIT`, `DRAIN_GRACE` and `CLEANUP_GRACE`. They also
-keep `SIGNAL_DEADLINE` plus one poll under launchd's 30 s `ExitTimeOut`. A unit
-test keeps `EXIT_TIMEOUT` equal to the plist.
+`LAND_GRACE`, `STOP_JOIN_LIMIT`, `DRAIN_GRACE`, `SPAN_GRACE` and
+`CLEANUP_GRACE`. They also keep `SIGNAL_DEADLINE` plus one poll under launchd's
+30 s `ExitTimeOut`. A unit test keeps `EXIT_TIMEOUT` equal to the plist.
 
 Debug builds also compile `fault_hook`. Its trigger files go in
 `~/Library/Caches/dev.heuss.chronicle/`. Create that directory first.
