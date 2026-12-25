@@ -42,7 +42,8 @@ writes.
 Screenshots are often inserted before OCR finishes. Audio segments are inserted
 before transcription completes. The crate handles this with update methods:
 
-1. `update_ocr_text(id, text)` runs an UPDATE on the `screenshots` table.
+1. `complete_ocr(id, image_path, text)` stores the text and the completion time
+   on the `screenshots` table.
 2. The `screenshots_au` trigger fires, deletes the old FTS entry, and inserts
    the new one.
 3. The same pattern applies for
@@ -56,6 +57,40 @@ before transcription completes. The crate handles this with update methods:
 This means a row can be inserted with `ocr_text = NULL`, and the FTS index
 updates correctly once the real text arrives.
 
+### OCR states of a screenshot
+
+| State | `ocr_completed_at` | `ocr_text` | `ocr_attempts` |
+|---|---|---|---|
+| Pending | NULL | NULL | 0 to 2 |
+| Given up | NULL | NULL | 3 or more |
+| Completed, no text found | Set | NULL | Any |
+| Completed, with text | Set, or NULL on a row from before migration 005 | Set | Any |
+
+`pending_ocr` returns the pending rows. The daemon's OCR backfill runs them.
+Only a failed attempt adds to `ocr_attempts`. A job that was dropped or cancelled
+does not. A row whose image file is gone is given up at once, with 3 attempts.
+If the whole `screenshots` folder is missing, no row changes. The backfill skips
+a row whose path is outside that folder, so the row stays pending. Paths are
+absolute. Moving the data folder does that to every old row without a result.
+
+These can give up rows whose images are fine:
+
+- A long outage of Apple's Vision framework uses up their attempts.
+- A worker or a file read that keeps failing or timing out does the same.
+- Someone moves the `screenshots` folder while capture runs. Capture makes a new
+  empty folder. The old images then look missing. The daemon logs a warning when
+  one backfill pass gives up 10 rows or more.
+
+If the folder was moved, first move the old images back into the current
+`screenshots` folder. Keep the new images there. Then make every given-up row
+pending again. Run this on `chronicle.db`:
+
+    UPDATE screenshots SET ocr_attempts = 0
+    WHERE ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts >= 3;
+
+The query can't tell a missing file from three failures. The next pass gives up
+the rows whose files are still missing.
+
 ## Module structure
 
 ```text
@@ -65,7 +100,7 @@ chronicle-daemon/crates/storage/src/
 ├── models.rs          All public data types (configs, metadata, results, stats)
 ├── schema.rs          Connection PRAGMAs, migration runner (user_version-based)
 ├── files.rs           Date-bucketed path generation, directory creation
-├── screenshots.rs     Insert, get, get_timeline, update_ocr_text
+├── screenshots.rs     Insert, get, get_timeline, OCR results, pending-OCR queries
 ├── audio.rs           Insert, get, transcript writes, pending-transcription queries
 ├── capture_spans.rs   Writes when each display was being captured
 ├── screen_rows.rs     Loads rows for the screen timeline and applies its rules

@@ -38,7 +38,8 @@ oslog = "0.2"
 env_filter = "1"
 anyhow = "1"
 serde_json = "1"
-# objc2 + NSString for the AVCaptureDevice permission check in permissions.rs,
+# objc2 + NSString for the AVCaptureDevice permission check in permissions.rs
+# and the power source in power.rs,
 # and NSFileManager + NSURL for the app group container call in main.rs.
 # NSWorkspace / CFRunLoop / block2 were dropped when the power observer
 # switched from NSWorkspace to raw IOKit FFI (power.rs).

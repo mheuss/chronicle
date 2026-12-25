@@ -7,6 +7,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/002_path_indexes.sql"),
     include_str!("migrations/003_null_marker_transcripts.sql"),
     include_str!("migrations/004_transcribe_attempts.sql"),
+    include_str!("migrations/005_ocr_completion.sql"),
     include_str!("migrations/006_capture_spans.sql"),
 ];
 
@@ -49,9 +50,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             // re-touch a row it already cleared — every clause of its WHERE
             // propagates NULL, so a cleared (NULL) transcript makes the whole
             // predicate NULL (asserted by
-            // `migration_003_nulls_marker_transcripts_only`). 004 is an
-            // `ALTER TABLE ADD COLUMN`, which has no idempotent form and fails
-            // on replay, so this transaction is the only thing protecting it.
+            // `migration_003_nulls_marker_transcripts_only`). 004 and 005 use
+            // `ALTER TABLE ADD COLUMN`. It has no idempotent form and fails on
+            // replay, so only this transaction protects them.
             //
             // Announce before running. 003 is the first migration that mutates
             // existing user data rather than only shaping the schema, and it
@@ -715,6 +716,62 @@ mod tests {
             )
             .unwrap();
         assert!(plan.contains("INDEX idx_capture_spans_display"), "{plan}");
+    }
+
+    #[test]
+    fn migration_005_makes_old_rows_without_text_pending() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        for migration in &MIGRATIONS[..4] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4u32).unwrap();
+        conn.execute_batch(
+            "INSERT INTO screenshots (id, timestamp, display_id, image_path, ocr_text)
+             VALUES (1, 1, 'd', '/a.heif', NULL), (2, 2, 'd', '/b.heif', 'old text')",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ocr_text, ocr_completed_at, ocr_attempts,
+                        ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts < 3
+                 FROM screenshots ORDER BY id",
+            )
+            .unwrap();
+        type Row = (i64, Option<String>, Option<i64>, i64, bool);
+        let rows: Vec<Row> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (1, None, None, 0, true),
+                (2, Some("old text".into()), None, 0, false),
+            ]
+        );
+        let not_null: i64 = conn
+            .query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('screenshots')
+                 WHERE name = 'ocr_attempts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            not_null, 1,
+            "a NULL count would fall out of the pending predicate"
+        );
+        assert!(
+            conn.execute_batch(MIGRATIONS[4]).is_err(),
+            "005 fails on replay, so only migrate's transaction protects it"
+        );
     }
 
     #[test]

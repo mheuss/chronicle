@@ -48,6 +48,24 @@ impl MediaManager {
         &self.base_dir
     }
 
+    fn screenshots_dir(&self) -> PathBuf {
+        self.canonical_base.join("screenshots")
+    }
+
+    /// Whether `path`, as [`MediaManager::allocate_path`] writes it, is inside
+    /// the screenshots folder. Compares the path only.
+    pub fn is_screenshot_path(&self, path: &Path) -> bool {
+        path.starts_with(self.screenshots_dir())
+            && !path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+    }
+
+    /// Whether the screenshots folder is there. False when it can't be checked.
+    pub fn screenshots_dir_exists(&self) -> bool {
+        self.screenshots_dir().is_dir()
+    }
+
     /// Verify that a path resolves to a location under the storage root.
     ///
     /// Always uses canonical (resolved) paths so that symlinks and `..`
@@ -584,5 +602,31 @@ mod tests {
             0,
             "should refuse to size a symlinked subdir"
         );
+    }
+
+    #[test]
+    fn screenshot_paths_are_compared_without_touching_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let media = MediaManager::new(link).unwrap();
+        assert!(!media.screenshots_dir_exists());
+
+        let path = media
+            .allocate_path("screenshots", 1_700_000_000_000, "d", "heif")
+            .unwrap();
+        assert!(media.is_screenshot_path(&path), "the file does not exist");
+        assert!(media.screenshots_dir_exists());
+
+        let root = real.canonicalize().unwrap();
+        for outside in [
+            "audio/a.heif",
+            "screenshots/../a.heif",
+            "screenshots2/a.heif",
+        ] {
+            assert!(!media.is_screenshot_path(&root.join(outside)), "{outside}");
+        }
     }
 }

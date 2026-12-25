@@ -13,7 +13,7 @@
 - inside: decoded WAV copies of audio segments for playback, and their cleanup — `chronicle-daemon/crates/storage/src/playback_cache.rs` — `PlaybackCache`
 - inside: the rules for playing stored audio on one clock timeline: runs, range plans, silence, and mixing — `chronicle-daemon/crates/storage/src/playback_timeline.rs` — `plan_range`
 - inside: where a captured file lands, bucketed by date — `chronicle-daemon/crates/storage/src/files.rs` — `screenshot_path`
-- inside: row access for each capture kind — `chronicle-daemon/crates/storage/src/screenshots.rs` — `update_ocr_text`
+- inside: row access for each capture kind — `chronicle-daemon/crates/storage/src/screenshots.rs` — `complete_ocr`
 - inside: deleting rows past the cutoff, in batches, interruptibly — `chronicle-daemon/crates/storage/src/retention.rs` — `run_cleanup_interruptible`
 - inside: the error vocabulary every caller matches on — `chronicle-daemon/crates/storage/src/error.rs` — `StorageError`
 - inside: absorbed from the `search` candidate on 2026-09-17 — FTS5 queries over both index tables, user-input sanitization and snippet extraction — `chronicle-daemon/crates/storage/src/search.rs` — `sanitize_fts5_query`
@@ -26,7 +26,7 @@
 - outside: the status shape that crosses the wire — `chronicle-daemon/crates/ipc/src/lib.rs` — `StorageStats`
 
 **Placement test:** Does the file put a capture on disk, get it back, or define the shape it is stored in? Deciding *when* to do that, and showing the user what came back, belong elsewhere.
-**Document comparison:** deliberately matches — `docs/guides/storage-engine.md:86` already draws this line. It states that the inner modules (`screenshots`, `audio`, `search`, `retention`, `files`, `schema`, `playback_cache`, `capture_spans`, `screen_rows`) are `pub(crate)` and "Callers interact through the `Storage` struct". It names `playback_timeline` and `screen_timeline` as the two added public modules, with no I/O. In the daemon, `src/ipc_handler.rs` converts their types to wire replies, and `src/span_recorder.rs` and `src/capture_supervisor.rs` name `EndReason`. Measured 2026-09-17 and re-measured 2026-09-21: all seven importers reach the crate through `Storage` or a `models` type. Re-measured 2026-12-18: thirteen files outside `crates/storage/` import the crate. Eight are in `src/`, three are integration tests under `chronicle-daemon/tests/`, and two are in `crates/transcription/`, one of them an example. None names a `pub(crate)` module.
+**Document comparison:** deliberately matches — `docs/guides/storage-engine.md:86` already draws this line. It states that the inner modules (`screenshots`, `audio`, `search`, `retention`, `files`, `schema`, `playback_cache`, `capture_spans`, `screen_rows`) are `pub(crate)` and "Callers interact through the `Storage` struct". It names `playback_timeline` and `screen_timeline` as the two added public modules, with no I/O. In the daemon, `src/ipc_handler.rs` converts their types to wire replies, and `src/span_recorder.rs` and `src/capture_supervisor.rs` name `EndReason`. Measured 2026-09-17 and re-measured 2026-09-21: all seven importers reach the crate through `Storage` or a `models` type. Re-measured 2026-12-24: fifteen files outside `crates/storage/` import the crate. Ten are in `src/`, three are integration tests under `chronicle-daemon/tests/`, and two are in `crates/transcription/`, one of them an example. None names a `pub(crate)` module.
 
 ## Owned Files
 
@@ -40,6 +40,7 @@
 - chronicle-daemon/crates/storage/src/migrations/002_path_indexes.sql
 - chronicle-daemon/crates/storage/src/migrations/003_null_marker_transcripts.sql
 - chronicle-daemon/crates/storage/src/migrations/004_transcribe_attempts.sql
+- chronicle-daemon/crates/storage/src/migrations/005_ocr_completion.sql
 - chronicle-daemon/crates/storage/src/migrations/006_capture_spans.sql
 - chronicle-daemon/crates/storage/src/models.rs
 - chronicle-daemon/crates/storage/src/playback_cache.rs
@@ -78,7 +79,7 @@
 | `docs/use-cases/storage.md` | Nine solutions, located in `migrations/001`, `schema.rs`, `media.rs`, `search.rs`, `lib.rs`, and the daemon's `main.rs` | accurate — including its `search.rs` entry, which the sitting-10 merge confirmed belongs here. The `main.rs` entry, on creating the app group container, was added for CHR-169 |
 | `docs/use-cases/INDEX.md:9` | Code Location `chronicle-daemon/crates/storage/` | accurate — the whole crate, which after the sitting-10 merge is what this domain owns. The column is superseded regardless; see CHR-151 |
 | `docs/use-cases/INDEX.md` | Has **no** `search` row; its six domains are `pipeline`, `background-work`, `storage`, `audio-encoding`, `transcription`, `ipc-compat` | accurate as an absence, and evidence for the merge. Control: the file's only match for "search\|fts5\|snippet" is the literal `FTS5` at `:9`, so the search would have matched had a row existed |
-| `docs/guides/storage-engine.md:70, 96-160` | Lists `search.rs` in the storage module table as "Unified FTS5 search across screenshots and audio", and documents "How search works" as a section of the storage guide | accurate — no document anywhere treats search as a domain of its own |
+| `docs/guides/storage-engine.md:105, 132-196` | Lists `search.rs` in the storage module table as "Unified FTS5 search across screenshots and audio", and documents "How search works" as a section of the storage guide | accurate — no document anywhere treats search as a domain of its own |
 | `docs/decisions/015-shared-value-types-live-in-the-ipc-crate.md` | This crate depends on `chronicle-ipc` so `Retention` can be shared, and the backwards arrow is deliberate | accurate — `crates/storage/Cargo.toml` carries `chronicle-ipc`, and it is this domain's only workspace dependency |
 | `docs/decisions/011-chronicle-ui-sandbox-approach.md:26-27` | The daemon writes the database, screenshots and settings under `~/Library/Application Support/Chronicle/`, and sandboxing moves all of it | superseded — CHR-169 moved the root to the app group container `~/Library/Group Containers/7TJEE2YF4G.chronicle` without the sandbox. The ADR's CHR-169 amendment records this. `MediaManager` still moves with the root |
 | `.claude/audit/security.md:18-19` | Capture history is persisted unencrypted and FTS5 duplicates the sensitive text in searchable form | accurate — still true, and untracked. CHR-90 closed 2026-04-06 as an audit-sweep umbrella without addressing it. Re-filed as CHR-156 |
