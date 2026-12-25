@@ -77,16 +77,16 @@ enum PipelineLossCopy {
     }
 
     private static func line(_ pipeline: LossPipeline, count n: UInt64) -> String {
-        let window = "in the last \(windowMinutes) minutes"
+        let window = "the last \(windowMinutes) minutes"
         switch pipeline {
         case .screenshotSave:
             return n == 1
-                ? "1 screenshot couldn't be saved \(window)."
-                : "\(n) screenshots couldn't be saved \(window)."
+                ? "1 screenshot couldn't be saved in \(window)."
+                : "\(n) screenshots couldn't be saved in \(window)."
         case .screenshotText:
             return n == 1
-                ? "1 screenshot was saved without searchable text \(window)."
-                : "\(n) screenshots were saved without searchable text \(window)."
+                ? "1 screenshot from \(window) doesn't have searchable text yet."
+                : "\(n) screenshots from \(window) don't have searchable text yet."
         }
     }
 }

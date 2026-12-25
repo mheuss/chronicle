@@ -10,7 +10,7 @@
 - inside: the vocabulary for an extraction failure — `chronicle-daemon/crates/ocr/src/lib.rs` — `OcrError`
 - outside: deciding which images get extracted and when — `chronicle-daemon/src/pipeline.rs` — `ocr_loop`
 - outside: running extraction in a child process and killing one that hangs — `chronicle-daemon/src/ocr_worker.rs` — `OcrClient`
-- outside: storing the extracted text — `chronicle-daemon/crates/storage/src/lib.rs` — `update_ocr_text`
+- outside: storing the extracted text — `chronicle-daemon/crates/storage/src/lib.rs` — `complete_ocr`
 - outside: counting what the OCR queue did, which is pipeline's bookkeeping published by IPC — `chronicle-daemon/crates/ipc/src/lib.rs` — `OcrStats`
 
 **Placement test:** Does the file turn an image into text? Deciding when to do that, where the image came from, or what happens to the text belongs to whoever calls it.

@@ -113,18 +113,46 @@ fn a_path_string_gets_no_reply() {
     );
 }
 
+/// Starts a worker and hangs it on its first image.
 #[cfg(debug_assertions)]
-#[test]
-fn a_hung_worker_exits_when_its_stdin_closes() {
-    let home = tempfile::tempdir().unwrap();
-    let triggers = home.path().join("Library/Caches/dev.heuss.chronicle");
+fn hung_worker(home: &Path) -> Worker {
+    let triggers = home.join("Library/Caches/dev.heuss.chronicle");
     std::fs::create_dir_all(&triggers).unwrap();
     let trigger = triggers.join("hang-ocr");
     std::fs::write(&trigger, b"").unwrap();
 
-    let mut worker = worker(home.path());
+    let mut worker = worker(home);
     worker.send(b"image");
     wait_for("the worker never took the trigger", || !trigger.exists());
+    worker
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_worker_ignores_ctrl_c_and_still_exits_when_its_stdin_closes() {
+    let home = tempfile::tempdir().unwrap();
+    let mut worker = hung_worker(home.path());
+    let pid = i32::try_from(worker.child.id()).unwrap();
+    // SAFETY: `pid` is this test's own child, which has not been reaped.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        worker.child.try_wait().unwrap().is_none(),
+        "SIGINT ended the worker"
+    );
+
+    drop(worker.stdin.take());
+    wait_for("the worker outlived its stdin", || {
+        worker.child.try_wait().unwrap().is_some()
+    });
+    assert!(worker.child.wait().unwrap().success());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_hung_worker_exits_when_its_stdin_closes() {
+    let home = tempfile::tempdir().unwrap();
+    let mut worker = hung_worker(home.path());
     assert!(
         worker.child.try_wait().unwrap().is_none(),
         "the worker must still be running"

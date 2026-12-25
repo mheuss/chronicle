@@ -165,6 +165,15 @@ pub struct PendingTranscription {
     pub audio_path: PathBuf,
 }
 
+/// A screenshot row that still needs OCR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOcr {
+    /// Database row ID.
+    pub id: i64,
+    /// Path to the image, exactly as stored.
+    pub image_path: PathBuf,
+}
+
 // --- Search types ---
 
 pub use chronicle_ipc::SearchFilter;

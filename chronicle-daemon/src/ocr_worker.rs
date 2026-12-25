@@ -24,6 +24,11 @@ pub(crate) const WORKER_FLAG: &str = "--ocr-worker";
 /// stdin closes, even while `extract` is stuck. Returns an exit code only when
 /// it can't start or can't reply.
 pub(crate) fn run_worker(mut extract: impl FnMut(&[u8]) -> Result<String, String>) -> u8 {
+    // Ctrl-C reaches the whole foreground process group. The daemon ends its
+    // workers itself, and a worker that died first would cost its image an
+    // attempt.
+    // SAFETY: ignoring a signal installs no handler.
+    unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
     let Ok(mut replies) = claim_stdout() else {
         return 1;
     };
@@ -207,16 +212,38 @@ impl Worker {
         parse_reply(&line).ok_or(OcrFailure::Malformed)
     }
 
-    async fn end(mut self) {
-        if let Err(e) = self.child.start_kill() {
-            log::error!("the OCR worker could not be killed: {e}");
-        }
-        match tokio::time::timeout(REAP_LIMIT, self.child.wait()).await {
+    async fn kill(self) {
+        kill(self.child).await;
+    }
+
+    /// Closes the worker's stdin, which makes it exit. Kills it if it is still
+    /// running after `REAP_LIMIT`.
+    async fn close(self) {
+        let Self {
+            mut child, stdin, ..
+        } = self;
+        drop(stdin);
+        match tokio::time::timeout(REAP_LIMIT, child.wait()).await {
+            Ok(Ok(status)) if status.success() => log::debug!("the OCR worker exited"),
             Ok(Ok(status)) => log::warn!("the OCR worker ended: {status}"),
             Ok(Err(e)) => log::error!("the OCR worker could not be reaped: {e}"),
             Err(_) => {
-                log::error!("the OCR worker was still running {REAP_LIMIT:?} after it was killed");
+                log::warn!("the OCR worker was still running {REAP_LIMIT:?} after end of file");
+                kill(child).await;
             }
+        }
+    }
+}
+
+async fn kill(mut child: Child) {
+    if let Err(e) = child.start_kill() {
+        log::error!("the OCR worker could not be killed: {e}");
+    }
+    match tokio::time::timeout(REAP_LIMIT, child.wait()).await {
+        Ok(Ok(status)) => log::warn!("the OCR worker ended: {status}"),
+        Ok(Err(e)) => log::error!("the OCR worker could not be reaped: {e}"),
+        Err(_) => {
+            log::error!("the OCR worker was still running {REAP_LIMIT:?} after it was killed");
         }
     }
 }
@@ -230,8 +257,9 @@ pub(crate) struct OcrClient {
     program: Program,
     /// False once the daemon has given up on holding workers to utility QoS.
     hold_down: bool,
-    /// True once a worker held to utility QoS has sent any reply.
-    hold_down_works: bool,
+    /// Rules out workers at normal priority. True once a worker held to utility
+    /// QoS has sent any reply, and always for the backfill.
+    never_plain: bool,
     first_limit: Duration,
     later_limit: Duration,
     worker: Option<Worker>,
@@ -263,11 +291,24 @@ impl OcrClient {
         }))
     }
 
+    /// A client that would rather fail than run a worker at normal priority.
+    pub(crate) fn always_held_down() -> Self {
+        Self {
+            never_plain: true,
+            ..Self::new()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_never_plain(&self) -> bool {
+        self.never_plain
+    }
+
     fn with_program(program: Program) -> Self {
         Self {
             program,
             hold_down: true,
-            hold_down_works: false,
+            never_plain: false,
             first_limit: FIRST_LIMIT,
             later_limit: LATER_LIMIT,
             worker: None,
@@ -284,6 +325,13 @@ impl OcrClient {
         if let Some(at) = self.next_launch {
             tokio::time::sleep_until(at).await;
             self.next_launch = None;
+        }
+    }
+
+    /// Ends the worker, if there is one. The next job launches another.
+    pub(crate) async fn end(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.close().await;
         }
     }
 
@@ -312,7 +360,7 @@ impl OcrClient {
         };
         match worker.ask(&bytes, limit).await {
             Ok(reply) => {
-                self.hold_down_works |= self.hold_down;
+                self.never_plain |= self.hold_down;
                 match reply {
                     Reply::Text(_) => {
                         worker.has_succeeded = true;
@@ -332,7 +380,7 @@ impl OcrClient {
                 if !worker.has_succeeded {
                     self.note_barren();
                 }
-                worker.end().await;
+                worker.kill().await;
                 Ok(reply)
             }
             Err(e) => {
@@ -343,7 +391,7 @@ impl OcrClient {
                 if ended {
                     self.doubt_hold_down(&e);
                 }
-                worker.end().await;
+                worker.kill().await;
                 Err(e)
             }
         }
@@ -353,7 +401,7 @@ impl OcrClient {
         if self.hold_down {
             match (self.program)(true).and_then(Worker::launch) {
                 Ok(worker) => return Ok(worker),
-                Err(e) if self.hold_down_works => return Err(e),
+                Err(e) if self.never_plain => return Err(e),
                 Err(e) => {
                     let worker = (self.program)(false).and_then(Worker::launch)?;
                     self.doubt_hold_down(&e);
@@ -364,10 +412,10 @@ impl OcrClient {
         (self.program)(false).and_then(Worker::launch)
     }
 
-    /// Stops holding workers down, unless that has worked before.
+    /// Stops holding workers down, unless `never_plain` rules that out.
     fn doubt_hold_down(&mut self, why: &dyn std::error::Error) {
-        if self.hold_down && !self.hold_down_works {
-            log::warn!("OCR workers run at normal priority from now on: {why}");
+        if self.hold_down && !self.never_plain {
+            log::warn!("live OCR workers run at normal priority from now on: {why}");
             self.hold_down = false;
         }
     }
@@ -624,7 +672,9 @@ mod tests {
         let (_b, b) = temp_image(b"b");
         assert_eq!(text(client.extract(&a).await), "saw a");
 
+        let started = std::time::Instant::now();
         let hung = client.extract(&hang).await.unwrap_err();
+        assert!(started.elapsed() < REAP_LIMIT, "it is killed at once");
         assert!(matches!(hung, OcrFailure::Timeout(SHORT)), "{hung:?}");
         assert!(client.worker.is_none());
         assert_eq!(client.barren, 0, "that worker had succeeded");
@@ -769,11 +819,26 @@ done"#;
     async fn a_crash_keeps_workers_held_down_once_one_has_replied() {
         for program in ["/usr/bin/false", "/no/such/taskpolicy"] {
             let mut client = held_down_as(program);
-            client.hold_down_works = true;
+            client.never_plain = true;
             let (_keep, p) = temp_image(b"a");
             client.extract(&p).await.unwrap_err();
             assert!(client.hold_down, "{program}");
             assert_eq!(client.barren, 1, "{program}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_always_held_down_client_never_starts_a_plain_worker() {
+        for program in ["/usr/bin/false", "/no/such/taskpolicy"] {
+            let mut client = OcrClient {
+                program: held_down_as(program).program,
+                ..OcrClient::always_held_down()
+            };
+            let (_keep, p) = temp_image(b"a");
+            for _ in 0..2 {
+                client.extract(&p).await.unwrap_err();
+                assert!(client.hold_down, "{program}");
+            }
         }
     }
 
@@ -785,9 +850,9 @@ done"#;
             );
             let mut client = scripted(&script, LONG, LONG);
             let (_keep, p) = temp_image(b"x");
-            assert!(!client.hold_down_works);
+            assert!(!client.never_plain);
             client.extract(&p).await.unwrap();
-            assert!(client.hold_down_works, "{reply}");
+            assert!(client.never_plain, "{reply}");
         }
     }
 
@@ -874,7 +939,11 @@ done"#;
         assert_eq!(text(client.extract(&good).await), "saw image");
         let missing = Path::new("/no/such/file.heif");
         let failure = client.extract(missing).await.unwrap_err();
-        assert!(matches!(failure, OcrFailure::ReadImage(_)), "{failure:?}");
+        // `record_ocr` gives a row up on this kind and no other.
+        assert!(
+            matches!(&failure, OcrFailure::ReadImage(e) if e.kind() == std::io::ErrorKind::NotFound),
+            "{failure:?}"
+        );
         assert!(client.worker.is_some(), "the worker is kept");
         assert_eq!(client.barren, 0);
         assert!(!format!("{failure} {failure:?}").contains("/no/such/file"));
@@ -1025,5 +1094,59 @@ done"#;
         ] {
             assert!(failure.to_string().contains(cause), "{failure}");
         }
+    }
+
+    #[tokio::test]
+    async fn end_lets_a_worker_exit_at_end_of_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exited = dir.path().join("exited");
+        let script = format!("{HANGS_ON_HANG}\ntouch '{}'", exited.display());
+        let mut client = scripted(&script, LONG, LONG);
+        let (_keep, p) = temp_image(b"a");
+        text(client.extract(&p).await);
+
+        client.end().await;
+
+        assert!(exited.exists(), "it was killed before it could exit");
+        assert!(client.worker.is_none());
+        assert_eq!(client.barren, 0);
+        assert!(client.next_launch.is_none());
+        assert_eq!(text(client.extract(&p).await), "saw a");
+    }
+
+    #[tokio::test]
+    async fn end_kills_a_worker_that_ignores_end_of_file() {
+        let script = r#"read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"text":"%s"}\n' "$$"; exec sleep 600"#;
+        let mut client = scripted(script, LONG, LONG);
+        let (_keep, p) = temp_image(b"a");
+        let pid: i32 = text(client.extract(&p).await).parse().unwrap();
+
+        // It waits out `REAP_LIMIT` first.
+        tokio::time::timeout(REAP_LIMIT * 2, client.end())
+            .await
+            .expect("it was not killed");
+
+        // SAFETY: signal 0 sends nothing.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "it is still running");
+    }
+
+    #[tokio::test]
+    async fn end_leaves_the_back_off_alone() {
+        let mut client = scripted(ERRS_ON_BAD, LONG, LONG);
+        client.barren = 2;
+        let (_keep, bad) = temp_image(b"bad");
+        client.extract(&bad).await.unwrap();
+
+        client.end().await;
+
+        assert_eq!(client.barren, 2);
+        assert!(client.next_launch.is_none());
+    }
+
+    #[tokio::test]
+    async fn end_without_a_worker_does_nothing() {
+        let mut client = unlaunchable();
+        client.end().await;
+        assert!(client.worker.is_none());
     }
 }

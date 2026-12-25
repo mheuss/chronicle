@@ -9,7 +9,7 @@ struct PipelineLossCopyTests {
         let lines = PipelineLossCopy.lines([.screenshotSave: 2, .screenshotText: 2])
         #expect(lines.count == 2)
         for line in lines {
-            #expect(line.contains("in the last \(PipelineLossCopy.windowMinutes) minutes"), "\(line)")
+            #expect(line.contains("the last \(PipelineLossCopy.windowMinutes) minutes"), "\(line)")
         }
     }
 
@@ -19,12 +19,12 @@ struct PipelineLossCopyTests {
         #expect(PipelineLossCopy.lines([.screenshotSave: 14])
                 == ["14 screenshots couldn't be saved in the last 5 minutes."])
         #expect(PipelineLossCopy.lines([.screenshotText: 1])
-                == ["1 screenshot was saved without searchable text in the last 5 minutes."])
+                == ["1 screenshot from the last 5 minutes doesn't have searchable text yet."])
         #expect(PipelineLossCopy.lines([.screenshotText: 14])
-                == ["14 screenshots were saved without searchable text in the last 5 minutes."])
+                == ["14 screenshots from the last 5 minutes don't have searchable text yet."])
         #expect(PipelineLossCopy.lines([.screenshotText: 2, .screenshotSave: 3]) == [
             "3 screenshots couldn't be saved in the last 5 minutes.",
-            "2 screenshots were saved without searchable text in the last 5 minutes.",
+            "2 screenshots from the last 5 minutes don't have searchable text yet.",
         ])
     }
 
