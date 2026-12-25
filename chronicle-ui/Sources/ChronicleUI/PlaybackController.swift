@@ -29,8 +29,8 @@ extension PlaybackRange {
     func covers(_ ms: Int64) -> Bool { fromMs <= ms && ms < toMs }
 }
 
-/// Plays a Transcript window's audio as mixed clock-time ranges, from the
-/// matched segment's start.
+/// Plays stored audio as mixed clock-time ranges, from a start time. The
+/// Transcript window and the look-back player use it.
 @MainActor
 @Observable
 final class PlaybackController {
@@ -64,14 +64,25 @@ final class PlaybackController {
         }
     }
 
+    /// True when a seek to `ms` stays inside the loaded sound.
+    func holds(_ ms: Int64) -> Bool { state == .ready && items.contains { $0.range.covers(ms) } }
+
+    /// The stored segments that sound at `ms`, from the loaded ranges.
+    func segments(at ms: Int64) -> [PlaybackSegment] {
+        let range = items.first { $0.range.covers(ms) }?.range
+        return (range?.segments ?? []).filter { $0.startMs <= ms && ms < $0.endMs }
+    }
+
     private struct Item {
         let id: Int
         let range: PlaybackRange
     }
 
-    private let ref: TranscriptRef
     private let prepare: @MainActor (Int64) async throws -> PlaybackRangeReply
     private let makePlayer: @MainActor () -> any AudioPlaying
+    /// The clock that sound joins when it starts. Nil starts each range at its
+    /// beginning, as a Transcript window does.
+    private let joinAt: (@MainActor () -> Int64)?
     private var player: (any AudioPlaying)?
     /// The current item first.
     private var items: [Item] = []
@@ -80,10 +91,10 @@ final class PlaybackController {
     /// playback, and by teardown. Work tagged with an older value is dropped.
     private var generation = 0
     private var wantsPlaying = false
-    /// False once a failure uses the retry. Progress 1 s past that failure,
-    /// or a fresh Play or seek, restores it.
+    /// False once a failure uses the retry. Progress 1 s past that failure, or
+    /// past a later join, restores it. So does a fresh Play or seek.
     private var retryAvailable = true
-    /// The clock time of the last retried failure.
+    /// The clock time of the last retried failure, or of a later join.
     private var lastFailureAtMs: Int64?
 
     static let prefetchLeadMs: Int64 = 20_000
@@ -98,43 +109,16 @@ final class PlaybackController {
     /// once more before it applies.
     private var heldStop: (itemId: Int, stop: PlaybackStop)?
 
-    private let autoplay: AutoplayRequests?
-    /// Cleared by teardown, so a closed window's controller that a prepare
-    /// still holds stops consuming requests meant for a new window.
-    private var watching = true
-
     init(
-        ref: TranscriptRef,
-        autoplay: AutoplayRequests? = nil,
+        startMs: Int64,
         prepare: @escaping @MainActor (Int64) async throws -> PlaybackRangeReply,
-        makePlayer: @escaping @MainActor () -> any AudioPlaying
+        makePlayer: @escaping @MainActor () -> any AudioPlaying,
+        joinAt: (@MainActor () -> Int64)? = nil
     ) {
-        self.ref = ref
-        self.autoplay = autoplay
         self.prepare = prepare
         self.makePlayer = makePlayer
-        positionMs = ref.startTimestampMs
-        watchRequests()
-    }
-
-    /// Plays at once when a search-result click opened this window.
-    func start(autoplay wanted: Bool) {
-        if wanted { play() }
-    }
-
-    /// Consumes a request a click makes while this window is open, and leaves
-    /// playback alone. Re-arms after each change.
-    private func watchRequests() {
-        guard let autoplay else { return }
-        withObservationTracking {
-            _ = autoplay.pending
-        } onChange: { [weak self] in
-            Task { @MainActor in
-                guard let self, self.watching else { return }
-                _ = self.autoplay?.shouldAutoplay(self.ref, windowIsNew: false)
-                self.watchRequests()
-            }
-        }
+        self.joinAt = joinAt
+        positionMs = startMs
     }
 
     func play() {
@@ -143,8 +127,7 @@ final class PlaybackController {
         case .preparing:
             return
         case .ready where player != nil && !items.isEmpty:
-            player?.play()
-            isPlaying = true
+            startCurrentItem()
         case .ready where player != nil && items.isEmpty && prefetchPending:
             isPlaying = true
         case .idle, .ready, .stopped, .failed:
@@ -158,6 +141,12 @@ final class PlaybackController {
         play()
     }
 
+    /// Loads the sound at `ms` and leaves it paused. Any sound that plays stops.
+    func load(at ms: Int64) {
+        wantsPlaying = false
+        freshStart(from: ms)
+    }
+
     func pause() {
         wantsPlaying = false
         player?.pause()
@@ -165,9 +154,8 @@ final class PlaybackController {
     }
 
     /// For a closing window. In-flight replies and events are dropped. A later
-    /// `play()` prepares from the play head, but autoplay requests are ignored.
+    /// `play()` prepares from the play head.
     func teardown() {
-        watching = false
         generation += 1
         wantsPlaying = false
         releasePlayer()
@@ -235,8 +223,7 @@ final class PlaybackController {
         case .success(let reply):
             if let run = reply.run { self.run = run }
             if let range = reply.range {
-                load(range)
-                if let stop = reply.stop { heldStop = (items[items.count - 1].id, stop) }
+                load(range, stop: reply.stop)
             } else if let stop = reply.stop {
                 applyStop(stop)
             } else {
@@ -250,16 +237,34 @@ final class PlaybackController {
         }
     }
 
-    private func load(_ range: PlaybackRange) {
-        let next = makePlayer()
-        player = next
+    private func load(_ range: PlaybackRange, stop: PlaybackStop?) {
+        player = makePlayer()
         state = .ready
         positionMs = range.fromMs
         enqueue(range)
-        if wantsPlaying {
-            next.play()
-            isPlaying = true
+        if let stop { heldStop = (items[items.count - 1].id, stop) }
+        if wantsPlaying { startCurrentItem() }
+    }
+
+    /// Plays the current item from `joinAt`, or from its beginning when that
+    /// time is earlier. One that ended before that time is asked for again there.
+    private func startCurrentItem() {
+        guard let current = items.first else { return }
+        if let clockMs = joinAt?() {
+            let target = max(clockMs, current.range.fromMs)
+            guard current.range.covers(target) else {
+                startPrepare(from: target)
+                return
+            }
+            if target > current.range.fromMs || positionMs > target {
+                player?.seek(id: current.id, to: Self.seconds(target - current.range.fromMs))
+                positionMs = target
+            }
+            // A join is not progress, so it must not restore the retry.
+            lastFailureAtMs = lastFailureAtMs.map { max($0, target) }
         }
+        player?.play()
+        isPlaying = true
     }
 
     private func enqueue(_ range: PlaybackRange) {
@@ -349,10 +354,7 @@ final class PlaybackController {
             if let stop = reply.stop { heldStop = (items[items.count - 1].id, stop) }
             if waiting {
                 positionMs = range.fromMs
-                if wantsPlaying {
-                    player?.play()
-                    isPlaying = true
-                }
+                if wantsPlaying { startCurrentItem() }
             }
         } else if let stop = reply.stop {
             if waiting && stop.kind == .end && !reask {
@@ -448,6 +450,8 @@ final class AVQueuePlayback: AudioPlaying {
     private let player = AVQueuePlayer()
     private var entries: [ObjectIdentifier: Entry] = [:]
     private var timeObserver: Any?
+    /// Seeks that have not landed. Until they do, the player's time is old.
+    private var seeksInFlight = 0
 
     init() {
         timeObserver = player.addPeriodicTimeObserver(
@@ -459,8 +463,8 @@ final class AVQueuePlayback: AudioPlaying {
 
     /// Reads the current item and its own time in one main-thread turn, so a
     /// tick right after an advance is not credited to the wrong item.
-    private func reportProgress() {
-        guard let item = player.currentItem, let entry = entries[ObjectIdentifier(item)] else { return }
+    func reportProgress() {
+        guard seeksInFlight == 0, let item = player.currentItem, let entry = entries[ObjectIdentifier(item)] else { return }
         entry.events(entry.id, .progressed(item.currentTime().seconds))
     }
 
@@ -496,7 +500,17 @@ final class AVQueuePlayback: AudioPlaying {
     func pause() { player.pause() }
 
     private func seek(to seconds: Double) {
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 1000))
+        seeksInFlight += 1
+        player.seek(
+            to: CMTime(seconds: seconds, preferredTimescale: 1000),
+            toleranceBefore: .zero, toleranceAfter: .zero
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.seeksInFlight -= 1
+                self.reportProgress()
+            }
+        }
     }
 
     func seek(id: Int, to seconds: Double) {

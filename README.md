@@ -21,7 +21,8 @@ Chronicle uses a two-process design:
   over IPC. Left-click for a search popover over screen history and audio
   transcripts, with an All / Screen / Audio filter. Right-click or `Cmd+,` for
   a Settings window (disk usage, retention, pause / resume capture). Click a
-  screen result to open the screenshot in its own window.
+  result to open it in the Look Back window. A screen result shows that
+  moment. An audio result plays from its start.
 
 The two-process split gives us crash isolation (a UI crash doesn't stop
 capture), clean separation of concerns and independent testability.

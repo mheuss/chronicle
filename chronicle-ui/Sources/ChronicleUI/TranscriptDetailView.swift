@@ -3,10 +3,8 @@ import SwiftUI
 struct TranscriptDetailView: View {
     let ref: TranscriptRef
     @Environment(DaemonConnection.self) private var connection
-    @Environment(AutoplayRequests.self) private var autoplay
     @State private var state: TranscriptLoadState = .loading
     @State private var playback: PlaybackController?
-    @State private var autoplayWanted = false
     @State private var fetchedRef: TranscriptRef?
 
     private struct LoadKey: Hashable {
@@ -56,11 +54,6 @@ struct TranscriptDetailView: View {
         }
         .onChange(of: state) { old, new in
             TranscriptLoadState.pauseOnLeavingLoaded(from: old, to: new, playback)
-        }
-        .onAppear { autoplayWanted = autoplay.shouldAutoplay(ref, windowIsNew: true) }
-        .onChange(of: autoplay.pending) {
-            // A click while this window has no controller; once it has one, the controller consumes them.
-            if playback == nil { _ = autoplay.shouldAutoplay(ref, windowIsNew: false) }
         }
         .onDisappear { playback?.teardown() }
     }
@@ -132,7 +125,6 @@ struct TranscriptDetailView: View {
             isFirst: isFirst, timeouts: connection.segmentFetchTimeouts
         ) else {
             state = .error(IPCError.replyTimedOut.localizedDescription)
-            autoplayWanted = false
             return
         }
         fetchedRef = ref
@@ -146,22 +138,14 @@ struct TranscriptDetailView: View {
         if Task.isCancelled { return }
         if let next = TranscriptLoadState.after(result, for: ref) {
             state = next
-            switch next {
-            case .removed, .error: autoplayWanted = false
-            case .loading, .loaded: break
-            }
             if case .loaded = next, playback == nil {
-                let controller = PlaybackController(
-                    ref: ref,
-                    autoplay: autoplay,
+                playback = PlaybackController(
+                    startMs: ref.startTimestampMs,
                     prepare: { [connection] fromMs in
                         try await connection.preparePlaybackRange(fromMs: fromMs)
                     },
                     makePlayer: { AVQueuePlayback() }
                 )
-                playback = controller
-                controller.start(autoplay: autoplayWanted)
-                autoplayWanted = false
             }
         }
     }

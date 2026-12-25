@@ -10,7 +10,7 @@ struct SearchPagingTests {
         ids.map {
             SearchHit(
                 id: $0, source: source, timestampMs: 0, appName: nil, appBundleId: nil,
-                windowTitle: nil, imagePath: nil, endTimestampMs: nil,
+                windowTitle: nil, imagePath: nil, displayId: nil, endTimestampMs: nil,
                 audioSource: nil, snippet: "", rank: 0, wordsTogether: together
             )
         }

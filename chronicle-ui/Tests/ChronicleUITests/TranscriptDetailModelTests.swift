@@ -36,17 +36,6 @@ struct TranscriptDetailModelTests {
         #expect(StopNotice.action(end, clockTime: clock) == nil)
     }
 
-    @Test("an autoplay request is taken once")
-    @MainActor
-    func autoplayRequestIsSingleUse() {
-        let requests = AutoplayRequests()
-        let ref = TranscriptRef(id: 3, startTimestampMs: 1)
-        #expect(!requests.take(ref))
-        requests.request(ref)
-        #expect(requests.take(ref))
-        #expect(!requests.take(ref))
-    }
-
     @Test("leaving the loaded transcript pauses playback")
     @MainActor
     func leavingLoadedPauses() async throws {

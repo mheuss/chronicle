@@ -5,11 +5,11 @@ import Testing
 @Suite("Search result navigation", .watchdog)
 struct SearchResultNavigationTests {
     private func hit(
-        _ source: SearchHitSource, id: Int64, timestampMs: Int64 = 0, together: Bool? = nil
+        _ source: SearchHitSource, id: Int64, timestampMs: Int64 = 0, displayId: String? = nil, together: Bool? = nil
     ) -> SearchHit {
         SearchHit(
             id: id, source: source, timestampMs: timestampMs, appName: nil, appBundleId: nil,
-            windowTitle: nil, imagePath: nil, endTimestampMs: nil,
+            windowTitle: nil, imagePath: nil, displayId: displayId, endTimestampMs: nil,
             audioSource: nil, snippet: "", rank: 0, wordsTogether: together
         )
     }
@@ -53,20 +53,17 @@ struct SearchResultNavigationTests {
         #expect(none.isEmpty)
     }
 
-    @Test("a screen hit opens its screenshot")
-    func screenOpensScreenshot() {
-        #expect(SearchPopoverView.openTarget(for: hit(.screen, id: 7)) == .screenshot(7))
+    @Test func aScreenHitTargetsItsDisplay() {
+        let target = SearchPopoverView.target(for: hit(.screen, id: 7, timestampMs: 1_234, displayId: "9"))
+        #expect(target == .screen(rowId: 7, displayId: "9", ms: 1_234))
     }
 
-    @Test("an audio hit opens its transcript at the hit's timestamp")
-    func audioOpensTranscript() {
-        let target = SearchPopoverView.openTarget(for: hit(.audio, id: 9, timestampMs: 1_234))
-        #expect(target == .transcript(TranscriptRef(id: 9, startTimestampMs: 1_234)))
+    @Test func anAudioHitTargetsItsTime() {
+        #expect(SearchPopoverView.target(for: hit(.audio, id: 9, timestampMs: 1_234)) == .audio(ms: 1_234))
     }
 
-    @Test("an unknown hit opens nothing")
-    func unknownOpensNothing() {
-        #expect(SearchPopoverView.openTarget(for: hit(.unknown, id: 3)) == nil)
+    @Test func anUnknownHitOpensNothing() {
+        #expect(SearchPopoverView.target(for: hit(.unknown, id: 3)) == nil)
     }
 
     @Test("the first key is nil for no results")

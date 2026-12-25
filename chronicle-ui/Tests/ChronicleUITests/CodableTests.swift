@@ -42,6 +42,52 @@ struct CodableTests {
         #expect(end.stop == PlaybackStop(kind: .end, resumeAtMs: nil, resumeFound: false))
     }
 
+    private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(type, from: Data(json.utf8))
+    }
+
+    @Test func aRangesSegmentsAreOptional() throws {
+        let with = try decode(PlaybackRange.self, #"{"path":"/c/r.wav","from_ms":1,"to_ms":2,"segments":[{"id":4,"start_ms":0,"end_ms":3,"source":"mic"}]}"#)
+        #expect(with.segments == [PlaybackSegment(id: 4, startMs: 0, endMs: 3, source: "mic")])
+        let without = try decode(PlaybackRange.self, #"{"path":"/c/r.wav","from_ms":1,"to_ms":2}"#)
+        #expect(without.segments == nil)
+    }
+
+    @Test func aSearchHitsDisplayIsOptional() throws {
+        let start = #"{"id":1,"source":"screen","timestamp_ms":5,"snippet":"","rank":0"#
+        #expect(try decode(SearchHit.self, start + #","display_id":"7"}"#).displayId == "7")
+        #expect(try decode(SearchHit.self, start + "}").displayId == nil)
+    }
+
+    @Test func aScreenTimelineReplyDecodes() throws {
+        let reply = try decode(GetScreenTimelineResponse.self, #"{"type":"get_screen_timeline","ok":true,"timeline":{"complete_to_ms":50,"more":true,"displays":[{"display_id":"7","recorded":[{"from_ms":1,"to_ms":20}],"breaks":[{"start_ms":20,"end_ms":null,"reasons":[{"from_ms":20,"to_ms":30,"reason":"paused"},{"from_ms":30,"to_ms":40,"reason":"a_new_one"},{"from_ms":40,"to_ms":50,"reason":null}]}],"newest_picture_ms":18}],"runs":[{"from_ms":1,"to_ms":20}],"previous_run_end_ms":null,"next_run_start_ms":60,"oldest_ms":0,"newest_ms":90}}"#)
+        let gap = ScreenTimeline.Break(startMs: 20, endMs: nil, reasons: [
+            .init(fromMs: 20, toMs: 30, reason: "paused"),
+            .init(fromMs: 30, toMs: 40, reason: "a_new_one"),
+            .init(fromMs: 40, toMs: 50, reason: nil),
+        ])
+        #expect(reply.timeline == ScreenTimeline(
+            completeToMs: 50, more: true,
+            displays: [.init(displayId: "7", recorded: [ClockRange(fromMs: 1, toMs: 20)], breaks: [gap], newestPictureMs: 18)],
+            runs: [ClockRange(fromMs: 1, toMs: 20)], previousRunEndMs: nil, nextRunStartMs: 60, oldestMs: 0, newestMs: 90))
+    }
+
+    @Test func anEmptyStoresTimelineDecodes() throws {
+        let reply = try decode(GetScreenTimelineResponse.self, #"{"type":"get_screen_timeline","ok":true,"timeline":{"complete_to_ms":50,"more":false,"displays":[],"runs":[],"previous_run_end_ms":null,"next_run_start_ms":null,"oldest_ms":null,"newest_ms":null}}"#)
+        #expect(reply.timeline.displays.isEmpty)
+        #expect(reply.timeline.oldestMs == nil)
+        #expect(!reply.timeline.more)
+    }
+
+    @Test func aFramesReplyDecodes() throws {
+        let page = try decode(FramePage.self, #"{"type":"get_frames","ok":true,"frames":[{"path":"/s/1.heif","media_offset_ms":0,"shown_from_ms":1,"shown_to_ms":3,"captured_at_ms":2,"screenshot_id":4,"app_name":"App","window_title":null}],"complete_to_ms":5,"more":true}"#)
+        #expect(page == FramePage(
+            frames: [ScreenFrame(path: "/s/1.heif", mediaOffsetMs: 0, shownFromMs: 1, shownToMs: 3, capturedAtMs: 2, screenshotId: 4, appName: "App", windowTitle: nil)],
+            completeToMs: 5, more: true))
+    }
+
     @Test func statusDecodesThePermissionsBlock() throws {
         let json = #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"v","permissions":{"screen_recording":"denied","screen_recording_checked_at_ms":42,"microphone":"not_determined","microphone_checked_at_ms":43}}}"#
         let status = try decodeStatus(json)
@@ -403,17 +449,6 @@ struct CodableTests {
         let resp = try decoder.decode(SearchResponse.self, from: Data(json.utf8))
         #expect(resp.hits[0].id == resp.hits[1].id, "fixture premise: ids collide")
         #expect(resp.hits[0].rowKey != resp.hits[1].rowKey)
-    }
-
-    @Test("GetScreenshotResponse with null hit decodes")
-    func getScreenshotNullHit() throws {
-        let json = """
-        {"type":"get_screenshot","ok":true,"hit":null}
-        """
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let resp = try decoder.decode(GetScreenshotResponse.self, from: Data(json.utf8))
-        #expect(resp.hit == nil)
     }
 
     @Test("GetAudioSegmentResponse decodes a segment, a null segment, and any source")
