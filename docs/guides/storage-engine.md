@@ -167,9 +167,9 @@ than that time count as taken after spans began. Old history can then show false
 breaks. Nothing corrects it later.
 
 Known limit: after the clock is set back, a display that is then unplugged can
-keep its last stored reason, such as `clock_changed` or `paused`, while another
-display is recorded. The break should then read `display_not_recorded`. The
-recorded time is right.
+keep its last stored reason while another display is recorded. The break then
+reads `clock_changed` or `paused`, for example. It should read
+`display_not_recorded`. The recorded time is right.
 
 ## How search works
 

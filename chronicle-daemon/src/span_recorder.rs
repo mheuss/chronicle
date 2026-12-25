@@ -108,14 +108,15 @@ impl SpanRecorder {
         debug_assert!(self.live.is_empty(), "spans left open by the last stop");
         let took = now.uptime.saturating_duration_since(began.uptime);
         let start = now.wall_ms - took.as_millis() as i64;
-        self.open(now, counts.map(|(display, count)| (display, count, start)));
+        self.open(now, counts.map(|(d, count)| (d, count, start, now.uptime)));
         self.send(self.live.iter().map(|l| l.update(l.end, None)).collect());
     }
 
-    /// `displays` holds each display with its buffer count and the span's start.
-    fn open(&mut self, now: Moment, displays: impl Iterator<Item = (u32, u64, i64)>) {
+    /// `displays` holds each display with its buffer count, the span's start and
+    /// the uptime when it last moved.
+    fn open(&mut self, now: Moment, displays: impl Iterator<Item = (u32, u64, i64, Instant)>) {
         self.live = displays
-            .map(|(display_id, count, start)| {
+            .map(|(display_id, count, start, uptime)| {
                 self.next_key += 1;
                 Live {
                     key: self.next_key,
@@ -123,7 +124,7 @@ impl SpanRecorder {
                     start,
                     end: now.wall_ms,
                     count,
-                    moved: now,
+                    moved: Moment { uptime, ..now },
                 }
             })
             .collect();
@@ -162,8 +163,9 @@ impl SpanRecorder {
     }
 
     /// Capture is stopping. Closes every open span. A frozen display ends where
-    /// it last made progress, and any other ends now. After a clock change, the
-    /// time since the last check gets a span of its own.
+    /// it last made progress, and any other ends now. After a clock change, each
+    /// display gets a second span, which is empty when no buffer came since the
+    /// last check.
     pub fn stopped(
         &mut self,
         now: Moment,
@@ -181,7 +183,6 @@ impl SpanRecorder {
         // A sleep that was handled only after the wake looks like this too.
         if self.clock_stepped(now) {
             self.split_at_last_check(now, reason, counts);
-            self.live.retain(|l| l.start < now.wall_ms);
         } else {
             self.note_counts(now, counts);
         }
@@ -239,10 +240,14 @@ impl SpanRecorder {
             .iter()
             .zip(counts)
             .map(|(l, (display_id, count))| {
-                let start = if count == l.count { now.wall_ms } else { back };
+                let (start, moved) = if count == l.count {
+                    (now.wall_ms, l.moved.uptime)
+                } else {
+                    (back, now.uptime)
+                };
                 (
                     l.update(l.moved.wall_ms.max(l.end), Some(reason)),
-                    (display_id, count, start),
+                    (display_id, count, start, moved),
                 )
             })
             .unzip();
@@ -521,6 +526,39 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_soon_after_a_clock_change_adds_no_time_to_a_frozen_display() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.now.wall_ms += 3_600_000;
+        rig.tick(&[1]);
+        rig.pass(3);
+        rig.take();
+        rig.stop(EndReason::Paused);
+        let paused = Some(EndReason::Paused);
+        assert_eq!(
+            rig.take(),
+            [(3, 1, 3_605, 3_613, paused), (4, 2, 3_610, 3_610, paused)]
+        );
+    }
+
+    #[test]
+    fn a_small_step_back_before_a_big_jump_keeps_the_end_already_stored() {
+        let mut rig = Rig::started(&[1]);
+        for _ in 0..6 {
+            rig.tick(&[1]);
+        }
+        rig.now.wall_ms -= 2_000;
+        rig.pass(1);
+        rig.counts[0].1 += 1;
+        rig.recorder
+            .observe(rig.now, rig.counts.clone().into_iter());
+        rig.take();
+        rig.now.wall_ms += 3_600_000;
+        rig.tick(&[1]);
+        assert_eq!(rig.take()[0], (1, 1, 0, 30, Some(EndReason::ClockChanged)));
+    }
+
+    #[test]
     fn a_display_frozen_across_a_clock_change_gets_no_time_after_it() {
         let mut rig = Rig::started(&[1, 2]);
         rig.tick(&[1, 2]);
@@ -615,7 +653,10 @@ mod tests {
             rig.stop(EndReason::Asleep);
             assert_eq!(
                 rig.take(),
-                [(1, 1, 0, 35, Some(EndReason::Asleep))],
+                [
+                    (1, 1, 0, 35, Some(EndReason::Asleep)),
+                    (2, 1, 35 + step, 35 + step, Some(EndReason::Asleep)),
+                ],
                 "step {step}"
             );
         }
@@ -711,6 +752,69 @@ mod tests {
         }
     }
 
+    /// The recorded time that the spans sent so far and `pictures` give, in
+    /// seconds after `WALL`. The breaks are the time between the stretches.
+    fn recorded(rig: &mut Rig, pictures: &[i64]) -> Vec<(i64, i64, Option<EndReason>)> {
+        use chronicle_storage::screen_timeline::{Picture, Rules, Span, coverage, merge_spans};
+        let mut spans = std::collections::BTreeMap::new();
+        for (key, _, start, end, reason) in rig.take() {
+            let (start, end) = (start * 1_000, end * 1_000);
+            spans.insert(key, Span { start, end, reason });
+        }
+        let pictures: Vec<Picture> = (1..)
+            .zip(pictures)
+            .map(|(id, &at)| Picture { id, at: at * 1_000 })
+            .collect();
+        let rules = Rules {
+            spans_since: -1,
+            capture_interval_ms: 2_000,
+        };
+        let spans = merge_spans(&spans.into_values().collect::<Vec<_>>());
+        coverage(&spans, &pictures, rules, 0)
+            .into_iter()
+            .map(|s| (s.start / 1_000, s.end / 1_000, s.reason))
+            .collect()
+    }
+
+    #[test]
+    fn a_picture_during_the_teardown_after_a_short_sleep_leaves_the_break() {
+        let asleep = Some(EndReason::Asleep);
+        for sleep in [8, 40, 55, 90] {
+            let mut rig = Rig::started(&[1]);
+            for _ in 0..4 {
+                rig.tick(&[1]);
+            }
+            rig.pass(1);
+            rig.now.wall_ms += sleep * 1_000;
+            rig.stop(EndReason::Asleep);
+            let stop = 21 + sleep;
+            assert_eq!(
+                recorded(&mut rig, &[stop + 1]),
+                [(0, 20, asleep), (stop, stop + 3, asleep)],
+                "{sleep} s asleep"
+            );
+        }
+    }
+
+    #[test]
+    fn two_jumps_between_two_checks_leave_both_breaks() {
+        let mut rig = Rig::started(&[1]);
+        rig.tick(&[1]);
+        rig.tick(&[1]);
+        rig.now.wall_ms += 80_000;
+        rig.tick(&[1]);
+        rig.stop(EndReason::Paused);
+        // The clock stood at 52 s between the two jumps of 40 s.
+        assert_eq!(
+            recorded(&mut rig, &[52]),
+            [
+                (0, 10, Some(EndReason::ClockChanged)),
+                (52, 54, Some(EndReason::ClockChanged)),
+                (90, 95, Some(EndReason::Paused)),
+            ]
+        );
+    }
+
     #[test]
     fn a_frozen_display_ends_where_it_last_moved_when_the_clock_changes() {
         for stop in [false, true] {
@@ -789,6 +893,7 @@ mod tests {
                 (1, 1, 0, 5, asleep),
                 (2, 2, 0, 5, asleep),
                 (3, 1, 3_605, 3_608, asleep),
+                (4, 2, 3_608, 3_608, asleep),
             ]
         );
     }

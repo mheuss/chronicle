@@ -8,6 +8,9 @@ use crate::playback_timeline::GAP_MS;
 /// How long a picture from before `spans_since` stands for. Also how far after
 /// a span's end a picture still belongs to that span, as after a crash.
 pub const PICTURE_MS: i64 = 60_000;
+/// How far a picture reaches back to a span with a stored reason. Such a span
+/// ended on purpose, so only a check or a stream's teardown lies between them.
+const STOPPED_MS: i64 = 5_000;
 /// How far back the first picture of a stretch reaches.
 pub const LEAD_IN_MS: i64 = 10_000;
 /// Longest range to ask for at once.
@@ -156,7 +159,9 @@ pub fn coverage(
             continue;
         }
         let tail = before.filter(|s| at - s.end <= PICTURE_MS);
-        let start = tail.map_or(at, |s| s.end);
+        let start = tail
+            .filter(|s| s.reason.is_none() || at - s.end <= STOPPED_MS)
+            .map_or(at, |s| s.end);
         let len = if at < rules.spans_since {
             PICTURE_MS
         } else {
@@ -172,7 +177,7 @@ pub fn coverage(
         let piece = Stretch {
             start,
             end,
-            reason: None,
+            reason: tail.and_then(|s| s.reason),
         };
         parts.push((piece, tail.is_none()));
     }
@@ -578,11 +583,11 @@ mod tests {
         // Only a clock set back past the update leaves a span from before
         // `spans_since`.
         let since = RULES.spans_since;
-        let quit = span(since - 30_000, since - 25_000, Some(Quit));
+        let crashed = span(since - 30_000, since - 25_000, None);
         let new = since + 22_000;
-        let all = covered(&[quit], &[since - 11_000, new]);
-        assert_eq!(all, [stretch(since - 30_000, new + 2_000, Some(Quit))]);
-        let later = covered(&[quit], &[new]);
+        let all = covered(&[crashed], &[since - 11_000, new]);
+        assert_eq!(all, [stretch(since - 30_000, new + 2_000, None)]);
+        let later = covered(&[crashed], &[new]);
         assert_eq!(later, all, "the older picture makes no difference");
     }
 
@@ -668,6 +673,26 @@ mod tests {
             covered(&[span(T, T + 100, Some(Paused))], &[T + 101]),
             [stretch(T, T + 2_101, Some(Paused))]
         );
+    }
+
+    #[test]
+    fn a_picture_well_after_a_stop_leaves_the_break_before_it() {
+        let stopped = [span(T, T + 100, Some(Asleep))];
+        let near = T + 100 + STOPPED_MS;
+        assert_eq!(
+            covered(&stopped, &[near]),
+            [stretch(T, near + 2_000, Some(Asleep))]
+        );
+        for at in [near + 1, T + 100 + PICTURE_MS] {
+            assert_eq!(
+                covered(&stopped, &[at]),
+                [
+                    stretch(T, T + 100, Some(Asleep)),
+                    stretch(at, at + 2_000, Some(Asleep))
+                ]
+            );
+        }
+        assert_eq!(covered(&stopped, &[T + 101 + PICTURE_MS])[1].reason, None);
     }
 
     #[test]
