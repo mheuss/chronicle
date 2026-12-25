@@ -29,8 +29,8 @@ extension PlaybackRange {
     func covers(_ ms: Int64) -> Bool { fromMs <= ms && ms < toMs }
 }
 
-/// Plays a Transcript window's audio as mixed clock-time ranges, from the
-/// matched segment's start.
+/// Plays stored audio as mixed clock-time ranges, from a start time. The
+/// Transcript window and the look-back player use it.
 @MainActor
 @Observable
 final class PlaybackController {

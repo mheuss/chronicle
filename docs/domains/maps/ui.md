@@ -20,7 +20,7 @@
 - inside: running every microphone operation one at a time: toggles, the consent request and re-checks — `chronicle-ui/Sources/ChronicleUI/MicController.swift` — `MicController`
 - inside: changing the retention period one request at a time, asking before a shorter one, and saying why a change failed — `chronicle-ui/Sources/ChronicleUI/RetentionModel.swift` — `RetentionModel`
 - inside: what the Microphone row shows, chosen from the permission read, Status and the connection — `chronicle-ui/Sources/ChronicleUI/MicRowState.swift` — `MicRowState`
-- inside: playing a Transcript window's audio as back-to-back clock-time ranges, holding stops, and recovering when a file goes away — `chronicle-ui/Sources/ChronicleUI/PlaybackController.swift` — `PlaybackController`
+- inside: playing stored audio as back-to-back clock-time ranges, holding stops, and recovering when a file goes away — `chronicle-ui/Sources/ChronicleUI/PlaybackController.swift` — `PlaybackController`
 - inside: asking macOS for microphone access — `chronicle-ui/Sources/ChronicleUI/MicrophonePermission.swift` — `MicrophonePermission`
 - inside: whether macOS has a default input device, read before the microphone prompt — `chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift` — `InputDeviceCheck`
 - inside: the bundle keys that make this process a menu bar agent with no Dock icon — `chronicle-ui/Sources/ChronicleUI/Info.plist` — `LSUIElement`
