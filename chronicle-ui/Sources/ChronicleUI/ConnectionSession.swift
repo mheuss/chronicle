@@ -335,11 +335,8 @@ final class ConnectionSession {
     }
 }
 
-/// Splits a socket's bytes into lines. It reads in chunks, because one read for
-/// each byte took 115 ms for a 512 KB reply.
-///
-/// `@unchecked Sendable`: only one call to `next` runs at a time, since the
-/// session's reader task waits for each line before it asks for another.
+/// Splits a socket's bytes into lines. A read for each byte took 115 ms for 512 KB.
+/// `@unchecked Sendable`: the reader task waits for each line, so `next` never overlaps.
 final class LineReader: @unchecked Sendable {
     private let fd: Int32
     private let maxLength: Int

@@ -89,7 +89,6 @@ final class LookbackModel {
         return ms.flatMap { $0 > positionMs ? $0 : nil }
     }
 
-    /// Set when a sound request failed.
     var soundNotice: String? {
         if case .failed = sound?.state { LookbackCopy.noSound } else { nil }
     }

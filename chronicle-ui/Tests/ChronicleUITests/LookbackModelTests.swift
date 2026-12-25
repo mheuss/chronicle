@@ -120,7 +120,7 @@ final class LookbackWorld {
     /// Lets every reply that is not held land.
     func settle() async { for _ in 0..<60 { await Task.yield() } }
 
-    /// Time passes, and then the view ticks once.
+    /// Time passes, and then the window ticks once.
     func advance(_ ms: Int) async {
         uptime += .milliseconds(ms)
         model.tick()
@@ -134,7 +134,6 @@ final class LookbackWorld {
         player.send(.progressed(Double(ms - from) / 1000))
     }
 
-    /// The position from the base time.
     var at: Int64 { model.positionMs - Self.base }
 
     var shownId: Int64? { if case .shown(let frame) = model.picture { frame.screenshotId } else { nil } }
