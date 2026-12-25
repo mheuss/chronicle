@@ -472,9 +472,9 @@ A file is deleted only if all of these hold:
   so a row whose path is written another way still protects its file. ASCII case
   is ignored. A name that isn't plain ASCII is kept, because the daemon never
   writes one. So is `.DS_Store`.
-- **No row reaches it under another name.** A row whose name matches no listed
-  file is looked up on disk, and the file it opens is kept. This covers a row that
-  goes through a link outside the media folders.
+- **No row's path opens it.** Every row's path is looked up on disk, and the file
+  it opens is kept, by device and inode. This covers a row that goes through a
+  link outside the media folders.
 - **This process has not captured into its folder.** `MediaManager::allocate_path`
   records the day folder before it returns a path, and every media file is
   written to such a path. `delete_orphan` holds the same lock while it checks
@@ -492,10 +492,10 @@ can stay until a start on a later day.
 **A sweep that finds more than 20 such files deletes none.** It logs an error
 with the count and one path instead, at every start. A crash leaves a few files.
 More than that is a power cut that lost rows, a cleanup that couldn't delete its
-files, or rows that are wrong, such as after a restored database. The sweep can't tell which, so someone
-has to look and remove the files by hand. The limit is a fixed number. A share of
-the store would let new captures dilute the count, and the old files would go at
-a later start.
+files, or rows that are wrong, such as after a restored database. The sweep can't
+tell which, so someone has to look and remove the files by hand. The limit is a
+fixed number. A share of the store would let new captures dilute the count, and
+the old files would go at a later start.
 
 A cleanup can run at the same time. It only removes files and rows, and no row is
 ever added for an old file. So an old file with no row never gets one.

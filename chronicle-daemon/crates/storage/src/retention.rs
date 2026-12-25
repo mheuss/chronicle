@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
@@ -446,9 +446,8 @@ pub(crate) fn sweep_orphans(
 
     // Both tables together, so a row protects its file in either folder.
     let mut tracked = TrackedFiles::default();
-    let walked: HashSet<String> = files.iter().filter_map(|file| match_name(file)).collect();
-    tracked.add_rows(conn, &SCREENSHOT_TABLE, &walked)?;
-    tracked.add_rows(conn, &AUDIO_TABLE, &walked)?;
+    tracked.add_rows(conn, &SCREENSHOT_TABLE)?;
+    tracked.add_rows(conn, &AUDIO_TABLE)?;
 
     // Only files that would be deleted count toward the limit.
     let mut orphans = Vec::new();
@@ -497,24 +496,15 @@ pub(crate) fn sweep_orphans(
 #[derive(Default)]
 struct TrackedFiles {
     names: HashSet<String>,
-    /// Device and inode of files that rows reach under another name.
+    /// Device and inode of the files that the rows' paths open.
     ids: HashSet<(u64, u64)>,
 }
 
 impl TrackedFiles {
-    /// Names are compared first, and not paths. A row whose path is written
-    /// another way, or a data folder that moved, would otherwise turn good files
-    /// into orphans. The name holds the time in ms and the display or audio
-    /// source.
-    ///
-    /// A row with a name that is not in `walked` may still open a stored file,
-    /// such as through a link, so its file is looked up.
-    fn add_rows(
-        &mut self,
-        conn: &Connection,
-        media: &MediaTable,
-        walked: &HashSet<String>,
-    ) -> Result<()> {
+    /// A row protects the stored files with its file name, and the file that its
+    /// path opens. The name covers a path that opens nothing, as after the data
+    /// folder moved. The file covers a path that goes through a link.
+    fn add_rows(&mut self, conn: &Connection, media: &MediaTable) -> Result<()> {
         let select_sql = format!("SELECT {} FROM {}", media.path_col, media.table);
         let mut stmt = conn.prepare(&select_sql)?;
         let mut rows = stmt.query([])?;
@@ -526,9 +516,9 @@ impl TrackedFiles {
                     media.table
                 ))
             })?;
-            if !walked.contains(&name)
-                && let Some(meta) = metadata_if_exists(Path::new(&path))?
-            {
+            // `components` drops a trailing slash, which would fail on a file.
+            let plain: PathBuf = Path::new(&path).components().collect();
+            if let Some(meta) = metadata_if_exists(&plain)? {
                 self.ids.insert(file_id(&meta));
             }
             self.names.insert(name);
@@ -536,7 +526,7 @@ impl TrackedFiles {
         Ok(())
     }
 
-    /// True too for a name the daemon never writes. Finder writes .DS_Store files.
+    /// True too for a name that isn't plain ASCII, and for Finder's .DS_Store.
     fn has_name(&self, file: &Path) -> bool {
         match_name(file).is_none_or(|name| name == ".ds_store" || self.names.contains(&name))
     }
@@ -584,7 +574,6 @@ mod tests {
     use crate::{audio, screenshots};
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::{Arc, Mutex};
 
@@ -1218,14 +1207,19 @@ mod tests {
     #[test]
     fn a_row_protects_a_file_that_it_reaches_under_another_name() {
         let (conn, dir, media_mgr, folder) = store_with_rows(0);
-        let [linked, hard, inode] = ["1_1.heif", "2_1.heif", "3_1.heif"].map(|n| folder.join(n));
-        for file in [&linked, &hard, &inode] {
+        let [linked, hard, inode, same_name] =
+            ["1_1.heif", "2_1.heif", "3_1.heif", "4_1.heif"].map(|n| folder.join(n));
+        for file in [&linked, &hard, &inode, &same_name] {
             std::fs::write(file, b"kept").unwrap();
         }
         let alias = dir.path().join("alias.heif");
         std::os::unix::fs::symlink(&linked, &alias).unwrap();
         let hard_alias = dir.path().join("hard.heif");
         std::fs::hard_link(&hard, &hard_alias).unwrap();
+        // Named like another stored file, which must not hide the one it opens.
+        let same_name_alias = dir.path().join("1_1.heif");
+        std::os::unix::fs::symlink(&same_name, &same_name_alias).unwrap();
+        add_row(&conn, &same_name_alias.display().to_string());
         let (dev, ino) = file_id(&std::fs::metadata(&inode).unwrap());
         add_row(&conn, &alias.display().to_string());
         add_row(&conn, &hard_alias.display().to_string());
@@ -1233,8 +1227,8 @@ mod tests {
         add_orphans(&folder, 1);
 
         sweep_orphans(&conn, &media_mgr, &never()).unwrap();
-        assert!(linked.exists() && hard.exists() && inode.exists());
-        assert_eq!(file_count(&folder), 3, "only the orphan goes");
+        assert!(linked.exists() && hard.exists() && inode.exists() && same_name.exists());
+        assert_eq!(file_count(&folder), 4, "only the orphan goes");
     }
 
     #[test]
