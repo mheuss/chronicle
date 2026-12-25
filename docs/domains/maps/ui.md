@@ -38,6 +38,7 @@
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureListingWindow.swift
 - chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift
+- chronicle-ui/Sources/ChronicleUI/FrameList.swift
 - chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
 - chronicle-ui/Sources/ChronicleUI/Info.plist
 - chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift
@@ -70,6 +71,7 @@
 - chronicle-ui/Sources/ChronicleUI/SettingsView.swift
 - chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift
 - chronicle-ui/Sources/ChronicleUI/StartupAlertState.swift
+- chronicle-ui/Sources/ChronicleUI/TimelineStore.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptDetailModel.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptDetailView.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptionAlertState.swift

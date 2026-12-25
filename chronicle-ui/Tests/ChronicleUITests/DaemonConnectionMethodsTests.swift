@@ -485,10 +485,14 @@ struct DaemonConnectionMethodsTests {
 
     @Test func aReplyOver1MBEndsTheSession() async throws {
         let reply = Self.framesReply(count: 1, title: String(repeating: "t", count: 1024 * 1024))
+        var session: ConnectionSession?
         let page = try await request(reply: reply) {
-            try await $0.getFrames(displayId: "7", fromMs: 1, toMs: 2, stepMs: 0)
+            session = $0.sessionForTesting
+            return try await $0.getFrames(displayId: "7", fromMs: 1, toMs: 2, stepMs: 0)
         }
         #expect(throws: IPCError.responseTooLarge) { try page.result.get() }
+        let ended = try #require(session)
+        #expect(await waitUntil { ended.state == .finished })
     }
 
     @Test func anOldDaemonsRefusalThrows() async throws {
