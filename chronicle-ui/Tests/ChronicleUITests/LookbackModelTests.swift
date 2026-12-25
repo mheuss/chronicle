@@ -441,9 +441,11 @@ struct LookbackModelRunTests {
 
     @Test func soundWithNoPictureKeepsPlaying() async {
         w.displays = ["1": [range(-60_000, 5_000)]]
+        w.sounds = w.runs
         await w.openAudio()
+        w.hear(B + 6_000)
         await w.advance(0)
-        await w.advance(6_000)
+        #expect(w.at == 6_000)
         #expect(w.model.phase == .playing)
         #expect(w.isNotRecorded)
     }
@@ -776,6 +778,23 @@ struct LookbackModelPictureTests {
         #expect(w.model.phase == .paused)
     }
 
+    @Test func aMoveEndsAStepThatIsStillLooking() async {
+        w.unsaved = [range(6_000, 600_000)]
+        await w.openScreen(4_000)
+        let frames = w.source.frameAsks.count
+        let held = HeldRead()
+        w.source.heldFrames = [frames: held]
+        w.model.step(by: 1)
+        #expect(await waitUntil { w.source.frameAsks.count == frames + 1 })
+        w.model.move(to: B, scrubbing: false)
+        await held.release()
+        await w.settle()
+        #expect(w.at == 0)
+        // The step had asked for the minute from 64 s. The next one is not asked for.
+        #expect(w.source.frameAsks[frames].from == B + 64_000)
+        #expect(!w.source.frameAsks.contains { $0.from == B + 124_000 })
+    }
+
     @Test func aStepPastTheLastPictureStays() async {
         await w.openScreen(598_000)
         w.model.step(by: 1)
@@ -812,6 +831,16 @@ struct LookbackModelErrorTests {
         #expect(await w.shows(4_000))
         w.model.play()
         #expect(w.model.phase == .playing)
+    }
+
+    @Test func aRemovedResultStaysRemovedAfterAReconnect() async {
+        await w.model.open(.screen(rowId: 5, displayId: "1", ms: B + 1_000))
+        #expect(w.model.picture == .removed)
+        await w.model.connectionChanged(false)
+        await w.model.connectionChanged(true)
+        await w.settle()
+        #expect(w.model.picture == .removed)
+        #expect(w.decoded.isEmpty)
     }
 
     @Test func aLossDuringTheOpeningOpensTheTargetAgain() async {
@@ -856,9 +885,14 @@ struct LookbackModelErrorTests {
     @Test func aHeldPrepareDelaysOnlyOneFrameRequest() async {
         await w.openScreen()
         let before = w.source.frameAsks.count
+        // The daemon answers in turn, so the frames wait for the prepare.
         let held = HeldRead()
+        w.source.heldPlaybacks = [w.source.playbackAsks.count: held]
         w.source.heldFrames = [before: held]
         w.model.stripSpanMs = 60_000
+        w.model.move(to: B + 200_000, scrubbing: false)
+        await w.settle()
+        #expect(w.source.playbackAsks.last == B + 200_000)
         for n in 1...30 {
             w.model.move(to: B + Int64(n) * 10_000, scrubbing: true)
             await w.settle()

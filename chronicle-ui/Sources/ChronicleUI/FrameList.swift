@@ -40,8 +40,8 @@ final class FrameList {
     private var steppedBy: Int64 = 0
     /// Where to ask again when the exact frames end at the present: the start of
     /// the last one, since it grows and a later picture can still land in it. An
-    /// edge refresh that stops early leaves the place it reached. Any other load
-    /// that goes past it and ends short of the present clears it.
+    /// edge refresh that stops early leaves the place it reached. Any other exact
+    /// load that goes past it and ends short of the present clears it.
     private var edgeMs: Int64?
     /// The positions after an ask ahead that send no other.
     private var askedAhead: ClockRange?

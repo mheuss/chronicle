@@ -102,7 +102,7 @@ final class LookbackModel {
 
     @ObservationIgnored private var clock = LookbackClock(positionMs: 0)
     @ObservationIgnored private var frames: FrameList?
-    /// Raised by each open, connection change and close. A reply for an older
+    /// Raised by each open, lost connection and close. A reply for an older
     /// one is dropped.
     @ObservationIgnored private var generation = 0
     /// Raised by each open, move, step, play and pause as well. A check at a
@@ -117,7 +117,8 @@ final class LookbackModel {
     }
     /// What to open when the connection is back.
     @ObservationIgnored private var reopen: Reopen?
-    /// This connection's daemon has not yet answered a request with `opening`.
+    /// No request with `opening` was answered since the last close or lost
+    /// connection.
     @ObservationIgnored private var needsOpening = true
 
     @ObservationIgnored private var isScrubbing = false
@@ -126,7 +127,8 @@ final class LookbackModel {
     /// The sound's position when it was last loaded, sought or read, so only
     /// real progress moves the clock.
     @ObservationIgnored private var soundSeenMs: Int64?
-    /// The time the sound was last asked for.
+    /// The time the model last asked for sound. The controller asks for the
+    /// ranges after it.
     @ObservationIgnored private var soundAskedMs: Int64 = 0
     /// The run's end when the sound had no more. Sound is asked for again once
     /// the run has grown past it.
@@ -138,8 +140,8 @@ final class LookbackModel {
     @ObservationIgnored private var isLoadingAhead = false
     @ObservationIgnored private var loadAheadAfter: Duration = .zero
 
-    /// The time whose result is no longer stored.
-    @ObservationIgnored private var removedAtMs: Int64?
+    /// The result that is no longer stored, and its time.
+    @ObservationIgnored private var removed: (rowId: Int64, ms: Int64)?
     /// The picture asked for last, and its request.
     @ObservationIgnored private var wanted: (frame: ScreenFrame, request: FrameLoader.Request)?
     @ObservationIgnored private var prepared: [FrameLoader.Request] = []
@@ -206,7 +208,7 @@ final class LookbackModel {
         reopen = nil
         if let rowId {
             let frame = frames?.frame(at: ms)
-            if frame?.screenshotId != rowId, frame?.capturedAtMs != ms { removedAtMs = ms }
+            if frame?.screenshotId != rowId, frame?.capturedAtMs != ms { removed = (rowId, ms) }
         }
         phase = .paused
         sound = PlaybackController(
@@ -257,7 +259,7 @@ final class LookbackModel {
         pendingSkipMs = nil
         frames = nil
         runEndMs = nil
-        removedAtMs = nil
+        removed = nil
         isLoadingAhead = false
         loadAheadAfter = .zero
         dropPicture(for: .loading)
@@ -275,7 +277,7 @@ final class LookbackModel {
         if connected {
             switch reopen {
             case .target(let target): await open(target)
-            case .position: await open(at: clockMs, displayId: displayId, rowId: nil, plays: false)
+            case .position: await open(at: clockMs, displayId: displayId, rowId: removed?.rowId, plays: false)
             case nil: break
             }
         } else {
@@ -347,7 +349,7 @@ final class LookbackModel {
         clock.move(to: min(max(0, ms), nowMs), at: uptime())
         positionMs = clockMs
         runEndMs = nil
-        removedAtMs = nil
+        removed = nil
         if scrubbing {
             sound?.pause()
         } else {
@@ -417,8 +419,9 @@ final class LookbackModel {
         driveClock()
     }
 
-    /// Moves the clock onto the sound each time the sound reports progress. At
-    /// the end of a range the position is outside it, and that is not progress.
+    /// Moves the clock onto the sound when the sound reports progress, unless it
+    /// lags by 200 ms or less. With no next range queued, the position at a
+    /// range's end is in no range, and that is not progress.
     private func followSound() {
         guard let sound, sound.isPlaying, sound.holds(sound.positionMs), sound.positionMs != soundSeenMs else { return }
         soundSeenMs = sound.positionMs
@@ -554,8 +557,8 @@ final class LookbackModel {
     private func showPicture() {
         guard isAtATime else { return }
         let ms = positionMs
-        if ms == removedAtMs { return dropPicture(for: .removed) }
-        removedAtMs = nil
+        if ms == removed?.ms { return dropPicture(for: .removed) }
+        removed = nil
         guard let displayId else { return dropPicture(for: .notRecorded(.unknown)) }
         if let frame = frames?.frame(at: ms) {
             show(frame)
@@ -625,10 +628,11 @@ final class LookbackModel {
         Task {
             var ms = positionMs
             for _ in 0..<abs(count) {
-                guard let frame = await neighbor(of: ms, forward: count > 0, displayId: displayId, in: frames) else { break }
+                guard let frame = await neighbor(of: ms, forward: count > 0, displayId: displayId, in: frames),
+                      mine == intent else { return }
                 ms = frame.shownFromMs
             }
-            if mine == intent, ms != positionMs { move(to: ms, scrubbing: false) }
+            move(to: ms, scrubbing: false)
         }
     }
 
@@ -640,6 +644,7 @@ final class LookbackModel {
     private func neighbor(of start: Int64, forward: Bool, displayId: String, in frames: FrameList) async -> ScreenFrame? {
         if let frame = heldNeighbor(of: start, forward: forward, in: frames) { return frame }
         var ms = forward ? start : frames.frame(at: start)?.shownFromMs ?? start
+        let mine = intent
         for _ in 0..<Self.stepTries {
             let from = forward ? ms : max(0, ms - Self.loadAfterMs)
             let to = forward ? ms + Self.loadAfterMs : ms
@@ -658,6 +663,7 @@ final class LookbackModel {
                 guard let edge = forward ? gap.endMs : gap.startMs else { return nil }
                 ms = edge
             }
+            guard mine == intent else { return nil }
         }
         return nil
     }
