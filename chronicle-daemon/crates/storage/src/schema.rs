@@ -703,6 +703,21 @@ mod tests {
     }
 
     #[test]
+    fn a_displays_spans_are_read_through_their_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT * FROM capture_spans WHERE display_id = 'd'",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("INDEX idx_capture_spans_display"), "{plan}");
+    }
+
+    #[test]
     fn path_indexes_cover_the_sweep_query() {
         let conn = Connection::open_in_memory().unwrap();
         setup_connection(&conn).unwrap();
