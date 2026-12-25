@@ -62,10 +62,10 @@ final class LookbackModel {
     private(set) var phase: Phase = .opening
     private(set) var displayId: String?
     private(set) var picture: Picture = .loading
-    /// The last loaded image. It stays up while the next one loads.
     /// Says why the player is not at the time the user typed. The next move takes
     /// it away.
     private(set) var timeNotice: String?
+    /// The last loaded image. It stays up while the next one loads.
     private(set) var image: CGImage?
     /// `image` has every pixel, not only those that Fit needs.
     private(set) var imageIsFull = false

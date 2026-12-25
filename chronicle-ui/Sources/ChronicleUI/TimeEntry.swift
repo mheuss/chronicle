@@ -27,7 +27,7 @@ enum TimeEntry {
         if namesWeekday(text, calendar: calendar) {
             return calendar.date(byAdding: .day, value: -7, to: reading.date)
         }
-        if namesDayWithoutYear(text, calendar: calendar) {
+        if namesDayWithoutYear(text, read: reading.date, calendar: calendar) {
             return calendar.date(byAdding: .year, value: -1, to: reading.date)
         }
         return reading.date
@@ -41,7 +41,8 @@ enum TimeEntry {
         return Reading(date: date, duration: match.duration, isWholeText: match.range == all)
     }
 
-    nonisolated(unsafe) private static let bareTime = /\d{1,2}(:\d{2}){1,2}(\s*[ap]\.?m\.?)?|\d{1,2}\s*[ap]\.?m\.?/
+    nonisolated(unsafe) private static let bareTime =
+        /\d{1,2}([:.]\d{2}){1,2}(\s*[ap]\.?m\.?)?|\d{1,2}h\d{2}|\d{1,2}\s*([ap]\.?m\.?|o['\u{2019}]?clock)/
     nonisolated(unsafe) private static let ago = /(\d{1,4}|an?)\s+(second|minute|hour|day|week)s?\s+ago/
 
     private static func timeAgo(_ text: String, now: Date, calendar: Calendar) -> Date? {
@@ -63,14 +64,24 @@ enum TimeEntry {
     }
 
     private static func namesWeekday(_ text: String, calendar: Calendar) -> Bool {
-        let names = calendar.weekdaySymbols + calendar.shortWeekdaySymbols
-        return !words(text).isDisjoint(with: names.map { $0.lowercased() })
+        words(text).contains("weds") || names(calendar.weekdaySymbols + calendar.shortWeekdaySymbols, in: text)
     }
 
-    private static func namesDayWithoutYear(_ text: String, calendar: Calendar) -> Bool {
-        if text.contains(/\d{4}/) || text.contains(/\d{1,2}\/\d{1,2}\/\d{2}/) { return false }
-        let months = calendar.monthSymbols + calendar.shortMonthSymbols
+    /// Four digits can be a time, such as "1430". They name a year only when it
+    /// is the one that was read.
+    private static func namesDayWithoutYear(_ text: String, read date: Date, calendar: Calendar) -> Bool {
+        if text.contains(String(calendar.component(.year, from: date))) { return false }
+        if text.contains(/\d{1,2}\/\d{1,2}\/\d{2}/) { return false }
         return text.contains(/\d{1,2}\/\d{1,2}/)
-            || !words(text).isDisjoint(with: months.map { $0.lowercased() })
+            || names(calendar.monthSymbols + calendar.shortMonthSymbols, in: text)
+    }
+
+    /// Whether a word is one of `symbols`, or its first three letters or more,
+    /// such as "thurs" and "sept".
+    private static func names(_ symbols: [String], in text: String) -> Bool {
+        let symbols = symbols.map { $0.lowercased() }
+        return words(text).contains { word in
+            symbols.contains { $0 == word || (word.count >= 3 && $0.hasPrefix(word)) }
+        }
     }
 }

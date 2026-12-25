@@ -44,6 +44,14 @@ struct TimeEntryTests {
         #expect(read("14:30:15") == at(2026, 12, 20, 14, 30, 15))
     }
 
+    @Test(arguments: ["2.30 pm", "14h30"]) func otherBareTimesMeanTheDayInViewToo(text: String) {
+        #expect(read(text) == at(2026, 12, 20, 14, 30))
+    }
+
+    @Test(arguments: ["9 o'clock", "9 o\u{2019}clock"]) func oClockMeansTheDayInView(text: String) {
+        #expect(read(text) == at(2026, 12, 20, 9))
+    }
+
     @Test func aFullDateIsReadAsWritten() {
         #expect(read("2025-12-30 10:00") == at(2025, 12, 30, 10))
         #expect(read("december 3 2026 at 9") == at(2026, 12, 3, 9))
@@ -57,6 +65,23 @@ struct TimeEntryTests {
         #expect(read("friday", as: at(2026, 12, 25, 12)) == at(2026, 12, 18, 12))
         #expect(read("mon 10am", as: at(2026, 12, 28, 10)) == at(2026, 12, 21, 10))
         #expect(read("last friday 3pm", as: at(2026, 12, 18, 15)) == at(2026, 12, 18, 15))
+    }
+
+    @Test(arguments: ["thurs 3pm", "thur 3pm", "thu 3pm"]) func shortWeekdaysMoveBackToo(text: String) {
+        #expect(read(text, as: at(2026, 12, 31, 15)) == at(2026, 12, 24, 15))
+    }
+
+    @Test(arguments: ["tues 3pm", "weds 3pm"]) func otherShortWeekdaysMoveBackToo(text: String) {
+        #expect(read(text, as: at(2026, 12, 29, 15)) == at(2026, 12, 22, 15))
+    }
+
+    /// "1430" and "2030" are times here, not years.
+    @Test func aDateWithNoYearMovesBackHoweverItIsWritten() {
+        #expect(read("sept 30", as: at(2027, 9, 30, 12)) == at(2026, 9, 30, 12))
+        #expect(read("12/30 at 1430", as: at(2026, 12, 30, 14, 30)) == at(2025, 12, 30, 14, 30))
+        #expect(read("dec 30 at 2030", as: at(2026, 12, 30, 20, 30)) == at(2025, 12, 30, 20, 30))
+        #expect(read("dec 30 2027", as: at(2027, 12, 30, 12)) == at(2027, 12, 30, 12))
+        #expect(read("12/30/27", as: at(2027, 12, 30, 12)) == at(2027, 12, 30, 12))
     }
 
     @Test func aFutureDateWithNoYearMovesBackAYear() {
