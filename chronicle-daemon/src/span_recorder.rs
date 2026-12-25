@@ -80,7 +80,7 @@ impl SpanRecorder {
     pub fn new(updates: mpsc::UnboundedSender<Vec<SpanUpdate>>, heartbeat: Duration) -> Self {
         Self {
             updates,
-            // Two frame intervals or more, so a working display is never this
+            // Two frame intervals or more, so a working display isn't normally this
             // quiet. It is under one heartbeat, so one quiet check is enough.
             frozen_after: heartbeat * 4 / 5,
             live: Vec::new(),
