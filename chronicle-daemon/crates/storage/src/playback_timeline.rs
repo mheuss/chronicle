@@ -35,6 +35,13 @@ impl Source {
             _ => None,
         }
     }
+
+    pub fn as_column(self) -> &'static str {
+        match self {
+            Self::Mic => "mic",
+            Self::System => "system",
+        }
+    }
 }
 
 /// One `audio_segments` row, in clock milliseconds.

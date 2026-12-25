@@ -50,6 +50,26 @@ pub enum Request {
     PreparePlaybackRange {
         from_ms: i64,
     },
+    /// What was recorded on every display in `[from_ms, to_ms)`, at most 24 h.
+    /// A reply that would be too long covers less, and says so with `more`.
+    GetScreenTimeline {
+        from_ms: i64,
+        to_ms: i64,
+        /// Set once, by a player that is opening. The reply then waits up to
+        /// 500 ms for the daemon to leave ChronicleUI out of its captures.
+        #[serde(default)]
+        opening: bool,
+    },
+    /// The pictures of one display in `[from_ms, to_ms)`, at most 24 h.
+    GetFrames {
+        display_id: String,
+        from_ms: i64,
+        to_ms: i64,
+        /// 0 asks for every picture. A larger step asks for one picture for each
+        /// recorded stretch in each step of the clock.
+        #[serde(default)]
+        step_ms: i64,
+    },
     /// Pause screen + audio capture. Persists across daemon restarts via
     /// the settings file. Mic toggle (CHR-103) remains a separate granular
     /// control; pause is the master switch.
@@ -120,8 +140,8 @@ pub enum ErrorCode {
     /// malformed JSON, unknown `type`, or schema mismatch. Also sent when a
     /// valid request could not be carried out, such as `get_audio_segment` or
     /// `prepare_playback` failing in storage. Most messages name the request.
-    /// `prepare_playback` and `prepare_playback_range` send a fixed message and
-    /// log the cause.
+    /// `prepare_playback`, `prepare_playback_range`, `get_screen_timeline` and
+    /// `get_frames` send a fixed message and log the cause.
     InvalidRequest,
 }
 
@@ -224,6 +244,25 @@ pub enum Response {
         run: Option<PlaybackRun>,
         stop: Option<PlaybackStop>,
     },
+    /// Result of a `GetScreenTimeline` request.
+    GetScreenTimeline {
+        ok: bool,
+        timeline: ScreenTimeline,
+    },
+    /// Result of a `GetFrames` request, in time order. The list stops at 600
+    /// frames or at the size limit of a screen reply, whichever comes first.
+    /// When any picture stands in the range, it holds at least one.
+    GetFrames {
+        ok: bool,
+        frames: Vec<Frame>,
+        /// Every frame stored so far, up to this time, is in the list. It is
+        /// before `to_ms` only when the list was cut or `to_ms` is still to come.
+        /// A picture can be stored a moment late, so to follow the present, ask
+        /// again from the last frame's `shown_from_ms`.
+        complete_to_ms: i64,
+        /// True when the list was cut. Ask again from `complete_to_ms` for the rest.
+        more: bool,
+    },
     /// Result of a `PauseCapture` request. `paused` is the state after the
     /// command, or the last known state when `ok` is false. `ok: false` when
     /// the daemon isn't ready, the command queue is full or closed, or no
@@ -272,7 +311,7 @@ pub enum Response {
     },
 }
 
-/// What a shorter period would delete if cleanup ran now.
+/// The pictures and sound a shorter period would delete if cleanup ran now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionLoss {
     pub screenshots: u64,
@@ -408,8 +447,9 @@ pub struct StorageStats {
     /// setting and is not claiming a policy. The UI renders that as
     /// "Unavailable" rather than a number. See CHR-33 and ADR-015.
     pub retention: Option<Retention>,
-    /// Screenshot rows served over IPC this process lifetime. Audio hits carry
-    /// no file path and are not counted. The denominator for
+    /// Screenshot rows served to `search` and `get_screenshot` this process
+    /// lifetime. Audio hits carry no file path, and `get_frames` sends too many
+    /// rows to check, so neither is counted. The denominator for
     /// `media_absent` — a bare absent count cannot be interpreted without it.
     ///
     /// The pair is sampled, not read atomically: `snapshot()` loads the two
@@ -478,6 +518,9 @@ pub struct SearchHit {
     pub window_title: Option<String>,
     /// `None` for an audio hit.
     pub image_path: Option<String>,
+    /// The display a screen hit came from. `None` for an audio hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
     /// Segment end. `None` for a screen hit.
     pub end_timestamp_ms: Option<i64>,
     /// `"mic"` or `"system"`, as stored. `None` for a screen hit.
@@ -523,6 +566,117 @@ pub struct PlaybackRange {
     pub path: String,
     pub from_ms: i64,
     pub to_ms: i64,
+    /// The stored segments that overlap the range, oldest first.
+    #[serde(default)]
+    pub segments: Vec<PlaybackSegment>,
+}
+
+/// One stored audio segment inside a range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackSegment {
+    pub id: i64,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// `"mic"` or `"system"`, as stored.
+    pub source: String,
+}
+
+/// A stretch of clock time, without its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRange {
+    pub from_ms: i64,
+    pub to_ms: i64,
+}
+
+/// Why a display was not recorded. A client shows a value it doesn't know as
+/// unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakReason {
+    Paused,
+    Asleep,
+    Locked,
+    Permission,
+    Fault,
+    Quit,
+    ClockChanged,
+    /// Another display was recorded during the break, and this one was not.
+    DisplayNotRecorded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakPart {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    /// `None` when no reason is known.
+    pub reason: Option<BreakReason>,
+}
+
+/// Time with nothing recorded on one display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingBreak {
+    /// The break's true start, even before the range. `None` when the display
+    /// was never recorded before it.
+    pub start_ms: Option<i64>,
+    /// The break's true end, even after the range. `None` when the display was
+    /// not recorded again.
+    pub end_ms: Option<i64>,
+    /// The reasons for the break between `from_ms` and `complete_to_ms`, with
+    /// no gap between them. Time before `oldest_ms` has none. Ask again for
+    /// any other time.
+    pub reasons: Vec<BreakPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayTimeline {
+    pub display_id: String,
+    /// Recorded time, cut to the range.
+    pub recorded: Vec<TimeRange>,
+    pub breaks: Vec<RecordingBreak>,
+    /// The newest picture stored for this display, at any time.
+    pub newest_picture_ms: Option<i64>,
+}
+
+/// What was recorded in a range (ADR-027). It covers `from_ms` up to
+/// `complete_to_ms`, and "the range" below means that part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenTimeline {
+    /// Before `to_ms` only when the reply was cut to fit or `to_ms` is still to
+    /// come.
+    pub complete_to_ms: i64,
+    /// True when the reply was cut. Ask again from `complete_to_ms` for the rest.
+    pub more: bool,
+    /// Every display with a stored picture or span, in id order. Empty when no
+    /// picture and no sound is stored.
+    pub displays: Vec<DisplayTimeline>,
+    /// Time when a display or a sound source was recorded, with breaks of 10 s
+    /// or less joined. Cut to the range.
+    pub runs: Vec<TimeRange>,
+    /// The end of the last run before the range. `None` when a run holds
+    /// `from_ms`, or none came before.
+    pub previous_run_end_ms: Option<i64>,
+    /// The start of the first run after the range. `None` when a run goes on
+    /// past `complete_to_ms`, or none comes after.
+    pub next_run_start_ms: Option<i64>,
+    /// The first and last recorded moments stored. `None` with nothing stored.
+    pub oldest_ms: Option<i64>,
+    pub newest_ms: Option<i64>,
+}
+
+/// One picture, as a place in a media file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frame {
+    pub path: String,
+    /// Where the picture is in the file. 0 for a still.
+    pub media_offset_ms: i64,
+    /// The time this picture stands for. It can reach outside the asked range.
+    pub shown_from_ms: i64,
+    pub shown_to_ms: i64,
+    pub captured_at_ms: i64,
+    pub screenshot_id: i64,
+    /// At most 1,000 characters, like the title.
+    pub app_name: Option<String>,
+    pub window_title: Option<String>,
 }
 
 /// The stretch of stored audio around a range, for the scrubber.
@@ -995,6 +1149,7 @@ mod tests {
             app_bundle_id: None,
             window_title: None,
             image_path: None,
+            display_id: None,
             end_timestamp_ms: Some(1_700_000_030_000),
             audio_source: Some("mic".into()),
             snippet: "the <b>budget</b> call".into(),
@@ -1018,6 +1173,7 @@ mod tests {
             app_bundle_id: Some("com.apple.Terminal".into()),
             window_title: Some("zsh".into()),
             image_path: Some("/data/screenshots/shot.heif".into()),
+            display_id: Some("7".into()),
             end_timestamp_ms: None,
             audio_source: None,
             snippet: "find this <b>text</b> here".into(),
@@ -1051,6 +1207,130 @@ mod tests {
             assert_eq!(v["words_together"], value);
             assert_eq!(serde_json::from_value::<SearchHit>(v).unwrap(), hit);
         }
+    }
+
+    #[test]
+    fn search_hit_carries_a_display_only_when_set() {
+        let old = r#"{"id":1,"source":"screen","timestamp_ms":0,"app_name":null,
+            "app_bundle_id":null,"window_title":null,"image_path":"/x.heif",
+            "end_timestamp_ms":null,"audio_source":null,"snippet":"","rank":0.0}"#;
+        let mut hit: SearchHit = serde_json::from_str(old).unwrap();
+        assert_eq!(hit.display_id, None);
+        let v = serde_json::to_value(&hit).unwrap();
+        assert!(v.get("display_id").is_none(), "{v}");
+        hit.display_id = Some("7".into());
+        assert_eq!(serde_json::to_value(&hit).unwrap()["display_id"], "7");
+    }
+
+    #[test]
+    fn a_range_with_no_segment_list_still_decodes() {
+        let old = r#"{"path":"/x.wav","from_ms":1,"to_ms":2}"#;
+        let range: PlaybackRange = serde_json::from_str(old).unwrap();
+        assert!(range.segments.is_empty());
+    }
+
+    #[test]
+    fn screen_requests_decode_with_their_defaults() {
+        let timeline = r#"{"type":"get_screen_timeline","from_ms":1,"to_ms":2}"#;
+        assert_eq!(
+            serde_json::from_str::<Request>(timeline).unwrap(),
+            Request::GetScreenTimeline {
+                from_ms: 1,
+                to_ms: 2,
+                opening: false,
+            }
+        );
+        let frames = r#"{"type":"get_frames","display_id":"7","from_ms":1,"to_ms":2}"#;
+        assert_eq!(
+            serde_json::from_str::<Request>(frames).unwrap(),
+            Request::GetFrames {
+                display_id: "7".into(),
+                from_ms: 1,
+                to_ms: 2,
+                step_ms: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_screen_timeline_reply_uses_the_wire_names() {
+        let resp = Response::GetScreenTimeline {
+            ok: true,
+            timeline: ScreenTimeline {
+                complete_to_ms: 5,
+                more: false,
+                displays: vec![DisplayTimeline {
+                    display_id: "7".into(),
+                    recorded: vec![TimeRange {
+                        from_ms: 1,
+                        to_ms: 2,
+                    }],
+                    breaks: vec![RecordingBreak {
+                        start_ms: Some(2),
+                        end_ms: None,
+                        reasons: vec![
+                            BreakPart {
+                                from_ms: 2,
+                                to_ms: 3,
+                                reason: Some(BreakReason::ClockChanged),
+                            },
+                            BreakPart {
+                                from_ms: 3,
+                                to_ms: 4,
+                                reason: Some(BreakReason::DisplayNotRecorded),
+                            },
+                            BreakPart {
+                                from_ms: 4,
+                                to_ms: 5,
+                                reason: None,
+                            },
+                        ],
+                    }],
+                    newest_picture_ms: Some(1),
+                }],
+                runs: vec![],
+                previous_run_end_ms: None,
+                next_run_start_ms: Some(9),
+                oldest_ms: Some(0),
+                newest_ms: Some(10),
+            },
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["type"], "get_screen_timeline");
+        let gap = &v["timeline"]["displays"][0]["breaks"][0];
+        assert!(gap["end_ms"].is_null());
+        assert_eq!(gap["reasons"][0]["reason"], "clock_changed");
+        assert_eq!(gap["reasons"][1]["reason"], "display_not_recorded");
+        assert!(gap["reasons"][2]["reason"].is_null());
+        assert_eq!(v["timeline"]["displays"][0]["newest_picture_ms"], 1);
+        assert_eq!(v["timeline"]["next_run_start_ms"], 9);
+        assert_eq!(v["timeline"]["complete_to_ms"], 5);
+        assert_eq!(serde_json::from_value::<Response>(v).unwrap(), resp);
+    }
+
+    #[test]
+    fn a_frames_reply_round_trips() {
+        let resp = Response::GetFrames {
+            ok: true,
+            frames: vec![Frame {
+                path: "/x.heif".into(),
+                media_offset_ms: 0,
+                shown_from_ms: 1,
+                shown_to_ms: 3,
+                captured_at_ms: 2,
+                screenshot_id: 4,
+                app_name: Some("App".into()),
+                window_title: None,
+            }],
+            complete_to_ms: 5,
+            more: true,
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["type"], "get_frames");
+        assert_eq!(v["frames"][0]["media_offset_ms"], 0);
+        assert_eq!(v["complete_to_ms"], 5);
+        assert_eq!(v["more"], true);
+        assert_eq!(serde_json::from_value::<Response>(v).unwrap(), resp);
     }
 
     #[test]
@@ -1169,6 +1449,12 @@ mod tests {
                 path: "/x/r.wav".into(),
                 from_ms: 1,
                 to_ms: 2,
+                segments: vec![PlaybackSegment {
+                    id: 5,
+                    start_ms: 0,
+                    end_ms: 3,
+                    source: "mic".into(),
+                }],
             }),
             run: Some(PlaybackRun {
                 start_ms: 0,
@@ -1183,6 +1469,7 @@ mod tests {
         let v: serde_json::Value = serde_json::to_value(&resp).unwrap();
         assert_eq!(v["type"], "prepare_playback_range");
         assert_eq!(v["range"]["to_ms"], 2);
+        assert_eq!(v["range"]["segments"][0]["source"], "mic");
         assert_eq!(v["run"]["end_ms"], 3);
         assert_eq!(v["stop"]["kind"], "gap");
         assert_eq!(v["stop"]["resume_at_ms"], 9);
@@ -1496,6 +1783,7 @@ mod tests {
             app_bundle_id: None,
             window_title: None,
             image_path: Some("/x".into()),
+            display_id: Some("7".into()),
             end_timestamp_ms: None,
             audio_source: None,
             snippet: String::new(),

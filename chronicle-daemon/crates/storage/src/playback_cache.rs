@@ -41,6 +41,8 @@ pub struct RangeFile {
     pub path: PathBuf,
     pub from_ms: i64,
     pub to_ms: i64,
+    /// The stored segments that overlap the range, oldest first.
+    pub segments: Vec<Row>,
 }
 
 /// What to play from a clock time, the run around it, and where playback stops.
@@ -140,7 +142,7 @@ pub(crate) fn parse_any(name: &str) -> Option<CacheName> {
 /// A stored row the timeline can use: longer than zero and at most
 /// `MAX_SEGMENT_MS`. Capture writes none longer. A stop flush under 1 ms can
 /// write an empty row, which holds no audio.
-const VALID_ROW_SQL: &str =
+pub(crate) const VALID_ROW_SQL: &str =
     "end_timestamp > start_timestamp AND end_timestamp - start_timestamp <= 30000";
 const _: () = assert!(MAX_SEGMENT_MS == 30_000, "VALID_ROW_SQL hardcodes 30000");
 
@@ -474,7 +476,10 @@ impl PlaybackCache {
             Err(msg) => {
                 return match live_audio_path(&conn, id, start_ts)? {
                     None => Ok(None),
-                    Some(_) => Err(StorageError::Decode(msg)),
+                    Some(_) => {
+                        log::warn!("playback: segment {id} failed to decode: {msg}");
+                        Err(StorageError::Decode(msg))
+                    }
                 };
             }
         };
@@ -667,6 +672,12 @@ impl PlaybackCache {
             path,
             from_ms: from,
             to_ms: to,
+            segments: plan
+                .placements
+                .iter()
+                .copied()
+                .filter(|r| r.overlaps(from, to))
+                .collect(),
         });
         Ok(Attempt::Done(PreparedRange {
             range,
@@ -885,7 +896,7 @@ fn remove_logged(media: &MediaManager, path: &Path) -> bool {
     match media.delete_file(path) {
         Ok(_) => true,
         Err(e) => {
-            log::warn!("playback cache: failed to delete {}: {e}", path.display());
+            log::warn!("playback cache: failed to delete a file: {}", e.for_log());
             false
         }
     }
@@ -2327,7 +2338,12 @@ mod tests {
         let c = Arc::new(AtomicUsize::new(0));
         loud_quiet_loud(&s).await;
         let p = prep(&s, T, &c).await;
-        assert_eq!(p.range.unwrap().to_ms, T + 20_000);
+        let first = p.range.unwrap();
+        assert_eq!(first.to_ms, T + 20_000);
+        let starts: Vec<i64> = first.segments.iter().map(|r| r.start).collect();
+        assert_eq!(starts, [T], "only the segment before the cut is listed");
+        let hit = prep(&s, T, &c).await.range.unwrap();
+        assert_eq!(hit, first, "a cached range lists the same segments");
         let stop = p.stop.unwrap();
         assert_eq!(
             (stop.kind, stop.resume_at, stop.resume_found),

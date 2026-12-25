@@ -3,8 +3,9 @@
 //! SQLite database with FTS5 full-text search indexes for OCR text and
 //! audio transcripts. Manages on-disk media files (screenshots, audio).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
@@ -12,6 +13,7 @@ use r2d2_sqlite::SqliteConnectionManager;
 use crate::media::MediaManager;
 
 pub(crate) mod audio;
+pub(crate) mod capture_spans;
 /// Error types for storage operations.
 pub mod error;
 pub(crate) mod files;
@@ -22,9 +24,12 @@ pub(crate) mod playback_cache;
 pub mod playback_timeline;
 pub(crate) mod retention;
 pub(crate) mod schema;
+pub(crate) mod screen_rows;
+pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
 
+pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
 pub use models::{
     APP_GROUP_ID, AudioSegment, AudioSegmentMetadata, CleanupOutcome, CleanupStats, DataRootError,
@@ -40,6 +45,7 @@ pub use playback_cache::{PreparedPlayback, PreparedRange, RangeFile};
 /// the more precise path and says where the bound is enforced. This re-export
 /// exists for callers outside the crate, which cannot see that module.
 pub use retention::MAX_RETENTION_DAYS;
+pub use screen_rows::{DisplayTimeline, Frame, Frames, ScreenTimeline};
 pub use screenshots::MAX_OCR_ATTEMPTS;
 
 /// A predicate the cleanup batch loop calls to ask whether it should stop.
@@ -54,6 +60,9 @@ pub struct Storage {
     pub(crate) base_dir: PathBuf,
     media_mgr: MediaManager,
     playback: Arc<playback_cache::PlaybackCache>,
+    /// Rows of `capture_spans` this process has open. A row a crash left open
+    /// is not one of them.
+    open_spans: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl Storage {
@@ -108,6 +117,7 @@ impl Storage {
             base_dir,
             media_mgr,
             playback,
+            open_spans: Arc::default(),
         })
     }
 
@@ -251,6 +261,82 @@ impl Storage {
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
             screenshots::needs_ocr(&conn, id, &image_path, attempts)
+        })
+        .await?
+    }
+
+    // --- Screen timeline operations ---
+
+    /// Store capture spans in one transaction and return their row ids, in
+    /// order. A span with no reason counts as open until it gets one.
+    pub async fn write_capture_spans(&self, spans: Vec<SpanWrite>) -> Result<Vec<i64>> {
+        let pool = self.pool.clone();
+        let open = Arc::clone(&self.open_spans);
+        tokio::task::spawn_blocking(move || {
+            let written = pool
+                .get()
+                .map_err(StorageError::from)
+                .and_then(|conn| capture_spans::write(&conn, &spans));
+            let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
+            match &written {
+                Ok(ids) => capture_spans::note_open(&mut open, &spans, ids),
+                Err(_) => capture_spans::note_failed(&mut open, &spans),
+            }
+            written
+        })
+        .await?
+    }
+
+    /// What was recorded on every display in `[from, to)` (ADR-027).
+    /// `capture_interval_ms` is the time between two pictures today.
+    pub async fn screen_timeline(
+        &self,
+        from: i64,
+        to: i64,
+        capture_interval_ms: i64,
+    ) -> Result<ScreenTimeline> {
+        self.read_screen(capture_interval_ms, move |conn, now| {
+            screen_rows::timeline(conn, from, to, now)
+        })
+        .await
+    }
+
+    /// The pictures of one display in `[from, to)`. A step of 0 gives every one.
+    /// A larger step gives one for each recorded stretch in each `step_ms` of the
+    /// clock, if a picture stands there. The list stops at `MAX_FRAMES`, and
+    /// `complete_to` says where.
+    pub async fn screen_frames(
+        &self,
+        display_id: String,
+        from: i64,
+        to: i64,
+        step_ms: i64,
+        capture_interval_ms: i64,
+    ) -> Result<Frames> {
+        self.read_screen(capture_interval_ms, move |conn, now| {
+            screen_rows::frames_in(conn, &display_id, from, to, step_ms, now)
+        })
+        .await
+    }
+
+    async fn read_screen<T: Send + 'static>(
+        &self,
+        capture_interval_ms: i64,
+        read: impl FnOnce(&rusqlite::Connection, &screen_rows::Now<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let pool = self.pool.clone();
+        let open = Arc::clone(&self.open_spans);
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            // A span that opens around this copy can look like one that a crash
+            // left, for this one reply.
+            let open = open.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let now = screen_rows::Now {
+                at: chrono::Utc::now().timestamp_millis(),
+                capture_interval_ms,
+                open: &open,
+            };
+            read(&conn, &now)
         })
         .await?
     }
@@ -546,7 +632,7 @@ impl Storage {
 
     /// Store a new retention period, where 0 keeps data forever. A period
     /// shorter than the stored one is stored only when `confirmed`. Otherwise
-    /// the reply counts what cleanup would delete.
+    /// the reply counts the pictures and sound that cleanup would delete.
     ///
     /// An invalid period is an error, and the stored value stays.
     pub async fn set_retention(&self, days: i64, confirmed: bool) -> Result<RetentionChange> {
@@ -649,7 +735,7 @@ impl Storage {
                 }
             };
             if let Err(e) = cache.reconcile(&pool, cutoff) {
-                log::warn!("playback cache reconcile failed: {e}");
+                log::warn!("playback cache reconcile failed: {}", e.for_log());
             }
             result
         })
@@ -839,7 +925,79 @@ impl r2d2::CustomizeConnection<rusqlite::Connection, rusqlite::Error> for Connec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen_timeline::EndReason;
     use tempfile::tempdir;
+
+    fn span_write(id: Option<i64>, end: i64, reason: Option<EndReason>) -> SpanWrite {
+        SpanWrite {
+            id,
+            display_id: "1".into(),
+            start: 1_000,
+            end,
+            reason,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_span_this_process_has_open_ends_now() {
+        let dir = tempdir().unwrap();
+        let config = || StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = Storage::open(config()).await.unwrap();
+        storage
+            .insert_screenshot(ScreenshotMetadata {
+                timestamp: 1_000,
+                display_id: "1".into(),
+                app_name: None,
+                app_bundle_id: None,
+                window_title: None,
+                image_path: "/a".into(),
+                ocr_text: None,
+                phash: None,
+                resolution: None,
+            })
+            .await
+            .unwrap();
+        async fn end(s: &Storage) -> i64 {
+            // The span started in 1970, so an open one reaches any later range.
+            let t = s.screen_timeline(1_500, 86_401_500, 2_000).await.unwrap();
+            t.displays[0].recorded.last().map_or(0, |r| r.1)
+        }
+
+        let id = storage
+            .write_capture_spans(vec![span_write(None, 5_000, None)])
+            .await
+            .unwrap()[0];
+        assert_eq!(end(&storage).await, 86_401_500);
+
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER disk_full BEFORE UPDATE ON capture_spans
+             BEGIN SELECT RAISE(ABORT, 'full'); END;",
+        )
+        .unwrap();
+        let more = vec![span_write(Some(id), 5_500, None)];
+        assert!(storage.write_capture_spans(more).await.is_err());
+        assert_eq!(end(&storage).await, 86_401_500, "it is still open");
+        let close = vec![span_write(Some(id), 6_000, Some(EndReason::Paused))];
+        assert!(storage.write_capture_spans(close).await.is_err());
+        assert_eq!(
+            end(&storage).await,
+            5_000,
+            "a close that failed still counts"
+        );
+        db.execute_batch("DROP TRIGGER disk_full").unwrap();
+
+        let reopened = Storage::open(config()).await.unwrap();
+        assert_eq!(end(&reopened).await, 5_000, "a crash left this one open");
+
+        let paused = span_write(Some(id), 6_000, Some(EndReason::Paused));
+        let ids = storage.write_capture_spans(vec![paused]).await.unwrap();
+        assert_eq!(ids, [id]);
+        assert_eq!(end(&storage).await, 6_000);
+    }
 
     /// The row-state contract must not be breakable through
     /// `update_transcript_full`. `Some("")` and `Some("   ")` would each persist

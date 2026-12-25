@@ -8,6 +8,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/003_null_marker_transcripts.sql"),
     include_str!("migrations/004_transcribe_attempts.sql"),
     include_str!("migrations/005_ocr_completion.sql"),
+    include_str!("migrations/006_capture_spans.sql"),
 ];
 
 /// Configure connection-level PRAGMAs. Call on every new connection.
@@ -50,8 +51,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             // propagates NULL, so a cleared (NULL) transcript makes the whole
             // predicate NULL (asserted by
             // `migration_003_nulls_marker_transcripts_only`). 004 and 005 use
-            // `ALTER TABLE ADD COLUMN`. It has no idempotent form and fails on
-            // replay, so only this transaction protects them.
+            // `ALTER TABLE ADD COLUMN`, which has no idempotent form. 006 creates
+            // its table without `IF NOT EXISTS`. All three fail on replay, so only
+            // this transaction protects them.
             //
             // Announce before running. 003 is the first migration that mutates
             // existing user data rather than only shaping the schema, and it
@@ -620,6 +622,125 @@ mod tests {
             conn.execute_batch(MIGRATIONS[3]).is_err(),
             "004 fails on replay, so only migrate's transaction protects it"
         );
+    }
+
+    #[test]
+    fn capture_spans_is_the_sixth_migration() {
+        assert!(MIGRATIONS[4].contains("ocr_completed_at"));
+        assert!(MIGRATIONS[5].contains("CREATE TABLE capture_spans"));
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        assert!(
+            conn.execute_batch(MIGRATIONS[5]).is_err(),
+            "006 fails on replay, so only migrate's transaction protects it"
+        );
+    }
+
+    #[test]
+    fn a_failed_006_leaves_version_5_and_a_retry_works() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        for migration in &MIGRATIONS[..5] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 5u32).unwrap();
+        // 006 creates this index after its table.
+        conn.execute_batch("CREATE INDEX idx_screenshots_display_time ON screenshots(id)")
+            .unwrap();
+        let state = || -> (u32, i64) {
+            conn.query_row(
+                "SELECT (SELECT user_version FROM pragma_user_version),
+                        (SELECT count(*) FROM sqlite_master WHERE name = 'capture_spans')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert!(migrate(&conn).is_err());
+        assert_eq!(state(), (5, 0));
+        conn.execute_batch("DROP INDEX idx_screenshots_display_time")
+            .unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(state(), (6, 1));
+    }
+
+    #[test]
+    fn capture_spans_upgrades_a_filled_store() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        for migration in &MIGRATIONS[..5] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 5u32).unwrap();
+        conn.execute_batch(
+            "INSERT INTO screenshots (id, timestamp, display_id, image_path, ocr_attempts)
+             VALUES (1, 1, 'd', '/a.heif', 2)",
+        )
+        .unwrap();
+
+        let before = chrono::Utc::now().timestamp_millis();
+        migrate(&conn).unwrap();
+        let after = chrono::Utc::now().timestamp_millis();
+
+        let attempts: i64 = conn
+            .query_row("SELECT ocr_attempts FROM screenshots", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(attempts, 2);
+        let spans: i64 = conn
+            .query_row("SELECT count(*) FROM capture_spans", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(spans, 0);
+        let since: String = conn
+            .query_row(
+                "SELECT value FROM config WHERE key = 'spans_since'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let since: i64 = since.parse().expect("a whole number of milliseconds");
+        assert!(
+            (before..=after).contains(&since),
+            "{before} {since} {after}"
+        );
+    }
+
+    #[test]
+    fn a_displays_pictures_are_read_from_the_index_alone() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id, timestamp FROM screenshots
+                 WHERE display_id = 'd' AND timestamp >= 1 AND timestamp < 2",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("COVERING INDEX idx_screenshots_display_time"),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn a_displays_spans_are_read_through_their_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT * FROM capture_spans WHERE display_id = 'd'",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("INDEX idx_capture_spans_display"), "{plan}");
     }
 
     #[test]
