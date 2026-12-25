@@ -428,7 +428,6 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self
     }
 
-    /// Send capture spans to `tx`.
     pub fn with_span_updates(mut self, tx: mpsc::UnboundedSender<Vec<SpanUpdate>>) -> Self {
         let heartbeat = stall_watch::stall_timing(self.frame_interval_secs).1;
         self.spans = SpanRecorder::new(tx, heartbeat);

@@ -50,7 +50,6 @@ pub(crate) fn write(conn: &Connection, spans: &[SpanWrite]) -> Result<Vec<i64>> 
     Ok(ids)
 }
 
-/// Update the set of rows this process still has open.
 pub(crate) fn note_open(open: &mut HashSet<i64>, spans: &[SpanWrite], ids: &[i64]) {
     for (s, id) in spans.iter().zip(ids) {
         if s.reason.is_none() {

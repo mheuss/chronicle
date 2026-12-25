@@ -152,14 +152,15 @@ each stretch of capture, with its start, end and end reason.
 
 `Storage::screen_timeline` returns recorded time, breaks with their reasons, and
 runs. `Storage::screen_frames` returns the pictures for a range and the time each
-one stands for. `screen_rows.rs` loads the rows in one read transaction, and
+one stands for. `screen_rows.rs` loads the rows in one read transaction.
 `screen_timeline.rs` applies the rules. The answer for a moment is the same from
 any range. The daemon relies on that when it cuts a reply to fit 512 KB. Two tests
 in `screen_rows.rs` check it against random stores.
 
 `screen_rows.rs` reads every span of a display, because an overlapping span can
-start at any time. The timeline loads pictures from time that no span covers,
-the nearest one on each side of the range, and the newest one.
+start at any time. The timeline loads three kinds of picture. They are
+those in time that no span covers, the nearest one on each side of the range,
+and the newest one.
 
 Known limit: if the Mac's clock is behind when migration 006 runs, pictures newer
 than that time count as taken after spans began. Old history can then show false
@@ -299,8 +300,8 @@ rather than restarting it.
    lock. That includes the first audio batch and the first span batch. See
    "Changing the period" below for why.
 4. Same loop for audio segments, and then for `capture_spans`. If one pass
-   stopped, the run returns without touching the next table. Spans go by end time
-   and have no files. A span that crosses the cutoff stays.
+   stopped, the run returns without touching the next table. Spans go by end time.
+   They have no files. A span that crosses the cutoff stays.
 5. After the batches, the run reads the setting once more. It then drops its
    connection and reconciles the playback cache. This happens whatever the
    batches return. The reconcile uses the earliest cutoff the run has seen.
@@ -346,7 +347,7 @@ Settings changes the period through the `set_retention` request. The method
 compares the new period with the stored one and writes it in one immediate
 transaction. A shorter period is stored only when the caller says the user
 confirmed it. Otherwise nothing is stored. The reply counts the screenshots and
-audio segments older than the new cutoff, but not the capture spans. "Keep forever" ranks as the longest period. So does a refused
+audio segments older than the new cutoff. It does not count capture spans. "Keep forever" ranks as the longest period. So does a refused
 stored value. Nothing is deleted under it.
 
 A change never starts a run. The daemon holds one lock while it stores the

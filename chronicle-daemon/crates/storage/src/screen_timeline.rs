@@ -456,7 +456,6 @@ mod tests {
     use super::*;
     use EndReason::*;
 
-    /// Spans began at 1,000,000 and one picture comes every 2 s.
     const RULES: Rules = Rules {
         spans_since: 1_000_000,
         capture_interval_ms: 2_000,

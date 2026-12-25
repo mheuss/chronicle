@@ -104,7 +104,6 @@ const DISPLAY_IDS_SQL: &str = "
     UNION SELECT display_id FROM capture_spans
     ORDER BY 1";
 
-/// Every display with a picture or a span.
 fn display_ids(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare_cached(DISPLAY_IDS_SQL)?;
     let rows = stmt.query_map([], |r| r.get(0))?;
@@ -159,13 +158,11 @@ fn pictures_in(
     Ok(())
 }
 
-/// The last picture time before `t`.
 fn time_before(conn: &Connection, display: &str, t: i64) -> Result<Option<i64>> {
     let sql = "SELECT MAX(timestamp) FROM screenshots WHERE display_id = ?1 AND timestamp < ?2";
     bound(conn, sql, params![display, t])
 }
 
-/// The first picture time at or after `t`.
 fn time_from(conn: &Connection, display: &str, t: i64) -> Result<Option<i64>> {
     let sql = "SELECT MIN(timestamp) FROM screenshots WHERE display_id = ?1 AND timestamp >= ?2";
     bound(conn, sql, params![display, t])

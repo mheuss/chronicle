@@ -272,8 +272,6 @@ fn json_len(json: serde_json::Result<Vec<u8>>) -> usize {
     json.map_or(usize::MAX, |bytes| bytes.len())
 }
 
-/// True for a range the screen requests accept: inside the clock, not empty,
-/// and at most 24 h.
 fn screen_range_ok(from_ms: i64, to_ms: i64) -> bool {
     CLOCK_MS.contains(&from_ms)
         && CLOCK_MS.contains(&to_ms)
@@ -3449,11 +3447,9 @@ mod tests {
         }
     }
 
-    /// NFR 2. Not a check. It prints the time of whole requests and their
-    /// JSON. It starts with 1.5 million pictures in all, with 1,000 characters
-    /// of text each, and 5,000 spans for each of two displays. The store was just
-    /// written, so its pages are likely in memory. It needs about 5 GB of temp
-    /// space. Run it alone:
+    /// NFR 2. Not a check. It prints the time of whole requests and their JSON.
+    /// The store was just written, so its pages are likely in memory. It needs
+    /// about 5 GB of temp space. Run it alone:
     ///   cargo test --release -p chronicle-daemon --bin chronicle-daemon -- \
     ///     --ignored --exact ipc_handler::tests::measure_screen_requests --nocapture
     #[tokio::test(flavor = "multi_thread")]

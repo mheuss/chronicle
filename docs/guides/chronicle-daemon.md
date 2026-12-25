@@ -245,7 +245,7 @@ this order:
 5. `await` all other async tasks — they exit when their input channels close.
    The two backfill tasks stop on the cancellation token instead
 6. `join_span_writer(span_writer, SPAN_GRACE)` — the task that stores the capture
-   spans. It has worked since step 1, so this wait is normally over already
+   spans. It has worked since step 1. This wait is normally over already
 7. `join_cleanup_task(cleanup_handle, CLEANUP_GRACE)` — the retention cleanup
    loop, joined last so it keeps winding down while steps 1-6 drain
 
@@ -265,7 +265,7 @@ ends at the next batch boundary instead of running to completion.
 is running long, then keeps waiting. Three other waits do force work to stop.
 The provisioning wait, earlier in teardown, aborts its task. `DRAIN_GRACE` in
 step 5 raises `stop_transcription`, and the transcribe loop then abandons what
-is still queued. `SPAN_GRACE` (2 s) in step 6 aborts the span writer, and spans
+is still queued. `SPAN_GRACE` (2 s) in step 6 aborts the span writer. Spans
 that are still queued are lost. `CLEANUP_GRACE` is the only one whose expiry raises nothing,
 because `cancel.cancel()` already raised its signal.
 
