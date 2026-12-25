@@ -5,7 +5,6 @@ import SwiftUI
 struct TimeEntryBox: View {
     let dayInView: Date
     let notice: String?
-    /// Goes up with each notice.
     let noticeCount: Int
     @FocusState.Binding var hasFocus: Bool
     let go: @MainActor (Date) -> Void
