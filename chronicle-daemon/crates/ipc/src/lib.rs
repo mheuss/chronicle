@@ -30,12 +30,6 @@ pub enum Request {
         #[serde(default)]
         filter: Option<SearchFilter>,
     },
-    /// Fetch a single screenshot's metadata by row id.
-    /// Used by the UI's detail window for both live click flow and
-    /// window restoration after app relaunch.
-    GetScreenshot {
-        id: i64,
-    },
     /// Fetch one audio segment by row id.
     GetAudioSegment {
         id: i64,
@@ -217,12 +211,6 @@ pub enum Response {
     Search {
         ok: bool,
         hits: Vec<SearchHit>,
-    },
-    /// Result of a `GetScreenshot` request. `hit: None` when the id is
-    /// not in the database (e.g., after retention cleanup, or bad id).
-    GetScreenshot {
-        ok: bool,
-        hit: Option<SearchHit>,
     },
     /// Result of a `GetAudioSegment` request. `segment: None` when the id is
     /// not in the database, such as after retention cleanup.
@@ -447,9 +435,9 @@ pub struct StorageStats {
     /// setting and is not claiming a policy. The UI renders that as
     /// "Unavailable" rather than a number. See CHR-33 and ADR-015.
     pub retention: Option<Retention>,
-    /// Screenshot rows served to `search` and `get_screenshot` this process
-    /// lifetime. Audio hits carry no file path, and `get_frames` sends too many
-    /// rows to check, so neither is counted. The denominator for
+    /// Screenshot rows served to `search` this process lifetime. Audio hits
+    /// carry no file path, and `get_frames` sends too many rows to check, so
+    /// neither is counted. The denominator for
     /// `media_absent` — a bare absent count cannot be interpreted without it.
     ///
     /// The pair is sampled, not read atomically: `snapshot()` loads the two
@@ -1348,34 +1336,6 @@ mod tests {
     }
 
     #[test]
-    fn request_get_screenshot_serializes_to_tagged_json() {
-        let req = Request::GetScreenshot { id: 123 };
-        let json = serde_json::to_string(&req).unwrap();
-        assert_eq!(json, r#"{"type":"get_screenshot","id":123}"#);
-    }
-
-    #[test]
-    fn request_get_screenshot_round_trips() {
-        let original = Request::GetScreenshot { id: 999 };
-        let json = serde_json::to_string(&original).unwrap();
-        let decoded: Request = serde_json::from_str(&json).unwrap();
-        assert_eq!(original, decoded);
-    }
-
-    #[test]
-    fn response_get_screenshot_with_none_serializes_correctly() {
-        let resp = Response::GetScreenshot {
-            ok: true,
-            hit: None,
-        };
-        let json = serde_json::to_string(&resp).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(v["type"], "get_screenshot");
-        assert_eq!(v["ok"], true);
-        assert!(v["hit"].is_null());
-    }
-
-    #[test]
     fn prepare_playback_request_round_trips() {
         let json = serde_json::to_string(&Request::PreparePlayback {
             id: 42,
@@ -1771,32 +1731,6 @@ mod tests {
         let json = serde_json::to_string(&stats).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(v["oldest_entry_ms"].is_null());
-    }
-
-    #[test]
-    fn response_get_screenshot_with_hit_serializes_correctly() {
-        let hit = SearchHit {
-            id: 7,
-            source: SearchHitSource::Screen,
-            timestamp_ms: 0,
-            app_name: None,
-            app_bundle_id: None,
-            window_title: None,
-            image_path: Some("/x".into()),
-            display_id: Some("7".into()),
-            end_timestamp_ms: None,
-            audio_source: None,
-            snippet: String::new(),
-            rank: 0.0,
-            words_together: None,
-        };
-        let resp = Response::GetScreenshot {
-            ok: true,
-            hit: Some(hit),
-        };
-        let json = serde_json::to_string(&resp).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(v["hit"]["id"], 7);
     }
 
     #[test]

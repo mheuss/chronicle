@@ -167,22 +167,6 @@ impl Storage {
         .await?
     }
 
-    /// Fetch a single screenshot by row id, returning `None` if the row
-    /// doesn't exist (instead of an error). Used by the IPC layer to map
-    /// not-found cleanly without depending on `rusqlite` internals.
-    pub async fn get_screenshot_opt(&self, id: i64) -> Result<Option<Screenshot>> {
-        let pool = self.pool.clone();
-        tokio::task::spawn_blocking(move || {
-            let conn = pool.get()?;
-            match screenshots::get(&conn, id) {
-                Ok(s) => Ok(Some(s)),
-                Err(StorageError::Database(rusqlite::Error::QueryReturnedNoRows)) => Ok(None),
-                Err(e) => Err(e),
-            }
-        })
-        .await?
-    }
-
     /// Return screenshots within a time range, optionally filtered by display.
     pub async fn get_timeline(
         &self,
@@ -1293,6 +1277,14 @@ mod tests {
         );
     }
 
+    async fn has_screenshot(storage: &Storage, id: i64) -> bool {
+        match storage.get_screenshot(id).await {
+            Ok(_) => true,
+            Err(StorageError::Database(rusqlite::Error::QueryReturnedNoRows)) => false,
+            Err(e) => panic!("reading screenshot {id} failed: {e}"),
+        }
+    }
+
     /// Write a config value straight through the pool, bypassing
     /// `set_config`'s validation.
     ///
@@ -1390,7 +1382,7 @@ mod tests {
         assert_eq!(stats.screenshots_deleted, 0, "stored={stored:?}");
         assert_eq!(stats.audio_segments_deleted, 0, "stored={stored:?}");
         assert!(
-            storage.get_screenshot_opt(shot_id).await.unwrap().is_some(),
+            has_screenshot(&storage, shot_id).await,
             "an expired screenshot must survive a refused retention; stored={stored:?}"
         );
         assert!(
@@ -1441,7 +1433,7 @@ mod tests {
         assert_eq!(stats.outcome, CleanupOutcome::Completed);
         assert_eq!(stats.screenshots_deleted, 1);
         assert!(
-            storage.get_screenshot_opt(shot_id).await.unwrap().is_none(),
+            !has_screenshot(&storage, shot_id).await,
             "an absent row means the default retention, so an expired row goes"
         );
     }
@@ -1468,7 +1460,7 @@ mod tests {
         assert_eq!(stats.outcome, CleanupOutcome::Disabled);
         assert_eq!(stats.screenshots_deleted, 0);
         assert!(
-            storage.get_screenshot_opt(shot_id).await.unwrap().is_some(),
+            has_screenshot(&storage, shot_id).await,
             "zero means keep forever"
         );
     }
@@ -1704,7 +1696,7 @@ mod tests {
         // so check the row itself — same standard as `retention.rs`'s tests,
         // which assert on surviving rows rather than on `CleanupStats`.
         assert!(
-            storage.get_screenshot_opt(aged_id).await.unwrap().is_some(),
+            has_screenshot(&storage, aged_id).await,
             "the aged row must still be in the table after cleanup"
         );
     }
@@ -1751,7 +1743,7 @@ mod tests {
             "the delegating predicate must never report a stop"
         );
         assert!(
-            storage.get_screenshot_opt(aged_id).await.unwrap().is_none(),
+            !has_screenshot(&storage, aged_id).await,
             "the expired row must be gone from the table, not merely counted"
         );
     }
@@ -2164,19 +2156,6 @@ mod tests {
             b"orphan data".len() as u64,
             "only the orphan's bytes should be freed, not the tracked file's"
         );
-    }
-
-    #[tokio::test]
-    async fn get_screenshot_opt_returns_none_for_unknown_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = Storage::open(StorageConfig {
-            base_dir: dir.path().to_path_buf(),
-            pool_size: 1,
-        })
-        .await
-        .unwrap();
-        let result = storage.get_screenshot_opt(999_999).await.unwrap();
-        assert!(result.is_none());
     }
 
     #[tokio::test]

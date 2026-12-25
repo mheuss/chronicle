@@ -156,7 +156,6 @@ Unix domain socket at `~/Library/Application Support/Rewind/rewind.sock`.
 | Command | Description |
 |---|---|
 | `search` | Full-text search with optional filters |
-| `get_screenshot` | Fetch screenshot by ID |
 | `get_audio` | Fetch audio segment by ID |
 | `get_timeline` | Screenshot metadata for a time range + display |
 | `status` | Daemon health, capture status, disk usage |

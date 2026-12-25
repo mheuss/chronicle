@@ -159,7 +159,7 @@ pub struct DaemonHandler {
     /// Cached storage status, refreshed every 30s. Read on every `Status`
     /// request — no per-IPC directory walk.
     storage_status: Arc<ArcSwap<StorageStatusSnapshot>>,
-    /// Concrete storage handle for direct search / get_screenshot calls.
+    /// Concrete storage handle for direct calls, such as search.
     storage: Arc<chronicle_storage::Storage>,
     /// Control channel to the `run()` event loop for mic toggles.
     mic_tx: mpsc::Sender<MicCommand>,
@@ -931,49 +931,6 @@ impl RequestHandler for DaemonHandler {
                         // [Security] Use Display, not Debug, so we don't leak the
                         // wrapping enum variant name or any internal file paths.
                         message: format!("search failed: {e}"),
-                    },
-                }
-            }
-            Request::GetScreenshot { id } => {
-                let storage = Arc::clone(&self.storage);
-                let counters = Arc::clone(&self.counters);
-                let result = tokio::task::block_in_place(|| {
-                    let got = tokio::runtime::Handle::current()
-                        .block_on(async { storage.get_screenshot_opt(id).await });
-                    if let Ok(Some(s)) = &got {
-                        count_media_presence(&counters, &s.image_path);
-                    }
-                    got
-                });
-                match result {
-                    Ok(Some(s)) => Response::GetScreenshot {
-                        ok: true,
-                        hit: Some(chronicle_ipc::SearchHit {
-                            id: s.id,
-                            source: chronicle_ipc::SearchHitSource::Screen,
-                            timestamp_ms: s.timestamp,
-                            app_name: s.app_name,
-                            app_bundle_id: s.app_bundle_id,
-                            window_title: s.window_title,
-                            image_path: Some(s.image_path),
-                            display_id: Some(s.display_id),
-                            end_timestamp_ms: None,
-                            audio_source: None,
-                            snippet: String::new(),
-                            rank: 0.0,
-                            words_together: None,
-                        }),
-                    },
-                    Ok(None) => Response::GetScreenshot {
-                        ok: true,
-                        hit: None,
-                    },
-                    Err(e) => Response::Error {
-                        ok: false,
-                        code: chronicle_ipc::ErrorCode::InvalidRequest,
-                        // [Security] Use Display, not Debug, so we don't leak
-                        // internal enum variant names or file paths.
-                        message: format!("get_screenshot failed: {e}"),
                     },
                 }
             }
@@ -2132,20 +2089,6 @@ mod tests {
         assert!(matches!(resp, Response::Search { ok: true, .. }));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn get_screenshot_unknown_id_returns_hit_none() {
-        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
-            handler_with_full_channels(8, true).await;
-        let resp = handler.handle(Request::GetScreenshot { id: 999_999 });
-        match resp {
-            Response::GetScreenshot { ok, hit } => {
-                assert!(ok);
-                assert!(hit.is_none(), "expected None for unknown id, got {hit:?}");
-            }
-            other => panic!("expected GetScreenshot response, got {other:?}"),
-        }
-    }
-
     /// Insert one screenshot row with a chosen path. Returns its id.
     async fn insert_screenshot_at(handler: &DaemonHandler, image_path: &str) -> i64 {
         handler
@@ -2187,58 +2130,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn get_screenshot_counts_nothing_when_the_row_is_missing() {
-        // Pins the `Ok(Some(_))` guard. Count unconditionally instead and a
-        // lookup for a row that does not exist inflates `media_served` with no
-        // path ever having been served — and the suite would stay green.
-        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
-            handler_with_full_channels(8, true).await;
-
-        let _ = handler.handle(Request::GetScreenshot { id: 999_999 });
-
-        let c = handler.counters.snapshot();
-        assert_eq!(c.media_served, 0, "no row means no path was served");
-        assert_eq!(c.media_absent, 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn get_screenshot_counts_an_absent_media_file() {
-        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
-            handler_with_full_channels(8, true).await;
-        let media = tempfile::tempdir().unwrap();
-        let missing = media.path().join("gone.heif");
-        let id = insert_screenshot_at(&handler, missing.to_str().unwrap()).await;
-
-        let _ = handler.handle(Request::GetScreenshot { id });
-
-        let c = handler.counters.snapshot();
-        assert_eq!(c.media_served, 1);
-        assert_eq!(c.media_absent, 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn get_screenshot_counts_a_present_file_as_served_only() {
-        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
-            handler_with_full_channels(8, true).await;
-        let media = tempfile::tempdir().unwrap();
-        let present = media.path().join("present.heif");
-        std::fs::write(&present, b"x").unwrap();
-        let id = insert_screenshot_at(&handler, present.to_str().unwrap()).await;
-
-        let _ = handler.handle(Request::GetScreenshot { id });
-
-        let c = handler.counters.snapshot();
-        assert_eq!(c.media_served, 1);
-        assert_eq!(
-            c.media_absent, 0,
-            "a present file must never count as absent"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn search_counts_every_hit_it_returns() {
-        // Without this test, Search counting can be omitted entirely and the
-        // suite stays green — the GetScreenshot tests never touch that path.
         let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
             handler_with_full_channels(8, true).await;
         let media = tempfile::tempdir().unwrap();
@@ -2387,37 +2279,6 @@ mod tests {
         let c = handler.counters.snapshot();
         assert_eq!(c.media_served, 0);
         assert_eq!(c.media_absent, 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn get_screenshot_existing_id_returns_full_hit() {
-        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
-            handler_with_full_channels(8, true).await;
-        let storage = handler.storage_for_test();
-
-        let meta = chronicle_storage::ScreenshotMetadata {
-            timestamp: 1_700_000_000_000,
-            display_id: "display1".into(),
-            app_name: Some("Terminal".into()),
-            app_bundle_id: Some("com.apple.Terminal".into()),
-            window_title: Some("zsh".into()),
-            image_path: "/tmp/x.heif".into(),
-            ocr_text: Some("hello".into()),
-            phash: None,
-            resolution: None,
-        };
-        let id = storage.insert_screenshot(meta).await.unwrap();
-
-        let resp = handler.handle(Request::GetScreenshot { id });
-        match resp {
-            Response::GetScreenshot { ok, hit: Some(h) } => {
-                assert!(ok);
-                assert_eq!(h.id, id);
-                assert_eq!(h.app_name, Some("Terminal".into()));
-                assert_eq!(h.image_path.as_deref(), Some("/tmp/x.heif"));
-            }
-            other => panic!("expected GetScreenshot with Some(hit), got {other:?}"),
-        }
     }
 
     /// Insert one audio row in the given transcription state. Returns its id.
