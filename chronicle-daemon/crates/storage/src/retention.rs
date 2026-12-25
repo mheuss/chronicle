@@ -2100,8 +2100,8 @@ mod tests {
 
         assert_eq!(stats.outcome, CleanupOutcome::Completed);
         // Two committed full batches at two calls each, then one pre-batch
-        // check on the empty probe that ends the loop. The audio table adds one
-        // more pre-batch check before its own empty SELECT.
+        // check on the empty probe that ends the loop. The audio table and the
+        // spans add one each, before their own empty batch.
         assert_eq!(
             calls.load(AtomicOrdering::Relaxed),
             2 * 2 + 1 + 1 + 1,
@@ -2473,7 +2473,7 @@ mod tests {
         assert_eq!(pauses.get(), 5);
     }
 
-    /// The run is empty, so its two batches take almost no time of their own.
+    /// The run is empty, so its three batches take almost no time of their own.
     #[test]
     fn a_real_run_sleeps_between_batches() {
         let conn = setup_db();

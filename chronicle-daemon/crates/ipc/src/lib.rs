@@ -311,7 +311,7 @@ pub enum Response {
     },
 }
 
-/// What a shorter period would delete if cleanup ran now.
+/// The pictures and sound a shorter period would delete if cleanup ran now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionLoss {
     pub screenshots: u64,

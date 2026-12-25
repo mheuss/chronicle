@@ -1125,7 +1125,8 @@ struct SetWhisperModelResponse: Codable, Sendable {
     let status: TranscriptionStats
 }
 
-/// What a shorter retention period would delete if cleanup ran now.
+/// The pictures and sound a shorter retention period would delete if cleanup
+/// ran now.
 struct RetentionLoss: Decodable, Sendable, Equatable {
     let screenshots: UInt64
     let audioSegments: UInt64

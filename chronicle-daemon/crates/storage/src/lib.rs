@@ -574,7 +574,7 @@ impl Storage {
 
     /// Store a new retention period, where 0 keeps data forever. A period
     /// shorter than the stored one is stored only when `confirmed`. Otherwise
-    /// the reply counts what cleanup would delete.
+    /// the reply counts the pictures and sound that cleanup would delete.
     ///
     /// An invalid period is an error, and the stored value stays.
     pub async fn set_retention(&self, days: i64, confirmed: bool) -> Result<RetentionChange> {
