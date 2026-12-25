@@ -1,7 +1,7 @@
 import Observation
 
-/// The search popover's source filter. Owned by `ChronicleApp`, not the
-/// popover view, so the selection survives the popover closing.
+/// The search's source filter, shared by the popover and the player. Owned by
+/// `ChronicleApp`, so the selection survives either one closing.
 @Observable
 final class SearchFilterState {
     var filter: SearchFilter = .all

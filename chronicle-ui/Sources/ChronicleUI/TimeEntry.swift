@@ -71,8 +71,8 @@ enum TimeEntry {
     /// is the one that was read.
     private static func namesDayWithoutYear(_ text: String, read date: Date, calendar: Calendar) -> Bool {
         if text.contains(String(calendar.component(.year, from: date))) { return false }
-        if text.contains(/\d{1,2}\/\d{1,2}\/\d{2}/) { return false }
-        return text.contains(/\d{1,2}\/\d{1,2}/)
+        if text.contains(/\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2}/) { return false }
+        return text.contains(/\d{1,2}[\/\-]\d{1,2}/)
             || names(calendar.monthSymbols + calendar.shortMonthSymbols, in: text)
     }
 

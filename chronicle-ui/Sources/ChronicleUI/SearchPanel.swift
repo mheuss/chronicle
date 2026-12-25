@@ -274,8 +274,8 @@ struct SearchPanel: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
         } else {
-            // From the same availability as the menu bar icon above it, so
-            // the two can't disagree (design AD11).
+            // From the same availability as the menu bar icon, so the two can't
+            // disagree (design AD11).
             let a = connection.availability(background: background)
             Label(Self.notConnectedText(a), systemImage: a.badgeSymbol)
                 .foregroundStyle(a.tint.color)
@@ -283,7 +283,7 @@ struct SearchPanel: View {
         }
     }
 
-    /// What the popover says while the daemon isn't connected.
+    /// What stands in the field's place while the daemon isn't connected.
     nonisolated static func notConnectedText(_ a: CaptureAvailability) -> String {
         a == .backgroundOff
             ? CaptureAvailabilityCopy.popoverBackgroundOff

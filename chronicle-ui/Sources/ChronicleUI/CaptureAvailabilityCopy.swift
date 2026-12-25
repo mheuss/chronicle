@@ -36,8 +36,8 @@ enum CaptureAvailabilityCopy {
         }
     }
 
-    /// The popover's text with background capture off. Settings shows "Off" in
-    /// a labeled row. The popover has no row label, and with background off
+    /// The search panel's text with background capture off. Settings shows "Off"
+    /// in a labeled row. The panel has no row label, and with background off
     /// there is no daemon to search.
     static let popoverBackgroundOff = "Background capture is off. Turn it on in Settings to search."
 

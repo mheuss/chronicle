@@ -78,10 +78,12 @@ struct TimeEntryTests {
     /// "1430" and "2030" are times here, not years.
     @Test func aDateWithNoYearMovesBackHoweverItIsWritten() {
         #expect(read("sept 30", as: at(2027, 9, 30, 12)) == at(2026, 9, 30, 12))
+        #expect(read("12-30 3pm", as: at(2026, 12, 30, 15)) == at(2025, 12, 30, 15))
         #expect(read("12/30 at 1430", as: at(2026, 12, 30, 14, 30)) == at(2025, 12, 30, 14, 30))
         #expect(read("dec 30 at 2030", as: at(2026, 12, 30, 20, 30)) == at(2025, 12, 30, 20, 30))
         #expect(read("dec 30 2027", as: at(2027, 12, 30, 12)) == at(2027, 12, 30, 12))
         #expect(read("12/30/27", as: at(2027, 12, 30, 12)) == at(2027, 12, 30, 12))
+        #expect(read("12-30-27", as: at(2027, 12, 30, 12)) == at(2027, 12, 30, 12))
     }
 
     @Test func aFutureDateWithNoYearMovesBackAYear() {

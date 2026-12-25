@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Carries a picked result to the player window. In memory only, so a window
+/// Carries what to open to the player window. In memory only, so a window
 /// macOS restores finds nothing here.
 @MainActor
 @Observable
