@@ -44,7 +44,9 @@ struct TimeEntryBox: View {
                             go(time)
                         } else if let line {
                             // The focus stays in the box, so VoiceOver would not read the new line.
-                            AccessibilityNotification.Announcement(line).post()
+                            // Return selects the text after this. VoiceOver would read that
+                            // instead of a message posted now.
+                            Task { AccessibilityNotification.Announcement(line).post() }
                         }
                     }
                     .onKeyPress(.escape, phases: .down) { _ in
