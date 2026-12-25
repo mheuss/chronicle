@@ -224,6 +224,23 @@ pub enum Response {
         run: Option<PlaybackRun>,
         stop: Option<PlaybackStop>,
     },
+    /// Result of a `GetScreenTimeline` request.
+    GetScreenTimeline {
+        ok: bool,
+        timeline: ScreenTimeline,
+    },
+    /// Result of a `GetFrames` request, in time order. The list stops at 600
+    /// frames or at the size limit of a screen reply, whichever comes first.
+    /// When any picture stands in the range, it holds at least one.
+    GetFrames {
+        ok: bool,
+        frames: Vec<Frame>,
+        /// Every frame up to this time is in the list. It is before `to_ms`
+        /// when the list was cut, or when `to_ms` is still to come.
+        complete_to_ms: i64,
+        /// True when the list was cut. Ask again from `complete_to_ms` for the rest.
+        more: bool,
+    },
     /// Result of a `PauseCapture` request. `paused` is the state after the
     /// command, or the last known state when `ok` is false. `ok: false` when
     /// the daemon isn't ready, the command queue is full or closed, or no
@@ -523,6 +540,104 @@ pub struct PlaybackRange {
     pub path: String,
     pub from_ms: i64,
     pub to_ms: i64,
+}
+
+/// A stretch of clock time, without its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRange {
+    pub from_ms: i64,
+    pub to_ms: i64,
+}
+
+/// Why a display was not recorded. A client shows a value it doesn't know as
+/// unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakReason {
+    Paused,
+    Asleep,
+    Locked,
+    Permission,
+    Fault,
+    Quit,
+    ClockChanged,
+    /// Another display was recorded after this one stopped, and this one was not.
+    DisplayNotRecorded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakPart {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    /// `None` when no reason is known.
+    pub reason: Option<BreakReason>,
+}
+
+/// Time with nothing recorded on one display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingBreak {
+    /// The break's true start, even before the range. `None` when the display
+    /// was never recorded before it.
+    pub start_ms: Option<i64>,
+    /// The break's true end, even after the range. `None` when the display was
+    /// not recorded again.
+    pub end_ms: Option<i64>,
+    /// The reasons for the break between `from_ms` and `complete_to_ms`, with
+    /// no gap between them. Time before `oldest_ms` has none. Ask again for
+    /// any other time.
+    pub reasons: Vec<BreakPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayTimeline {
+    pub display_id: String,
+    /// Recorded time, cut to the range.
+    pub recorded: Vec<TimeRange>,
+    pub breaks: Vec<RecordingBreak>,
+    /// The newest picture stored for this display, at any time.
+    pub newest_picture_ms: Option<i64>,
+}
+
+/// What was recorded in a range (ADR-027). It covers `from_ms` up to
+/// `complete_to_ms`, and "the range" below means that part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenTimeline {
+    /// Before `to_ms` when the reply was cut to fit, or when `to_ms` is still to
+    /// come.
+    pub complete_to_ms: i64,
+    /// True when the reply was cut. Ask again from `complete_to_ms` for the rest.
+    pub more: bool,
+    /// Every display with a stored picture or span, in id order. Empty when no
+    /// picture and no sound is stored.
+    pub displays: Vec<DisplayTimeline>,
+    /// Time when a display or a sound source was recorded, with breaks of 10 s
+    /// or less joined. Cut to the range.
+    pub runs: Vec<TimeRange>,
+    /// The end of the last run before the range. `None` when a run holds
+    /// `from_ms`, or none came before.
+    pub previous_run_end_ms: Option<i64>,
+    /// The start of the first run after the range. `None` when a run goes on
+    /// past `complete_to_ms`, or none comes after.
+    pub next_run_start_ms: Option<i64>,
+    /// The first and last recorded moments stored. `None` with nothing stored.
+    pub oldest_ms: Option<i64>,
+    pub newest_ms: Option<i64>,
+}
+
+/// One picture, as a place in a media file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frame {
+    pub path: String,
+    /// Where the picture is in the file. 0 for a still.
+    pub media_offset_ms: i64,
+    /// The time this picture stands for. It can reach outside the asked range.
+    pub shown_from_ms: i64,
+    pub shown_to_ms: i64,
+    pub captured_at_ms: i64,
+    pub screenshot_id: i64,
+    /// At most 1,000 characters, like the title.
+    pub app_name: Option<String>,
+    pub window_title: Option<String>,
 }
 
 /// The stretch of stored audio around a range, for the scrubber.
@@ -1051,6 +1166,87 @@ mod tests {
             assert_eq!(v["words_together"], value);
             assert_eq!(serde_json::from_value::<SearchHit>(v).unwrap(), hit);
         }
+    }
+
+    #[test]
+    fn a_screen_timeline_reply_uses_the_wire_names() {
+        let resp = Response::GetScreenTimeline {
+            ok: true,
+            timeline: ScreenTimeline {
+                complete_to_ms: 5,
+                more: false,
+                displays: vec![DisplayTimeline {
+                    display_id: "7".into(),
+                    recorded: vec![TimeRange {
+                        from_ms: 1,
+                        to_ms: 2,
+                    }],
+                    breaks: vec![RecordingBreak {
+                        start_ms: Some(2),
+                        end_ms: None,
+                        reasons: vec![
+                            BreakPart {
+                                from_ms: 2,
+                                to_ms: 3,
+                                reason: Some(BreakReason::ClockChanged),
+                            },
+                            BreakPart {
+                                from_ms: 3,
+                                to_ms: 4,
+                                reason: Some(BreakReason::DisplayNotRecorded),
+                            },
+                            BreakPart {
+                                from_ms: 4,
+                                to_ms: 5,
+                                reason: None,
+                            },
+                        ],
+                    }],
+                    newest_picture_ms: Some(1),
+                }],
+                runs: vec![],
+                previous_run_end_ms: None,
+                next_run_start_ms: Some(9),
+                oldest_ms: Some(0),
+                newest_ms: Some(10),
+            },
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["type"], "get_screen_timeline");
+        let gap = &v["timeline"]["displays"][0]["breaks"][0];
+        assert!(gap["end_ms"].is_null());
+        assert_eq!(gap["reasons"][0]["reason"], "clock_changed");
+        assert_eq!(gap["reasons"][1]["reason"], "display_not_recorded");
+        assert!(gap["reasons"][2]["reason"].is_null());
+        assert_eq!(v["timeline"]["displays"][0]["newest_picture_ms"], 1);
+        assert_eq!(v["timeline"]["next_run_start_ms"], 9);
+        assert_eq!(v["timeline"]["complete_to_ms"], 5);
+        assert_eq!(serde_json::from_value::<Response>(v).unwrap(), resp);
+    }
+
+    #[test]
+    fn a_frames_reply_round_trips() {
+        let resp = Response::GetFrames {
+            ok: true,
+            frames: vec![Frame {
+                path: "/x.heif".into(),
+                media_offset_ms: 0,
+                shown_from_ms: 1,
+                shown_to_ms: 3,
+                captured_at_ms: 2,
+                screenshot_id: 4,
+                app_name: Some("App".into()),
+                window_title: None,
+            }],
+            complete_to_ms: 5,
+            more: true,
+        };
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["type"], "get_frames");
+        assert_eq!(v["frames"][0]["media_offset_ms"], 0);
+        assert_eq!(v["complete_to_ms"], 5);
+        assert_eq!(v["more"], true);
+        assert_eq!(serde_json::from_value::<Response>(v).unwrap(), resp);
     }
 
     #[test]
