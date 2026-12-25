@@ -371,6 +371,8 @@ fn cleanup_media(
 
 /// Delete the capture spans that ended before the cutoff, by the batch rules of
 /// `cleanup_media`. Spans have no files. A span that crosses the cutoff stays.
+/// The table is small, so `end_timestamp` has no index. Each extension of a span
+/// would have to update it.
 fn cleanup_spans(
     conn: &Connection,
     window: &mut RunWindow,

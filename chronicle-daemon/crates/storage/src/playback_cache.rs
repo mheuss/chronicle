@@ -476,7 +476,10 @@ impl PlaybackCache {
             Err(msg) => {
                 return match live_audio_path(&conn, id, start_ts)? {
                     None => Ok(None),
-                    Some(_) => Err(StorageError::Decode(msg)),
+                    Some(_) => {
+                        log::warn!("playback: segment {id} failed to decode: {msg}");
+                        Err(StorageError::Decode(msg))
+                    }
                 };
             }
         };
@@ -893,7 +896,7 @@ fn remove_logged(media: &MediaManager, path: &Path) -> bool {
     match media.delete_file(path) {
         Ok(_) => true,
         Err(e) => {
-            log::warn!("playback cache: failed to delete {}: {e}", path.display());
+            log::warn!("playback cache: failed to delete a file: {}", e.for_log());
             false
         }
     }

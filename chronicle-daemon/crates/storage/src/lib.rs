@@ -677,7 +677,7 @@ impl Storage {
                 }
             };
             if let Err(e) = cache.reconcile(&pool, cutoff) {
-                log::warn!("playback cache reconcile failed: {e}");
+                log::warn!("playback cache reconcile failed: {}", e.for_log());
             }
             result
         })
