@@ -2,7 +2,7 @@
 
 **Status:** Decided 2026-09-16, revised 2026-09-18, revised 2026-11-21
 **Owns:** Turning connected displays into encoded frames, and deciding when that should be happening.
-**Code:** `chronicle-daemon/crates/capture/src/`, plus `src/capture_runtime.rs`, `src/capture_supervisor.rs`, `src/mic_gate.rs`, `src/permission_gate.rs` and `src/permission_monitor.rs`
+**Code:** `chronicle-daemon/crates/capture/src/`, plus `src/capture_runtime.rs`, `src/capture_supervisor.rs`, `src/mic_gate.rs`, `src/permission_gate.rs`, `src/permission_monitor.rs`, `src/span_recorder.rs` and `src/stall_watch.rs`
 
 ## Boundary
 
@@ -16,6 +16,7 @@
 - inside: clearing the saved intent when a user toggle finds no input device and the mic state was not already `no_device` — `chronicle-daemon/src/mic_gate.rs` — `toggle_mic`
 - inside: deciding the Screen Recording gate from each read — `chronicle-daemon/src/permission_gate.rs` — `SrGate`
 - inside: reading both permissions on a timer, at a pace set by the gates — `chronicle-daemon/src/permission_monitor.rs` — `run`
+- inside: recording when each display was being captured, and why it stopped — `chronicle-daemon/src/span_recorder.rs` — `SpanRecorder`
 - outside: what happens to a frame after it leaves the channel — `chronicle-daemon/src/pipeline/sinks.rs` — `AppMetadata`
 - outside: reporting engine state over the wire — `chronicle-daemon/src/ipc_handler.rs` — `EngineState`
 - outside: the audio pipeline the supervisor reconciles alongside capture — `chronicle-daemon/crates/audio/src/lib.rs` — `AudioPipeline`
@@ -40,6 +41,7 @@
 - chronicle-daemon/src/mic_gate.rs
 - chronicle-daemon/src/permission_gate.rs
 - chronicle-daemon/src/permission_monitor.rs
+- chronicle-daemon/src/span_recorder.rs
 - chronicle-daemon/src/stall_watch.rs
 
 ## Depends On
@@ -49,13 +51,14 @@
 - pipeline — `chronicle-daemon/src/capture_runtime.rs` — `OcrSink`
 - pipeline — `chronicle-daemon/src/capture_supervisor.rs` — `PipelineCounters`
 - storage — `chronicle-daemon/src/capture_runtime.rs` — `Storage`
+- storage — `chronicle-daemon/src/span_recorder.rs` — `EndReason`
 - permissions — `chronicle-daemon/src/capture_supervisor.rs` — `fresh_microphone_status`
 - permissions — `chronicle-daemon/src/mic_gate.rs` — `PermissionRead`
 - permissions — `chronicle-daemon/src/permission_gate.rs` — `PermissionRead`
 - permissions — `chronicle-daemon/src/permission_monitor.rs` — `fresh_screen_recording_status`
 - IPC — `chronicle-daemon/src/mic_gate.rs` — `map_outcome`
 - IPC — `chronicle-daemon/src/permission_gate.rs` — `MicState`
-- IPC — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:594`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`
+- IPC — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:748`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`
 - power — `chronicle-daemon/src/capture_supervisor.rs` — `LockReading`
 
 ## Depended On By

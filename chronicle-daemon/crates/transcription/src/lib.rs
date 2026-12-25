@@ -249,8 +249,9 @@ pub fn decode_opus_mono(path: &Path, rate: u32) -> Result<Vec<f32>, Transcriptio
     let rate = rate as usize;
     // 120 ms, the longest packet libopus returns.
     let max_samples_per_packet = rate * 120 / 1_000;
+    // No path in the error. Callers log it with the segment's id.
     let file = std::fs::File::open(path)
-        .map_err(|e| TranscriptionError::Decode(format!("open {}: {e}", path.display())))?;
+        .map_err(|e| TranscriptionError::Decode(format!("open audio file: {e}")))?;
     let mut reader = PacketReader::new(std::io::BufReader::new(file));
 
     // Packet 1: OpusHead. pre_skip is a u16 LE at byte offset 10 (48 kHz domain).
@@ -945,6 +946,14 @@ mod tests {
         assert_eq!(pcm.len(), 50 * 960 - pre_skip);
         let pcm16 = decode_opus_16k_mono(&path).unwrap();
         assert_eq!(pcm16.len(), 50 * 320 - pre_skip / 3);
+    }
+
+    #[test]
+    fn a_missing_file_is_not_named_in_the_error() {
+        let path = Path::new("/no-such-folder/kettle.opus");
+        let e = decode_opus_mono(path, 48_000).unwrap_err().to_string();
+        assert!(e.contains("open audio file"), "{e}");
+        assert!(!e.contains("kettle") && !e.contains('/'), "{e}");
     }
 
     #[test]

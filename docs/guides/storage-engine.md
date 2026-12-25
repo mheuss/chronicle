@@ -102,6 +102,9 @@ chronicle-daemon/crates/storage/src/
 ├── files.rs           Date-bucketed path generation, directory creation
 ├── screenshots.rs     Insert, get, get_timeline, OCR results, pending-OCR queries
 ├── audio.rs           Insert, get, transcript writes, pending-transcription queries
+├── capture_spans.rs   Writes when each display was being captured
+├── screen_rows.rs     Loads rows for the screen timeline and applies its rules
+├── screen_timeline.rs  Pure screen rules: recorded time, the picture for a moment, breaks, runs (ADR-027)
 ├── search.rs          Unified FTS5 search across screenshots and audio
 ├── media.rs           Path allocation, canonicalization, recursive walk, delete
 ├── retention.rs       Batch cleanup, orphan file sweep
@@ -112,7 +115,8 @@ chronicle-daemon/crates/storage/src/
     ├── 002_path_indexes.sql
     ├── 003_null_marker_transcripts.sql
     ├── 004_transcribe_attempts.sql
-    └── 005_ocr_completion.sql
+    ├── 005_ocr_completion.sql
+    └── 006_capture_spans.sql
 ```
 
 `lib.rs` is the public API surface. Every public method is `async` and uses
@@ -120,14 +124,62 @@ chronicle-daemon/crates/storage/src/
 thread pool.
 
 The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`,
-`schema`, `playback_cache`) are all `pub(crate)`. Callers interact through the
-`Storage` struct. Beside `error`, `media`, and `models`, one more module is
-public: `playback_timeline`, which holds pure playback rules and no I/O. The
-daemon reads its `StopKind` when it converts a prepared range to a wire reply.
+`schema`, `playback_cache`, `capture_spans`, `screen_rows`) are all `pub(crate)`.
+Callers interact through the `Storage` struct. Beside `error`, `media`, and
+`models`, two more modules are public. `playback_timeline` and `screen_timeline`
+hold pure rules and no I/O. The daemon reads their types when it converts a
+result to a wire reply.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs
 `setup_connection()` on every new connection to set PRAGMAs: `journal_mode=WAL`,
 `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`.
+
+## How the screen timeline works
+
+ScreenCaptureKit sends no picture while a display is unchanged. So a gap between
+two rows in `screenshots` can mean "nothing changed" or "nothing was recorded".
+`capture_spans` tells the two apart (ADR-027). It holds one row per display for
+each stretch of capture, with its start, end and end reason.
+
+- The daemon's `span_recorder` moves the end forward every 30 s while capture runs.
+- `end_reason` is NULL while a span is open. It stays NULL after a crash.
+- `Storage` remembers which rows this process has open. Those end now. A row that a
+  crash left open ends where it was last extended. So does a row whose closing
+  write failed, until a retry works.
+- `spans_since` in the `config` table is when the table was added. A picture from
+  before it covers 60 s at most. If a span starts within that time, the picture
+  stands on into the span.
+
+`Storage::screen_timeline` returns recorded time, breaks with their reasons, and
+runs. `Storage::screen_frames` returns the pictures for a range and the time each
+one stands for. `screen_rows.rs` loads the rows in one read transaction.
+`screen_timeline.rs` applies the rules. The answer for a moment is the same from
+any range. The daemon relies on that when it cuts a reply to fit 512 KB. Two tests
+in `screen_rows.rs` check it against random stores.
+
+`screen_rows.rs` reads every span of a display, because an overlapping span can
+start at any time. The timeline loads three kinds of picture. They are
+those in time that no span covers, the nearest one on each side of the range,
+and the newest one.
+
+Known limit: if the Mac's clock is behind when migration 006 runs, pictures newer
+than that time count as taken after spans began. Old history can then show false
+breaks. Nothing corrects it later.
+
+Known limit: after the clock is set back, a display that is then unplugged can
+keep its last stored reason while another display is recorded. The break then
+reads `clock_changed` or `paused`, for example. It should read
+`display_not_recorded`. The recorded time is right.
+
+Three more limits need a clock change, a short sleep or a crash at the wrong moment:
+
+- If the clock is set back and the daemon crashes soon after, up to about 30 seconds
+  of real recording can show as a break.
+- If the Mac wakes before the daemon has handled the sleep, one of two displays can
+  read `display_not_recorded` where it should read `asleep`. The recorded time is
+  right.
+- A clock jump, or a sleep the daemon hasn't handled yet, can show as recorded time if
+  the daemon crashes within seconds. This needs a gap of under a minute.
 
 ## How search works
 
@@ -260,10 +312,11 @@ rather than restarting it.
    `retention_days became unusable during a cleanup run`. A shorter period
    waits for the next run.
    Before every batch except its first, the run sleeps for 170 ms and holds no
-   lock. That includes the first audio batch. See
+   lock. That includes the first audio batch and the first span batch. See
    "Changing the period" below for why.
-4. Same loop for audio segments. If the screenshot pass stopped, the run
-   returns without touching them.
+4. Same loop for audio segments, and then for `capture_spans`. If one pass
+   stopped, the run returns without touching the next table. Spans go by end time.
+   They have no files. A span that crosses the cutoff stays.
 5. After the batches, the run reads the setting once more. It then drops its
    connection and reconciles the playback cache. This happens whatever the
    batches return. The reconcile uses the earliest cutoff the run has seen.
@@ -308,8 +361,8 @@ in the recoverable direction instead of the permanent one.
 Settings changes the period through the `set_retention` request. The method
 compares the new period with the stored one and writes it in one immediate
 transaction. A shorter period is stored only when the caller says the user
-confirmed it. Otherwise nothing is stored. The reply counts the rows older than
-the new cutoff. "Keep forever" ranks as the longest period. So does a refused
+confirmed it. Otherwise nothing is stored. The reply counts the screenshots and
+audio segments older than the new cutoff. It does not count capture spans. "Keep forever" ranks as the longest period. So does a refused
 stored value. Nothing is deleted under it.
 
 A change never starts a run. The daemon holds one lock while it stores the

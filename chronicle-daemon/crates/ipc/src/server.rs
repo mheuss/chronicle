@@ -541,6 +541,25 @@ mod tests {
                     run: None,
                     stop: None,
                 },
+                Request::GetScreenTimeline { to_ms, .. } => Response::GetScreenTimeline {
+                    ok: true,
+                    timeline: crate::ScreenTimeline {
+                        complete_to_ms: to_ms,
+                        more: false,
+                        displays: vec![],
+                        runs: vec![],
+                        previous_run_end_ms: None,
+                        next_run_start_ms: None,
+                        oldest_ms: None,
+                        newest_ms: None,
+                    },
+                },
+                Request::GetFrames { to_ms, .. } => Response::GetFrames {
+                    ok: true,
+                    frames: vec![],
+                    complete_to_ms: to_ms,
+                    more: false,
+                },
                 Request::PauseCapture => Response::PauseCapture {
                     ok: true,
                     paused: false,
