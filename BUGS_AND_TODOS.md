@@ -208,13 +208,3 @@ mutation that shows it.
   or end, the notice row appears. VoiceOver says nothing until focus moves
   there. Fix: post an accessibility announcement with `StopNotice.text(kind)`
   when the player's state becomes `.stopped`.
-
-## Search popover
-
-- **After a result click, the popover stays drawn over the viewer without
-  focus.** Found in the CHR-223 final review, branch
-  `mrheuss/chr-223-popover-offscreen`. Trigger: open the popover, search,
-  and click a result. The viewer window opens and takes focus, but the
-  popover stays on screen on top of it until Esc or a click elsewhere. Build
-  133, from before CHR-223, does the same in the VM, so that branch didn't
-  cause it. Expected: the popover closes once the viewer opens.
