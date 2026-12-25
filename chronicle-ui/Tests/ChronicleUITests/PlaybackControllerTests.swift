@@ -1230,9 +1230,7 @@ struct PlaybackControllerTests {
         await h.waitUntil { h.prepareCalls == 1 }
         h.controller.load(at: Harness.second.fromMs)
         await h.waitUntil { h.controller.state == .ready }
-        await hold.release()
-        await h.waitUntil { h.repliesByFrom.isEmpty }
-        try await Task.sleep(for: .milliseconds(100))
+        await releaseAndSettle(h, hold)
         #expect(h.players.count == 1)
         #expect(h.players.last?.loadedURL == URL(fileURLWithPath: Harness.second.path))
         #expect(!h.controller.isPlaying)
@@ -1264,9 +1262,71 @@ struct PlaybackControllerTests {
         #expect(h.controller.positionMs == Harness.second.fromMs + 5_000)
     }
 
-    @Test func aRangeTheClockHasPassedIsAskedForAgainAtTheClock() async throws {
+    @Test func playAfterALoadJoinsTheClock() async throws {
         let h = Harness()
-        let target = Harness.start + 70_000
+        h.clockMs = Harness.start
+        h.replies = [Harness.reply(Harness.first)]
+        h.controller.load(at: Harness.start)
+        await h.waitUntil { h.controller.state == .ready }
+        let player = try #require(h.players.last)
+        h.clockMs = Harness.start + 5_000
+        h.controller.play()
+        #expect(player.seeks == [5])
+        #expect(player.plays == 1)
+        #expect(h.controller.positionMs == Harness.start + 5_000)
+    }
+
+    @Test(arguments: [(30_000, 30.0), (10_000, 10), (0, 0), (-1_000, 0)] as [(Int64, Double)])
+    func playAfterAPauseJoinsTheClock(clock: Int64, seek: Double) async throws {
+        let h = Harness()
+        h.clockMs = Harness.start
+        let player = try await h.playToReady()
+        player.send(.progressed(20))
+        h.controller.pause()
+        h.clockMs = Harness.start + clock
+        h.controller.play()
+        #expect(player.seeks == [seek])
+        #expect(player.plays == 2)
+        #expect(h.controller.positionMs == Harness.start + Int64(seek * 1000))
+        #expect(h.prepareCalls == 1)
+    }
+
+    @Test func aJoinDoesNotRestoreTheRetry() async throws {
+        let h = Harness()
+        h.clockMs = Harness.start
+        let first = try await h.playToReady()
+        h.clockMs = Harness.start + 2_000
+        let second = try await failAndRecover(h, first)
+        #expect(second.seeks == [2])
+        second.send(.progressed(2))
+        second.send(.failed)
+        #expect(h.controller.state == .failed(PlaybackController.couldNotPlay))
+        #expect(h.prepareCalls == 2)
+    }
+
+    @Test func aJoinDoesNotRestoreAQueuedRetry() async throws {
+        let h = Harness()
+        h.clockMs = Harness.start
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(Harness.second)]
+        player.send(.progressed(41))
+        await h.waitUntil { player.queue.count == 2 }
+        h.replies = [Harness.reply(Harness.second)]
+        player.send(.failed, from: try #require(player.queue.last?.id))
+        await h.waitUntil { h.prepareCalls == 3 && player.queue.count == 2 }
+        h.controller.pause()
+        h.clockMs = Harness.start + 43_000
+        h.controller.play()
+        player.send(.progressed(45))
+        player.send(.failed, from: try #require(player.queue.last?.id))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.prepareCalls == 3)
+    }
+
+    @Test(arguments: [60_000, 70_000] as [Int64])
+    func aRangeTheClockHasPassedIsAskedForAgainAtTheClock(clock: Int64) async throws {
+        let h = Harness()
+        let target = Harness.start + clock
         h.clockMs = target
         h.replies = [
             Harness.reply(Harness.first, stop: Self.gapStop),
@@ -1291,7 +1351,7 @@ struct PlaybackControllerTests {
     /// and gives the reply's main-actor work one more turn.
     func releaseAndSettle(_ h: Harness, _ held: HeldRead) async {
         await held.release()
-        await h.waitUntil { h.replies.isEmpty }
+        await h.waitUntil { h.replies.isEmpty && h.repliesByFrom.isEmpty }
         await Task.yield()
     }
 
@@ -1463,7 +1523,7 @@ struct AVQueuePlaybackTests {
         player.seek(id: 1, to: 3.217)
         player.reportProgress()
         #expect(reports.times.isEmpty)
-        _ = await waitUntil(ticks: 100) { !reports.times.isEmpty }
+        _ = await waitUntil { !reports.times.isEmpty }
         #expect(reports.times.allSatisfy { abs($0 - 3.217) < 0.001 })
         #expect(!reports.times.isEmpty)
         player.stop()

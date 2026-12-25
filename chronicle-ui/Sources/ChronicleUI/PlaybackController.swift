@@ -268,17 +268,22 @@ final class PlaybackController {
         if wantsPlaying { startCurrentItem() }
     }
 
-    /// Plays the current item from `joinAt`. One that ended before that time is
-    /// asked for again there.
+    /// Plays the current item from `joinAt`, or from its beginning when that
+    /// time is earlier. One that ended before that time is asked for again there.
     private func startCurrentItem() {
         guard let current = items.first else { return }
-        if let target = joinAt?(), target > current.range.fromMs {
+        if let clockMs = joinAt?() {
+            let target = max(clockMs, current.range.fromMs)
             guard current.range.covers(target) else {
                 startPrepare(from: target)
                 return
             }
-            player?.seek(id: current.id, to: Self.seconds(target - current.range.fromMs))
-            positionMs = target
+            if target > current.range.fromMs || positionMs > target {
+                player?.seek(id: current.id, to: Self.seconds(target - current.range.fromMs))
+                positionMs = target
+                // A join is not progress, so it must not restore the retry.
+                lastFailureAtMs = lastFailureAtMs.map { max($0, target) }
+            }
         }
         player?.play()
         isPlaying = true
