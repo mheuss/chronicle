@@ -54,7 +54,8 @@ struct Live {
     /// The end sent last.
     end: i64,
     count: u64,
-    /// The last check that saw the buffer count move.
+    /// The last check that saw the buffer count move. After a clock change, a
+    /// quiet display keeps that uptime with the new wall time.
     moved: Moment,
 }
 

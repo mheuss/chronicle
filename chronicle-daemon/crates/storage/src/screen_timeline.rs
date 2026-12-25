@@ -10,6 +10,7 @@ use crate::playback_timeline::GAP_MS;
 pub const PICTURE_MS: i64 = 60_000;
 /// How far a picture reaches back to a span with a stored reason. Such a span
 /// ended on purpose, so only a check or a stream's teardown lies between them.
+/// The checks come this often at the default capture rate.
 const STOPPED_MS: i64 = 5_000;
 /// How far back the first picture of a stretch reaches.
 pub const LEAD_IN_MS: i64 = 10_000;
