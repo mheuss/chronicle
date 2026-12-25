@@ -32,6 +32,8 @@ final class FrameLoader {
     /// The last picture delivered. It is never dropped, since the caller may still draw it.
     private var onScreen: Request?
     private var inFlight: Set<Request> = []
+    /// Decodes that were running at an `empty` and have not been asked for since.
+    private var unwanted: Set<Request> = []
     /// The newest wanted picture that no decode has taken yet.
     private var next: Wanted?
     /// Wanted pictures whose decode is running.
@@ -51,6 +53,7 @@ final class FrameLoader {
     func show(_ request: Request, deliver: @escaping @MainActor (Request, CGImage?) -> Void) {
         lastNumber += 1
         next = nil
+        unwanted.remove(request)
         if let image = images[request] {
             touch(request)
             lastDelivered = lastNumber
@@ -66,6 +69,7 @@ final class FrameLoader {
     /// Replaces the pictures to decode ahead. One to show takes a free decode first.
     func prepare(_ requests: [Request]) {
         ahead = requests
+        unwanted.subtract(requests)
         startDecodes()
     }
 
@@ -74,6 +78,17 @@ final class FrameLoader {
         next = nil
         waiting = []
         ahead = []
+    }
+
+    /// Drops every picture. One still being decoded is dropped when it is done,
+    /// unless it is asked for again first.
+    func empty() {
+        cancel()
+        images = [:]
+        order = []
+        heldBytes = 0
+        onScreen = nil
+        unwanted = inFlight
     }
 
     private func startDecodes() {
@@ -102,7 +117,7 @@ final class FrameLoader {
 
     private func finished(_ request: Request, _ image: CGImage?) {
         inFlight.remove(request)
-        if let image { hold(image, for: request) }
+        if unwanted.remove(request) == nil, let image { hold(image, for: request) }
         let mine = waiting.filter { $0.request == request }
         waiting.removeAll { $0.request == request }
         if let newest = mine.last, newest.number > lastDelivered {

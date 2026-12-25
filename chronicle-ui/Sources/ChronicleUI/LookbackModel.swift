@@ -320,6 +320,7 @@ final class LookbackModel {
         reopen = nil
         typedMs = nil
         release()
+        loader.empty()
         needsOpening = true
         actualSize = false
         phase = .opening

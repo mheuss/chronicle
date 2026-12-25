@@ -735,6 +735,17 @@ struct LookbackModelPictureTests {
         #expect(w.decoded.count == count)
     }
 
+    @Test func closingDropsThePicturesHeld() async {
+        await w.openScreen()
+        #expect(await w.shows(0))
+        await w.settle()
+        let count = w.decoded.count
+        w.model.close()
+        await w.openScreen()
+        #expect(await w.shows(0))
+        #expect(w.decoded.count > count)
+    }
+
     @Test func aMissingRowIsRemoved() async {
         await w.model.open(.screen(rowId: 5, displayId: "1", ms: B + 1_000))
         await w.settle()
