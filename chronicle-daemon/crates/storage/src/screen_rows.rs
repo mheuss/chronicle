@@ -38,7 +38,8 @@ pub struct ScreenTimeline {
     /// no picture and no sound.
     pub oldest: Option<i64>,
     pub newest: Option<i64>,
-    /// The answer holds up to this time: the range's end, or now.
+    /// The answer holds up to this time: the range's end, or the later of now
+    /// and `newest` if that comes first. Never before the range's start.
     pub complete_to: i64,
 }
 
@@ -78,7 +79,7 @@ fn bound(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Op
     Ok(conn.prepare_cached(sql)?.query_row(args, |r| r.get(0))?)
 }
 
-/// The oldest stored picture or sound. Nothing older is stored.
+/// The time of the oldest stored picture or sound.
 fn oldest(conn: &Connection) -> Result<Option<i64>> {
     let picture = bound(conn, "SELECT MIN(timestamp) FROM screenshots", [])?;
     let sound = bound(conn, "SELECT MIN(start_timestamp) FROM audio_segments", [])?;
@@ -116,7 +117,7 @@ fn spans_of(conn: &Connection, display: &str, now: &Now<'_>) -> Result<Vec<Stret
         let id: i64 = r.get(0)?;
         let end: i64 = r.get(2)?;
         let reason: Option<String> = r.get(3)?;
-        // A span closed after `now.open` was read has its reason already.
+        // A span closed after `now.open` was read can have its reason already.
         Ok(Span {
             start: r.get(1)?,
             end: if reason.is_none() && now.open.contains(&id) {

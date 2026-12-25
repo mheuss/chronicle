@@ -238,9 +238,10 @@ impl Storage {
         .await
     }
 
-    /// The pictures of one display in `[from, to)`, one for each `step_ms` of
-    /// the clock, or every one with a step of 0. The list stops at
-    /// `MAX_FRAMES`, and `complete_to` says where.
+    /// The pictures of one display in `[from, to)`. A step of 0 gives every one.
+    /// A larger step gives one for each recorded stretch in each `step_ms` of the
+    /// clock, if a picture stands there. The list stops at `MAX_FRAMES`, and
+    /// `complete_to` says where.
     pub async fn screen_frames(
         &self,
         display_id: String,

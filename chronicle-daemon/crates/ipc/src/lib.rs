@@ -65,7 +65,8 @@ pub enum Request {
         display_id: String,
         from_ms: i64,
         to_ms: i64,
-        /// One picture for each step of the clock. 0 asks for every picture.
+        /// 0 asks for every picture. A larger step asks for one picture for each
+        /// recorded stretch in each step of the clock.
         #[serde(default)]
         step_ms: i64,
     },
