@@ -215,11 +215,16 @@ impl Storage {
         let pool = self.pool.clone();
         let open = Arc::clone(&self.open_spans);
         tokio::task::spawn_blocking(move || {
-            let conn = pool.get()?;
-            let ids = capture_spans::write(&conn, &spans)?;
+            let written = pool
+                .get()
+                .map_err(StorageError::from)
+                .and_then(|conn| capture_spans::write(&conn, &spans));
             let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
-            capture_spans::note_open(&mut open, &spans, &ids);
-            Ok(ids)
+            match &written {
+                Ok(ids) => capture_spans::note_open(&mut open, &spans, ids),
+                Err(_) => capture_spans::note_failed(&mut open, &spans),
+            }
+            written
         })
         .await?
     }
@@ -265,6 +270,8 @@ impl Storage {
         let open = Arc::clone(&self.open_spans);
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
+            // A span stored between this copy and the read looks like one that a
+            // crash left, for this one reply.
             let open = open.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let now = screen_rows::Now {
                 at: chrono::Utc::now().timestamp_millis(),
@@ -906,6 +913,24 @@ mod tests {
             .await
             .unwrap()[0];
         assert_eq!(end(&storage).await, 86_401_500);
+
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER disk_full BEFORE UPDATE ON capture_spans
+             BEGIN SELECT RAISE(ABORT, 'full'); END;",
+        )
+        .unwrap();
+        let more = vec![span_write(Some(id), 5_500, None)];
+        assert!(storage.write_capture_spans(more).await.is_err());
+        assert_eq!(end(&storage).await, 86_401_500, "it is still open");
+        let close = vec![span_write(Some(id), 6_000, Some(EndReason::Paused))];
+        assert!(storage.write_capture_spans(close).await.is_err());
+        assert_eq!(
+            end(&storage).await,
+            5_000,
+            "a close that failed still counts"
+        );
+        db.execute_batch("DROP TRIGGER disk_full").unwrap();
 
         let reopened = Storage::open(config()).await.unwrap();
         assert_eq!(end(&reopened).await, 5_000, "a crash left this one open");

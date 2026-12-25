@@ -61,6 +61,16 @@ pub(crate) fn note_open(open: &mut HashSet<i64>, spans: &[SpanWrite], ids: &[i64
     }
 }
 
+/// After a failed write, stop counting the spans it would have closed as open.
+/// Until a retry works, they end at their last stored end.
+pub(crate) fn note_failed(open: &mut HashSet<i64>, spans: &[SpanWrite]) {
+    for s in spans.iter().filter(|s| s.reason.is_some()) {
+        if let Some(id) = s.id {
+            open.remove(&id);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

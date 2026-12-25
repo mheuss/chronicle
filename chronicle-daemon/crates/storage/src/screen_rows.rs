@@ -79,10 +79,15 @@ fn bound(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Op
     Ok(conn.prepare_cached(sql)?.query_row(args, |r| r.get(0))?)
 }
 
-/// The time of the oldest stored picture or sound.
+/// The time of the oldest stored picture or sound. An empty sound row doesn't
+/// count.
 fn oldest(conn: &Connection) -> Result<Option<i64>> {
     let picture = bound(conn, "SELECT MIN(timestamp) FROM screenshots", [])?;
-    let sound = bound(conn, "SELECT MIN(start_timestamp) FROM audio_segments", [])?;
+    let sound = bound(
+        conn,
+        &format!("SELECT MIN(start_timestamp) FROM audio_segments WHERE {VALID_ROW_SQL}"),
+        [],
+    )?;
     Ok(picture.into_iter().chain(sound).min())
 }
 
@@ -655,6 +660,18 @@ mod tests {
             let rest = frames_in(&conn, "1", first.complete_to, end, step, &now).unwrap();
             assert_eq!((rest.frames.len(), rest.more), (50, false), "step {step}");
         }
+    }
+
+    #[test]
+    fn an_empty_sound_row_is_not_the_oldest_moment() {
+        let conn = setup_db();
+        sound_at(&conn, SINCE, SINCE);
+        let none = HashSet::new();
+        let now = at(SINCE + 50_000, &none);
+        let oldest = || timeline(&conn, SINCE, SINCE + 50_000, &now).unwrap().oldest;
+        assert_eq!(oldest(), None);
+        sound_at(&conn, SINCE + 10_000, SINCE + 12_000);
+        assert_eq!(oldest(), Some(SINCE + 10_000));
     }
 
     #[test]
