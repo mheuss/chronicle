@@ -31,7 +31,7 @@ pub(crate) fn write(conn: &Connection, spans: &[SpanWrite]) -> Result<Vec<i64>> 
                     "UPDATE capture_spans SET end_timestamp = ?1, end_reason = ?2 WHERE id = ?3",
                 )?
                 .execute(params![s.end, reason, id])?;
-                // Cleanup may have deleted the row. That is not an error.
+                // A row that is gone is not an error.
                 id
             }
             None => {
