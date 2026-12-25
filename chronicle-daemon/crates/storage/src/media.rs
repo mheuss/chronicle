@@ -1,6 +1,8 @@
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Utc};
 
@@ -19,6 +21,156 @@ fn date_parts(timestamp_millis: i64) -> (i32, u32, u32) {
     let dt = DateTime::<Utc>::from_timestamp_millis(timestamp_millis)
         .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap());
     (dt.year(), dt.month(), dt.day())
+}
+
+/// How long a failed walk waits before the next try. A folder that stays
+/// unreadable would otherwise cost a full walk on every status refresh.
+const FAILED_WALK_RETRY: Duration = Duration::from_secs(10 * 60);
+
+/// The size of the media folders, kept so that reading it needs no walk.
+///
+/// Each insert adds its file. Deletes are not subtracted. A cleanup marks the
+/// total stale instead, and the next walk replaces it.
+#[derive(Default)]
+pub(crate) struct MediaTotal {
+    state: Mutex<TotalState>,
+    /// Held for a whole walk, so two never overlap.
+    walk: Mutex<()>,
+}
+
+struct TotalState {
+    /// `None` until a walk or a saved total gives a number.
+    bytes: Option<u64>,
+    stale: bool,
+    /// Bytes inserted since the current walk began. The walk may have passed
+    /// their folder already.
+    added_during_walk: u64,
+    retry_at: Option<Instant>,
+    failure_logged: bool,
+}
+
+impl Default for TotalState {
+    fn default() -> Self {
+        Self {
+            bytes: None,
+            stale: true,
+            added_during_walk: 0,
+            retry_at: None,
+            failure_logged: false,
+        }
+    }
+}
+
+impl MediaTotal {
+    fn state(&self) -> MutexGuard<'_, TotalState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn bytes(&self) -> Option<u64> {
+        self.state().bytes
+    }
+
+    /// Use a total saved by an earlier process until a walk replaces it.
+    pub(crate) fn start_from(&self, saved: u64) -> u64 {
+        *self.state().bytes.get_or_insert(saved)
+    }
+
+    /// Count a file that was just stored. One that can't be read adds nothing.
+    pub(crate) fn add_file(&self, path: &Path) {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            self.add(meta.len());
+        }
+    }
+
+    fn add(&self, len: u64) {
+        let mut state = self.state();
+        state.bytes = state.bytes.map(|b| b.saturating_add(len));
+        state.added_during_walk = state.added_during_walk.saturating_add(len);
+    }
+
+    pub(crate) fn mark_stale(&self) {
+        self.state().stale = true;
+    }
+
+    /// Walk the media folders if the total is stale. Returns the new total, or
+    /// `None` when there was nothing to do or the walk failed.
+    pub(crate) fn refresh(&self, media: &MediaManager) -> Option<u64> {
+        let _walking = self.walk.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.begin_walk(Instant::now()) {
+            return None;
+        }
+        let screenshots = media.dir_size("screenshots");
+        let audio = media.dir_size("audio");
+        let walked = DirSize {
+            bytes: screenshots.bytes.saturating_add(audio.bytes),
+            error: screenshots.error.or(audio.error),
+        };
+        self.finish_walk(walked, Instant::now())
+    }
+
+    /// The mark is cleared here and not in `finish_walk`, so a cleanup that
+    /// ends during the walk leaves the total stale.
+    fn begin_walk(&self, now: Instant) -> bool {
+        let mut state = self.state();
+        if !state.stale || state.retry_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        state.stale = false;
+        state.added_during_walk = 0;
+        true
+    }
+
+    /// A file stored during the walk can be counted twice, until the next walk.
+    /// Leaving it out could drop it.
+    fn finish_walk(&self, walked: DirSize, now: Instant) -> Option<u64> {
+        let mut state = self.state();
+        let total = walked.bytes.saturating_add(state.added_during_walk);
+        if let Some(error) = walked.error {
+            // With no total to keep, the part that could be read beats a zero.
+            state.bytes.get_or_insert(total);
+            Self::record_failure(&mut state, &error, now);
+            return None;
+        }
+        state.bytes = Some(total);
+        state.retry_at = None;
+        state.failure_logged = false;
+        Some(total)
+    }
+
+    /// For a walk that ended without reaching `finish_walk`.
+    pub(crate) fn walk_failed(&self, error: &str) {
+        Self::record_failure(&mut self.state(), error, Instant::now());
+    }
+
+    fn record_failure(state: &mut TotalState, error: &str, now: Instant) {
+        state.stale = true;
+        state.retry_at = Some(now + FAILED_WALK_RETRY);
+        if !state.failure_logged {
+            state.failure_logged = true;
+            log::warn!(
+                "Can't measure the stored media: {error}. Disk use keeps its last total, \
+                 and later failures aren't logged until a walk works."
+            );
+        }
+    }
+}
+
+/// What a walk of one media folder found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirSize {
+    /// The size of every file that could be read.
+    pub(crate) bytes: u64,
+    /// The first thing that could not be read. `bytes` is too low if set.
+    pub(crate) error: Option<String>,
+}
+
+impl DirSize {
+    /// A file or folder that a cleanup deleted during the walk is not an error.
+    fn note(&mut self, path: &Path, e: &std::io::Error) {
+        if e.kind() != std::io::ErrorKind::NotFound && self.error.is_none() {
+            self.error = Some(format!("{}: {e}", path.display()));
+        }
+    }
 }
 
 /// Owns the base directory and all file lifecycle operations.
@@ -230,27 +382,24 @@ impl MediaManager {
         files
     }
 
-    /// Sum the size (in bytes) of all files under base_dir/subdir.
+    /// Sum the size (in bytes) of all files under base_dir/subdir. A missing
+    /// folder is empty.
     /// Refuses to follow a symlinked root directory (mirrors walk_files).
-    pub fn dir_size(&self, subdir: &str) -> u64 {
-        if Self::validate_subdir(subdir).is_err() {
-            return 0;
+    pub(crate) fn dir_size(&self, subdir: &str) -> DirSize {
+        let mut size = DirSize::default();
+        if let Err(e) = Self::validate_subdir(subdir) {
+            size.error = Some(e.to_string());
+            return size;
         }
         let dir = self.base_dir.join(subdir);
-        if !dir.exists() {
-            return 0;
+        match dir.symlink_metadata() {
+            Ok(m) if m.file_type().is_symlink() => {
+                log::warn!("refusing to size symlinked directory: {}", dir.display());
+            }
+            Ok(_) => dir_size_recursive(&dir, &mut size),
+            Err(e) => size.note(&dir, &e),
         }
-        if dir
-            .symlink_metadata()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            log::warn!("refusing to size symlinked directory: {}", dir.display());
-            return 0;
-        }
-        let mut total: u64 = 0;
-        dir_size_recursive(&dir, &mut total);
-        total
+        size
     }
 
     /// Allocate a canonical file path under base_dir/subdir/YYYY/MM/DD/.
@@ -317,35 +466,28 @@ fn walk_files_recursive(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn dir_size_recursive(path: &Path, total: &mut u64) {
-    let entries = match std::fs::read_dir(path) {
+fn dir_size_recursive(dir: &Path, size: &mut DirSize) {
+    let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) => {
-            log::warn!("skipping unreadable directory {}: {}", path.display(), e);
-            return;
-        }
+        Err(e) => return size.note(dir, &e),
     };
     for entry in entries {
         let entry = match entry {
-            Ok(e) => e,
+            Ok(entry) => entry,
             Err(e) => {
-                log::warn!("skipping unreadable entry in {}: {}", path.display(), e);
+                size.note(dir, &e);
                 continue;
             }
         };
-        let ft = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_dir() {
-            dir_size_recursive(&entry.path(), total);
-        } else if ft.is_file()
-            && let Ok(meta) = std::fs::symlink_metadata(entry.path())
-        {
-            *total += meta.len();
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => dir_size_recursive(&path, size),
+            Ok(ft) if ft.is_file() => match std::fs::symlink_metadata(&path) {
+                Ok(meta) => size.bytes = size.bytes.saturating_add(meta.len()),
+                Err(e) => size.note(&path, &e),
+            },
+            Ok(_) => {}
+            Err(e) => size.note(&path, &e),
         }
     }
 }
@@ -487,6 +629,98 @@ mod tests {
         assert!(files.is_empty());
     }
 
+    fn read(bytes: u64) -> DirSize {
+        DirSize { bytes, error: None }
+    }
+
+    fn failed(bytes: u64) -> DirSize {
+        DirSize {
+            bytes,
+            error: Some("no access".into()),
+        }
+    }
+
+    #[test]
+    fn dir_size_reports_a_folder_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let locked = dir.path().join("audio/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(dir.path().join("audio/a.opus"), [0u8; 100]).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let size = mgr.dir_size("audio");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(size.bytes, 100);
+        assert!(size.error.unwrap().contains("locked"));
+    }
+
+    #[test]
+    fn a_file_added_during_a_walk_is_not_lost() {
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        assert!(total.begin_walk(now));
+        total.add(50);
+        assert_eq!(total.finish_walk(read(100), now), Some(150));
+        assert_eq!(total.bytes(), Some(150));
+
+        total.mark_stale();
+        assert!(total.begin_walk(now));
+        assert_eq!(
+            total.finish_walk(read(150), now),
+            Some(150),
+            "bytes added in an earlier walk must not count again"
+        );
+    }
+
+    #[test]
+    fn a_cleanup_that_ends_during_a_walk_leaves_the_total_stale() {
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        assert!(total.begin_walk(now));
+        total.mark_stale();
+        total.finish_walk(read(100), now);
+        assert!(total.begin_walk(now), "a new walk is due");
+        total.finish_walk(read(40), now);
+        assert!(!total.begin_walk(now), "nothing is stale now");
+    }
+
+    #[test]
+    fn a_failed_walk_keeps_the_total_and_tries_again_later() {
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        total.start_from(500);
+        assert!(total.begin_walk(now));
+        assert_eq!(total.finish_walk(failed(100), now), None);
+
+        assert_eq!(total.bytes(), Some(500));
+        assert!(total.state().stale);
+        assert!(!total.begin_walk(now), "not on the next refresh");
+        assert!(total.begin_walk(now + FAILED_WALK_RETRY));
+        assert_eq!(total.finish_walk(read(300), now), Some(300));
+    }
+
+    #[test]
+    fn a_failed_first_walk_reports_what_it_could_read() {
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        assert!(total.begin_walk(now));
+        total.finish_walk(failed(100), now);
+        assert_eq!(total.bytes(), Some(100));
+    }
+
+    #[test]
+    fn a_failure_is_logged_once_until_a_walk_works() {
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        assert!(!total.state().failure_logged);
+        total.finish_walk(failed(0), now);
+        assert!(total.state().failure_logged);
+        total.finish_walk(read(1), now);
+        assert!(!total.state().failure_logged);
+    }
+
     #[test]
     fn dir_size_sums_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -496,14 +730,14 @@ mod tests {
         std::fs::write(sub.join("a.opus"), [0u8; 100]).unwrap();
         std::fs::write(sub.join("b.opus"), [0u8; 200]).unwrap();
 
-        assert_eq!(mgr.dir_size("audio"), 300);
+        assert_eq!(mgr.dir_size("audio"), read(300));
     }
 
     #[test]
     fn dir_size_returns_zero_for_missing_subdir() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
-        assert_eq!(mgr.dir_size("nonexistent"), 0);
+        assert_eq!(mgr.dir_size("nonexistent"), read(0));
     }
 
     #[test]
@@ -599,7 +833,7 @@ mod tests {
 
         assert_eq!(
             mgr.dir_size("audio"),
-            0,
+            read(0),
             "should refuse to size a symlinked subdir"
         );
     }

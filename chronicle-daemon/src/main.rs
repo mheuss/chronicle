@@ -86,7 +86,7 @@ async fn retention_for_snapshot(
 ///
 /// `retention_lock` is held while the setting is read and published, so this
 /// can't put an old period back over a change that holds the same lock. Take
-/// `s` before calling, because `Storage::status` walks the media folders.
+/// `s` before calling, because `Storage::status` counts every row.
 async fn publish_storage_status(
     storage: &Storage,
     snapshot: &ArcSwap<ipc_handler::StorageStatusSnapshot>,
@@ -779,8 +779,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
 
     // Prime the storage status snapshot BEFORE the IPC server starts. The
     // refresher task below ticks every 30 s; without this prime, the first
-    // `Status` request that lands during boot would see Default zeros. First
-    // load cost is one directory walk; subsequent reads are O(1) ArcSwap reads.
+    // `Status` request that lands during boot would see Default zeros. The disk
+    // use is the total saved by an earlier run, and the refresher corrects it.
+    // With none saved, this walks the media folders once.
     {
         let snapshot = match storage.status().await {
             Ok(s) => crate::ipc_handler::StorageStatusSnapshot {
@@ -1147,14 +1148,14 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let storage_refresher_lock = Arc::clone(&retention_lock);
     let storage_refresher_cancel = cancel.clone();
     tokio::spawn(async move {
+        // The first tick fires at once, so the saved disk use is corrected soon
+        // after a start.
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
-        // First tick fires immediately; skip it so we don't double-prime
-        // (the boot prime above already wrote a fresh snapshot).
-        ticker.tick().await;
         loop {
             tokio::select! {
                 _ = storage_refresher_cancel.cancelled() => break,
                 _ = ticker.tick() => {
+                    storage_refresher_storage.refresh_media_total().await;
                     match storage_refresher_storage.status().await {
                         Ok(s) => {
                             publish_storage_status(

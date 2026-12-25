@@ -89,8 +89,11 @@ flowchart TD
    time.
 9. `storage.status()` — primes the storage status snapshot so the first
    `Status` request doesn't see zeros. If the read fails, the snapshot keeps
-   zero counters until a refresh succeeds. It also walks the media directory. A
-   task refreshes the snapshot every 30 seconds after that.
+   zero counters until a refresh succeeds. The disk use is the total an earlier
+   run saved. With none saved, this step walks the media folders once and logs
+   how long that took. The task in step 15 corrects the total and refreshes the
+   snapshot every 30 seconds. See "How disk use is counted" in
+   [the storage guide](storage-engine.md).
 10. `IpcServer::start()` — starts the Unix-socket request server. After the
    bind and before it accepts connections, it writes `ipc.secret` next to the
    socket through the `PeerAuthenticator`. Startup fails if that write fails.

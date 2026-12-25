@@ -468,6 +468,29 @@ sweep at the same time, because each daemon locks `chronicle.lock` before it
 opens storage. See `docs/use-cases/storage.md` for the full
 rationale.
 
+## How disk use is counted
+
+`Storage::status()` reports the size of the database plus a running total of the
+media folders. Measuring that total means reading the size of every stored file,
+so a walk is rare.
+
+- **Each insert adds the size of its file.** A file that can't be read adds
+  nothing, and the insert still succeeds.
+- **Deletes are not subtracted.** The total is stale when the daemon starts, and
+  every cleanup run marks it stale again. The next
+  `Storage::refresh_media_total()` walks the folders and replaces it. Cleanup
+  runs every six hours, even with retention off. The daemon calls the refresh
+  every 30 seconds, and it does nothing when the total isn't stale.
+- **A file stored during a walk is added to the result.** The walk may have
+  passed its folder already. If it hadn't, the file counts twice until the next
+  walk.
+- **A failed walk keeps the last total.** The next try is at least ten minutes
+  later. The failure is logged once.
+
+A walk that works saves its total in the `config` table as `media_bytes`. A new
+process reports that number until its first walk ends. With no number saved, or
+a saved 0, it walks before it reports anything.
+
 ## How to run tests
 
 Unit tests use in-memory SQLite (no disk I/O, no cleanup needed). File-related
