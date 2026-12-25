@@ -178,8 +178,8 @@ Three more limits need a clock change, a short sleep or a crash at the wrong mom
 - If the Mac wakes before the daemon has handled the sleep, one of two displays can
   read `display_not_recorded` where it should read `asleep`. The recorded time is
   right.
-- A clock jump or a sleep of under a minute shows as recorded time if the daemon
-  crashes within seconds of it.
+- A clock jump, or a sleep the daemon hasn't handled yet, can show as recorded time if
+  the daemon crashes within seconds. This needs a gap of under a minute.
 
 ## How search works
 
