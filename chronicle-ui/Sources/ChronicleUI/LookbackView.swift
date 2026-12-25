@@ -19,11 +19,11 @@ enum LookbackKey: Equatable {
     }
 
     /// A held Space must not flip between play and pause. A focused button needs
-    /// Space for itself.
+    /// Space for itself, and a text box needs every key.
     static func response(
-        to key: KeyEquivalent, modifiers: EventModifiers, isRepeat: Bool, stripHasFocus: Bool
+        to key: KeyEquivalent, modifiers: EventModifiers, isRepeat: Bool, stripHasFocus: Bool, isTyping: Bool
     ) -> Response {
-        guard let action = action(for: key, modifiers: modifiers) else { return .ignore }
+        guard !isTyping, let action = action(for: key, modifiers: modifiers) else { return .ignore }
         guard action == .playOrPause else { return .perform(action) }
         if !stripHasFocus { return .ignore }
         return isRepeat ? .swallow : .perform(action)
@@ -66,6 +66,7 @@ struct LookbackView: View {
     @State private var scroller = PictureScroller()
     @State private var pictureSize = CGSize.zero
     @FocusState private var stripHasFocus: Bool
+    @FocusState private var timeBoxHasFocus: Bool
     @Environment(\.displayScale) private var displayScale
 
     init(
@@ -86,13 +87,21 @@ struct LookbackView: View {
                     if case .failed = model.phase { Button("Try again", action: retry) }
                 }
             } else {
-                player
+                VStack(spacing: 0) {
+                    player
+                    Divider()
+                    TimeEntryBox(
+                        dayInView: dayInView, hasFocus: $timeBoxHasFocus,
+                        go: { model.goTo(Int64($0.timeIntervalSince1970 * 1000)) }, leave: focusStrip)
+                        .padding(8)
+                }
             }
         }
         .onKeyPress(phases: [.down, .repeat]) { press in
             guard model.isAtATime else { return .ignored }
             switch LookbackKey.response(
-                to: press.key, modifiers: press.modifiers, isRepeat: press.phase == .repeat, stripHasFocus: stripHasFocus) {
+                to: press.key, modifiers: press.modifiers, isRepeat: press.phase == .repeat, stripHasFocus: stripHasFocus,
+                isTyping: timeBoxHasFocus) {
             case .ignore: return .ignored
             case .swallow: return .handled
             case .perform(let key):
@@ -102,9 +111,13 @@ struct LookbackView: View {
         }
         // The player is disabled while it opens, and can't take the focus then.
         .onChange(of: model.isAtATime, initial: true) {
-            if model.isAtATime { focusStrip() }
+            if model.isAtATime, !timeBoxHasFocus { focusStrip() }
         }
         .onChange(of: displayScale) { fit(pictureSize) }
+        .onChange(of: model.timeNotice) { _, notice in
+            // The focus stays in the box, so VoiceOver would not reach the notice.
+            if let notice { AccessibilityNotification.Announcement(notice).post() }
+        }
     }
 
     private var player: some View {
@@ -124,11 +137,22 @@ struct LookbackView: View {
                 .focusable()
                 .focused($stripHasFocus)
                 .padding(.horizontal, 8)
+            if let notice = model.timeNotice {
+                Text(notice)
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+            }
             controls
                 .padding(8)
         }
         .disabled(!model.isAtATime)
         .defaultFocus($stripHasFocus, true)
+    }
+
+    /// Changes once a day, so the box does not read its text again on each tick.
+    private var dayInView: Date {
+        Calendar.current.startOfDay(for: Date(timeIntervalSince1970: Double(model.positionMs) / 1000))
     }
 
     private func focusStrip() { stripHasFocus = true }

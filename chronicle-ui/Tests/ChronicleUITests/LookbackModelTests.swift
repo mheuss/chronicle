@@ -1300,3 +1300,123 @@ struct LookbackModelErrorTests {
         #expect(await w.shows(30_000))
     }
 }
+
+@Suite("Look-back model: typed times", .watchdog)
+@MainActor
+struct LookbackTypedTimeTests {
+    let w = LookbackWorld()
+
+    /// Recorded time with a break from 100 s to 400 s.
+    func openWithABreak() async {
+        w.runs = [ClockRange(fromMs: B - 600_000, toMs: B + 100_000), ClockRange(fromMs: B + 400_000, toMs: B + 600_000)]
+        w.displays = ["1": w.runs]
+        await w.openScreen()
+    }
+
+    func go(_ ms: Int64) async {
+        w.model.goTo(B + ms)
+        await w.settle()
+    }
+
+    func notice(_ typed: Int64, _ opened: Int64) -> String {
+        LookbackCopy.timeNotice(typedMs: B + typed, openedMs: B + opened)
+    }
+
+    @Test func aTimeInsideARunIsKept() async {
+        await w.openScreen()
+        await go(123_000)
+        #expect(w.at == 123_000)
+        #expect(w.model.timeNotice == nil)
+    }
+
+    @Test func aTimeInsideARunKeepsTheDisplay() async {
+        w.displays = ["1": [ClockRange(fromMs: B - 600_000, toMs: B + 100_000)], "2": w.runs]
+        await w.openScreen()
+        #expect(w.model.displayId == "1")
+        await go(300_000)
+        #expect(w.at == 300_000)
+        #expect(w.model.displayId == "1")
+        #expect(w.model.timeNotice == nil)
+    }
+
+    @Test func aTimeInABreakGoesToTheNearerEdge() async {
+        await openWithABreak()
+        await go(380_000)
+        #expect(w.at == 400_000)
+        #expect(w.model.timeNotice == notice(380_000, 400_000))
+        await go(150_000)
+        #expect(w.at == 99_999)
+        #expect(w.model.timeNotice == notice(150_000, 99_999))
+    }
+
+    @Test func aTieGoesToTheEarlierEdge() async {
+        await openWithABreak()
+        await go(250_000)
+        #expect(w.at == 99_999)
+    }
+
+    @Test func aFutureTimeGoesToTheNewestMoment() async {
+        await w.openScreen()
+        let future = 2 * LookbackWorld.day
+        await go(future)
+        #expect(w.at == 599_999)
+        #expect(w.model.timeNotice == notice(future, 599_999))
+    }
+
+    /// The day's timeline can be 30 s old.
+    @Test func aTimeAfterTheLastReplyIsAskedForFirst() async {
+        w.nowMs = B + 10_000
+        w.runs = [ClockRange(fromMs: B - 600_000, toMs: B + 10_000)]
+        w.displays = ["1": w.runs]
+        await w.openScreen()
+        w.nowMs = B + 40_000
+        w.runs = [ClockRange(fromMs: B - 600_000, toMs: B + 40_000)]
+        w.displays = ["1": w.runs]
+        await go(30_000)
+        #expect(w.at == 30_000)
+        #expect(w.model.timeNotice == nil)
+    }
+
+    @Test func aTimeOnAnotherDayIsLoadedFirst() async {
+        await w.openScreen()
+        let typed = -3 * LookbackWorld.day
+        await go(typed)
+        #expect(w.at == -600_000)
+        #expect(w.model.timeNotice == notice(typed, -600_000))
+    }
+
+    @Test func theNoticeGoesAwayOnTheNextMove() async {
+        await openWithABreak()
+        await go(380_000)
+        w.model.move(to: B + 10_000, scrubbing: false)
+        #expect(w.model.timeNotice == nil)
+        await go(380_000)
+        #expect(w.model.timeNotice != nil)
+        w.model.play()
+        #expect(w.model.timeNotice == nil)
+        await go(380_000)
+        #expect(w.model.timeNotice != nil)
+        await w.openScreen()
+        #expect(w.model.timeNotice == nil)
+    }
+
+    @Test func aMoveWhileATypedTimeLoadsWins() async {
+        await w.openScreen()
+        let held = HeldRead()
+        w.source.heldTimelines = [w.source.timelineAsks.count: held]
+        await go(-3 * LookbackWorld.day)
+        w.model.move(to: B + 5_000, scrubbing: false)
+        await held.release()
+        await w.settle()
+        #expect(w.at == 5_000)
+        #expect(w.model.timeNotice == nil)
+    }
+
+    @Test func aTypedTimeThatFailsToLoadSaysSo() async {
+        await w.openScreen()
+        w.source.timeline = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await go(-3 * LookbackWorld.day)
+        #expect(w.at == 0)
+        #expect(w.model.timeNotice == LookbackCopy.couldNotOpen)
+    }
+}

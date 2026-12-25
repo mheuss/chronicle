@@ -119,6 +119,7 @@ chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift
 chronicle-ui/Sources/ChronicleUI/StartupAlertState.swift
 chronicle-ui/Sources/ChronicleUI/StripScale.swift
 chronicle-ui/Sources/ChronicleUI/TimeEntry.swift
+chronicle-ui/Sources/ChronicleUI/TimeEntryBox.swift
 chronicle-ui/Sources/ChronicleUI/TimelineStore.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptDetailModel.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptDetailView.swift

@@ -100,14 +100,22 @@ struct LookbackKeyTests {
 }
 
 extension LookbackKeyTests {
-    func response(_ key: KeyEquivalent, isRepeat: Bool = false, stripHasFocus: Bool = true) -> LookbackKey.Response {
-        LookbackKey.response(to: key, modifiers: [], isRepeat: isRepeat, stripHasFocus: stripHasFocus)
+    func response(
+        _ key: KeyEquivalent, isRepeat: Bool = false, stripHasFocus: Bool = true, isTyping: Bool = false
+    ) -> LookbackKey.Response {
+        LookbackKey.response(
+            to: key, modifiers: [], isRepeat: isRepeat, stripHasFocus: stripHasFocus, isTyping: isTyping)
     }
 
     @Test func aHeldSpacePlaysOrPausesOnce() {
         #expect(response(.space) == .perform(.playOrPause))
         #expect(response(.space, isRepeat: true) == .swallow)
         #expect(response(.rightArrow, isRepeat: true) == .perform(.step(1)))
+    }
+
+    @Test(arguments: [.space, .leftArrow, .rightArrow, "+", "=", "-"] as [KeyEquivalent])
+    func everyKeyIsLeftToATextBox(key: KeyEquivalent) {
+        #expect(response(key, stripHasFocus: false, isTyping: true) == .ignore)
     }
 
     @Test func spaceIsLeftToAFocusedButton() {

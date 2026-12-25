@@ -61,6 +61,9 @@ final class LookbackModel {
     private(set) var displayId: String?
     private(set) var picture: Picture = .loading
     /// The last loaded image. It stays up while the next one loads.
+    /// Says why the player is not at the time the user typed. The next move takes
+    /// it away.
+    private(set) var timeNotice: String?
     private(set) var image: CGImage?
     /// `image` has every pixel, not only those that Fit needs.
     private(set) var imageIsFull = false
@@ -283,6 +286,7 @@ final class LookbackModel {
         frames = nil
         runEndMs = nil
         removed = nil
+        timeNotice = nil
         isLoadingAhead = false
         loadAheadAfter = .zero
         timelineWantedMs = nil
@@ -350,6 +354,7 @@ final class LookbackModel {
     func play() {
         guard isAtATime, phase != .playing, reopen == nil else { return }
         if case .atBreak = phase { return continueAtNextRun() }
+        timeNotice = nil
         if soundIsElsewhere { move(to: positionMs, scrubbing: false) }
         endIntent()
         phase = .playing
@@ -396,6 +401,7 @@ final class LookbackModel {
         positionMs = clockMs
         runEndMs = nil
         removed = nil
+        timeNotice = nil
         if scrubbing {
             soundIsElsewhere = true
             sound?.pause()
@@ -405,6 +411,29 @@ final class LookbackModel {
         }
         showPicture()
         loadAroundPosition()
+    }
+
+    /// Goes to a typed time, or to the nearest recorded moment with a notice.
+    func goTo(_ ms: Int64) {
+        guard isAtATime, reopen == nil else { return }
+        endIntent()
+        let mine = intent, target = min(max(0, ms), nowMs)
+        Task {
+            do {
+                try await bringTimeline(to: target)
+            } catch {
+                guard mine == intent else { return }
+                // This also ends a scrub that the typed time cut short.
+                if soundIsElsewhere { move(to: positionMs, scrubbing: false) }
+                timeNotice = LookbackCopy.couldNotOpen
+                return
+            }
+            guard mine == intent else { return }
+            let nearest = timeline.nearestRecorded(to: target) ?? target
+            move(to: nearest, scrubbing: false)
+            // The notice shows whole seconds.
+            if abs(nearest - ms) >= 1_000 { timeNotice = LookbackCopy.timeNotice(typedMs: ms, openedMs: nearest) }
+        }
     }
 
     private func loadAroundPosition() {
@@ -445,11 +474,7 @@ final class LookbackModel {
             while mine == generation, let ms = timelineWantedMs {
                 timelineWantedMs = nil
                 do {
-                    if timeline.isLoaded(at: ms), !timeline.isKnown(at: ms) {
-                        try await timeline.refresh(around: ms)
-                    } else {
-                        try await timeline.load(around: ms, opening: false)
-                    }
+                    try await bringTimeline(to: ms)
                 } catch {
                     if mine == generation, timelineWantedMs == nil { hideOldPicture(after: error) }
                 }
@@ -457,6 +482,15 @@ final class LookbackModel {
             guard mine == generation else { return }
             isLoadingTimeline = false
             showPicture()
+        }
+    }
+
+    /// Loads the day that holds `ms`, again if the last reply ended before it.
+    private func bringTimeline(to ms: Int64) async throws {
+        if timeline.isLoaded(at: ms), !timeline.isKnown(at: ms) {
+            try await timeline.refresh(around: ms)
+        } else {
+            try await timeline.load(around: ms, opening: false)
         }
     }
 

@@ -98,6 +98,29 @@ enum LookbackCopy {
         "Continue at \(clockText(atMs, near: fromMs, timeZone: timeZone, locale: locale))"
     }
 
+    /// Both times get their date when their days differ.
+    static func timeNotice(
+        typedMs: Int64, openedMs: Int64, timeZone: TimeZone = .current, locale: Locale = .current
+    ) -> String {
+        var calendar = Calendar.current
+        calendar.timeZone = timeZone
+        func date(_ ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
+        let isSameDay = calendar.isDate(date(typedMs), inSameDayAs: date(openedMs))
+        let style = Date.FormatStyle(
+            date: isSameDay ? .omitted : .abbreviated, time: .standard, locale: locale, timeZone: timeZone)
+        return "Nothing was recorded at \(date(typedMs).formatted(style)). Showing \(date(openedMs).formatted(style))."
+    }
+
+    /// The line under the "Go to" box. Nil for an empty box.
+    static func understood(
+        _ text: String, as time: Date?, timeZone: TimeZone = .current, locale: Locale = .current
+    ) -> String? {
+        if text.allSatisfy(\.isWhitespace) { return nil }
+        guard let time else { return "Can't read that as a time" }
+        return time.formatted(
+            Date.FormatStyle(date: .abbreviated, time: .standard, locale: locale, timeZone: timeZone).weekday(.wide))
+    }
+
     static func pictureLabel(_ frame: ScreenFrame, timeZone: TimeZone = .current, locale: Locale = .current) -> String {
         let time = dateText(frame.capturedAtMs, timeZone: timeZone, locale: locale)
         return "Screenshot from \([frame.appName, frame.windowTitle, time].compactMap { $0 }.joined(separator: " — "))"

@@ -71,6 +71,23 @@ struct LookbackCopyTests {
             == "Dec 24, 2026 at 2:10:00 PM")
     }
 
+    @Test func aTypedTimeWithNothingRecordedNamesBothTimes() throws {
+        #expect(try utc {
+            LookbackCopy.timeNotice(typedMs: Self.start, openedMs: Self.start + 90_000, timeZone: $0, locale: $1)
+        } == "Nothing was recorded at 2:10:00 PM. Showing 2:11:30 PM.")
+        #expect(try utc {
+            LookbackCopy.timeNotice(typedMs: Self.start, openedMs: Self.start - 86_400_000, timeZone: $0, locale: $1)
+        } == "Nothing was recorded at Dec 24, 2026 at 2:10:00 PM. Showing Dec 23, 2026 at 2:10:00 PM.")
+    }
+
+    @Test func theTimeBoxSaysWhatItUnderstood() throws {
+        let date = Date(timeIntervalSince1970: Double(Self.start) / 1000)
+        #expect(try utc { LookbackCopy.understood("2:10 pm", as: date, timeZone: $0, locale: $1) ?? "" }
+            == "Thursday, Dec 24, 2026 at 2:10:00 PM")
+        #expect(LookbackCopy.understood("soonish", as: nil) == "Can't read that as a time")
+        #expect(LookbackCopy.understood("  ", as: nil) == nil)
+    }
+
     @Test func eachPictureStateHasItsMessage() throws {
         let gap = ScreenTimeline.Break(startMs: Self.start - 60_000, endMs: Self.start + 1_860_000, reasons: [
             .init(fromMs: Self.start - 60_000, toMs: Self.start, reason: "paused"),
