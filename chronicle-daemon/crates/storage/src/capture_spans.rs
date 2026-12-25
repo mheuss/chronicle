@@ -175,4 +175,44 @@ mod tests {
         note_open(&mut open, &spans, &[1, 2]);
         assert_eq!(open, HashSet::from([2]));
     }
+
+    /// NFR 5. Not a check. It prints the write-ahead log one extension of two
+    /// displays adds. Run it alone:
+    ///   cargo test --release -p chronicle-storage --lib -- --ignored --exact \
+    ///     capture_spans::tests::measure_span_write_cost --nocapture
+    #[test]
+    #[ignore = "measurement, not a check"]
+    fn measure_span_write_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let conn = Connection::open(&db).unwrap();
+        crate::schema::setup_connection(&conn).unwrap();
+        crate::schema::migrate(&conn).unwrap();
+        let mut spans: Vec<SpanWrite> = ["1", "2"]
+            .map(|d| SpanWrite {
+                id: None,
+                display_id: d.into(),
+                start: 1_700_000_000_000,
+                end: 1_700_000_000_000,
+                reason: None,
+            })
+            .into();
+        let ids = write(&conn, &spans).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        const WRITES: u64 = 100;
+        let start = std::time::Instant::now();
+        for i in 0..WRITES {
+            for (s, id) in spans.iter_mut().zip(&ids) {
+                s.id = Some(*id);
+                s.end += 30_000 * i as i64;
+            }
+            write(&conn, &spans).unwrap();
+        }
+        let took = start.elapsed() / WRITES as u32;
+        let log = std::fs::metadata(dir.path().join("t.db-wal"))
+            .unwrap()
+            .len();
+        println!("{} bytes of log and {took:?} a write", log / WRITES);
+    }
 }

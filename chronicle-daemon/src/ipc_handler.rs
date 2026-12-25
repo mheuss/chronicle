@@ -3449,6 +3449,95 @@ mod tests {
         }
     }
 
+    /// NFR 2. Not a check. It prints the time of whole requests and their
+    /// JSON. It starts with 1.5 million pictures and 5,000 spans a display.
+    /// Run it alone:
+    ///   cargo test --release -p chronicle-daemon --bin chronicle-daemon -- \
+    ///     --ignored --exact ipc_handler::tests::measure_screen_requests --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measurement, not a check"]
+    async fn measure_screen_requests() {
+        const DAY: i64 = 86_400_000;
+        const DAYS: i64 = 35;
+        const PER_DAY: i64 = 21_429;
+        let (handler, dir) = handler_with_a_picture().await;
+        // The first half of the days has no spans.
+        let first = PICTURE_AT + DAY;
+        let since = first + DAYS / 2 * DAY;
+        seed(
+            &dir,
+            &format!(
+                "DROP TRIGGER screenshots_ai;
+                 UPDATE config SET value = '{since}' WHERE key = 'spans_since';
+                 BEGIN;
+                 WITH RECURSIVE d(d) AS (SELECT 0 UNION ALL SELECT d + 1 FROM d WHERE d < {DAYS} - 1),
+                      n(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM n WHERE n < {PER_DAY} - 1)
+                 INSERT INTO screenshots (timestamp, display_id, app_name, window_title, image_path)
+                 SELECT {first} + d * {DAY} + n * 2000, x.id, 'Application', 'A window title',
+                        '/Users/someone/Library/Group Containers/x/screenshots/2026/12/24/' || d || n
+                 FROM d, n, (SELECT '1' AS id UNION SELECT '2') x;
+                 WITH RECURSIVE n(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM n WHERE n < 4999)
+                 INSERT INTO capture_spans (display_id, start_timestamp, end_timestamp, end_reason)
+                 SELECT x.id, {since} + n * 302400, {since} + n * 302400 + 250000, 'paused'
+                 FROM n, (SELECT '1' AS id UNION SELECT '2') x;
+                 WITH RECURSIVE n(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM n WHERE n < 99999)
+                 INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path)
+                 SELECT {first} + n * 30000, {first} + n * 30000 + 30000, 'system', '/a' FROM n;
+                 COMMIT;"
+            ),
+        );
+        let time = |what: &str, length: i64, request: &dyn Fn(i64, i64) -> Request| {
+            const RUNS: i64 = 200;
+            let mut ms: Vec<f64> = (0..RUNS)
+                .map(|i| {
+                    // Pictures fill the first 11.9 hours of a day.
+                    let from = if length < DAY {
+                        first + i % DAYS * DAY + i * (11 * 3_600_000 / RUNS)
+                    } else {
+                        first + i * ((DAYS * DAY - length) / RUNS)
+                    };
+                    let start = std::time::Instant::now();
+                    let resp = handler.handle(request(from, from + length));
+                    let json = serde_json::to_vec(&resp).unwrap();
+                    let took = start.elapsed().as_secs_f64() * 1_000.0;
+                    assert!(json.starts_with(br#"{"type":"get_"#));
+                    took
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!("{what}: median {:.1} ms, p95 {:.1} ms", ms[100], ms[190]);
+        };
+        let frames = |step_ms: i64| {
+            move |from_ms, to_ms| Request::GetFrames {
+                display_id: "1".into(),
+                from_ms,
+                to_ms,
+                step_ms,
+            }
+        };
+        time("timeline, 24 h", DAY, &|a, b| timeline_request(a, b, false));
+        time("frames, 1 min, every picture", 60_000, &frames(0));
+        time("frames, 20 min, every picture", 1_200_000, &frames(0));
+        time("frames, 24 h, 150 s steps", DAY, &frames(150_000));
+        // Every day gets enough breaks that a day no longer fits one reply.
+        seed(
+            &dir,
+            &format!(
+                "WITH RECURSIVE n(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM n WHERE n < 151199)
+                 INSERT INTO capture_spans (display_id, start_timestamp, end_timestamp, end_reason)
+                 SELECT '3', {first} + n * 20000, {first} + n * 20000 + 10000, 'locked' FROM n;"
+            ),
+        );
+        let resp = handler.handle(timeline_request(first, first + DAY, false));
+        assert!(
+            matches!(&resp, Response::GetScreenTimeline { timeline, .. } if timeline.more),
+            "a day was meant to be cut"
+        );
+        time("timeline, 24 h, cut to fit", DAY, &|a, b| {
+            timeline_request(a, b, false)
+        });
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_screen_request_sends_the_fixed_message() {
         let (handler, dir) = handler_with_a_picture().await;
