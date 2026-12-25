@@ -55,7 +55,6 @@ final class FrameLoader {
             touch(request)
             lastDelivered = lastNumber
             onScreen = request
-            trim()
             deliver(request, image)
             return
         }
