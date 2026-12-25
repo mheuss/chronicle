@@ -255,8 +255,10 @@ pub enum Response {
     GetFrames {
         ok: bool,
         frames: Vec<Frame>,
-        /// Every frame up to this time is in the list. It is before `to_ms`
-        /// only when the list was cut or `to_ms` is still to come.
+        /// Every frame stored so far, up to this time, is in the list. It is
+        /// before `to_ms` only when the list was cut or `to_ms` is still to come.
+        /// A picture can be stored a moment late, so to follow the present, ask
+        /// again from the last frame's `shown_from_ms`.
         complete_to_ms: i64,
         /// True when the list was cut. Ask again from `complete_to_ms` for the rest.
         more: bool,

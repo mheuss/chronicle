@@ -433,11 +433,14 @@ impl DaemonHandler {
                     CAPTURE_INTERVAL_MS,
                 ))
             })?;
+            let complete_to = found.complete_to;
             let reply = timeline_reply(found, end < to_ms);
             if end - from_ms <= 1 || json_len(serde_json::to_vec(&reply)) <= MAX_SCREEN_REPLY {
                 return Ok(reply);
             }
-            end = from_ms + (end - from_ms) / 2;
+            // Half of the part that holds data. Half of the asked range could
+            // still hold all of it.
+            end = from_ms + ((complete_to - from_ms) / 2).max(1);
         }
     }
 
