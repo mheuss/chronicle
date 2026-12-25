@@ -1461,6 +1461,8 @@ struct AVQueuePlaybackTests {
         reports.times = []
         player.seek(id: 1, to: 7.5)
         player.seek(id: 1, to: 3.217)
+        player.reportProgress()
+        #expect(reports.times.isEmpty)
         _ = await waitUntil(ticks: 100) { !reports.times.isEmpty }
         #expect(reports.times.allSatisfy { abs($0 - 3.217) < 0.001 })
         #expect(!reports.times.isEmpty)

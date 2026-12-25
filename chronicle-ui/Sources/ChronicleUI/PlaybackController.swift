@@ -480,7 +480,7 @@ final class AVQueuePlayback: AudioPlaying {
 
     /// Reads the current item and its own time in one main-thread turn, so a
     /// tick right after an advance is not credited to the wrong item.
-    private func reportProgress() {
+    func reportProgress() {
         guard seeksInFlight == 0, let item = player.currentItem, let entry = entries[ObjectIdentifier(item)] else { return }
         entry.events(entry.id, .progressed(item.currentTime().seconds))
     }
