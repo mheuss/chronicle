@@ -148,6 +148,9 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// any grace, and the timeout arm re-awaits to completion either way.
 const CLEANUP_GRACE: Duration = Duration::from_millis(600);
 
+/// How long shutdown waits for the last capture spans to be stored.
+const SPAN_GRACE: Duration = Duration::from_secs(2);
+
 /// launchd's `ExitTimeOut` for the daemon's agent: SIGKILL follows SIGTERM by
 /// this much. `exit_timeout_matches_the_launch_agent_plist` keeps it equal to
 /// the plist.
@@ -158,6 +161,7 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 const GRACE_FLOOR_MS: u128 = LAND_GRACE.as_millis()
     + capture_runtime::STOP_JOIN_LIMIT.as_millis()
     + DRAIN_GRACE.as_millis()
+    + SPAN_GRACE.as_millis()
     + CLEANUP_GRACE.as_millis();
 const _: () = assert!(loop_watchdog::SHUTDOWN_LIMIT.as_millis() > GRACE_FLOOR_MS);
 const _: () = assert!(loop_watchdog::SIGNAL_DEADLINE.as_millis() > GRACE_FLOOR_MS);
@@ -271,6 +275,24 @@ async fn join_cleanup_task(
             // Re-await ONLY here. Polling a `JoinHandle` after it has returned
             // `Ready` is a contract violation.
             report(handle.await)
+        }
+    }
+}
+
+/// Wait up to `grace` for the span writer, and report whether it panicked. A
+/// write still running then goes on in the blocking pool, and holds up the
+/// runtime's teardown. The loop watchdog ends the process if it never returns.
+async fn join_span_writer(mut handle: tokio::task::JoinHandle<()>, grace: Duration) -> bool {
+    match tokio::time::timeout(grace, &mut handle).await {
+        Ok(Ok(())) => false,
+        Ok(Err(e)) => {
+            log::error!("span writer failed: {e}");
+            true
+        }
+        Err(_) => {
+            log::warn!("the last capture spans were not stored within {grace:?}");
+            handle.abort();
+            false
         }
     }
 }
@@ -947,6 +969,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         ocr_worker::OcrClient::new(),
     ));
 
+    let (span_tx, span_rx) = tokio::sync::mpsc::unbounded_channel();
+    let span_writer = tokio::spawn(span_recorder::write_spans(Arc::clone(&storage), span_rx));
+
     let mut supervisor: CaptureSupervisor<
         '_,
         crate::pipeline::metadata::CachingAppMetadataProvider<_, _>,
@@ -965,6 +990,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     .with_on_stop_poisoned(|| spawn_poison_exit_watchdog(POISON_EXIT_GRACE))
     .with_screen_recording_gate(boot.screen == permissions::ScreenRecordingStatus::Denied)
     .with_stop_notices(stop_tx)
+    .with_span_updates(span_tx)
     .with_lock_reader(Box::new(session_lock::read))
     .with_phase_mirror(Arc::clone(&capture_phase_mirror));
 
@@ -1792,6 +1818,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // audio_pipeline.stop() (which needs &mut self) can run next.
     let poisoned = supervisor.shutdown().await;
 
+    // The shutdown above sent the last spans before its first wait, and dropped
+    // the recorder, so the writer is on its last write or done.
+    if join_span_writer(span_writer, SPAN_GRACE).await {
+        shutdown_failed = true;
+    }
+
     // The OCR arm already took this handle's result, and a second await panics.
     if stopped != Some(OCR_STOPPED) && stop_ocr(ocr_handle).await {
         shutdown_failed = true;
@@ -1874,13 +1906,13 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         // join) have no ceiling of their own. The store loop join in `supervisor.shutdown`
         // stops at `STOP_JOIN_LIMIT`. The loop watchdog ends the process if the
         // whole shutdown outruns `SIGNAL_DEADLINE` or `SHUTDOWN_LIMIT`.
-        // The three graces (provision, drain, cleanup) differ in what expiry
-        // does. The provision wait
-        // aborts its task, though not a `spawn_blocking` load already running.
+        // The four graces (provision, spans, drain, cleanup) differ in what
+        // expiry does. The provision and span waits
+        // abort their tasks, though not a `spawn_blocking` call already running.
         // This one raises `stop_transcription`, so the loop abandons whatever
         // is still queued. CLEANUP_GRACE raises nothing at all — its signal
         // went up at `cancel.cancel()` long before — which makes it the only
-        // one of the three that is purely a reporting threshold.
+        // one of the four that is purely a reporting threshold.
         // Borrow the handle — do NOT let `timeout` consume it. Dropping a JoinHandle
         // detaches the task, and runtime drop then destroys its future *without
         // polling it*, while the blocking pool separately waits out the whisper call
@@ -1975,6 +2007,16 @@ fn after_drain(loop_exit: Option<u8>, shutdown_failed: bool) -> Result<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_span_writer_costs_the_grace_and_no_more() {
+        let started = tokio::time::Instant::now();
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        assert!(!super::join_span_writer(stuck, super::SPAN_GRACE).await);
+        assert_eq!(started.elapsed(), super::SPAN_GRACE);
+        let panicked = tokio::spawn(async { panic!("forced") });
+        assert!(super::join_span_writer(panicked, super::SPAN_GRACE).await);
+    }
+
     #[tokio::test]
     async fn stop_ocr_kills_a_hung_worker_with_jobs_queued() {
         use std::time::{Duration, Instant};

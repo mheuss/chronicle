@@ -3,9 +3,12 @@
 //! Updates go out on an unbounded channel, so a slow or stuck disk never holds up
 //! a capture stop.
 
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chronicle_storage::screen_timeline::EndReason;
+use chronicle_storage::{SpanWrite, Storage};
 use tokio::sync::mpsc;
 
 /// Extensions come every 30 s. The stall check runs every 5 s, so a second of
@@ -14,6 +17,8 @@ const EXTEND_AFTER: Duration = Duration::from_secs(29);
 /// Clocks that move more than this far apart between two checks count as a clock
 /// change. A sleep that is handled late looks the same.
 const CLOCK_STEP_MS: i64 = 2_000;
+/// How long the writer waits to repeat a failed write.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// One moment on both clocks. The uptime clock stops while the Mac sleeps.
 #[derive(Debug, Clone, Copy)]
@@ -227,9 +232,61 @@ impl SpanRecorder {
     }
 }
 
+/// Writes span updates in order until the recorder is dropped. A failed write
+/// stays pending, and goes out with the next update or after `RETRY_AFTER`.
+pub async fn write_spans(
+    storage: Arc<Storage>,
+    mut updates: mpsc::UnboundedReceiver<Vec<SpanUpdate>>,
+) {
+    let mut pending: BTreeMap<u64, SpanUpdate> = BTreeMap::new();
+    let mut ids: HashMap<u64, i64> = HashMap::new();
+    let mut open = true;
+    while open {
+        let next = if pending.is_empty() {
+            updates.recv().await
+        } else {
+            match tokio::time::timeout(RETRY_AFTER, updates.recv()).await {
+                Ok(next) => next,
+                Err(_) => Some(Vec::new()),
+            }
+        };
+        open = next.is_some();
+        pending.extend(next.into_iter().flatten().map(|u| (u.key, u)));
+        while let Ok(more) = updates.try_recv() {
+            pending.extend(more.into_iter().map(|u| (u.key, u)));
+        }
+        if pending.is_empty() {
+            continue;
+        }
+        let writes = pending
+            .values()
+            .map(|u| SpanWrite {
+                id: ids.get(&u.key).copied(),
+                display_id: u.display_id.to_string(),
+                start: u.start,
+                end: u.end,
+                reason: u.reason,
+            })
+            .collect();
+        match storage.write_capture_spans(writes).await {
+            Ok(rows) => {
+                for ((key, update), id) in std::mem::take(&mut pending).into_iter().zip(rows) {
+                    if update.reason.is_none() {
+                        ids.insert(key, id);
+                    } else {
+                        ids.remove(&key);
+                    }
+                }
+            }
+            Err(e) => log::warn!("capture spans not stored: {e}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chronicle_storage::StorageConfig;
 
     const WALL: i64 = 1_700_000_000_000;
     const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -531,5 +588,126 @@ mod tests {
         rig.sent.close();
         rig.tick(&[1]);
         rig.stop(EndReason::Quit);
+    }
+
+    async fn open_storage(dir: &std::path::Path) -> Arc<Storage> {
+        let config = StorageConfig {
+            base_dir: dir.to_path_buf(),
+            pool_size: 2,
+        };
+        Arc::new(Storage::open(config).await.unwrap())
+    }
+
+    fn update(key: u64, end: i64, reason: Option<EndReason>) -> SpanUpdate {
+        SpanUpdate {
+            key,
+            display_id: 7,
+            start: WALL,
+            end,
+            reason,
+        }
+    }
+
+    fn stored(dir: &std::path::Path) -> Vec<(String, i64, Option<String>)> {
+        let db = rusqlite::Connection::open(dir.join("chronicle.db")).unwrap();
+        let mut stmt = db
+            .prepare("SELECT display_id, end_timestamp, end_reason FROM capture_spans ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_writer_keeps_one_row_for_each_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_storage(dir.path()).await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(write_spans(storage, rx));
+        tx.send(vec![update(1, WALL, None)]).unwrap();
+        while stored(dir.path()).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tx.send(vec![update(1, WALL + 30_000, None)]).unwrap();
+        tx.send(vec![update(1, WALL + 31_000, Some(EndReason::Locked))])
+            .unwrap();
+        tx.send(vec![update(2, WALL + 40_000, None)]).unwrap();
+        drop(tx);
+        writer.await.unwrap();
+        assert_eq!(
+            stored(dir.path()),
+            [
+                ("7".into(), WALL + 31_000, Some("locked".into())),
+                ("7".into(), WALL + 40_000, None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_goes_out_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_storage(dir.path()).await;
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON capture_spans
+             BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(vec![update(1, WALL + 1, None)]).unwrap();
+        let writer = tokio::spawn(write_spans(storage, rx));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(stored(dir.path()).is_empty());
+        db.execute_batch("DROP TRIGGER fail").unwrap();
+        tx.send(vec![update(2, WALL + 2, Some(EndReason::Quit))])
+            .unwrap();
+        drop(tx);
+        writer.await.unwrap();
+        assert_eq!(stored(dir.path()).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_write_is_repeated_with_no_new_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_storage(dir.path()).await;
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON capture_spans
+             BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(write_spans(storage, rx));
+        tx.send(vec![update(1, WALL + 1, None)]).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        db.execute_batch("DROP TRIGGER fail").unwrap();
+        assert!(stored(dir.path()).is_empty());
+        tokio::time::sleep(RETRY_AFTER * 2).await;
+        assert_eq!(stored(dir.path()), [("7".into(), WALL + 1, None)]);
+        drop(tx);
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_is_tried_once_more_at_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_storage(dir.path()).await;
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON capture_spans
+             BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(write_spans(storage, rx));
+        tx.send(vec![update(1, WALL + 1, Some(EndReason::Quit))])
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        db.execute_batch("DROP TRIGGER fail").unwrap();
+        assert!(stored(dir.path()).is_empty());
+        drop(tx);
+        writer.await.unwrap();
+        assert_eq!(stored(dir.path()).len(), 1);
     }
 }
