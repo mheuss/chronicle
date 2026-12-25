@@ -9,7 +9,7 @@ struct SearchResultNavigationTests {
     ) -> SearchHit {
         SearchHit(
             id: id, source: source, timestampMs: timestampMs, appName: nil, appBundleId: nil,
-            windowTitle: nil, imagePath: nil, endTimestampMs: nil,
+            windowTitle: nil, imagePath: nil, displayId: nil, endTimestampMs: nil,
             audioSource: nil, snippet: "", rank: 0, wordsTogether: together
         )
     }

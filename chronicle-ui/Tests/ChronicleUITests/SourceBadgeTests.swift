@@ -7,7 +7,7 @@ struct SourceBadgeTests {
     private func hit(_ source: SearchHitSource, audioSource: String? = nil) -> SearchHit {
         SearchHit(
             id: 1, source: source, timestampMs: 0, appName: nil, appBundleId: nil,
-            windowTitle: nil, imagePath: nil, endTimestampMs: nil,
+            windowTitle: nil, imagePath: nil, displayId: nil, endTimestampMs: nil,
             audioSource: audioSource, snippet: "", rank: 0, wordsTogether: nil
         )
     }

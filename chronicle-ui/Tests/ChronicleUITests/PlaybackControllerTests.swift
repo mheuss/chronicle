@@ -106,7 +106,7 @@ final class Harness {
     static let second = range(start + 60_000, start + 120_000)
 
     static func range(_ from: Int64, _ to: Int64) -> PlaybackRange {
-        PlaybackRange(path: "/c/r-\(from)-\(to).wav", fromMs: from, toMs: to)
+        PlaybackRange(path: "/c/r-\(from)-\(to).wav", fromMs: from, toMs: to, segments: nil)
     }
 
     static func reply(
@@ -985,7 +985,7 @@ struct PlaybackControllerTests {
 
     // MARK: Recovery
 
-    static let otherFile = PlaybackRange(path: "/c/r-other.wav", fromMs: Harness.start + 7_000, toMs: Harness.start + 67_000)
+    static let otherFile = PlaybackRange(path: "/c/r-other.wav", fromMs: Harness.start + 7_000, toMs: Harness.start + 67_000, segments: nil)
 
     /// Fails `player` with a range reply queued and waits for player number
     /// `count` to be ready. With no `range`, the reply starts at the play head.

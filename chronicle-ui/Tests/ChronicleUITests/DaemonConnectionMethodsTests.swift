@@ -420,6 +420,89 @@ struct DaemonConnectionMethodsTests {
         _ = await daemonTask.value
     }
 
+    /// Runs `call` against a daemon that answers one request with `reply`, and
+    /// returns the request it read.
+    private func request<T: Sendable>(
+        reply: String, _ call: @MainActor (DaemonConnection) async throws -> T
+    ) async throws -> (sent: String, result: Result<T, any Error>) {
+        let pair = try SocketPairHelper.make()
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let daemonTask = blockingServer {
+            let sent = readLineSync(from: pair.serverFD).flatMap { String(bytes: $0, encoding: .utf8) } ?? ""
+            writeAll(reply + "\n", to: pair.serverFD)
+            Darwin.close(pair.serverFD)
+            return sent
+        }
+        let result: Result<T, any Error>
+        do { result = .success(try await call(conn)) } catch { result = .failure(error) }
+        return (await daemonTask.value, result)
+    }
+
+    private static let emptyTimeline = #"{"type":"get_screen_timeline","ok":true,"timeline":{"complete_to_ms":2,"more":false,"displays":[],"runs":[],"previous_run_end_ms":null,"next_run_start_ms":9,"oldest_ms":null,"newest_ms":null}}"#
+
+    private static func framesReply(count: Int, title: String) -> String {
+        let frame = #"{"path":"/s/1.heif","media_offset_ms":0,"shown_from_ms":1,"shown_to_ms":2,"captured_at_ms":1,"screenshot_id":4,"app_name":"App","window_title":"\#(title)"}"#
+        let frames = Array(repeating: frame, count: count).joined(separator: ",")
+        return #"{"type":"get_frames","ok":true,"frames":[\#(frames)],"complete_to_ms":2,"more":false}"#
+    }
+
+    @Test func getScreenTimelineSendsItsRange() async throws {
+        let plain = try await request(reply: Self.emptyTimeline) {
+            try await $0.getScreenTimeline(fromMs: 1, toMs: 2, opening: false)
+        }
+        #expect(plain.sent.contains(#""type":"get_screen_timeline""#))
+        #expect(plain.sent.contains(#""from_ms":1"#))
+        #expect(plain.sent.contains(#""to_ms":2"#))
+        #expect(!plain.sent.contains("opening"))
+        #expect(try plain.result.get().nextRunStartMs == 9)
+        let opening = try await request(reply: Self.emptyTimeline) {
+            try await $0.getScreenTimeline(fromMs: 1, toMs: 2, opening: true)
+        }
+        #expect(opening.sent.contains(#""opening":true"#))
+    }
+
+    @Test func getFramesSendsDisplayRangeAndStep() async throws {
+        let frames = try await request(reply: Self.framesReply(count: 1, title: "Title")) {
+            try await $0.getFrames(displayId: "7", fromMs: 1, toMs: 2, stepMs: 500)
+        }
+        #expect(frames.sent.contains(#""type":"get_frames""#))
+        #expect(frames.sent.contains(#""display_id":"7""#))
+        #expect(frames.sent.contains(#""from_ms":1"#))
+        #expect(frames.sent.contains(#""to_ms":2"#))
+        #expect(frames.sent.contains(#""step_ms":500"#))
+        #expect(try frames.result.get().frames.map(\.windowTitle) == ["Title"])
+    }
+
+    @Test func aFramesReplyOver64KBIsRead() async throws {
+        let title = String(repeating: "t", count: 300)
+        let reply = Self.framesReply(count: 600, title: title)
+        #expect(reply.utf8.count > 200 * 1024)
+        let page = try await request(reply: reply) {
+            try await $0.getFrames(displayId: "7", fromMs: 1, toMs: 2, stepMs: 0)
+        }
+        #expect(try page.result.get().frames.count == 600)
+    }
+
+    @Test func aReplyOver1MBEndsTheSession() async throws {
+        let reply = Self.framesReply(count: 1, title: String(repeating: "t", count: 1024 * 1024))
+        let page = try await request(reply: reply) {
+            try await $0.getFrames(displayId: "7", fromMs: 1, toMs: 2, stepMs: 0)
+        }
+        #expect(throws: IPCError.responseTooLarge) { try page.result.get() }
+    }
+
+    @Test func anOldDaemonsRefusalThrows() async throws {
+        let refusal = #"{"type":"error","ok":false,"code":"invalid_request","message":"unknown request"}"#
+        let timeline = try await request(reply: refusal) {
+            try await $0.getScreenTimeline(fromMs: 1, toMs: 2, opening: false)
+        }
+        #expect(throws: IPCError.daemonError("unknown request", code: .invalidRequest)) { try timeline.result.get() }
+        let frames = try await request(reply: refusal) {
+            try await $0.getFrames(displayId: "7", fromMs: 1, toMs: 2, stepMs: 0)
+        }
+        #expect(throws: IPCError.daemonError("unknown request", code: .invalidRequest)) { try frames.result.get() }
+    }
+
     @Test("pauseCapture returns true and triggers a status refresh")
     func pauseCaptureRoundTrip() async throws {
         let pair = try SocketPairHelper.make()

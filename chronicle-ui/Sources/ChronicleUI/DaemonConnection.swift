@@ -91,7 +91,9 @@ final class DaemonConnection {
 
     // MARK: - Constants
 
-    private static let maxResponseSize = 64 * 1024
+    /// The daemon keeps its largest replies, the timeline and the frame lists,
+    /// under 512 KB.
+    private static let maxResponseSize = 1024 * 1024
     static let defaultHeartbeatInterval: Duration = .seconds(5)
     static let backoffFloor: Duration = .seconds(1)
     static let backoffCeiling: Duration = .seconds(30)
@@ -489,12 +491,73 @@ final class DaemonConnection {
             Req(type: "prepare_playback_range", fromMs: fromMs),
             expecting: PreparePlaybackRangeResponse.self
         )
-        let took = ContinuousClock.now - started
-        let tookMs = took.components.seconds * 1000 + took.components.attoseconds / 1_000_000_000_000_000
+        let tookMs = Self.milliseconds(since: started)
         Self.logger.debug(
             "prepare_playback_range from_ms=\(fromMs, privacy: .public) to_ms=\(response.range?.toMs ?? -1, privacy: .public) run_start_ms=\(response.run?.startMs ?? -1, privacy: .public) stop=\(response.stop?.kind.rawValue ?? "none", privacy: .public) resume_found=\(response.stop?.resumeFound ?? false, privacy: .public) took_ms=\(tookMs, privacy: .public)"
         )
         return PlaybackRangeReply(range: response.range, run: response.run, stop: response.stop)
+    }
+
+    /// What was recorded on each display, for at most 24 h. `opening` lets the
+    /// daemon leave this app out of its captures before it replies, so the
+    /// player sends it once, on its first request.
+    func getScreenTimeline(fromMs: Int64, toMs: Int64, opening: Bool) async throws -> ScreenTimeline {
+        struct Req: Codable, Sendable {
+            let type: String
+            let fromMs: Int64
+            let toMs: Int64
+            let opening: Bool?
+
+            enum CodingKeys: String, CodingKey {
+                case type, opening
+                case fromMs = "from_ms"
+                case toMs = "to_ms"
+            }
+        }
+        let started = ContinuousClock.now
+        let timeline = try await sendRequest(
+            Req(type: "get_screen_timeline", fromMs: fromMs, toMs: toMs, opening: opening ? true : nil),
+            expecting: GetScreenTimelineResponse.self
+        ).timeline
+        let tookMs = Self.milliseconds(since: started)
+        Self.logger.debug(
+            "get_screen_timeline from_ms=\(fromMs, privacy: .public) complete_to_ms=\(timeline.completeToMs, privacy: .public) more=\(timeline.more, privacy: .public) displays=\(timeline.displays.count, privacy: .public) runs=\(timeline.runs.count, privacy: .public) took_ms=\(tookMs, privacy: .public)"
+        )
+        return timeline
+    }
+
+    /// One display's pictures in a range of at most 24 h. A step of 0 asks for
+    /// every picture. A larger one asks for one picture per step.
+    func getFrames(displayId: String, fromMs: Int64, toMs: Int64, stepMs: Int64) async throws -> FramePage {
+        struct Req: Codable, Sendable {
+            let type: String
+            let displayId: String
+            let fromMs: Int64
+            let toMs: Int64
+            let stepMs: Int64
+
+            enum CodingKeys: String, CodingKey {
+                case type
+                case displayId = "display_id"
+                case fromMs = "from_ms"
+                case toMs = "to_ms"
+                case stepMs = "step_ms"
+            }
+        }
+        let started = ContinuousClock.now
+        let page = try await sendRequest(
+            Req(type: "get_frames", displayId: displayId, fromMs: fromMs, toMs: toMs, stepMs: stepMs),
+            expecting: FramePage.self
+        )
+        let tookMs = Self.milliseconds(since: started)
+        Self.logger.debug(
+            "get_frames from_ms=\(fromMs, privacy: .public) step_ms=\(stepMs, privacy: .public) complete_to_ms=\(page.completeToMs, privacy: .public) more=\(page.more, privacy: .public) frames=\(page.frames.count, privacy: .public) took_ms=\(tookMs, privacy: .public)"
+        )
+        return page
+    }
+
+    private static func milliseconds(since start: ContinuousClock.Instant) -> Int64 {
+        Int64((ContinuousClock.now - start) / .milliseconds(1))
     }
 
     /// Pause screen + audio capture. Returns the `paused` value from the
@@ -1186,6 +1249,8 @@ struct SearchHit: Codable, Sendable, Hashable {
     let appBundleId: String?
     let windowTitle: String?
     let imagePath: String?
+    /// The display a screen hit came from. Nil for an audio hit or an older daemon.
+    let displayId: String?
     let endTimestampMs: Int64?
     let audioSource: String?
     let snippet: String
@@ -1259,6 +1324,18 @@ struct PlaybackRange: Codable, Sendable, Hashable {
     let path: String
     let fromMs: Int64
     let toMs: Int64
+    /// The stored segments that overlap the range, oldest first. Nil from an
+    /// older daemon.
+    let segments: [PlaybackSegment]?
+}
+
+/// One stored audio segment inside a range.
+struct PlaybackSegment: Codable, Sendable, Hashable {
+    let id: Int64
+    let startMs: Int64
+    let endMs: Int64
+    /// `"mic"` or `"system"`. Kept as a String, as in `AudioSegmentDetail`.
+    let source: String
 }
 
 /// The stretch of stored audio around a range.

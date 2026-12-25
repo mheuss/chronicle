@@ -61,6 +61,7 @@
 - chronicle-ui/Sources/ChronicleUI/RetentionModel.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenRecordingPermission.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenRecordingPrompt.swift
+- chronicle-ui/Sources/ChronicleUI/ScreenTimeline.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenshotDetailView.swift
 - chronicle-ui/Sources/ChronicleUI/SearchFilterState.swift
 - chronicle-ui/Sources/ChronicleUI/SearchPaging.swift
