@@ -39,4 +39,84 @@ enum LookbackCopy {
         case (nil, nil): return nil
         }
     }
+
+    // MARK: The player's texts
+
+    struct Message: Equatable {
+        let title: String
+        let detail: String?
+    }
+
+    /// What stands in place of the picture, or nil when there is one.
+    static func message(
+        for picture: LookbackModel.Picture, atMs: Int64, timeZone: TimeZone = .current, locale: Locale = .current
+    ) -> Message? {
+        switch picture {
+        case .loading, .shown: nil
+        case .fileMissing:
+            Message(title: "Image file missing", detail: "The screenshot is listed, but its file was not found.")
+        case .removed:
+            Message(title: "Screenshot removed", detail: "It is no longer stored.")
+        case .notSaved:
+            Message(title: noPictureSaved, detail: nil)
+        case .notRecorded(let gap):
+            Message(
+                title: breakText(gap.reasons.first { $0.fromMs <= atMs && atMs < $0.toMs }?.reason),
+                detail: breakTimes(fromMs: gap.startMs, toMs: gap.endMs, timeZone: timeZone, locale: locale))
+        }
+    }
+
+    /// What stands in place of the whole player.
+    static func message(for phase: LookbackModel.Phase) -> Message? {
+        switch phase {
+        case .failed(let text): Message(title: "Failed to load", detail: text)
+        case .nothingRecorded: Message(title: "Nothing has been recorded yet", detail: nil)
+        case .opening, .paused, .playing, .atBreak, .atEnd: nil
+        }
+    }
+
+    /// The short text beside the controls.
+    static func notice(for phase: LookbackModel.Phase, sound: String?) -> String? {
+        phase == .atEnd ? "End of recording" : sound
+    }
+
+    static func skipTitle(
+        toMs: Int64, fromMs: Int64, timeZone: TimeZone = .current, locale: Locale = .current
+    ) -> String {
+        "Skip to next sound at \(clockText(toMs, near: fromMs, timeZone: timeZone, locale: locale))"
+    }
+
+    static func continueTitle(
+        atMs: Int64, fromMs: Int64, timeZone: TimeZone = .current, locale: Locale = .current
+    ) -> String {
+        "Continue at \(clockText(atMs, near: fromMs, timeZone: timeZone, locale: locale))"
+    }
+
+    static func pictureLabel(_ frame: ScreenFrame, timeZone: TimeZone = .current, locale: Locale = .current) -> String {
+        let time = dateText(frame.capturedAtMs, timeZone: timeZone, locale: locale)
+        return "Screenshot from \([frame.appName, frame.windowTitle, time].compactMap { $0 }.joined(separator: " — "))"
+    }
+
+    static func stripValue(
+        atMs: Int64, isRecorded: Bool, timeZone: TimeZone = .current, locale: Locale = .current
+    ) -> String {
+        "\(dateText(atMs, timeZone: timeZone, locale: locale)), \(isRecorded ? "recorded" : "not recorded")"
+    }
+
+    /// "Dec 24, 2026 at 2:10:05 PM"
+    static func dateText(_ ms: Int64, timeZone: TimeZone = .current, locale: Locale = .current) -> String {
+        Date(timeIntervalSince1970: Double(ms) / 1000)
+            .formatted(Date.FormatStyle(date: .abbreviated, time: .standard, locale: locale, timeZone: timeZone))
+    }
+
+    /// The time alone, or with its date when `other` is on another day.
+    private static func clockText(_ ms: Int64, near other: Int64, timeZone: TimeZone, locale: Locale) -> String {
+        var calendar = Calendar.current
+        calendar.timeZone = timeZone
+        let date = Date(timeIntervalSince1970: Double(ms) / 1000)
+        guard calendar.isDate(date, inSameDayAs: Date(timeIntervalSince1970: Double(other) / 1000)) else {
+            return dateText(ms, timeZone: timeZone, locale: locale)
+        }
+        return date.formatted(Date.FormatStyle(date: .omitted, time: .standard, locale: locale, timeZone: timeZone))
+    }
 }

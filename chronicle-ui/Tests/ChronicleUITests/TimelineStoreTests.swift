@@ -192,6 +192,19 @@ struct TimelineStoreTests {
         #expect(store.gap(displayId: "8", at: edge) == nil)
     }
 
+    @Test func theStripGetsRunsAndKnownTimeAcrossBlocks() async throws {
+        let edge = Self.base + Self.day
+        let store = store(nowMs: edge + 500)
+        source.timeline = {
+            $0.from == Self.base ? .recorded(to: edge, [edge - 50..<edge]) : .recorded(to: edge + 500, [edge..<edge + 70])
+        }
+        try await store.load(around: Self.base, opening: false)
+        try await store.load(around: edge, opening: false)
+        #expect(store.runs(fromMs: edge - 20, toMs: edge + 900) == [ClockRange(fromMs: edge - 50, toMs: edge + 70)])
+        #expect(store.known(fromMs: edge - 20, toMs: edge + 900) == [ClockRange(fromMs: Self.base, toMs: edge + 500)])
+        #expect(store.known(fromMs: edge + 5 * Self.day, toMs: edge + 6 * Self.day).isEmpty)
+    }
+
     @Test func theLiveBlockIsAskedForAgain() async throws {
         let live = Self.base + Self.day
         let store = store(nowMs: live + 500)

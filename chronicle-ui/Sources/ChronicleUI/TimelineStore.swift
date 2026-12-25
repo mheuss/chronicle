@@ -117,6 +117,24 @@ final class TimelineStore {
         }
     }
 
+    /// The runs that reach into the range, joined across the held blocks.
+    func runs(fromMs: Int64, toMs: Int64) -> [ClockRange] {
+        heldBlocks(fromMs: fromMs, toMs: toMs).reduce([]) { ClockRange.joined($0, $1.timeline.runs) }
+            .filter { $0.fromMs < toMs && fromMs < $0.toMs }
+    }
+
+    /// The time around the range that held replies cover.
+    func known(fromMs: Int64, toMs: Int64) -> [ClockRange] {
+        heldBlocks(fromMs: fromMs, toMs: toMs).reduce([]) {
+            ClockRange.joined($0, [ClockRange(fromMs: Self.start($1.n), toMs: $1.timeline.completeToMs)])
+        }
+    }
+
+    private func heldBlocks(fromMs: Int64, toMs: Int64) -> [(n: Int64, timeline: ScreenTimeline)] {
+        guard fromMs < toMs else { return [] }
+        return (Self.block(fromMs)...Self.block(toMs - 1)).compactMap { n in timeline(n).map { (n, $0) } }
+    }
+
     /// The displays the block around `ms` knows of.
     func displayIds(around ms: Int64) -> [String] {
         timeline(Self.block(ms))?.displays.map(\.displayId) ?? []
