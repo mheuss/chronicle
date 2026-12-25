@@ -123,7 +123,7 @@ final class LookbackWorld {
     /// Lets every reply that is not held land.
     func settle() async { for _ in 0..<60 { await Task.yield() } }
 
-    /// Time passes, and then the view ticks once.
+    /// Time passes, and then the window ticks once.
     func advance(_ ms: Int) async {
         uptime += .milliseconds(ms)
         model.tick()
@@ -137,7 +137,6 @@ final class LookbackWorld {
         player.send(.progressed(Double(ms - from) / 1000))
     }
 
-    /// The position from the base time.
     var at: Int64 { model.positionMs - Self.base }
 
     var shownId: Int64? { if case .shown(let frame) = model.picture { frame.screenshotId } else { nil } }
@@ -440,6 +439,90 @@ struct LookbackModelSoundTests {
         #expect(asks == [0, 4_000])
     }
 
+    @Test func failedSoundComesBackAtTheTimeOfThePictures() async {
+        let real = w.source.playback
+        w.source.playback = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await w.openAudio()
+        await w.advance(29_000)
+        #expect(asks == [0])
+        w.source.playback = real
+        let held = HeldRead()
+        w.source.heldPlaybacks = [1: held]
+        await w.advance(1_000)
+        #expect(asks == [0, 30_000])
+        // The pictures go on and the notice stays until there is sound.
+        await w.advance(1_500)
+        #expect(w.at == 31_500)
+        #expect(await w.shows(30_000))
+        #expect(w.model.soundNotice == "Couldn't play the sound here")
+        await held.release()
+        await w.settle()
+        await w.advance(500)
+        #expect(w.at == 32_000)
+        #expect(w.model.soundNotice == nil)
+        #expect(w.players.last?.plays == 1)
+        #expect(w.players.last?.seeks.last == 2)
+    }
+
+    @Test func aPauseDuringTheRetryDoesNotKeepTheNotice() async {
+        let real = w.source.playback
+        w.source.playback = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await w.openAudio()
+        w.source.playback = real
+        let held = HeldRead()
+        w.source.heldPlaybacks = [1: held]
+        await w.advance(30_000)
+        #expect(w.model.soundNotice != nil)
+        w.model.pause()
+        await held.release()
+        await w.settle()
+        #expect(w.model.soundNotice == nil)
+    }
+
+    @Test func failedSoundIsAskedForEvery30Seconds() async {
+        w.source.playback = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await w.openAudio()
+        for _ in 0..<95 { await w.advance(1_000) }
+        // Each wait starts at the tick that sees the failure.
+        #expect(asks == [0, 30_000, 61_000, 92_000])
+        w.model.pause()
+        for _ in 0..<60 { await w.advance(1_000) }
+        #expect(asks.count == 4)
+    }
+
+    @Test func aLostConnectionAsksForNoSound() async {
+        w.source.playback = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await w.openAudio()
+        await w.model.connectionChanged(false)
+        for _ in 0..<60 { await w.advance(1_000) }
+        #expect(asks == [0])
+    }
+
+    @Test func aResultsTranscriptIsThereWithoutItsSound() async {
+        w.source.playback = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        let own = PlaybackSegment(id: 9, startMs: B, endMs: B + 20_000, source: "mic")
+        await w.model.open(.audio(ms: B, segment: own))
+        await w.settle()
+        #expect(w.model.transcripts == [own])
+        await w.model.connectionChanged(false)
+        await w.model.connectionChanged(true)
+        await w.settle()
+        #expect(w.model.transcripts == [own])
+        w.model.move(to: B + 20_000, scrubbing: false)
+        #expect(w.model.transcripts.isEmpty)
+        w.model.move(to: B + 19_999, scrubbing: false)
+        #expect(w.model.transcripts == [own])
+        await w.openScreen(0)
+        #expect(w.model.transcripts.isEmpty)
+    }
+
+    @Test func aResultsTranscriptIsOfferedOnce() async {
+        // The fake daemon's mic segment has the id 1.
+        await w.model.open(.audio(ms: B, segment: PlaybackSegment(id: 1, startMs: B, endMs: B + 20_000, source: "mic")))
+        await w.settle()
+        #expect(w.model.transcripts.map(\.id) == [1])
+    }
+
     @Test(arguments: [true, false]) func skipNeverGoesBack(fails: Bool) async {
         w.sounds = [range(30_000, 60_000)]
         await w.openAudio()
@@ -683,6 +766,21 @@ struct LookbackModelPictureTests {
         #expect(w.model.displayId == "2")
     }
 
+    /// The day is held from before display 1 went away and 2 took over.
+    @Test(arguments: [true, false]) func anAudioResultInAnOpenPlayerFindsANewDisplay(works: Bool) async {
+        w.displays = ["1": [range(-600_000, 100_000)], "2": [range(100_000, 600_000)]]
+        w.nowMs = B + 50_000
+        await w.openScreen()
+        #expect(await w.shows(0))
+        w.nowMs = B + 400_000
+        w.mainDisplay = "2"
+        if !works { w.source.timeline = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) } }
+        await w.openAudio(300_000)
+        #expect(w.model.displayId == (works ? "2" : "1"))
+        #expect(w.model.isAtATime)
+        if works { #expect(await w.shows(300_000)) }
+    }
+
     @Test func anAudioResultWithNoDisplayRecordedShowsABreak() async {
         w.displays = ["1": [range(-600_000, -10_000)], "2": [range(-600_000, -10_000)]]
         w.memory.lastDisplayId = "2"
@@ -752,6 +850,38 @@ struct LookbackModelPictureTests {
         #expect(w.model.picture == .removed)
         #expect(w.model.image == nil)
         #expect(w.decoded.isEmpty)
+    }
+
+    @Test(arguments: [(-1, 0), (-2, -2_000), (1, 2_000)]) func aStepFromARemovedRowMissesNoPicture(
+        count: Int, shown: Int64
+    ) async {
+        await w.model.open(.screen(rowId: 5, displayId: "1", ms: B + 1_000))
+        await w.settle()
+        #expect(w.model.picture == .removed)
+        w.model.step(by: count)
+        #expect(await w.shows(shown))
+    }
+
+    /// The first picture after a removed one can stand for its time too.
+    @Test(arguments: [(1, 2_000), (2, 4_000), (-1, -2_000)]) func aStepFromARemovedRowSeesALaterPictureInItsPlace(
+        count: Int, shown: Int64
+    ) async {
+        let page = w.source.frames
+        w.source.frames = { ask in
+            let reply = try page(ask)
+            return FramePage(frames: reply.frames.compactMap { frame in
+                if frame.shownFromMs == B { return nil }
+                guard frame.shownFromMs == B + 2_000 else { return frame }
+                return ScreenFrame(
+                    path: frame.path, mediaOffsetMs: 0, shownFromMs: B, shownToMs: frame.shownToMs,
+                    capturedAtMs: frame.capturedAtMs, screenshotId: frame.screenshotId, appName: nil, windowTitle: nil)
+            }, completeToMs: reply.completeToMs, more: false)
+        }
+        await w.model.open(.screen(rowId: 5, displayId: "1", ms: B + 1_000))
+        await w.settle()
+        #expect(w.model.picture == .removed)
+        w.model.step(by: count)
+        #expect(await w.shows(shown))
     }
 
     @Test func aRowSharingItsTimeIsNotRemoved() async {
@@ -992,6 +1122,40 @@ struct LookbackModelPictureTests {
         await w.settle()
         #expect(w.source.timelineAsks.count == 3)
         #expect(w.source.timelineAsks.last?.from == B - 25 * LookbackWorld.day - 10 * 3_600_000)
+    }
+
+    /// Recording stopped `ago` seconds before the present.
+    @Test(arguments: [1, 5, 15, 30, 45, 59, 90]) func aStepBackFromThePresentGoesToTheNewestPicture(ago: Int64) async {
+        w.runs = [range(-600_000, 0)]
+        w.displays = ["1": w.runs]
+        w.nowMs = B + ago * 1_000
+        await w.openScreen(-300_000)
+        w.model.move(to: w.nowMs, scrubbing: false)
+        await w.settle()
+        w.nowMs += 1_000
+        w.model.step(by: -1)
+        #expect(await w.shows(-2_000))
+        w.model.step(by: -1)
+        #expect(await w.shows(-4_000))
+    }
+
+    @Test(arguments: [1, -1]) func aStepWhoseRequestFailsStays(count: Int) async {
+        await w.openScreen(-300_000)
+        let frames = w.source.frames
+        w.source.frames = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        w.model.move(to: B + 300_000, scrubbing: false)
+        await w.settle()
+        // The step's first request fails, and any after it would work.
+        var failed = false
+        w.source.frames = { ask in
+            defer { failed = true }
+            if !failed { throw IPCError.daemonError("made up", code: .invalidRequest) }
+            return try frames(ask)
+        }
+        w.model.step(by: count)
+        await w.settle()
+        #expect(failed)
+        #expect(w.at == 300_000)
     }
 
     @Test func aStepPassesAPictureThatStoodForLong() async {
@@ -1276,6 +1440,46 @@ struct LookbackModelErrorTests {
         #expect(asks.count <= 2)
         #expect(asks.last?.from == B + 270_000)
         #expect(await w.shows(300_000))
+    }
+
+    /// The daemon leaves the player out of captures on each of these.
+    @Test func aRefreshAsksInEveryState() async {
+        func asks(_ state: Comment) async {
+            let before = w.source.timelineAsks.count
+            let refresh = Task { await w.model.refreshLive() }
+            await w.settle()
+            #expect(w.source.timelineAsks.count > before, state)
+            _ = refresh
+        }
+        await asks("before anything is open")
+        let held = HeldRead()
+        w.source.heldFrames = [0: held]
+        let open = Task { await w.model.open(.screen(rowId: 0, displayId: "1", ms: B)) }
+        await w.settle()
+        #expect(w.model.phase == .opening)
+        await asks("while opening")
+        await held.release()
+        await open.value
+        #expect(w.model.phase == .paused)
+        await asks("while paused")
+        w.model.play()
+        await asks("while playing")
+        await w.model.connectionChanged(false)
+        await asks("while waiting for the daemon")
+        w.source.frames = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await w.model.open(.screen(rowId: 0, displayId: "1", ms: B))
+        #expect(w.model.phase == .failed("Couldn't load this recording"))
+        await asks("after a failed open")
+    }
+
+    @Test func tryAgainAfterAFailedOpenAsksToBeLeftOut() async {
+        let frames = w.source.frames
+        w.source.frames = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await w.openScreen()
+        w.source.frames = frames
+        await w.model.tryAgain()
+        #expect(await w.shows(0))
+        #expect(w.source.timelineAsks.map(\.opening) == [true, true])
     }
 
     @Test func anEmptyStoreSaysNothingRecorded() async {
@@ -1587,6 +1791,31 @@ struct LookBackTests {
         #expect(w.model.phase == .paused)
         #expect(w.at == 599_999)
         #expect(w.isNotRecorded)
+    }
+
+    @Test func aFailedLookBackAsksToBeLeftOutAgain() async {
+        w.newestPictures = ["1": B + 100_000]
+        await lookBack(pointer: "1")
+        let timeline = w.source.timeline
+        w.source.timeline = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await lookBack(pointer: "1")
+        #expect(w.model.phase == .failed(LookbackCopy.couldNotOpen))
+        w.source.timeline = timeline
+        let before = w.source.timelineAsks.count
+        await w.model.tryAgain()
+        #expect(await w.shows(100_000))
+        #expect(w.source.timelineAsks[before].opening)
+    }
+
+    @Test func lookBackDropsTheOldResultsTranscript() async {
+        let own = PlaybackSegment(id: 9, startMs: B, endMs: B + 200_000, source: "mic")
+        await w.model.open(.audio(ms: B, segment: own))
+        await w.settle()
+        #expect(w.model.transcripts.contains(own))
+        w.newestPictures = ["1": B + 100_000]
+        await lookBack(pointer: "1")
+        #expect(w.at == 100_000)
+        #expect(!w.model.transcripts.contains(own))
     }
 
     /// The window is open, and the held timeline is 30 s old.

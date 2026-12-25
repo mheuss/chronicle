@@ -49,8 +49,9 @@ pub enum Request {
     GetScreenTimeline {
         from_ms: i64,
         to_ms: i64,
-        /// Set once, by a player that is opening. The reply then waits up to
-        /// 500 ms for the daemon to leave ChronicleUI out of its captures.
+        /// Set by a player that opens, and again after it reconnects. The reply
+        /// then waits up to 500 ms for the daemon to leave ChronicleUI out of
+        /// its captures.
         #[serde(default)]
         opening: bool,
     },

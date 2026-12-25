@@ -74,8 +74,12 @@ struct ChronicleApp: App {
                 .environment(searchFilter)
                 .environment(background)
                 .frame(minWidth: 640, minHeight: 640)
+                .background(RememberedSize(name: LookbackWindow.id))
         }
         .windowResizability(.contentMinSize)
+        .defaultWindowPlacement { _, context in
+            WindowPlacement(size: LookbackWindow.defaultSize(within: context.defaultDisplay.visibleRect.size))
+        }
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
 

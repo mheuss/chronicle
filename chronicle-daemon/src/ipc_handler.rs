@@ -259,8 +259,8 @@ fn range_reply(p: chronicle_storage::PreparedRange) -> Response {
 const CAPTURE_INTERVAL_MS: i64 = (chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS * 1_000.0) as i64;
 
 /// Longest reply to a screen request, in bytes of JSON. ChronicleUI ends the
-/// connection on a line longer than its `maxResponseSize`, so that has to be
-/// larger than this before the UI sends these requests.
+/// connection on a line longer than its `maxResponseSize`, so that has to
+/// stay larger than this.
 const MAX_SCREEN_REPLY: usize = 512 * 1024;
 /// Room for a frames reply around its list.
 const FRAMES_ENVELOPE: usize = 128;

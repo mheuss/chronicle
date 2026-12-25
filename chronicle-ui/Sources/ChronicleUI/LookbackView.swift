@@ -235,7 +235,8 @@ struct LookbackView: View {
         }
     }
 
-    /// Moves through time over the picture too. A click there does nothing.
+    /// Moves through time over the picture too. A click there only gives the strip
+    /// the focus.
     private var timeEvents: some View {
         StripEvents(takesClicks: false, pressed: focusStrip, handle: strip.handle, dragEnded: strip.endPan)
             .accessibilityHidden(true)
@@ -274,7 +275,10 @@ struct LookbackView: View {
             iconButton("Next picture", "forward.frame") { model.step(by: 1) }
             iconButton("Zoom out", "minus.magnifyingglass") { strip.zoom(by: 1 / StripControl.zoomStep) }
             iconButton("Zoom in", "plus.magnifyingglass") { strip.zoom(by: StripControl.zoomStep) }
-            Button(model.actualSize ? "Fit" : "Actual size") { model.actualSize.toggle() }
+            Button(model.actualSize ? "Fit" : "Actual size") {
+                scroller.forget()
+                model.actualSize.toggle()
+            }
                 .keyboardShortcut(model.actualSize ? "9" : "0", modifiers: .command)
                 .accessibilityValue(model.actualSize ? "Shown at actual size" : "Shown to fit")
                 .labelStyle(.titleOnly)

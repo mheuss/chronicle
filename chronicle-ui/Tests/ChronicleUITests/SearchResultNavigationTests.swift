@@ -9,7 +9,7 @@ struct SearchResultNavigationTests {
     ) -> SearchHit {
         SearchHit(
             id: id, source: source, timestampMs: timestampMs, appName: nil, appBundleId: nil,
-            windowTitle: nil, imagePath: nil, displayId: displayId, endTimestampMs: nil,
+            windowTitle: nil, displayId: displayId, endTimestampMs: nil,
             audioSource: nil, snippet: "", rank: 0, wordsTogether: together
         )
     }
@@ -60,6 +60,11 @@ struct SearchResultNavigationTests {
 
     @Test func anAudioHitTargetsItsTime() {
         #expect(SearchPopoverView.target(for: hit(.audio, id: 9, timestampMs: 1_234)) == .audio(ms: 1_234))
+        let whole = SearchHit(
+            id: 9, source: .audio, timestampMs: 1_234, appName: nil, appBundleId: nil, windowTitle: nil,
+            displayId: nil, endTimestampMs: 5_000, audioSource: "mic", snippet: "", rank: 0, wordsTogether: nil)
+        #expect(SearchPopoverView.target(for: whole) == .audio(
+            ms: 1_234, segment: PlaybackSegment(id: 9, startMs: 1_234, endMs: 5_000, source: "mic")))
     }
 
     @Test func anUnknownHitOpensNothing() {

@@ -26,6 +26,14 @@ struct LookbackRequestsTests {
 @Suite("Look Back window", .watchdog)
 @MainActor
 struct LookbackWindowTests {
+    @Test(arguments: [
+        (CGSize(width: 1_728, height: 1_079), CGSize(width: 1_200, height: 900)),
+        (CGSize(width: 1_280, height: 707), CGSize(width: 1_200, height: 707)),
+        (CGSize(width: 1_024, height: 1_300), CGSize(width: 1_024, height: 900)),
+    ]) func theDefaultSizeFitsTheScreen(visible: CGSize, size: CGSize) {
+        #expect(LookbackWindow.defaultSize(within: visible) == size)
+    }
+
     @Test func theWindowTakesTheFirstRequestAndTheNext() async {
         let requests = LookbackRequests()
         requests.request(.audio(ms: 1))

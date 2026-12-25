@@ -484,7 +484,7 @@ final class DaemonConnection {
 
     /// What was recorded on each display, for at most 24 h. With `opening`, the
     /// daemon waits up to 500 ms to leave this app out of its captures. Pass it
-    /// only on a player's first request.
+    /// when a player opens, and after a lost connection or a failed open.
     func getScreenTimeline(fromMs: Int64, toMs: Int64, opening: Bool) async throws -> ScreenTimeline {
         struct Req: Codable, Sendable {
             let type: String
@@ -1234,7 +1234,6 @@ struct SearchHit: Codable, Sendable, Hashable {
     let appName: String?
     let appBundleId: String?
     let windowTitle: String?
-    let imagePath: String?
     /// The display a screen hit came from. Nil for an audio hit or an older daemon.
     let displayId: String?
     let endTimestampMs: Int64?

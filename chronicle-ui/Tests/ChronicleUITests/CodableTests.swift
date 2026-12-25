@@ -387,7 +387,6 @@ struct CodableTests {
         #expect(hit.timestampMs == 1_700_000_000_000)
         #expect(hit.appName == "Terminal")
         #expect(hit.snippet == "hello <b>world</b>")
-        #expect(hit.imagePath == "/x.heif")
         #expect(hit.endTimestampMs == nil, "a payload without the new keys still decodes")
         #expect(hit.audioSource == nil)
     }
@@ -407,7 +406,6 @@ struct CodableTests {
         let resp = try decoder.decode(SearchResponse.self, from: Data(json.utf8))
         let hit = try #require(resp.hits.first)
         #expect(hit.source == .audio)
-        #expect(hit.imagePath == nil)
         #expect(hit.endTimestampMs == 1_700_000_030_000)
         #expect(hit.audioSource == "mic")
     }

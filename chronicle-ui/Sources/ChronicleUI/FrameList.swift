@@ -38,11 +38,11 @@ final class FrameList {
     private var stepped = FrameLayer()
     /// The step of the time `stepped` counts as loaded.
     private var steppedBy: Int64 = 0
-    /// Where to ask again when the exact frames end at the present: the start of
-    /// the last one, since it grows and a later picture can still land in it. An
-    /// edge refresh that stops early leaves the place it reached. Any other exact
-    /// load that goes past it and ends short of the present clears it.
+    /// Where an edge refresh asks from: the last frame's start, since a later picture
+    /// can still land in it, or the place that a refresh which stopped early reached.
     private var edgeMs: Int64?
+    /// How far the reply that set `edgeMs` reached. It had no picture after its last.
+    private var edgeReplyEndMs: Int64?
     /// The positions after an ask ahead that send no other.
     private var askedAhead: ClockRange?
     /// Raised by a reset, so a reply to an older request is dropped.
@@ -64,7 +64,6 @@ final class FrameList {
         exact.frame(at: ms) ?? stepped.frame(at: ms)
     }
 
-    /// The next frames that start after `ms`.
     func upcoming(after ms: Int64, count: Int) -> [ScreenFrame] {
         let both = exact.frames(after: ms, count: count) + stepped.frames(after: ms, count: count)
         return Array(both.sorted { $0.shownFromMs < $1.shownFromMs }.prefix(count))
@@ -82,7 +81,12 @@ final class FrameList {
     /// The last exact frame that starts before `ms`, or nil when time in between
     /// is not held.
     func previous(before ms: Int64) -> ScreenFrame? {
-        exact.lastFrame(before: ms).flatMap { exact.end(from: $0.shownFromMs) >= ms ? $0 : nil }
+        guard let frame = exact.lastFrame(before: ms) else { return nil }
+        let end = exact.end(from: frame.shownFromMs)
+        if end >= ms { return frame }
+        // Time after the edge is not held, though the last reply knew it.
+        guard let edgeMs, let edgeReplyEndMs, end >= edgeMs, edgeReplyEndMs >= ms else { return nil }
+        return frame
     }
 
     // MARK: Loading
@@ -117,6 +121,7 @@ final class FrameList {
         exact = FrameLayer()
         stepped = FrameLayer()
         edgeMs = nil
+        edgeReplyEndMs = nil
         askedAhead = nil
         waiting?.turn.resume(returning: false)
         waiting = nil
@@ -190,11 +195,14 @@ final class FrameList {
             changed = exact.insert(page.frames, fromMs: from, toMs: completeTo, wholeTo: wholeTo)
             if isAtPresent {
                 edgeMs = edge
+                edgeReplyEndMs = completeTo
             } else if wanted.kind == .edge {
                 // The next refresh goes on from here if this one stops.
                 edgeMs = wholeTo
+                edgeReplyEndMs = nil
             } else if let old = edgeMs, from <= old, old < wholeTo {
                 edgeMs = nil
+                edgeReplyEndMs = nil
             }
         } else {
             if wanted.stepMs != steppedBy {
@@ -262,7 +270,6 @@ private struct FrameLayer {
         held = held.flatMap { $0.without(range) }
     }
 
-    /// The index of the first frame that starts after `ms`.
     private func firstIndex(after ms: Int64) -> Int {
         var low = 0
         var high = frames.count

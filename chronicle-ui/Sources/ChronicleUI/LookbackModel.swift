@@ -16,7 +16,7 @@ final class LookbackModel {
     /// Where to open.
     enum Target: Equatable, Sendable {
         case screen(rowId: Int64, displayId: String?, ms: Int64)
-        case audio(ms: Int64)
+        case audio(ms: Int64, segment: PlaybackSegment? = nil)
         /// The newest picture. `pointer` is the display the pointer is on.
         case latest(pointer: String?)
     }
@@ -43,6 +43,8 @@ final class LookbackModel {
 
     /// How long the clock waits for sound after Play or a move.
     static let soundWait: Duration = .seconds(2)
+    /// How long playback goes on after a failed sound request before the next one.
+    static let soundRetry: Duration = .seconds(30)
     /// How long before a resume time its sound is asked for.
     static let resumeLeadMs: Int64 = 5_000
     /// Reported sound runs about 90 ms behind the clock after a join, and a
@@ -96,17 +98,27 @@ final class LookbackModel {
         return ms.flatMap { $0 > positionMs ? $0 : nil }
     }
 
-    /// Set when a sound request failed.
     var soundNotice: String? {
-        if case .failed = sound?.state { LookbackCopy.noSound } else { nil }
+        if case .failed = sound?.state { return LookbackCopy.noSound }
+        return isRetryingSound && sound?.state == .preparing ? LookbackCopy.noSound : nil
     }
 
-    /// The segments that sound at the current time, for the Transcript button.
-    var transcripts: [PlaybackSegment] { sound?.segments(at: positionMs) ?? [] }
+    /// The segments that sound at the current time, for the Transcript button. The
+    /// opened result's own is there even when its sound can't be loaded.
+    var transcripts: [PlaybackSegment] {
+        let loaded = sound?.segments(at: positionMs) ?? []
+        guard isAtATime, let own = resultSegment, own.startMs <= positionMs, positionMs < own.endMs,
+              !loaded.contains(where: { $0.id == own.id }) else { return loaded }
+        return loaded + [own]
+    }
 
     private var sound: PlaybackController?
     /// The resume time shown while its sound loads.
     private var pendingSkipMs: Int64?
+    /// Sound is asked for again after a failure, and nothing has come yet.
+    private var isRetryingSound = false
+    /// The segment of the audio result opened last.
+    private var resultSegment: PlaybackSegment?
 
     @ObservationIgnored private let source: any LookbackSource
     @ObservationIgnored private let loader: FrameLoader
@@ -134,8 +146,8 @@ final class LookbackModel {
     }
     /// What to open when the connection is back. It stays until an open succeeds.
     @ObservationIgnored private var reopen: Reopen?
-    /// No request with `opening` was answered since the last close or lost
-    /// connection.
+    /// The next open asks with `opening`. Set again by a close, a lost connection
+    /// or a failed open.
     @ObservationIgnored private var needsOpening = true
 
     @ObservationIgnored private let soundRequests = NewestRequest()
@@ -147,6 +159,8 @@ final class LookbackModel {
     @ObservationIgnored private var soundIsElsewhere = false
     /// Counts the loads around a new time, so an old one's failure is ignored.
     @ObservationIgnored private var pictureLoads = 0
+    /// The uptime at which failed sound is asked for again.
+    @ObservationIgnored private var soundRetryAt: Duration?
     /// The uptime at which the clock stops waiting for sound.
     @ObservationIgnored private var waitingForSoundUntil: Duration?
     /// The sound's position when it was last loaded, sought or read, so only
@@ -202,10 +216,13 @@ final class LookbackModel {
         reopen = .target(target)
         switch target {
         case .screen(let rowId, let displayId, let ms):
+            resultSegment = nil
             await open(at: ms, displayId: displayId, rowId: rowId, plays: false)
-        case .audio(let ms):
+        case .audio(let ms, let segment):
+            resultSegment = segment
             await open(at: ms, displayId: nil, rowId: nil, plays: true)
         case .latest(let pointer):
+            resultSegment = nil
             await openLatest(pointer: pointer)
         }
     }
@@ -241,6 +258,8 @@ final class LookbackModel {
 
     /// A lost connection leaves the player opening. The next one opens it again.
     private func openingFailed(_ error: any Error) {
+        // The next open asks the daemon again to leave the player out of captures.
+        needsOpening = true
         if (error as? IPCError)?.isConnectionLoss != true { phase = .failed(LookbackCopy.couldNotOpen) }
     }
 
@@ -252,7 +271,10 @@ final class LookbackModel {
         clock = LookbackClock(positionMs: ms)
         positionMs = ms
         do {
+            let isFresh = needsOpening
             try await timeline.load(around: ms, opening: needsOpening)
+            // A held day can be from before the result was recorded.
+            if !isFresh, !timeline.isKnown(at: ms) { try? await timeline.refresh(around: ms) }
             guard mine == generation else { return }
             needsOpening = false
             guard timeline.hasRecording else {
@@ -319,6 +341,7 @@ final class LookbackModel {
     func close() {
         reopen = nil
         typedMs = nil
+        resultSegment = nil
         release()
         loader.empty()
         needsOpening = true
@@ -560,7 +583,7 @@ final class LookbackModel {
         }
     }
 
-    /// Follows the sound and applies the rules at breaks. The view calls it 10
+    /// Follows the sound and applies the rules at breaks. The window calls it 10
     /// times a second while the player plays.
     func tick() {
         guard phase == .playing, !isScrubbing, !isCheckingEnd else { return }
@@ -577,7 +600,9 @@ final class LookbackModel {
 
     // MARK: Sound
 
-    private func loadSound(at ms: Int64, showing skip: Int64? = nil) {
+    private func loadSound(at ms: Int64, showing skip: Int64? = nil, isRetry: Bool = false) {
+        isRetryingSound = isRetry
+        soundRetryAt = nil
         soundIsElsewhere = false
         pendingSkipMs = skip
         soundAskedMs = ms
@@ -624,6 +649,7 @@ final class LookbackModel {
             if soundAskedMs > ms { waitingForSoundUntil = nil }
         case .ready:
             guard let sound else { break }
+            isRetryingSound = false
             if sound.isPlaying {
                 pendingSkipMs = nil
             } else if sound.positionMs <= ms {
@@ -634,9 +660,15 @@ final class LookbackModel {
                 waitingForSoundUntil = nil
             }
         case .stopped(let stop):
+            isRetryingSound = false
             waitingForSoundUntil = nil
             askForNextSound(after: stop, at: ms)
-        case .idle, .failed, nil:
+        case .failed:
+            waitingForSoundUntil = nil
+            let retryAt = soundRetryAt ?? uptime() + Self.soundRetry
+            soundRetryAt = retryAt
+            if uptime() >= retryAt { loadSound(at: ms, isRetry: true) }
+        case .idle, nil:
             waitingForSoundUntil = nil
         }
         if let until = waitingForSoundUntil, uptime() < until { return }
@@ -696,18 +728,15 @@ final class LookbackModel {
         }
     }
 
-    /// The window calls this every 30 s while it is visible.
+    /// The window calls this every 30 s while it is visible. The request goes out in
+    /// every state, since the daemon uses it to leave the player out of captures.
     func refreshLive() async {
         let mine = generation
-        if phase == .nothingRecorded {
-            await timeline.refreshLive()
-            if mine == generation, timeline.hasRecording { await tryAgain() }
-            return
-        }
-        guard isAtATime, reopen == nil else { return }
         let before = timeline.run(at: positionMs)?.toMs
         await timeline.refreshLive()
         guard mine == generation else { return }
+        if phase == .nothingRecorded, timeline.hasRecording { return await tryAgain() }
+        guard isAtATime, reopen == nil else { return }
         if timeline.run(at: positionMs)?.toMs != before { try? await frames?.refreshEdge() }
         guard mine == generation else { return }
         // A request that failed is sent again here.
@@ -833,12 +862,20 @@ final class LookbackModel {
         pause()
         endIntent()
         let mine = intent
-        if abs(count) == 1, let frame = heldNeighbor(of: positionMs, forward: count > 0, in: frames) {
+        var start = positionMs, steps = abs(count)
+        // The picture that stands where a removed one was has not been shown yet.
+        if let removed, let frame = frames.frame(at: start),
+           count < 0 ? frame.capturedAtMs < removed.ms : frame.capturedAtMs > removed.ms {
+            if count < 0 { start = frame.shownFromMs }
+            steps -= 1
+            if steps == 0 { return move(to: start, scrubbing: false) }
+        }
+        if steps == 1, let frame = heldNeighbor(of: start, forward: count > 0, in: frames) {
             return move(to: frame.shownFromMs, scrubbing: false)
         }
         Task {
-            var ms = positionMs
-            for _ in 0..<abs(count) {
+            var ms = start
+            for _ in 0..<steps {
                 let frame = await neighbor(of: ms, forward: count > 0, displayId: displayId, in: frames, intent: mine)
                 guard mine == intent else { return }
                 guard let frame else { break }
@@ -865,7 +902,11 @@ final class LookbackModel {
             let from = forward ? ms : max(0, ms - length)
             var to = forward ? ms + length : ms
             guard from < to, from < nowMs else { return nil }
-            try? await frames.load(fromMs: from, toMs: to, stepMs: 0)
+            do {
+                try await frames.load(fromMs: from, toMs: to, stepMs: 0)
+            } catch {
+                return nil
+            }
             if forward {
                 if let frame = frames.frame(at: ms), frame.shownFromMs > start { return frame }
                 if let frame = frames.next(after: ms) { return frame }
