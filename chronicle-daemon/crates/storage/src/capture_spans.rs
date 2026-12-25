@@ -202,10 +202,10 @@ mod tests {
             .unwrap();
         const WRITES: u64 = 100;
         let start = std::time::Instant::now();
-        for i in 0..WRITES {
+        for _ in 0..WRITES {
             for (s, id) in spans.iter_mut().zip(&ids) {
                 s.id = Some(*id);
-                s.end += 30_000 * i as i64;
+                s.end += 30_000;
             }
             write(&conn, &spans).unwrap();
         }

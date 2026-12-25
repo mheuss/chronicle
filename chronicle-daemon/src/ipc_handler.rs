@@ -2582,7 +2582,7 @@ mod tests {
         assert_eq!(prepare(&handler, id, start), prepare(&handler, id, start));
     }
 
-    /// A missing file is the case whose storage error names the Opus path.
+    /// The Opus path is in the stored row, and must not reach the reply.
     #[tokio::test(flavor = "multi_thread")]
     async fn prepare_playback_error_does_not_name_the_opus_path() {
         let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
