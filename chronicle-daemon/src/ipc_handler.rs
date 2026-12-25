@@ -15,13 +15,15 @@ use crate::capture_supervisor::CapturePhase;
 use crate::pipeline::counters::PipelineCounters;
 use crate::provisioning::TranscriptionStatusCell;
 
-/// How long a playback prepare waits for a requested exclusion refresh.
+/// How long a playback prepare or an opening player waits for a requested
+/// exclusion refresh.
 const UI_REFRESH_WAIT: Duration = Duration::from_millis(500);
 /// Clock times a range request may start at: from 1970 to the year 10000.
 const CLOCK_MS: std::ops::Range<i64> = 0..253_402_300_800_000;
 
 /// Counts exclusion refreshes asked for and finished. The main loop runs
-/// them; a playback prepare waits for the ones asked for before it.
+/// them; a playback prepare or an opening player waits for the ones asked for
+/// before it.
 pub(crate) struct UiRefresh {
     requested: AtomicU64,
     completed: tokio::sync::watch::Sender<u64>,
@@ -195,8 +197,8 @@ pub struct DaemonHandler {
     /// store, so a real accept/reject replies in microseconds.
     model_reply_timeout: Duration,
     /// Exclusion refreshes, requested on every accepted IPC connection, and by
-    /// a search or playback prepare while ChronicleUI is not known to be
-    /// excluded.
+    /// a search, screen timeline request or playback prepare while ChronicleUI
+    /// is not known to be excluded.
     ui_refresh: Arc<UiRefresh>,
     /// Held while the retention setting changes and `storage_status` follows.
     retention_lock: Arc<tokio::sync::Mutex<()>>,
@@ -247,12 +249,13 @@ fn range_reply(p: chronicle_storage::PreparedRange) -> Response {
 const CAPTURE_INTERVAL_MS: i64 = (chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS * 1_000.0) as i64;
 
 /// Longest reply to a screen request, in bytes of JSON. ChronicleUI ends the
-/// connection on a line longer than its limit.
+/// connection on a line longer than its `maxResponseSize`, so that has to be
+/// larger than this before the UI sends these requests.
 const MAX_SCREEN_REPLY: usize = 512 * 1024;
 /// Room for a frames reply around its list.
 const FRAMES_ENVELOPE: usize = 128;
-/// Longest app name or window title in a frame. macOS sets no limit, and one
-/// frame must always fit.
+/// Longest app name or window title in a frame. The stored ones have no limit,
+/// and one frame must always fit.
 const MAX_TITLE_CHARS: usize = 1_000;
 
 fn json_len(json: serde_json::Result<Vec<u8>>) -> usize {
@@ -430,8 +433,6 @@ impl DaemonHandler {
                     CAPTURE_INTERVAL_MS,
                 ))
             })?;
-            // A shorter range that still reaches now holds as much as the whole
-            // one, so it never fits. A cut always ends before now.
             let reply = timeline_reply(found, end < to_ms);
             if end - from_ms <= 1 || json_len(serde_json::to_vec(&reply)) <= MAX_SCREEN_REPLY {
                 return Ok(reply);

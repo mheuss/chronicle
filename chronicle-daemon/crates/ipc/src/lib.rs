@@ -140,8 +140,8 @@ pub enum ErrorCode {
     /// malformed JSON, unknown `type`, or schema mismatch. Also sent when a
     /// valid request could not be carried out, such as `get_audio_segment` or
     /// `prepare_playback` failing in storage. Most messages name the request.
-    /// `prepare_playback` and `prepare_playback_range` send a fixed message and
-    /// log the cause.
+    /// `prepare_playback`, `prepare_playback_range`, `get_screen_timeline` and
+    /// `get_frames` send a fixed message and log the cause.
     InvalidRequest,
 }
 
@@ -256,7 +256,7 @@ pub enum Response {
         ok: bool,
         frames: Vec<Frame>,
         /// Every frame up to this time is in the list. It is before `to_ms`
-        /// when the list was cut, or when `to_ms` is still to come.
+        /// only when the list was cut or `to_ms` is still to come.
         complete_to_ms: i64,
         /// True when the list was cut. Ask again from `complete_to_ms` for the rest.
         more: bool,
@@ -582,7 +582,7 @@ pub enum BreakReason {
     Fault,
     Quit,
     ClockChanged,
-    /// Another display was recorded after this one stopped, and this one was not.
+    /// Another display was recorded during the break, and this one was not.
     DisplayNotRecorded,
 }
 
@@ -623,7 +623,7 @@ pub struct DisplayTimeline {
 /// `complete_to_ms`, and "the range" below means that part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenTimeline {
-    /// Before `to_ms` when the reply was cut to fit, or when `to_ms` is still to
+    /// Before `to_ms` only when the reply was cut to fit or `to_ms` is still to
     /// come.
     pub complete_to_ms: i64,
     /// True when the reply was cut. Ask again from `complete_to_ms` for the rest.
