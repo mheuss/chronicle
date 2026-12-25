@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -193,6 +194,9 @@ impl DirSize {
 pub struct MediaManager {
     base_dir: PathBuf,
     canonical_base: PathBuf,
+    /// Every folder `allocate_path` has returned a path in, resolved. Clones
+    /// share it. It grows by one folder per media type and day.
+    write_folders: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl MediaManager {
@@ -207,6 +211,7 @@ impl MediaManager {
         Ok(Self {
             base_dir,
             canonical_base,
+            write_folders: Arc::default(),
         })
     }
 
@@ -341,6 +346,35 @@ impl MediaManager {
         }
     }
 
+    /// Delete a file that no database row names, unless this process may be
+    /// writing in its folder. Returns the bytes freed, or `None` if it kept the
+    /// file.
+    ///
+    /// Every media file is written to a path from [`MediaManager::allocate_path`],
+    /// which records the folder first. In any other folder the file is from an
+    /// earlier process. The daemon's instance lock means that process has ended,
+    /// so no row for the file can still arrive. The folder counts and not the
+    /// file name, because ImageIO writes a hidden file with another name and
+    /// then renames it.
+    pub(crate) fn delete_orphan(&self, path: &Path) -> Result<Option<u64>> {
+        let Some(Ok(folder)) = path.parent().map(std::fs::canonicalize) else {
+            return Ok(None);
+        };
+        // Held over the delete, so `allocate_path` can't return a path here
+        // between the check and the delete.
+        let write_folders = self.write_folders();
+        if write_folders.contains(&folder) {
+            return Ok(None);
+        }
+        self.delete_file(path).map(Some)
+    }
+
+    fn write_folders(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
+        self.write_folders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Set owner-only permissions (0o600) on an existing file.
     /// Use after external writes (e.g. encode_heif) that bypass MediaManager.
     ///
@@ -417,7 +451,8 @@ impl MediaManager {
     }
 
     /// Allocate a canonical file path under base_dir/subdir/YYYY/MM/DD/.
-    /// Creates parent directories with mode 0o700.
+    /// Creates parent directories with mode 0o700. From here on, the orphan
+    /// sweep deletes nothing in that folder.
     pub fn allocate_path(
         &self,
         subdir: &str,
@@ -444,7 +479,9 @@ impl MediaManager {
                 "path escaped storage root".into(),
             ));
         }
-        Ok(canonical_parent.join(format!("{}_{}.{}", timestamp, id, ext)))
+        let path = canonical_parent.join(format!("{}_{}.{}", timestamp, id, ext));
+        self.write_folders().insert(canonical_parent);
+        Ok(path)
     }
 }
 
@@ -510,6 +547,34 @@ fn dir_size_recursive(dir: &Path, size: &mut DirSize) {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_path_request_waits_for_an_orphan_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let deleting = mgr.write_folders();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request = std::thread::spawn({
+            let mgr = mgr.clone();
+            move || tx.send(mgr.allocate_path("audio", 1_000, "mic", "opus").unwrap())
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(deleting);
+
+        let path = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        request.join().unwrap().unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        assert_eq!(mgr.delete_orphan(&path).unwrap(), None);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn an_orphan_is_kept_when_its_folder_cannot_be_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let path = dir.path().join("audio/gone/a.opus");
+        assert_eq!(mgr.delete_orphan(&path).unwrap(), None);
+    }
 
     #[test]
     fn write_file_sets_owner_only_permissions() {

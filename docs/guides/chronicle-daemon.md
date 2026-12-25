@@ -81,28 +81,24 @@ flowchart TD
    logs both. `run` seeds the supervisor's `sr_denied` gate from that read.
    The daemon keeps running and serves search. Capture
    starts once a helper read says the grant is there (CHR-96).
-7. `Storage::open()` — opens/migrates SQLite database
-8. `storage.sweep_orphans()` — the startup orphan sweep. It walks the media
-   directory and deletes files that have no database row. It runs before
-   capture starts, so this process writes no media while it walks. The
-   instance lock from step 4 keeps a second daemon from sweeping at the same
-   time.
-9. `storage.status()` — primes the storage status snapshot so the first
+7. `Storage::open()` — opens/migrates SQLite database, and logs how long that
+   took
+8. `storage.status()` — primes the storage status snapshot so the first
    `Status` request doesn't see zeros. If the read fails, the snapshot keeps
    zero counters until a refresh succeeds. The disk use is the total an earlier
    run saved. With none saved, or a saved 0, this step walks the media folders
-   once and logs how long that took. The task in step 15 corrects the total and
+   once and logs how long that took. The task in step 14 corrects the total and
    refreshes the snapshot every 30 seconds. See "How disk use is counted" in
    [the storage guide](storage-engine.md).
-10. `IpcServer::start()` — starts the Unix-socket request server. After the
+9. `IpcServer::start()` — starts the Unix-socket request server. After the
    bind and before it accepts connections, it writes `ipc.secret` next to the
    socket through the `PeerAuthenticator`. Startup fails if that write fails.
    The sleep and wake observer and the screen lock watcher start earlier in
    `run()`, before it.
-11. `AudioPipeline::create()` — prepares the audio handler, dispatch queue, and
+10. `AudioPipeline::create()` — prepares the audio handler, dispatch queue, and
    encoding thread used by ScreenCaptureKit audio callbacks. The microphone tap
    is built later, when the mic is first turned on.
-12. `CaptureSupervisor::reconcile()` — starts the capture runtime, unless
+11. `CaptureSupervisor::reconcile()` — starts the capture runtime, unless
    capture is paused in settings or the screen is locked. A locked boot waits
    for the unlock. The runtime is `CaptureEngine` plus
    `capture_store_loop` (Task A), started and stopped as one unit. `ocr_loop`
@@ -112,14 +108,17 @@ flowchart TD
    retried every 30 seconds until a start succeeds or a stop reason holds.
    Before the first successful start, a failed start that may have left
    streams running exits the daemon with status 3.
-13. Starts the audio bridge thread and spawns the drop reporter.
-14. `provisioning::boot()` — loads the configured whisper model. This step is
+12. Starts the audio bridge thread and spawns the drop reporter.
+13. `provisioning::boot()` — loads the configured whisper model. This step is
     awaited, so a slow model load delays everything after it, including
     `audio_store_loop` and the event loop.
-15. Spawns the rest of the background work: `transcribe_loop`, the
+14. Spawns the rest of the background work: `transcribe_loop`, the
     transcription backfill, the OCR backfill, `audio_store_loop` (Task C), the
-    storage status refresher, and the retention cleanup loop.
-16. Runs the event loop until the shutdown signal (`SIGINT` from Ctrl-C or
+    storage status task, and the retention cleanup loop. The storage status task
+    first runs the startup orphan sweep, which deletes media files that have no
+    database row. Capture doesn't wait for it. See "Startup orphan sweep" in
+    [the storage guide](storage-engine.md).
+15. Runs the event loop until the shutdown signal (`SIGINT` from Ctrl-C or
     `SIGTERM`). It serves mic toggles, pause and resume, sleep and wake, and
     screen lock and unlock. While the screen is locked, it re-reads the lock
     state every 60 seconds to catch a missed unlock.
@@ -229,7 +228,7 @@ OCR.
 ### Shutdown
 
 Triggered by `SIGINT` (Ctrl-C) or `SIGTERM`, by a failed first start after a
-grant, or by the permission monitor or `ocr_loop` stopping (item 16). Each
+grant, or by the permission monitor or `ocr_loop` stopping (item 15). Each
 enters the same ordered teardown that cascades through the system. After a
 failed first start after a grant, an exit watchdog ends the process with status
 4 if the teardown takes longer than 15 s.
@@ -257,8 +256,8 @@ aborted. The two backfill tasks (step 5) and retention cleanup
 (step 7) watch the cancellation token.
 `capture_store_loop` in step 1 does drain on a closing channel, but only until
 `STOP_JOIN_LIMIT` runs out.
-The storage status refresher watches the same token. It is spawned detached. No
-step joins it.
+The storage status task watches the same token. It is spawned detached. No
+step joins it. An orphan sweep still in progress stops before its next delete.
 `cancel.cancel()` sets that token. It fires after the provisioning wait and the
 channel closes, and before every unbounded step. The batch loop checks the
 token before each batch and again after each commit. An in-flight run therefore

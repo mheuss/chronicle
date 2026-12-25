@@ -754,13 +754,20 @@ impl Storage {
         .await?
     }
 
-    /// Remove media files on disk that have no matching database record.
-    pub async fn sweep_orphans(&self) -> Result<CleanupStats> {
+    /// Remove media files on disk that have no matching database record. Keeps
+    /// every file in a folder this process has captured into.
+    ///
+    /// Safe beside capture and cleanup. Ends early once `stop` returns true.
+    pub async fn sweep_orphans(&self, stop: StopSignal) -> Result<CleanupStats> {
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
+        let media_total = Arc::clone(&self.media_total);
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            let bytes_freed = retention::sweep_orphans(&conn, &media_mgr)?;
+            let bytes_freed = retention::sweep_orphans(&conn, &media_mgr, &stop)?;
+            if bytes_freed > 0 {
+                media_total.mark_stale();
+            }
             Ok(CleanupStats {
                 bytes_freed,
                 ..CleanupStats::default()
@@ -2166,14 +2173,8 @@ mod tests {
         };
         let storage = Storage::open(config).await.unwrap();
 
-        // Tracked screenshots, allocated and inserted the way production does.
-        // Using allocate_screenshot_path (not a hand-built path) is the point:
-        // it stores whatever canonical form the real code stores, so this test
-        // fails if the sweep's canonicalization ever stops matching it.
-        //
-        // Several rows, not one: a sweep that dropped rows while building its
-        // tracked set — an off-by-one, or a stray LIMIT — passes a single-row
-        // fixture while deleting live captures at scale.
+        // Stored the way capture does it, so the folder rule and the rows both
+        // protect them.
         let mut tracked_paths = Vec::new();
         for i in 0..3 {
             let timestamp = 1_700_000_000_000 + i;
@@ -2207,7 +2208,7 @@ mod tests {
         assert!(orphan_file.exists());
 
         // Run sweep (what startup would do)
-        let stats = storage.sweep_orphans().await.unwrap();
+        let stats = storage.sweep_orphans(never()).await.unwrap();
         assert!(stats.bytes_freed > 0, "should have freed orphan bytes");
         assert!(!orphan_file.exists(), "orphan file should be deleted");
         for tracked_path in &tracked_paths {
@@ -2222,6 +2223,41 @@ mod tests {
             b"orphan data".len() as u64,
             "only the orphan's bytes should be freed, not the tracked file's"
         );
+    }
+
+    /// Capture writes a file before its row, and ImageIO writes a hidden file
+    /// before that one.
+    #[tokio::test]
+    async fn a_sweep_keeps_what_capture_is_writing() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let picture = storage.allocate_screenshot_path(1_000, "1").await.unwrap();
+        let sound = storage.allocate_audio_path(1_000, "mic").await.unwrap();
+        let hidden = picture.with_file_name(".1000_1.heif-q6CHDq");
+        for path in [&picture, &sound, &hidden] {
+            std::fs::write(path, b"new").unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+
+        storage.sweep_orphans(never()).await.unwrap();
+        for path in [&picture, &sound, &hidden] {
+            assert!(path.exists(), "{}", path.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sweep_that_deletes_leads_to_a_new_walk() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let folder = dir.path().join("audio/2020/01/01");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("1_mic.opus"), [0u8; 50]).unwrap();
+        assert_eq!(media_bytes(&storage).await, 50);
+
+        storage.sweep_orphans(never()).await.unwrap();
+        storage.refresh_media_total().await;
+        assert_eq!(media_bytes(&storage).await, 0);
     }
 
     #[tokio::test]
@@ -2283,6 +2319,10 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    fn never() -> StopSignal {
+        Arc::new(|| false)
     }
 
     async fn media_bytes(storage: &Storage) -> u64 {
