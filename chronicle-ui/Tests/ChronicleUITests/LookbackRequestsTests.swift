@@ -33,12 +33,27 @@ struct LookbackWindowTests {
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 480), styleMask: [.titled], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(
-            rootView: LookbackWindow(connection: DaemonConnection(), memory: LookbackMemory()).environment(requests))
+            rootView: LookbackWindow(connection: DaemonConnection(), memory: LookbackMemory())
+                .environment(requests)
+                .withSearchEnvironment())
         window.contentView?.layoutSubtreeIfNeeded()
         #expect(await waitUntil { requests.pending == nil })
         requests.request(.audio(ms: 2))
         #expect(await waitUntil { requests.pending == nil })
         #expect(!window.isVisible)
         window.contentView = nil
+    }
+}
+
+extension View {
+    /// What the search panel reads. Nothing here connects or registers.
+    @MainActor
+    func withSearchEnvironment() -> some View {
+        let log = CallLog()
+        return environment(DaemonConnection())
+            .environment(SearchFilterState())
+            .environment(BackgroundService(
+                agent: FakeLoginService("agent", log: log), mainApp: FakeLoginService("app", log: log),
+                fingerprint: "test", isInApplicationsFolder: true))
     }
 }

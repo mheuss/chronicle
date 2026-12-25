@@ -94,6 +94,13 @@ struct SearchPopoverView: View {
                 .buttonStyle(.borderless)
                 Spacer()
                 Button {
+                    show(.latest(pointer: NSScreen.underPointer?.displayId))
+                } label: {
+                    Label("Look Back", systemImage: "clock.arrow.circlepath")
+                }
+                .buttonStyle(.borderless)
+                Spacer()
+                Button {
                     connection.disconnect()
                     NSApp.terminate(nil)
                 } label: {
@@ -225,7 +232,10 @@ struct SearchPopoverView: View {
     }
 
     private func open(_ hit: SearchHit) {
-        guard let target = Self.target(for: hit) else { return }
+        if let target = Self.target(for: hit) { show(target) }
+    }
+
+    private func show(_ target: LookbackModel.Target) {
         lookback.request(target)
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: LookbackWindow.id)

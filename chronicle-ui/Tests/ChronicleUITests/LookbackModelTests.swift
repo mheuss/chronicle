@@ -18,6 +18,8 @@ final class LookbackWorld {
     /// Recorded time without pictures, on every display.
     var unsaved: [ClockRange] = []
     var sounds: [ClockRange] = []
+    /// The newest picture's time by display.
+    var newestPictures: [String: Int64] = [:]
 
     let source = FakeLookbackSource()
     let memory = LookbackMemory()
@@ -78,7 +80,8 @@ final class LookbackWorld {
         return ScreenTimeline(
             completeToMs: end, more: false,
             displays: displays.keys.sorted().map {
-                .init(displayId: $0, recorded: inside(displays[$0]!), breaks: breaks(displays[$0]!), newestPictureMs: nil)
+                .init(displayId: $0, recorded: inside(displays[$0]!), breaks: breaks(displays[$0]!),
+                      newestPictureMs: newestPictures[$0])
             },
             runs: inside(runs), previousRunEndMs: runs.last { $0.toMs <= ask.from }?.toMs,
             nextRunStartMs: runs.first { $0.fromMs >= ask.to }?.fromMs,
@@ -1418,5 +1421,92 @@ struct LookbackTypedTimeTests {
         await go(-3 * LookbackWorld.day)
         #expect(w.at == 0)
         #expect(w.model.timeNotice == LookbackCopy.couldNotOpen)
+    }
+}
+
+@Suite("Look-back model: Look Back", .watchdog)
+@MainActor
+struct LookBackTests {
+    let w = LookbackWorld()
+
+    init() { w.nowMs = B + 601_000 }
+
+    func lookBack(pointer: String?) async {
+        await w.model.open(.latest(pointer: pointer))
+        await w.settle()
+    }
+
+    @Test func lookBackOpensPausedOnTheNewestPicture() async {
+        w.newestPictures = ["1": B + 598_000]
+        await lookBack(pointer: "1")
+        #expect(w.model.phase == .paused)
+        #expect(w.at == 598_000)
+        #expect(w.model.displayId == "1")
+        #expect(await w.shows(598_000))
+        #expect(w.players.allSatisfy { $0.plays == 0 })
+    }
+
+    @Test func lookBackSkipsADisplayWithNoPictures() async {
+        w.displays["2"] = w.runs
+        w.displays["9"] = w.runs
+        w.newestPictures = ["1": B + 100_000, "2": B + 200_000]
+        await lookBack(pointer: "9")
+        #expect(w.model.displayId == "1")
+        #expect(w.at == 100_000)
+        w.mainDisplay = "9"
+        await lookBack(pointer: "9")
+        #expect(w.model.displayId == "2")
+        #expect(w.at == 200_000)
+    }
+
+    @Test func lookBackWithNoDataSaysSo() async {
+        w.runs = []
+        w.displays = [:]
+        await lookBack(pointer: "1")
+        #expect(w.model.phase == .nothingRecorded)
+    }
+
+    @Test func lookBackWithSoundAloneOpensAtItsEnd() async {
+        w.displays = [:]
+        await lookBack(pointer: "1")
+        #expect(w.model.phase == .paused)
+        #expect(w.at == 599_999)
+        #expect(w.isNotRecorded)
+    }
+
+    /// The window is open, and the held timeline is 30 s old.
+    @Test func lookBackAgainFindsTheNewestPicture() async {
+        w.newestPictures = ["1": B + 100_000]
+        await lookBack(pointer: "1")
+        #expect(w.at == 100_000)
+        w.newestPictures = ["1": B + 130_000]
+        await lookBack(pointer: "1")
+        #expect(w.at == 130_000)
+        #expect(w.source.timelineAsks.filter(\.opening).count == 1)
+    }
+
+    @Test func aFailedLookBackCanBeTriedAgain() async {
+        w.newestPictures = ["1": B + 100_000]
+        let timeline = w.source.timeline
+        w.source.timeline = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await lookBack(pointer: "1")
+        #expect(w.model.phase == .failed(LookbackCopy.couldNotOpen))
+        w.source.timeline = timeline
+        await w.model.tryAgain()
+        #expect(w.at == 100_000)
+    }
+
+    @Test func aNewerTargetReplacesALookBackThatIsStillLoading() async {
+        w.newestPictures = ["1": B + 100_000]
+        let held = HeldRead()
+        w.source.heldTimelines = [0: held]
+        let opening = Task { await lookBack(pointer: "1") }
+        await w.settle()
+        let newer = Task { await w.openScreen(4_000) }
+        await w.settle()
+        await held.release()
+        await opening.value
+        await newer.value
+        #expect(w.at == 4_000)
     }
 }

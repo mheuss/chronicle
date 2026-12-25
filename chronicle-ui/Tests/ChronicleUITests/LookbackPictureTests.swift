@@ -319,7 +319,9 @@ struct StripEventTests {
         await w.openScreen()
         #expect(await w.shows(0))
         let host = NSHostingView(
-            rootView: LookbackView(model: w.model, isConnected: true, retry: {}, openTranscript: { _ in }))
+            rootView: LookbackView(
+                model: w.model, isConnected: true, wantsTimeBox: .constant(false), retry: {}, openTranscript: { _ in })
+                .withSearchEnvironment())
         let window = window(host)
         func pictureEvents(in view: NSView) -> StripEventView? {
             if let view = view as? StripEventView, !view.takesClicks { return view }

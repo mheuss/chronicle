@@ -25,16 +25,16 @@ struct LookbackWindow: View {
     let connection: DaemonConnection
     @Environment(LookbackRequests.self) private var requests
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismissWindow) private var dismissWindow
     @State private var model: LookbackModel
     /// A request was taken since the window last closed.
     @State private var tookRequest = false
+    @State private var wantsTimeBox = false
 
     init(connection: DaemonConnection, memory: LookbackMemory) {
         self.connection = connection
         _model = State(initialValue: LookbackModel(
             source: connection, loader: FrameLoader(), makePlayer: { AVQueuePlayback() }, memory: memory,
-            mainDisplay: Self.mainDisplay,
+            mainDisplay: { NSScreen.screens.first?.displayId },
             // It stands still while the Mac sleeps, so the player does not jump ahead.
             uptime: { .seconds(ProcessInfo.processInfo.systemUptime) },
             now: { Date() }))
@@ -42,7 +42,7 @@ struct LookbackWindow: View {
 
     var body: some View {
         LookbackView(
-            model: model, isConnected: connection.isConnected,
+            model: model, isConnected: connection.isConnected, wantsTimeBox: $wantsTimeBox,
             retry: { Task { await model.tryAgain() } },
             openTranscript: { segment in
                 model.pause()
@@ -50,7 +50,8 @@ struct LookbackWindow: View {
             })
             .onAppear {
                 // `onChange` can have taken the request first.
-                if requests.pending == nil, !tookRequest { dismissWindow(id: Self.id) } else { openPending() }
+                if requests.pending == nil, !tookRequest { requests.request(.latest(pointer: NSScreen.underPointer?.displayId)) }
+                openPending()
             }
             .onChange(of: requests.pending) { openPending() }
             .onChange(of: connection.isConnected) { _, connected in
@@ -77,6 +78,7 @@ struct LookbackWindow: View {
     private func openPending() {
         guard let target = requests.take() else { return }
         tookRequest = true
+        if case .latest = target { wantsTimeBox = true } else { wantsTimeBox = false }
         Task { await model.open(target) }
     }
 
@@ -85,10 +87,15 @@ struct LookbackWindow: View {
         let window = NSApp.windows.first { $0.identifier?.rawValue.hasPrefix(id) == true }
         return window?.occlusionState.contains(.visible) ?? true
     }
+}
 
-    /// The screen with the menu bar, in the form the daemon stores.
-    private static func mainDisplay() -> String? {
-        let number = NSScreen.screens.first?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-        return number?.stringValue
+extension NSScreen {
+    /// In the form the daemon stores.
+    var displayId: String? {
+        (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.stringValue
+    }
+
+    static var underPointer: NSScreen? {
+        screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
     }
 }

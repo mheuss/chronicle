@@ -17,6 +17,8 @@ final class LookbackModel {
     enum Target: Equatable, Sendable {
         case screen(rowId: Int64, displayId: String?, ms: Int64)
         case audio(ms: Int64)
+        /// The newest picture. `pointer` is the display the pointer is on.
+        case latest(pointer: String?)
     }
 
     enum Phase: Equatable {
@@ -192,7 +194,43 @@ final class LookbackModel {
             await open(at: ms, displayId: displayId, rowId: rowId, plays: false)
         case .audio(let ms):
             await open(at: ms, displayId: nil, rowId: nil, plays: true)
+        case .latest(let pointer):
+            await openLatest(pointer: pointer)
         }
+    }
+
+    /// Opens on the newest picture, or on the newest sound when there is none.
+    private func openLatest(pointer: String?) async {
+        release()
+        let mine = generation, now = nowMs
+        phase = .opening
+        displayId = nil
+        clock = LookbackClock(positionMs: now)
+        positionMs = now
+        do {
+            if needsOpening {
+                try await timeline.load(around: now, opening: true)
+            } else {
+                // The held reply can be 30 s old.
+                try await timeline.refresh(around: now)
+            }
+        } catch {
+            guard mine == generation else { return }
+            openingFailed(error)
+            return
+        }
+        guard mine == generation else { return }
+        needsOpening = false
+        let newest = timeline.newestPictures(around: now)
+        let display = DisplayChoice.forLatest(pointer: pointer, main: mainDisplay(), newestPicture: newest)
+        // A run does not hold its own end.
+        let ms = display.flatMap { newest[$0] } ?? timeline.newestMs(around: now).map { $0 - 1 } ?? now
+        await open(at: ms, displayId: display, rowId: nil, plays: false)
+    }
+
+    /// A lost connection leaves the player opening. The next one opens it again.
+    private func openingFailed(_ error: any Error) {
+        if (error as? IPCError)?.isConnectionLoss != true { phase = .failed(LookbackCopy.couldNotOpen) }
     }
 
     private func open(at ms: Int64, displayId wantedDisplay: String?, rowId: Int64?, plays: Bool) async {
@@ -222,8 +260,7 @@ final class LookbackModel {
             }
         } catch {
             guard mine == generation else { return }
-            // A lost connection leaves it opening. The next one opens it again.
-            if (error as? IPCError)?.isConnectionLoss != true { phase = .failed(LookbackCopy.couldNotOpen) }
+            openingFailed(error)
             return
         }
         reopen = nil

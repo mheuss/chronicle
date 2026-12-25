@@ -60,6 +60,8 @@ struct LookbackView: View {
     let model: LookbackModel
     /// Nothing can load or play without the daemon.
     let isConnected: Bool
+    /// "Look Back" opened the player, so the "Go to" box takes the focus once.
+    @Binding var wantsTimeBox: Bool
     let retry: @MainActor () -> Void
     let openTranscript: @MainActor (PlaybackSegment) -> Void
     @State private var strip: StripControl
@@ -67,41 +69,46 @@ struct LookbackView: View {
     @State private var pictureSize = CGSize.zero
     @FocusState private var stripHasFocus: Bool
     @FocusState private var timeBoxHasFocus: Bool
+    @FocusState private var searchFocus: SearchPanel.SearchFocus?
+    @State private var selection: RowKey?
     @Environment(\.displayScale) private var displayScale
 
     init(
-        model: LookbackModel, isConnected: Bool, retry: @escaping @MainActor () -> Void,
+        model: LookbackModel, isConnected: Bool, wantsTimeBox: Binding<Bool>, retry: @escaping @MainActor () -> Void,
         openTranscript: @escaping @MainActor (PlaybackSegment) -> Void
     ) {
         self.model = model
         self.isConnected = isConnected
+        _wantsTimeBox = wantsTimeBox
         self.retry = retry
         self.openTranscript = openTranscript
         _strip = State(initialValue: StripControl(model: model))
     }
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
             if let message = LookbackCopy.message(for: model.phase) {
                 MessageView(message: message, systemImage: "exclamationmark.triangle") {
                     if case .failed = model.phase { Button("Try again", action: retry) }
                 }
             } else {
-                VStack(spacing: 0) {
-                    player
-                    Divider()
-                    TimeEntryBox(
-                        dayInView: dayInView, hasFocus: $timeBoxHasFocus,
-                        go: { model.goTo(Int64($0.timeIntervalSince1970 * 1000)) }, leave: focusStrip)
-                        .padding(8)
-                }
+                player
             }
+            // Outside the player, which is disabled while it opens. A picked result
+            // must not take the focus from the list.
+            Divider()
+            TimeEntryBox(
+                dayInView: dayInView, hasFocus: $timeBoxHasFocus,
+                go: { model.goTo(Int64($0.timeIntervalSince1970 * 1000)) }, leave: focusStrip)
+                .padding(8)
+            Divider()
+            SearchPanel(focus: $searchFocus, selection: $selection, open: open, resultsAbove: true, leave: focusStrip)
         }
         .onKeyPress(phases: [.down, .repeat]) { press in
             guard model.isAtATime else { return .ignored }
             switch LookbackKey.response(
                 to: press.key, modifiers: press.modifiers, isRepeat: press.phase == .repeat, stripHasFocus: stripHasFocus,
-                isTyping: timeBoxHasFocus) {
+                isTyping: isInABox) {
             case .ignore: return .ignored
             case .swallow: return .handled
             case .perform(let key):
@@ -111,8 +118,9 @@ struct LookbackView: View {
         }
         // The player is disabled while it opens, and can't take the focus then.
         .onChange(of: model.isAtATime, initial: true) {
-            if model.isAtATime, !timeBoxHasFocus { focusStrip() }
+            placeFocus()
         }
+        .onChange(of: wantsTimeBox) { placeFocus() }
         .onChange(of: displayScale) { fit(pictureSize) }
         .onChange(of: model.timeNotice) { _, notice in
             // The focus stays in the box, so VoiceOver would not reach the notice.
@@ -153,6 +161,24 @@ struct LookbackView: View {
     /// Changes once a day, so the box does not read its text again on each tick.
     private var dayInView: Date {
         Calendar.current.startOfDay(for: Date(timeIntervalSince1970: Double(model.positionMs) / 1000))
+    }
+
+    /// A text box or the result list has the focus, and needs the keys.
+    private var isInABox: Bool { timeBoxHasFocus || searchFocus != nil }
+
+    private func placeFocus() {
+        guard model.isAtATime else { return }
+        if wantsTimeBox {
+            wantsTimeBox = false
+            timeBoxHasFocus = true
+        } else if !isInABox {
+            focusStrip()
+        }
+    }
+
+    private func open(_ hit: SearchHit) {
+        guard let target = SearchPopoverView.target(for: hit) else { return }
+        Task { await model.open(target) }
     }
 
     private func focusStrip() { stripHasFocus = true }

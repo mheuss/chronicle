@@ -143,6 +143,17 @@ final class TimelineStore {
         timeline(Self.block(ms))?.displays.map(\.displayId) ?? []
     }
 
+    /// The newest picture of each display that has one, from the reply around `ms`.
+    func newestPictures(around ms: Int64) -> [String: Int64] {
+        let displays = timeline(Self.block(ms))?.displays ?? []
+        return Dictionary(uniqueKeysWithValues: displays.compactMap { display in
+            display.newestPictureMs.map { (display.displayId, $0) }
+        })
+    }
+
+    /// The end of everything recorded, from the reply around `ms`.
+    func newestMs(around ms: Int64) -> Int64? { timeline(Self.block(ms))?.newestMs }
+
     func isRecorded(displayId: String, at ms: Int64) -> Bool {
         display(displayId, in: Self.block(ms))?.recorded.contains { $0.holds(ms) } ?? false
     }
