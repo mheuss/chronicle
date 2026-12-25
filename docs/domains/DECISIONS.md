@@ -1220,3 +1220,8 @@ what was true during the walk, not of the tree today.
   one name per line. Otherwise the sweep works as before. Six falsify cases
   cover it on git fixtures that read none of the user's git config, ignore
   files or templates. The harness is at 80 cases, 79 bit, one no-op control.
+
+- **[2026-12-23] `ocr_backfill.rs` placed in pipeline.** CHR-214 adds it. It
+  takes stored screenshots with no OCR result back through the OCR stage, as
+  `backfill.rs` does for audio. Carrying an item between two stages is
+  pipeline's placement test. The queries it reads belong to storage.

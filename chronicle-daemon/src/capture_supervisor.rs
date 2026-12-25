@@ -882,10 +882,13 @@ mod tests {
 
     use crate::pipeline::counters::PipelineCounters;
     use crate::pipeline::metadata::CachingAppMetadataProvider;
-    use crate::pipeline::sinks::TokioOcrSink;
+    use crate::pipeline::sinks::{LiveOcr, TokioOcrSink};
 
     fn no_ocr() -> Arc<dyn OcrSink> {
-        Arc::new(TokioOcrSink(mpsc::channel(1).0))
+        Arc::new(TokioOcrSink::new(
+            mpsc::channel(1).0,
+            Arc::new(LiveOcr::new()),
+        ))
     }
 
     #[test]
