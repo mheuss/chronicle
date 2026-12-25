@@ -8,8 +8,8 @@ final class LookbackMemory {
     var lastDisplayId: String?
 }
 
-/// The look-back player: one clock, the sound that drives it, and the picture
-/// that stands at its time.
+/// The look-back player: one clock, the sound that drives it, and the pictures
+/// that stand at its time, one for each display shown.
 @MainActor
 @Observable
 final class LookbackModel {
@@ -41,6 +41,20 @@ final class LookbackModel {
         case notRecorded(ScreenTimeline.Break)
     }
 
+    /// One display's picture.
+    struct Pane: Identifiable, Equatable {
+        /// Nil until a display is chosen.
+        let displayId: String?
+        fileprivate(set) var picture: Picture = .loading
+        /// The last loaded image. It stays up while the next one loads.
+        fileprivate(set) var image: CGImage?
+        /// `image` has every pixel, not only those that Fit needs.
+        fileprivate(set) var imageIsFull = false
+
+        var id: String { displayId ?? "" }
+    }
+
+    static let maxPanes = 4
     /// How long the clock waits for sound after Play or a move.
     static let soundWait: Duration = .seconds(2)
     /// How long playback goes on after a failed sound request before the next one.
@@ -62,31 +76,37 @@ final class LookbackModel {
     private static let longestStepMs: Int64 = 1_800_000
 
     private(set) var phase: Phase = .opening
+    /// The display in view. Side by side, it is the pane last clicked or focused.
     private(set) var displayId: String?
-    private(set) var picture: Picture = .loading
+    /// Never empty.
+    private(set) var panes = [Pane(displayId: nil)]
+    private(set) var isSideBySide = false
+    /// The displays recorded in the 24 h around the current time, in the order shown.
+    private(set) var nearbyDisplays: [String] = []
+    /// What each display that has recordings is called.
+    private(set) var displayNames: [String: String] = [:]
     /// Says why the player is not at the time the user typed. The next move takes
     /// it away.
     private(set) var timeNotice: String?
     /// Goes up with each notice, so the same text twice is announced twice.
     private(set) var timeNoticeCount = 0
-    /// The last loaded image. It stays up while the next one loads.
-    private(set) var image: CGImage?
-    /// `image` has every pixel, not only those that Fit needs.
-    private(set) var imageIsFull = false
     /// Set on each tick and each move, so the view redraws while only time changes.
     private(set) var positionMs: Int64 = 0
     /// `close()` sets this back to false, so each opening starts at Fit.
     var actualSize = false {
-        didSet { if actualSize != oldValue { showWantedFrame() } }
+        didSet { if actualSize != oldValue { showWantedFrames() } }
     }
-    /// The longer side of the picture area, in pixels. The view sets it.
+    /// The longer side of a pane, in pixels. The view sets it.
     var fitPixels = 1200 {
-        didSet { if fitPixels != oldValue, !actualSize { showWantedFrame() } }
+        didSet { if fitPixels != oldValue, !actualSize { showWantedFrames() } }
     }
     /// The time the strip shows, in ms. The strip sets it.
     var stripSpanMs: Double = 3_600_000
     /// The strip draws from this.
     let timeline: TimelineStore
+
+    /// The pane of the display in view.
+    var pane: Pane { panes.first { $0.displayId == displayId } ?? panes[0] }
 
     /// Where the sound comes back, or nil when that isn't known or has passed.
     var skipToMs: Int64? {
@@ -125,11 +145,14 @@ final class LookbackModel {
     @ObservationIgnored private let makePlayer: @MainActor () -> any AudioPlaying
     @ObservationIgnored private let memory: LookbackMemory
     @ObservationIgnored private let mainDisplay: @MainActor () -> String?
+    @ObservationIgnored private let connected: @MainActor () -> ConnectedDisplays
     @ObservationIgnored private let uptime: @MainActor () -> Duration
     @ObservationIgnored private let now: @MainActor () -> Date
 
     @ObservationIgnored private var clock = LookbackClock(positionMs: 0)
-    @ObservationIgnored private var frames: FrameList?
+    /// By display, one for each pane.
+    @ObservationIgnored private var frameLists: [String: FrameList] = [:]
+    private var frames: FrameList? { displayId.flatMap { frameLists[$0] } }
     /// Raised by each open, lost connection and close. A reply for an older
     /// one is dropped.
     @ObservationIgnored private var generation = 0
@@ -184,16 +207,17 @@ final class LookbackModel {
     @ObservationIgnored private var timelineWantedMs: Int64?
     @ObservationIgnored private var isLoadingTimeline = false
 
-    /// The result that is no longer stored, and its time.
-    @ObservationIgnored private var removed: (rowId: Int64, ms: Int64)?
-    /// The picture asked for last, and its request.
-    @ObservationIgnored private var wanted: (frame: ScreenFrame, request: FrameLoader.Request)?
-    @ObservationIgnored private var prepared: [FrameLoader.Request] = []
+    /// The result that is no longer stored, its time and its display.
+    @ObservationIgnored private var removed: (rowId: Int64, ms: Int64, displayId: String?)?
+    /// The picture asked for last, and its request, by pane.
+    @ObservationIgnored private var wanted: [Pane.ID: (frame: ScreenFrame, request: FrameLoader.Request)] = [:]
+    @ObservationIgnored private var prepared: [Pane.ID: [FrameLoader.Request]] = [:]
 
     init(
         source: any LookbackSource, loader: FrameLoader,
         makePlayer: @escaping @MainActor () -> any AudioPlaying,
         memory: LookbackMemory, mainDisplay: @escaping @MainActor () -> String?,
+        connected: @escaping @MainActor () -> ConnectedDisplays,
         uptime: @escaping @MainActor () -> Duration, now: @escaping @MainActor () -> Date
     ) {
         self.source = source
@@ -201,6 +225,7 @@ final class LookbackModel {
         self.makePlayer = makePlayer
         self.memory = memory
         self.mainDisplay = mainDisplay
+        self.connected = connected
         self.uptime = uptime
         self.now = now
         timeline = TimelineStore(source: source, now: now)
@@ -294,10 +319,9 @@ final class LookbackModel {
             if display == nil { display = try await chooseDisplay(at: ms) }
             guard mine == generation else { return }
             displayId = display
-            if let display {
-                let list = FrameList(source: source, displayId: display, now: now)
-                frames = list
-                try await list.load(fromMs: ms - Self.loadBeforeMs, toMs: ms + Self.loadAfterMs, stepMs: 0)
+            updateDisplays()
+            if let frames {
+                try await frames.load(fromMs: ms - Self.loadBeforeMs, toMs: ms + Self.loadAfterMs, stepMs: 0)
                 guard mine == generation else { return }
             }
         } catch {
@@ -308,7 +332,7 @@ final class LookbackModel {
         reopen = nil
         if let rowId {
             let frame = frames?.frame(at: ms)
-            if frame?.screenshotId != rowId, frame?.capturedAtMs != ms { removed = (rowId, ms) }
+            if frame?.screenshotId != rowId, frame?.capturedAtMs != ms { removed = (rowId, ms, displayId) }
         }
         phase = .paused
         sound = PlaybackController(
@@ -319,7 +343,9 @@ final class LookbackModel {
             makePlayer: makePlayer,
             joinAt: { [weak self] in self?.clockMs ?? 0 })
         loadSound(at: ms)
-        showPicture()
+        showPictures()
+        loadFrames(of: panes.compactMap(\.displayId).filter { $0 != displayId })
+        lookNearby()
         // Playing drops a typed time.
         let typedMs = typedMs
         if plays { play() }
@@ -355,6 +381,9 @@ final class LookbackModel {
         loader.empty()
         needsOpening = true
         actualSize = false
+        isSideBySide = false
+        nearbyDisplays = []
+        setPanes([nil])
         phase = .opening
     }
 
@@ -368,8 +397,8 @@ final class LookbackModel {
         soundRequests.dropWaiting()
         soundIsElsewhere = false
         pendingSkipMs = nil
-        frames?.reset()
-        frames = nil
+        frameLists.values.forEach { $0.reset() }
+        frameLists = [:]
         runEndMs = nil
         removed = nil
         timeNotice = nil
@@ -377,7 +406,7 @@ final class LookbackModel {
         loadAheadAfter = .zero
         timelineWantedMs = nil
         isLoadingTimeline = false
-        dropPicture(for: .loading)
+        for pane in panes { dropPicture(in: pane.id, for: .loading) }
     }
 
     private func endIntent() {
@@ -464,7 +493,7 @@ final class LookbackModel {
         if soundIsElsewhere {
             move(to: positionMs, scrubbing: false)
         } else {
-            showPicture()
+            showPictures()
         }
     }
 
@@ -498,7 +527,8 @@ final class LookbackModel {
             moveSound()
             if phase == .playing { startWithSound() }
         }
-        showPicture()
+        updateDisplays()
+        showPictures()
         loadAroundPosition()
     }
 
@@ -535,31 +565,43 @@ final class LookbackModel {
     }
 
     private func loadAroundPosition() {
-        guard let frames else { return }
+        guard !frameLists.isEmpty else { return }
+        pictureLoads += 1
+        loadTimeline(around: positionMs)
+        loadFrames(of: Array(frameLists.keys))
+    }
+
+    private func loadFrames(of displays: [String]) {
         let ms = positionMs, mine = generation
         let span = Int64(max(600, stripSpanMs))
         let step = isScrubbing ? span / 600 : 0
         let from = isScrubbing ? (ms - span / 2) / step * step : ms - Self.loadBeforeMs
         let to = isScrubbing ? from + step * 600 : ms + Self.loadAfterMs
-        pictureLoads += 1
         let load = pictureLoads
-        loadTimeline(around: ms)
-        Task {
-            do {
-                try await frames.load(fromMs: max(0, from), toMs: to, stepMs: step)
-            } catch {
-                guard mine == generation, load == pictureLoads else { return }
-                hideOldPicture(after: error)
+        for display in displays {
+            guard let frames = frameLists[display] else { continue }
+            Task {
+                do {
+                    try await frames.load(fromMs: max(0, from), toMs: to, stepMs: step)
+                } catch {
+                    guard mine == generation, load == pictureLoads else { return }
+                    hideOldPicture(in: display, after: error)
+                }
+                if mine == generation { showPictures() }
             }
-            if mine == generation { showPicture() }
         }
     }
 
     /// Takes down a picture from another time when a request for the current one
     /// failed. A lost connection keeps it, since the player opens again there.
-    private func hideOldPicture(after error: any Error) {
-        guard (error as? IPCError)?.isConnectionLoss != true, case .shown = picture else { return }
-        if frames?.frame(at: positionMs) == nil { dropPicture(for: .loading) }
+    private func hideOldPicture(in display: String, after error: any Error) {
+        guard (error as? IPCError)?.isConnectionLoss != true,
+              let pane = panes.first(where: { $0.displayId == display }), case .shown = pane.picture else { return }
+        if frameLists[display]?.frame(at: positionMs) == nil { dropPicture(in: pane.id, for: .loading) }
+    }
+
+    private func hideOldPictures(after error: any Error) {
+        for display in frameLists.keys { hideOldPicture(in: display, after: error) }
     }
 
     /// Sends one timeline request at a time, and then only the newest wanted.
@@ -574,12 +616,13 @@ final class LookbackModel {
                 do {
                     try await bringTimeline(to: ms)
                 } catch {
-                    if mine == generation, timelineWantedMs == nil { hideOldPicture(after: error) }
+                    if mine == generation, timelineWantedMs == nil { hideOldPictures(after: error) }
                 }
             }
             guard mine == generation else { return }
             isLoadingTimeline = false
-            showPicture()
+            lookNearby()
+            showPictures()
         }
     }
 
@@ -603,7 +646,7 @@ final class LookbackModel {
             checkEnd(at: end)
             return
         }
-        showPicture()
+        showPictures()
         loadAhead()
     }
 
@@ -727,7 +770,7 @@ final class LookbackModel {
             if !TimelineStore.isSameBlock(end - 1, end + Self.loadAfterMs) {
                 try? await timeline.refresh(around: end + Self.loadAfterMs)
             }
-            try? await frames?.refreshEdge()
+            for frames in frameLists.values { try? await frames.refreshEdge() }
             guard mine == intent else { return }
             isCheckingEnd = false
             if let run = timeline.run(at: end), run.toMs >= end + Self.growthMs {
@@ -735,7 +778,7 @@ final class LookbackModel {
             } else {
                 phase = timeline.nextRunStart(after: end).map { .atBreak(continueAtMs: $0) } ?? .atEnd
             }
-            showPicture()
+            showPictures()
         }
     }
 
@@ -748,45 +791,138 @@ final class LookbackModel {
         guard mine == generation else { return }
         if phase == .nothingRecorded, timeline.hasRecording { return await tryAgain() }
         guard isAtATime, reopen == nil else { return }
-        if timeline.run(at: positionMs)?.toMs != before { try? await frames?.refreshEdge() }
+        if timeline.run(at: positionMs)?.toMs != before {
+            for frames in frameLists.values { try? await frames.refreshEdge() }
+        }
         guard mine == generation else { return }
         // A request that failed is sent again here.
-        if frames?.frame(at: positionMs) == nil {
-            if frames?.isLoaded(at: positionMs) == false {
-                loadAroundPosition()
-            } else if !timeline.isKnown(at: positionMs) {
-                loadTimeline(around: positionMs)
-            }
+        let empty = frameLists.values.filter { $0.frame(at: positionMs) == nil }
+        if empty.contains(where: { !$0.isLoaded(at: positionMs) }) {
+            loadAroundPosition()
+        } else if frameLists.isEmpty || !empty.isEmpty, !timeline.isKnown(at: positionMs) {
+            loadTimeline(around: positionMs)
         }
-        showPicture()
+        lookNearby()
+        showPictures()
+    }
+
+    // MARK: Displays
+
+    /// Shows every display recorded nearby, or only the one in view.
+    func setSideBySide(_ on: Bool) {
+        guard isAtATime, on != isSideBySide else { return }
+        isSideBySide = on
+        updateDisplays()
+        showPictures()
+        if !on, case .shown = pane.picture { memory.lastDisplayId = displayId }
+        if frameLists.values.contains(where: { $0.frame(at: positionMs) == nil }) { loadAroundPosition() }
+    }
+
+    /// Side by side, makes a pane the one that steps and that stays when it is
+    /// turned off.
+    func choose(_ display: String) {
+        guard isAtATime, isSideBySide, frameLists[display] != nil else { return }
+        if displayId != display { displayId = display }
+        memory.lastDisplayId = display
+    }
+
+    /// Loads the days that say which displays were recorded nearby.
+    private func lookNearby() {
+        updateDisplays()
+        guard needsNearby else { return }
+        let ms = positionMs, mine = generation
+        Task {
+            try? await timeline.loadNearby(around: ms)
+            if mine == generation, isAtATime { showNearby() }
+        }
+    }
+
+    /// With one display stored, there is nothing to find.
+    private var needsNearby: Bool {
+        timeline.displayIds(around: positionMs).count > 1 && !timeline.isNearbyLoaded(around: positionMs)
+    }
+
+    /// Brings the panes up to date, and loads the pictures of new ones.
+    private func showNearby() {
+        let before = Set(frameLists.keys)
+        updateDisplays()
+        showPictures()
+        loadFrames(of: frameLists.keys.filter { !before.contains($0) })
+    }
+
+    private func updateDisplays() {
+        let ms = positionMs, connected = connected()
+        // Every display with recordings is in each reply, so the numbers stay.
+        let stored = timeline.displayIds(around: ms)
+        if !stored.isEmpty {
+            let names = DisplayChoice.names(stored, connected: connected.names)
+            if names != displayNames { displayNames = names }
+        }
+        let isKnown = stored.count == 1 || timeline.isNearbyLoaded(around: ms)
+        if isKnown {
+            let near = DisplayChoice.ordered(timeline.displaysRecorded(near: ms), connected: connected.order)
+            if near != nearbyDisplays { nearbyDisplays = near }
+        }
+        guard isSideBySide else { return setPanes([displayId]) }
+        guard isKnown else {
+            // The panes stay until the days around are loaded.
+            if !panes.contains(where: { $0.displayId == displayId }) || frameLists.isEmpty { setPanes([displayId]) }
+            return
+        }
+        guard !nearbyDisplays.isEmpty else { return setPanes([displayId]) }
+        var shown = Array(nearbyDisplays.prefix(Self.maxPanes))
+        if let displayId, !shown.contains(displayId), nearbyDisplays.contains(displayId) {
+            shown[shown.count - 1] = displayId
+        }
+        if displayId.map(shown.contains) != true { displayId = shown[0] }
+        setPanes(shown)
+    }
+
+    private func setPanes(_ displays: [String?]) {
+        for display in displays.compactMap({ $0 }) where frameLists[display] == nil {
+            frameLists[display] = FrameList(source: source, displayId: display, now: now)
+        }
+        guard displays != panes.map(\.displayId) else { return }
+        for pane in panes where !displays.contains(pane.displayId) {
+            wanted[pane.id] = nil
+            prepared[pane.id] = nil
+            loader.remove(pane: pane.id)
+            if let display = pane.displayId { frameLists.removeValue(forKey: display)?.reset() }
+        }
+        panes = displays.map { display in panes.first { $0.displayId == display } ?? Pane(displayId: display) }
     }
 
     // MARK: Pictures
 
     private func loadAhead() {
-        if let frames {
+        for (display, frames) in frameLists {
             let next = frames.upcoming(after: positionMs, count: 2).map(request)
-            if next != prepared {
-                prepared = next
-                loader.prepare(next)
+            if next != prepared[display] ?? [] {
+                prepared[display] = next
+                loader.prepare(next, pane: display)
             }
         }
         guard !isLoadingAhead, uptime() >= loadAheadAfter else { return }
         isLoadingAhead = true
         let ms = positionMs, mine = generation, loads = pictureLoads
         Task {
-            var failure: (any Error)?
+            var failures: [String: any Error] = [:]
             do {
                 try await timeline.load(around: ms + Self.loadAfterMs, opening: false)
-                try await frames?.loadAhead(of: ms)
+                for (display, frames) in frameLists {
+                    do { try await frames.loadAhead(of: ms) } catch { failures[display] = error }
+                }
+                if needsNearby { try await timeline.loadNearby(around: ms) }
             } catch {
-                failure = error
+                for display in frameLists.keys { failures[display] = error }
             }
             guard mine == generation else { return }
             isLoadingAhead = false
-            guard let failure else { return }
+            if isAtATime { showNearby() }
+            guard !failures.isEmpty else { return }
             loadAheadAfter = uptime() + .seconds(5)
-            if phase == .playing, loads == pictureLoads { hideOldPicture(after: failure) }
+            guard phase == .playing, loads == pictureLoads else { return }
+            for (display, error) in failures { hideOldPicture(in: display, after: error) }
         }
     }
 
@@ -795,73 +931,91 @@ final class LookbackModel {
     }
 
     /// Shows what stands at the current time.
-    private func showPicture() {
+    private func showPictures() {
         guard isAtATime else { return }
+        if removed?.ms != positionMs { removed = nil }
+        for pane in panes { showPicture(in: pane) }
+    }
+
+    private func showPicture(in pane: Pane) {
         let ms = positionMs
-        if ms == removed?.ms { return dropPicture(for: .removed) }
-        removed = nil
-        guard let displayId else { return dropPicture(for: .notRecorded(.unknown)) }
+        if let removed, removed.displayId == pane.displayId { return dropPicture(in: pane.id, for: .removed) }
+        guard let displayId = pane.displayId else { return dropPicture(in: pane.id, for: .notRecorded(.unknown)) }
+        let frames = frameLists[displayId]
         if let frame = frames?.frame(at: ms) {
-            show(frame)
+            show(frame, in: pane.id)
         } else if !timeline.isKnown(at: ms) {
-            waitForPicture()
+            waitForPicture(in: pane.id)
         } else if let gap = timeline.gap(displayId: displayId, at: ms) {
-            dropPicture(for: .notRecorded(gap))
+            dropPicture(in: pane.id, for: .notRecorded(gap))
         } else if !timeline.isRecorded(displayId: displayId, at: ms) {
-            dropPicture(for: .notRecorded(.unknown))
+            dropPicture(in: pane.id, for: .notRecorded(.unknown))
         } else if frames?.isLoaded(at: ms) == true {
-            dropPicture(for: .notSaved)
+            dropPicture(in: pane.id, for: .notSaved)
         } else {
-            waitForPicture()
+            waitForPicture(in: pane.id)
         }
     }
 
-    /// Keeps the last picture up, and takes a message about another time away.
-    private func waitForPicture() {
-        if case .shown = picture { return }
-        guard picture != .loading else { return }
-        picture = .loading
-        wanted = nil
+    private func change(_ id: Pane.ID, _ change: (inout Pane) -> Void) {
+        guard let index = panes.firstIndex(where: { $0.id == id }) else { return }
+        var pane = panes[index]
+        change(&pane)
+        if pane != panes[index] { panes[index] = pane }
     }
 
-    private func show(_ frame: ScreenFrame) {
+    /// Keeps the last picture up, and takes a message about another time away.
+    private func waitForPicture(in id: Pane.ID) {
+        guard let picture = panes.first(where: { $0.id == id })?.picture, picture != .loading else { return }
+        if case .shown = picture { return }
+        change(id) { $0.picture = .loading }
+        wanted[id] = nil
+    }
+
+    private func show(_ frame: ScreenFrame, in id: Pane.ID) {
         let request = request(frame)
-        guard request != wanted?.request else { return }
-        waitForPicture()
-        wanted = (frame, request)
+        guard request != wanted[id]?.request else { return }
+        waitForPicture(in: id)
+        wanted[id] = (frame, request)
         let mine = generation
-        loader.show(request) { [weak self] request, image in
+        loader.show(request, pane: id) { [weak self] request, image in
             guard let self, mine == self.generation else { return }
             // One that finishes late is drawn too, so a long scrub keeps moving.
             if let image {
                 let isFull = request.maxPixels == nil
-                // A smaller one that finishes late would shrink the picture.
-                if !isFull, self.actualSize, self.imageIsFull { return }
-                self.image = image
-                self.imageIsFull = isFull
-                self.picture = .shown(frame)
-                self.memory.lastDisplayId = self.displayId
-            } else if request == self.wanted?.request {
-                self.image = nil
-                self.picture = .fileMissing(frame)
+                self.change(id) { pane in
+                    // A smaller one that finishes late would shrink the picture.
+                    if !isFull, self.actualSize, pane.imageIsFull { return }
+                    pane.image = image
+                    pane.imageIsFull = isFull
+                    pane.picture = .shown(frame)
+                    if !self.isSideBySide { self.memory.lastDisplayId = pane.displayId }
+                }
+            } else if request == self.wanted[id]?.request {
+                self.change(id) {
+                    $0.image = nil
+                    $0.picture = .fileMissing(frame)
+                }
             }
         }
     }
 
-    /// Loads the picture on screen again at the current size.
-    private func showWantedFrame() {
-        if let wanted { show(wanted.frame) }
+    /// Loads the pictures on screen again at the current size.
+    private func showWantedFrames() {
+        for (id, wanted) in wanted { show(wanted.frame, in: id) }
     }
 
-    /// Takes the picture away, and with it any that is still loading.
-    private func dropPicture(for reason: Picture) {
-        if picture != reason { picture = reason }
-        if image != nil { image = nil }
-        if imageIsFull { imageIsFull = false }
-        guard wanted != nil || !prepared.isEmpty else { return }
-        wanted = nil
-        prepared = []
-        loader.cancel()
+    /// Takes a pane's picture away, and with it any that is still loading.
+    private func dropPicture(in id: Pane.ID, for reason: Picture) {
+        change(id) {
+            $0.picture = reason
+            $0.image = nil
+            $0.imageIsFull = false
+        }
+        guard wanted[id] != nil || prepared[id]?.isEmpty == false else { return }
+        wanted[id] = nil
+        prepared[id] = nil
+        loader.cancel(pane: id)
     }
 
     // MARK: Steps
@@ -875,7 +1029,7 @@ final class LookbackModel {
         let mine = intent
         var start = positionMs, steps = abs(count)
         // The picture that stands where a removed one was has not been shown yet.
-        if let removed, let frame = frames.frame(at: start),
+        if let removed, removed.displayId == displayId, let frame = frames.frame(at: start),
            count < 0 ? frame.capturedAtMs < removed.ms : frame.capturedAtMs > removed.ms {
             if count < 0 { start = frame.shownFromMs }
             steps -= 1

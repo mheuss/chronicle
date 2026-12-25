@@ -23,6 +23,8 @@ enum LookbackError: Error {
 final class TimelineStore {
     static let blockMs: Int64 = 86_400_000
     static let maxBlocks = 5
+    /// Time this close, before or after, is nearby.
+    static let nearbyMs = blockMs / 2
 
     private struct Block {
         let timeline: ScreenTimeline
@@ -52,6 +54,15 @@ final class TimelineStore {
         let n = Self.block(ms)
         center = n
         if opening { return try await fetch(n, opening: true) }
+        try await hold(n)
+    }
+
+    /// Loads what `isNearbyLoaded` needs. The blocks to keep stay the same.
+    func loadNearby(around ms: Int64) async throws {
+        for n in Self.nearbyBlocks(ms) { try await hold(n) }
+    }
+
+    private func hold(_ n: Int64) async throws {
         if blocks[n] != nil { return }
         if let task = loading[n] { return try await task.value }
         let task = Task { try await fetch(n, opening: false) }
@@ -146,6 +157,18 @@ final class TimelineStore {
         timeline(Self.block(ms))?.displays.map(\.displayId) ?? []
     }
 
+    /// The displays recorded in the 24 h around `ms`, as far as they are loaded.
+    func displaysRecorded(near ms: Int64) -> Set<String> {
+        let near = ClockRange(fromMs: ms - Self.nearbyMs, toMs: ms + Self.nearbyMs)
+        return Set(Self.nearbyBlocks(ms).flatMap { timeline($0)?.displays ?? [] }.filter { display in
+            display.recorded.contains { $0.fromMs < near.toMs && near.fromMs < $0.toMs }
+        }.map(\.displayId))
+    }
+
+    func isNearbyLoaded(around ms: Int64) -> Bool {
+        Self.nearbyBlocks(ms).allSatisfy { timeline($0) != nil || Self.start($0) >= nowMs }
+    }
+
     /// The newest picture of each display that has one, from the reply around `ms`.
     func newestPictures(around ms: Int64) -> [String: Int64] {
         let displays = timeline(Self.block(ms))?.displays ?? []
@@ -227,6 +250,9 @@ final class TimelineStore {
     private var nowMs: Int64 { Int64(now().timeIntervalSince1970 * 1000) }
     static func isSameBlock(_ a: Int64, _ b: Int64) -> Bool { block(a) == block(b) }
     private static func block(_ ms: Int64) -> Int64 { ms / blockMs }
+    private static func nearbyBlocks(_ ms: Int64) -> ClosedRange<Int64> {
+        block(max(0, ms - nearbyMs))...block(ms + nearbyMs - 1)
+    }
     private static func start(_ n: Int64) -> Int64 { n * blockMs }
     private func timeline(_ n: Int64) -> ScreenTimeline? { blocks[n]?.timeline }
     private func display(_ id: String, in n: Int64) -> ScreenTimeline.Display? {

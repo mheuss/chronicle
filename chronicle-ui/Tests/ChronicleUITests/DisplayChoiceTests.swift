@@ -21,4 +21,22 @@ struct DisplayChoiceTests {
         #expect(DisplayChoice.forLatest(pointer: "9", main: "8", newestPicture: newest) == "2")
         #expect(DisplayChoice.forLatest(pointer: "9", main: "8", newestPicture: [:]) == nil)
     }
+
+    @Test func connectedDisplaysKeepTheirOrder() {
+        #expect(DisplayChoice.ordered(["10", "9", "4", "5"], connected: ["5", "4", "7"]) == ["5", "4", "9", "10"])
+    }
+
+    @Test func aDisconnectedDisplayGetsANumber() {
+        let names = DisplayChoice.names(["10", "9", "4"], connected: ["4": "Studio Display", "7": "Other"])
+        #expect(names == ["4": "Studio Display", "9": "Display 1", "10": "Display 2"])
+    }
+
+    @Test func connectedDisplaysAreSortedLeftToRight() {
+        let displays = ConnectedDisplays([
+            .init(id: "3", name: "Right", minX: 1_920), .init(id: "1", name: "Main", minX: 0),
+            .init(id: "2", name: "Left", minX: -2_560),
+        ])
+        #expect(displays.order == ["2", "1", "3"])
+        #expect(displays.names == ["1": "Main", "2": "Left", "3": "Right"])
+    }
 }

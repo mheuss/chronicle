@@ -186,6 +186,34 @@ struct LookbackFocusTests {
         Darwin.close(pair.serverFD)
     }
 
+    @Test func aClickChoosesAPaneAndTheKeysWorkThere() async throws {
+        w.displays["2"] = w.runs
+        await show()
+        state.wanted = .strip
+        await w.openScreen()
+        w.model.setSideBySide(true)
+        await settle()
+        func panes(in view: NSView) -> [StripEventView] {
+            if let view = view as? StripEventView { return view.takesClicks ? [] : [view] }
+            return view.subviews.flatMap { panes(in: $0) }
+        }
+        let content = try #require(window.contentView)
+        let right = try #require(panes(in: content).max { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX })
+        let click = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: right.convert(NSPoint(x: right.bounds.midX, y: right.bounds.midY), to: nil),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+            clickCount: 1, pressure: 1))
+        right.mouseDown(with: click)
+        await settle()
+        #expect(w.model.displayId == "2")
+        try await pressRight()
+        #expect(await waitUntil { w.at == 2_000 })
+        try await press(" ", code: 49)
+        #expect(await waitUntil { w.model.phase == .playing })
+        #expect(!window.isVisible)
+        window.contentView = nil
+    }
+
     @Test func escapeLeavesTheBoxAndCommandLGoesBack() async throws {
         await show()
         state.wanted = .strip

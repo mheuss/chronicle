@@ -44,8 +44,8 @@ struct FrameLoaderTests {
 
     func request(_ path: String) -> FrameLoader.Request { .init(path: path, maxPixels: 100) }
 
-    func show(_ path: String, in loader: FrameLoader) {
-        loader.show(request(path)) { [shown] request, image in
+    func show(_ path: String, in loader: FrameLoader, pane: String = "1") {
+        loader.show(request(path), pane: pane) { [shown] request, image in
             if image == nil { shown.missing.append(request.path) } else { shown.paths.append(request.path) }
         }
     }
@@ -133,7 +133,7 @@ struct FrameLoaderTests {
         await started(["shown"])
         decoder.finish("shown")
         _ = await waitUntil { shown.paths == ["shown"] }
-        loader.prepare([request("n1"), request("n2")])
+        loader.prepare([request("n1"), request("n2")], pane: "1")
         await started(["shown", "n1", "n2"])
         decoder.finish("n1")
         _ = await waitUntil { loader.heldBytes == 800 }
@@ -175,10 +175,10 @@ struct FrameLoaderTests {
 
     @Test func showingAPictureThatIsDecodingDoesNotDecodeItAgain() async {
         let loader = loader()
-        loader.prepare([request("a")])
+        loader.prepare([request("a")], pane: "1")
         await started(["a"])
         show("a", in: loader)
-        loader.prepare([request("b")])
+        loader.prepare([request("b")], pane: "1")
         await started(["a", "b"])
         #expect(decoder.started == ["a", "b"])
         decoder.finish("a")
@@ -191,12 +191,12 @@ struct FrameLoaderTests {
     func aCancelDropsPicturesThatHaveNotStarted(ahead: Bool) async {
         let loader = loader()
         if ahead {
-            loader.prepare([request("a"), request("b"), request("c")])
+            loader.prepare([request("a"), request("b"), request("c")], pane: "1")
         } else {
             for path in ["a", "b", "c"] { show(path, in: loader) }
         }
         await started(["a", "b"])
-        loader.cancel()
+        loader.cancel(pane: "1")
         decoder.finish("a")
         _ = await waitUntil { loader.heldBytes == 400 }
         decoder.finish("b")
@@ -212,7 +212,7 @@ struct FrameLoaderTests {
         let loader = loader()
         show("a", in: loader)
         await started(["a"])
-        loader.cancel()
+        loader.cancel(pane: "1")
         decoder.finish("a")
         _ = await waitUntil { loader.heldBytes > 0 }
         #expect(shown.paths.isEmpty)
@@ -236,7 +236,7 @@ struct FrameLoaderTests {
     /// `b` starts once `a` has landed, so the size is read after that.
     @Test func aDecodeRunningAtAnEmptyPutsNothingBack() async {
         let loader = loader()
-        loader.prepare([request("a"), request("x")])
+        loader.prepare([request("a"), request("x")], pane: "1")
         await started(["a", "x"])
         loader.empty()
         show("b", in: loader)
@@ -261,7 +261,7 @@ struct FrameLoaderTests {
 
     @Test func aPictureToShowGoesBeforeOnesDecodedAhead() async {
         let loader = loader()
-        loader.prepare([request("n1"), request("n2"), request("n3")])
+        loader.prepare([request("n1"), request("n2"), request("n3")], pane: "1")
         await started(["n1", "n2"])
         show("now", in: loader)
         decoder.finish("n1")
@@ -269,7 +269,89 @@ struct FrameLoaderTests {
         #expect(decoder.started == ["n1", "n2", "now"])
         #expect(shown.paths.isEmpty)
         for path in ["n2", "now", "n3"] { decoder.finish(path) }
-        loader.cancel()
+        loader.cancel(pane: "1")
+    }
+
+    @Test func everyPanesPictureStaysHeld() async {
+        let loader = loader(limitBytes: 850)
+        for (path, pane) in [("left", "1"), ("right", "2")] {
+            show(path, in: loader, pane: pane)
+            await started(decoder.started + [path])
+            decoder.finish(path)
+            _ = await waitUntil { shown.paths.last == path }
+        }
+        loader.prepare([request("n1")], pane: "1")
+        await started(["left", "right", "n1"])
+        decoder.finish("n1", Self.image(height: 11))
+        show("last", in: loader, pane: "3")
+        await started(["left", "right", "n1", "last"])
+        #expect(loader.heldBytes == 800)
+        show("left", in: loader, pane: "1")
+        show("right", in: loader, pane: "2")
+        #expect(shown.paths == ["left", "right", "left", "right"])
+        #expect(decoder.started == ["left", "right", "n1", "last"])
+        decoder.finish("last")
+    }
+
+    @Test func aRemovedPanesPictureMakesRoom() async {
+        let loader = loader(limitBytes: 500)
+        for (path, pane) in [("left", "1"), ("right", "2")] {
+            show(path, in: loader, pane: pane)
+            await started(decoder.started + [path])
+            decoder.finish(path)
+            _ = await waitUntil { shown.paths.last == path }
+        }
+        #expect(loader.heldBytes == 800)
+        loader.remove(pane: "1")
+        #expect(loader.heldBytes == 400)
+        show("right", in: loader, pane: "2")
+        #expect(shown.paths == ["left", "right", "right"])
+    }
+
+    @Test func aBusyPaneDoesNotStarveAnother() async {
+        let loader = loader()
+        for path in ["a1", "a2", "a3"] { show(path, in: loader) }
+        await started(["a1", "a2"])
+        show("b1", in: loader, pane: "2")
+        show("a4", in: loader)
+        decoder.finish("a1")
+        await started(["a1", "a2", "b1"])
+        show("a5", in: loader)
+        decoder.finish("a2")
+        await started(["a1", "a2", "b1", "a5"])
+        show("b2", in: loader, pane: "2")
+        show("a6", in: loader)
+        decoder.finish("b1")
+        await started(["a1", "a2", "b1", "a5", "b2"])
+        show("b3", in: loader, pane: "2")
+        decoder.finish("a5")
+        await started(["a1", "a2", "b1", "a5", "b2", "a6"])
+        #expect(decoder.started == ["a1", "a2", "b1", "a5", "b2", "a6"])
+        for pane in ["1", "2"] { loader.cancel(pane: pane) }
+        for path in ["b2", "a6"] { decoder.finish(path) }
+    }
+
+    /// The picture of pane 2 was asked for first and lands last.
+    @Test func lateDeliveryIsJudgedPerPane() async {
+        let loader = loader()
+        show("b1", in: loader, pane: "2")
+        show("a1", in: loader)
+        await started(["b1", "a1"])
+        decoder.finish("a1")
+        #expect(await waitUntil { shown.paths == ["a1"] })
+        decoder.finish("b1")
+        #expect(await waitUntil { shown.paths == ["a1", "b1"] })
+    }
+
+    @Test func aCancelLeavesTheOtherPane() async {
+        let loader = loader()
+        show("a1", in: loader)
+        show("b1", in: loader, pane: "2")
+        await started(["a1", "b1"])
+        loader.cancel(pane: "1")
+        for path in ["a1", "b1"] { decoder.finish(path) }
+        #expect(await waitUntil { loader.heldBytes == 800 })
+        #expect(shown.paths == ["b1"])
     }
 
     @Test func aFileDecodesToTheAskedSizeAndAMissingOneIsNil() async throws {
