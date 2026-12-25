@@ -56,9 +56,9 @@ struct LookbackWindowTests {
 extension View {
     /// What the search panel reads. Nothing here connects or registers.
     @MainActor
-    func withSearchEnvironment() -> some View {
+    func withSearchEnvironment(_ connection: DaemonConnection = DaemonConnection()) -> some View {
         let log = CallLog()
-        return environment(DaemonConnection())
+        return environment(connection)
             .environment(SearchFilterState())
             .environment(BackgroundService(
                 agent: FakeLoginService("agent", log: log), mainApp: FakeLoginService("app", log: log),

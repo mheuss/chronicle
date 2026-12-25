@@ -1,4 +1,6 @@
 import AppKit
+import Darwin
+import Synchronization
 import SwiftUI
 import Testing
 @testable import ChronicleUI
@@ -35,9 +37,10 @@ struct LookbackFocusTests {
         }
     }
 
-    private func show() async {
+    private func show(_ connection: DaemonConnection = DaemonConnection()) async {
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: Host(state: state, model: w.model).withSearchEnvironment())
+        window.contentView = NSHostingView(
+            rootView: Host(state: state, model: w.model).withSearchEnvironment(connection))
         await settle()
     }
 
@@ -142,6 +145,45 @@ struct LookbackFocusTests {
         await settle()
         #expect(isTyping)
         window.contentView = nil
+    }
+
+    /// 70 results come in two pages. The second is asked for only at the end of the list.
+    @Test func theEndOfTheListLoadsTheNextPage() async throws {
+        func table(in view: NSView?) -> NSTableView? {
+            guard let view else { return nil }
+            return view as? NSTableView ?? view.subviews.lazy.compactMap { table(in: $0) }.first
+        }
+        let pair = try SocketPairHelper.make()
+        let offsets = Mutex<[Int]>([])
+        let server = blockingServer {
+            while let line = readLineSync(from: pair.serverFD) {
+                let request = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any]
+                let offset = request?["offset"] as? Int ?? 0
+                offsets.withLock { $0.append(offset) }
+                let hits = (offset..<min(offset + 50, 70)).map {
+                    #"{"id":\#($0),"source":"screen","timestamp_ms":1,"snippet":"made up","rank":-1.0}"#
+                }
+                writeAll(#"{"type":"search","ok":true,"hits":[\#(hits.joined(separator: ","))]}"# + "\n", to: pair.serverFD)
+            }
+        }
+        let connection = DaemonConnection(testingSocketFD: pair.clientFD)
+        await show(connection)
+        state.wanted = .strip
+        await w.openScreen()
+        await settle()
+        try await press("f", code: 3, .command)
+        #expect(await waitUntil { isTyping })
+        try await press("m", code: 46)
+        #expect(await waitUntil { table(in: window.contentView)?.numberOfRows == 50 })
+        await settle()
+        #expect(offsets.withLock { $0 } == [0])
+        try #require(table(in: window.contentView)).scrollRowToVisible(49)
+        #expect(await waitUntil { table(in: window.contentView)?.numberOfRows == 70 })
+        #expect(offsets.withLock { $0 } == [0, 50])
+        window.contentView = nil
+        shutdown(pair.serverFD, SHUT_RDWR)
+        await server.value
+        Darwin.close(pair.serverFD)
     }
 
     @Test func escapeLeavesTheBoxAndCommandLGoesBack() async throws {

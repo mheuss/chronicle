@@ -106,7 +106,7 @@ struct TimelineStoreTests {
         #expect(source.timelineAsks.count == 7)
     }
 
-    /// The live block would be dropped, but the daemon still needs a request.
+    /// The live block is too far to ask for, but the daemon still needs a request.
     @Test func farFromThePresentARefreshAsksForTheBlockInView() async throws {
         let store = store(nowMs: Self.base + 50 * Self.day + 5)
         for n in 0..<5 { try await store.load(around: Self.base + Int64(n) * Self.day, opening: false) }

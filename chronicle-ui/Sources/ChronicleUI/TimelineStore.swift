@@ -36,7 +36,7 @@ final class TimelineStore {
     /// Requests are numbered in the order they were sent, so a late reply can't
     /// replace a newer one.
     @ObservationIgnored private var lastRequest = 0
-    /// The block last loaded around. The blocks farthest from it go first.
+    /// The block last loaded around. The blocks farthest from it go first, but never the one that just came.
     @ObservationIgnored private var center: Int64 = 0
 
     init(source: any LookbackSource, now: @escaping @MainActor () -> Date) {

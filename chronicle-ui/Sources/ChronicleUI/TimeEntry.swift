@@ -29,7 +29,7 @@ enum TimeEntry {
         }
         guard let reading = read(text), reading.isWholeText, reading.duration == 0 else { return nil }
         let isGuess = hasGuessedHour(text)
-        /// `date`, or that morning when the afternoon was a guess. Nil when both are to come.
+        /// `date`, or that morning when the afternoon was a guess. Nil when there is no past one.
         func past(_ date: Date?) -> Date? {
             guard let date, date > now else { return date }
             let hour = calendar.component(.hour, from: date)
