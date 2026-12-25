@@ -642,6 +642,34 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_006_leaves_version_5_and_a_retry_works() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        for migration in &MIGRATIONS[..5] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 5u32).unwrap();
+        // 006 creates this index after its table.
+        conn.execute_batch("CREATE INDEX idx_screenshots_display_time ON screenshots(id)")
+            .unwrap();
+        let state = || -> (u32, i64) {
+            conn.query_row(
+                "SELECT (SELECT user_version FROM pragma_user_version),
+                        (SELECT count(*) FROM sqlite_master WHERE name = 'capture_spans')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert!(migrate(&conn).is_err());
+        assert_eq!(state(), (5, 0));
+        conn.execute_batch("DROP INDEX idx_screenshots_display_time")
+            .unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(state(), (6, 1));
+    }
+
+    #[test]
     fn capture_spans_upgrades_a_filled_store() {
         let conn = Connection::open_in_memory().unwrap();
         setup_connection(&conn).unwrap();
