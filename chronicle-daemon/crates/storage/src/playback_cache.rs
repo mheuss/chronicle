@@ -41,6 +41,8 @@ pub struct RangeFile {
     pub path: PathBuf,
     pub from_ms: i64,
     pub to_ms: i64,
+    /// The stored segments that overlap the range, oldest first.
+    pub segments: Vec<Row>,
 }
 
 /// What to play from a clock time, the run around it, and where playback stops.
@@ -667,6 +669,12 @@ impl PlaybackCache {
             path,
             from_ms: from,
             to_ms: to,
+            segments: plan
+                .placements
+                .iter()
+                .copied()
+                .filter(|r| r.overlaps(from, to))
+                .collect(),
         });
         Ok(Attempt::Done(PreparedRange {
             range,
@@ -2327,7 +2335,12 @@ mod tests {
         let c = Arc::new(AtomicUsize::new(0));
         loud_quiet_loud(&s).await;
         let p = prep(&s, T, &c).await;
-        assert_eq!(p.range.unwrap().to_ms, T + 20_000);
+        let first = p.range.unwrap();
+        assert_eq!(first.to_ms, T + 20_000);
+        let starts: Vec<i64> = first.segments.iter().map(|r| r.start).collect();
+        assert_eq!(starts, [T], "only the segment before the cut is listed");
+        let hit = prep(&s, T, &c).await.range.unwrap();
+        assert_eq!(hit, first, "a cached range lists the same segments");
         let stop = p.stop.unwrap();
         assert_eq!(
             (stop.kind, stop.resume_at, stop.resume_found),

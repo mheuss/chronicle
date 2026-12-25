@@ -518,6 +518,9 @@ pub struct SearchHit {
     pub window_title: Option<String>,
     /// `None` for an audio hit.
     pub image_path: Option<String>,
+    /// The display a screen hit came from. `None` for an audio hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
     /// Segment end. `None` for a screen hit.
     pub end_timestamp_ms: Option<i64>,
     /// `"mic"` or `"system"`, as stored. `None` for a screen hit.
@@ -563,6 +566,19 @@ pub struct PlaybackRange {
     pub path: String,
     pub from_ms: i64,
     pub to_ms: i64,
+    /// The stored segments that overlap the range, oldest first.
+    #[serde(default)]
+    pub segments: Vec<PlaybackSegment>,
+}
+
+/// One stored audio segment inside a range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackSegment {
+    pub id: i64,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// `"mic"` or `"system"`, as stored.
+    pub source: String,
 }
 
 /// A stretch of clock time, without its end.
@@ -1133,6 +1149,7 @@ mod tests {
             app_bundle_id: None,
             window_title: None,
             image_path: None,
+            display_id: None,
             end_timestamp_ms: Some(1_700_000_030_000),
             audio_source: Some("mic".into()),
             snippet: "the <b>budget</b> call".into(),
@@ -1156,6 +1173,7 @@ mod tests {
             app_bundle_id: Some("com.apple.Terminal".into()),
             window_title: Some("zsh".into()),
             image_path: Some("/data/screenshots/shot.heif".into()),
+            display_id: Some("7".into()),
             end_timestamp_ms: None,
             audio_source: None,
             snippet: "find this <b>text</b> here".into(),
@@ -1189,6 +1207,26 @@ mod tests {
             assert_eq!(v["words_together"], value);
             assert_eq!(serde_json::from_value::<SearchHit>(v).unwrap(), hit);
         }
+    }
+
+    #[test]
+    fn search_hit_carries_a_display_only_when_set() {
+        let old = r#"{"id":1,"source":"screen","timestamp_ms":0,"app_name":null,
+            "app_bundle_id":null,"window_title":null,"image_path":"/x.heif",
+            "end_timestamp_ms":null,"audio_source":null,"snippet":"","rank":0.0}"#;
+        let mut hit: SearchHit = serde_json::from_str(old).unwrap();
+        assert_eq!(hit.display_id, None);
+        let v = serde_json::to_value(&hit).unwrap();
+        assert!(v.get("display_id").is_none(), "{v}");
+        hit.display_id = Some("7".into());
+        assert_eq!(serde_json::to_value(&hit).unwrap()["display_id"], "7");
+    }
+
+    #[test]
+    fn a_range_with_no_segment_list_still_decodes() {
+        let old = r#"{"path":"/x.wav","from_ms":1,"to_ms":2}"#;
+        let range: PlaybackRange = serde_json::from_str(old).unwrap();
+        assert!(range.segments.is_empty());
     }
 
     #[test]
@@ -1411,6 +1449,12 @@ mod tests {
                 path: "/x/r.wav".into(),
                 from_ms: 1,
                 to_ms: 2,
+                segments: vec![PlaybackSegment {
+                    id: 5,
+                    start_ms: 0,
+                    end_ms: 3,
+                    source: "mic".into(),
+                }],
             }),
             run: Some(PlaybackRun {
                 start_ms: 0,
@@ -1425,6 +1469,7 @@ mod tests {
         let v: serde_json::Value = serde_json::to_value(&resp).unwrap();
         assert_eq!(v["type"], "prepare_playback_range");
         assert_eq!(v["range"]["to_ms"], 2);
+        assert_eq!(v["range"]["segments"][0]["source"], "mic");
         assert_eq!(v["run"]["end_ms"], 3);
         assert_eq!(v["stop"]["kind"], "gap");
         assert_eq!(v["stop"]["resume_at_ms"], 9);
@@ -1738,6 +1783,7 @@ mod tests {
             app_bundle_id: None,
             window_title: None,
             image_path: Some("/x".into()),
+            display_id: Some("7".into()),
             end_timestamp_ms: None,
             audio_source: None,
             snippet: String::new(),

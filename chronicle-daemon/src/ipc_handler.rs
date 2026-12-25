@@ -227,6 +227,16 @@ fn range_reply(p: chronicle_storage::PreparedRange) -> Response {
             path: r.path.to_string_lossy().into_owned(),
             from_ms: r.from_ms,
             to_ms: r.to_ms,
+            segments: r
+                .segments
+                .iter()
+                .map(|s| chronicle_ipc::PlaybackSegment {
+                    id: s.id,
+                    start_ms: s.start,
+                    end_ms: s.end,
+                    source: s.source.as_column().into(),
+                })
+                .collect(),
         }),
         run: p.run.map(|r| chronicle_ipc::PlaybackRun {
             start_ms: r.start,
@@ -948,6 +958,7 @@ impl RequestHandler for DaemonHandler {
                             app_bundle_id: s.app_bundle_id,
                             window_title: s.window_title,
                             image_path: Some(s.image_path),
+                            display_id: Some(s.display_id),
                             end_timestamp_ms: None,
                             audio_source: None,
                             snippet: String::new(),
@@ -1194,6 +1205,7 @@ fn search_hit_from_storage(r: chronicle_storage::SearchResult) -> chronicle_ipc:
             app_bundle_id: s.app_bundle_id,
             window_title: s.window_title,
             image_path: Some(s.image_path),
+            display_id: Some(s.display_id),
             end_timestamp_ms: None,
             audio_source: None,
             snippet: r.snippet,
@@ -1208,6 +1220,7 @@ fn search_hit_from_storage(r: chronicle_storage::SearchResult) -> chronicle_ipc:
             app_bundle_id: None,
             window_title: None,
             image_path: None,
+            display_id: None,
             end_timestamp_ms: Some(a.end_timestamp),
             audio_source: Some(a.source),
             snippet: r.snippet,
@@ -2292,7 +2305,7 @@ mod tests {
         assert_eq!(h.timestamp_ms, 1_700_000_000_000);
         assert_eq!(h.end_timestamp_ms, Some(1_700_000_030_000));
         assert_eq!(h.audio_source.as_deref(), Some("system"));
-        assert_eq!(h.image_path, None);
+        assert_eq!((&h.image_path, &h.display_id), (&None, &None));
         assert!(
             h.snippet.contains("<b>budget</b>"),
             "snippet: {}",
@@ -2806,14 +2819,22 @@ mod tests {
 
     #[test]
     fn range_reply_carries_every_field_and_stop_kind() {
-        use chronicle_ipc::{PlaybackRange, PlaybackRun, PlaybackStop, PlaybackStopKind as W};
-        use chronicle_storage::playback_timeline::{Run, Stop, StopKind as K};
+        use chronicle_ipc::{
+            PlaybackRange, PlaybackRun, PlaybackSegment, PlaybackStop, PlaybackStopKind as W,
+        };
+        use chronicle_storage::playback_timeline::{Row, Run, Source, Stop, StopKind as K};
         for (kind, wire) in [(K::Gap, W::Gap), (K::Silence, W::Silence), (K::End, W::End)] {
             let reply = range_reply(chronicle_storage::PreparedRange {
                 range: Some(chronicle_storage::RangeFile {
                     path: "/c/r.wav".into(),
                     from_ms: 10,
                     to_ms: 20,
+                    segments: vec![Row {
+                        id: 3,
+                        start: 8,
+                        end: 22,
+                        source: Source::System,
+                    }],
                 }),
                 run: Some(Run {
                     start: 5,
@@ -2835,6 +2856,12 @@ mod tests {
                         path: "/c/r.wav".into(),
                         from_ms: 10,
                         to_ms: 20,
+                        segments: vec![PlaybackSegment {
+                            id: 3,
+                            start_ms: 8,
+                            end_ms: 22,
+                            source: "system".into(),
+                        }],
                     }),
                     run: Some(PlaybackRun {
                         start_ms: 5,
@@ -3455,6 +3482,21 @@ mod tests {
         let (took, asked) = timed(timeline_request(t, end, true));
         assert!(took >= UI_REFRESH_WAIT);
         assert_eq!(asked, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_screen_hit_names_its_display() {
+        let (handler, _dir) = handler_with_a_picture().await;
+        let resp = handler.handle(Request::Search {
+            query: "kettle".into(),
+            limit: 10,
+            offset: 0,
+            filter: None,
+        });
+        let Response::Search { hits, .. } = resp else {
+            panic!("expected Search response, got {resp:?}");
+        };
+        assert_eq!(hits[0].display_id.as_deref(), Some("7"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
