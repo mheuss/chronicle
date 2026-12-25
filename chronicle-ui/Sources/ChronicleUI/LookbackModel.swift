@@ -150,9 +150,9 @@ final class LookbackModel {
     @ObservationIgnored private let now: @MainActor () -> Date
 
     @ObservationIgnored private var clock = LookbackClock(positionMs: 0)
-    /// The display last opened, clicked, focused, or kept when side by side was
-    /// turned off. Side by side, another can be in view while this one has nothing
-    /// recorded nearby.
+    /// The display last opened, clicked, focused, stepped through, or kept when side
+    /// by side was turned off. Side by side, another can be in view while this one has
+    /// nothing recorded nearby.
     @ObservationIgnored private var chosen: String?
     /// The display of the last opening. It keeps its pane until the next move.
     @ObservationIgnored private var opened: String?
@@ -1063,6 +1063,8 @@ final class LookbackModel {
     /// Goes to the next picture, or to the one before with a negative count.
     func step(by count: Int) {
         guard isAtATime, count != 0, let displayId, let frames else { return }
+        // Else another display can come into view, and the next step follows that one.
+        chosen = displayId
         typedMs = nil
         pause()
         endIntent()

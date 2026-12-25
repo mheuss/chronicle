@@ -2115,6 +2115,24 @@ struct LookbackPanesTests {
         #expect(w.model.displayId == "2")
     }
 
+    /// Display 2 comes back within 12 h during the steps. It has no picture there.
+    @Test func stepsStayOnTheirDisplayWhenTheChosenOneComesBack() async {
+        recordTwoOnlyLate()
+        await openBoth()
+        w.model.choose("2")
+        w.model.move(to: B - 12 * hour - 6_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1"])
+        let start = w.at
+        for step in 1...6 {
+            w.model.step(by: 1)
+            #expect(await waitUntil { w.at == start + Int64(step) * 2_000 })
+            await w.settle()
+        }
+        #expect(ids == ["1", "2"])
+        #expect(w.model.displayId == "1")
+    }
+
     @Test func aScrubKeepsThePanesUntilItEnds() async {
         recordTwoOnlyLate()
         await openBoth()
