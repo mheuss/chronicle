@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 
-use crate::media::MediaManager;
+use crate::media::{MediaManager, MediaTotal, StaleOnDrop};
 
 pub(crate) mod audio;
 pub(crate) mod capture_spans;
@@ -54,11 +54,15 @@ pub use screenshots::MAX_OCR_ATTEMPTS;
 /// `spawn_blocking` boundary and needs `'static + Send + Sync`.
 pub type StopSignal = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Config key holding the size of the media folders at the last walk, in bytes.
+const MEDIA_BYTES_KEY: &str = "media_bytes";
+
 /// SQLite-backed storage engine for screenshots, audio, and full-text search.
 pub struct Storage {
     pub(crate) pool: Pool<SqliteConnectionManager>,
     pub(crate) base_dir: PathBuf,
     media_mgr: MediaManager,
+    media_total: Arc<MediaTotal>,
     playback: Arc<playback_cache::PlaybackCache>,
     /// Rows of `capture_spans` this process has open. A row a crash left open
     /// is not one of them.
@@ -116,6 +120,7 @@ impl Storage {
             pool,
             base_dir,
             media_mgr,
+            media_total: Arc::default(),
             playback,
             open_spans: Arc::default(),
         })
@@ -150,9 +155,11 @@ impl Storage {
     /// Insert a screenshot record and return the assigned row ID.
     pub async fn insert_screenshot(&self, meta: ScreenshotMetadata) -> Result<i64> {
         let pool = self.pool.clone();
+        let media_total = Arc::clone(&self.media_total);
         tokio::task::spawn_blocking(move || {
-            let conn = pool.get()?;
-            screenshots::insert(&conn, &meta)
+            let id = screenshots::insert(&*pool.get()?, &meta)?;
+            media_total.add_file(Path::new(&meta.image_path));
+            Ok(id)
         })
         .await?
     }
@@ -363,9 +370,11 @@ impl Storage {
             return Err(StorageError::TranscriptWithoutModel);
         }
         let pool = self.pool.clone();
+        let media_total = Arc::clone(&self.media_total);
         tokio::task::spawn_blocking(move || {
-            let conn = pool.get()?;
-            audio::insert(&conn, &meta)
+            let id = audio::insert(&*pool.get()?, &meta)?;
+            media_total.add_file(Path::new(&meta.audio_path));
+            Ok(id)
         })
         .await?
     }
@@ -681,7 +690,10 @@ impl Storage {
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
         let cache = Arc::clone(&self.playback);
+        // On every outcome, because a run that failed may have deleted files.
+        let stale = StaleOnDrop(Arc::clone(&self.media_total));
         tokio::task::spawn_blocking(move || {
+            let _stale = stale;
             // The block drops `conn` before the reconcile, which takes the
             // cache lock and then a pooled connection.
             let (result, cutoff) = {
@@ -759,8 +771,57 @@ impl Storage {
 
     // --- Status operations ---
 
+    /// Walk the media folders and correct the disk use that
+    /// [`Storage::status`] reports, if something made it stale. The daemon
+    /// starts with it stale, and every cleanup run marks it again.
+    pub async fn refresh_media_total(&self) {
+        let media_mgr = self.media_mgr.clone();
+        let media_total = Arc::clone(&self.media_total);
+        let bytes = match tokio::task::spawn_blocking(move || media_total.refresh(&media_mgr)).await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return,
+            Err(e) => {
+                self.media_total.walk_failed(&e.to_string());
+                return;
+            }
+        };
+        if let Err(e) = self.set_config(MEDIA_BYTES_KEY, &bytes.to_string()).await {
+            log::warn!("the measured disk use was not saved for the next start: {e}");
+        }
+    }
+
+    /// The size of the media folders. Walks them only when this process has no
+    /// total yet and no saved one above 0 can be read.
+    async fn media_bytes(&self) -> Result<u64> {
+        if let Some(bytes) = self.media_total.bytes() {
+            return Ok(bytes);
+        }
+        // A saved 0 is from an empty store, which the inserts since then may
+        // have filled. Walking a store that new is quick.
+        let saved = self
+            .get_config(MEDIA_BYTES_KEY)
+            .await?
+            .and_then(|v| v.parse().ok())
+            .filter(|&bytes: &u64| bytes > 0);
+        if let Some(bytes) = saved {
+            return Ok(self.media_total.start_from(bytes));
+        }
+        let started = std::time::Instant::now();
+        self.refresh_media_total().await;
+        log::info!(
+            "No usable disk use was saved, so the media folders were walked first: {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
+        Ok(self.media_total.bytes().unwrap_or(0))
+    }
+
     /// Gather aggregate statistics about the database and on-disk storage.
+    ///
+    /// The media size is a running total. [`Storage::refresh_media_total`]
+    /// corrects it.
     pub async fn status(&self) -> Result<StorageStatus> {
+        let media_bytes = self.media_bytes().await?;
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
         tokio::task::spawn_blocking(move || {
@@ -822,10 +883,7 @@ impl Storage {
             };
             let db_size_bytes = db_size_bytes + wal_size + shm_size;
 
-            // Total disk usage from screenshots/ and audio/ directories
-            let screenshots_size = media_mgr.dir_size("screenshots");
-            let audio_size = media_mgr.dir_size("audio");
-            let total_disk_usage_bytes = db_size_bytes + screenshots_size + audio_size;
+            let total_disk_usage_bytes = db_size_bytes.saturating_add(media_bytes);
 
             Ok(StorageStatus {
                 db_size_bytes,
@@ -2216,6 +2274,191 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    async fn open_in(dir: &tempfile::TempDir) -> Storage {
+        Storage::open(StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn media_bytes(storage: &Storage) -> u64 {
+        let status = storage.status().await.unwrap();
+        status.total_disk_usage_bytes - status.db_size_bytes
+    }
+
+    /// Write a picture of `len` bytes, with no row for it.
+    async fn write_picture(storage: &Storage, timestamp: i64, len: usize) -> PathBuf {
+        let path = storage
+            .allocate_screenshot_path(timestamp, "1")
+            .await
+            .unwrap();
+        std::fs::write(&path, vec![0u8; len]).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn a_second_status_does_not_walk_the_media_folders() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        write_picture(&storage, 1_000, 100).await;
+        assert_eq!(media_bytes(&storage).await, 100);
+
+        // No insert reports this file, so only a walk could find it.
+        write_picture(&storage, 2_000, 50).await;
+        assert_eq!(media_bytes(&storage).await, 100);
+    }
+
+    async fn insert_picture(storage: &Storage, timestamp: i64, path: &Path) {
+        storage
+            .insert_screenshot(ScreenshotMetadata {
+                timestamp,
+                display_id: "1".into(),
+                app_name: None,
+                app_bundle_id: None,
+                window_title: None,
+                image_path: path.to_string_lossy().into_owned(),
+                ocr_text: None,
+                phash: None,
+                resolution: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_insert_adds_its_file_to_the_disk_use() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        assert_eq!(media_bytes(&storage).await, 0);
+
+        let picture = write_picture(&storage, 1_000, 100).await;
+        insert_picture(&storage, 1_000, &picture).await;
+        assert_eq!(media_bytes(&storage).await, 100);
+
+        let sound = storage.allocate_audio_path(2_000, "mic").await.unwrap();
+        std::fs::write(&sound, [0u8; 30]).unwrap();
+        storage
+            .insert_audio_segment(AudioSegmentMetadata {
+                start_timestamp: 2_000,
+                end_timestamp: 3_000,
+                source: "mic".into(),
+                audio_path: sound.to_string_lossy().into_owned(),
+                transcript: None,
+                whisper_model: None,
+                language: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(media_bytes(&storage).await, 130);
+
+        insert_picture(&storage, 4_000, Path::new("/no/such/file")).await;
+        assert_eq!(media_bytes(&storage).await, 130);
+    }
+
+    #[tokio::test]
+    async fn the_disk_use_drops_at_the_first_refresh_after_a_cleanup() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        for (timestamp, len) in [(1_000, 100), (now, 7)] {
+            let path = write_picture(&storage, timestamp, len).await;
+            insert_picture(&storage, timestamp, &path).await;
+        }
+        assert_eq!(media_bytes(&storage).await, 107);
+
+        storage.refresh_media_total().await;
+        write_picture(&storage, now + 1, 50).await;
+        storage.refresh_media_total().await;
+        assert_eq!(media_bytes(&storage).await, 107, "nothing was stale");
+
+        storage.run_cleanup().await.unwrap();
+        storage.refresh_media_total().await;
+        assert_eq!(media_bytes(&storage).await, 57);
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_whose_caller_gave_up_leads_to_a_new_walk() {
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(open_in(&dir).await);
+        assert_eq!(media_bytes(&storage).await, 0);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (finish, finish_rx) = std::sync::mpsc::channel::<()>();
+        let finish_rx = Mutex::new(finish_rx);
+        let stop: StopSignal = Arc::new(move || {
+            started_tx.send(()).ok();
+            finish_rx.lock().unwrap().recv().ok();
+            true
+        });
+        let run = tokio::spawn({
+            let storage = Arc::clone(&storage);
+            async move { storage.run_cleanup_interruptible(stop).await }
+        });
+        tokio::task::spawn_blocking(move || started.recv().unwrap())
+            .await
+            .unwrap();
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        // Uses up a mark made when the caller gave up, which is too early.
+        storage.refresh_media_total().await;
+        write_picture(&storage, 1_000, 50).await;
+        drop(finish);
+
+        for _ in 0..500 {
+            storage.refresh_media_total().await;
+            if media_bytes(&storage).await == 50 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the total was never marked stale");
+    }
+
+    #[tokio::test]
+    async fn a_failed_cleanup_also_leads_to_a_new_walk() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        assert_eq!(media_bytes(&storage).await, 0);
+        write_picture(&storage, 1_000, 50).await;
+        storage
+            .pool
+            .get()
+            .unwrap()
+            .execute_batch("ALTER TABLE config RENAME TO config_away")
+            .unwrap();
+        assert!(storage.run_cleanup().await.is_err());
+
+        storage.refresh_media_total().await;
+        assert_eq!(media_bytes(&storage).await, 50);
+    }
+
+    #[tokio::test]
+    async fn a_restart_reports_the_saved_disk_use_until_it_walks() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        write_picture(&storage, 1_000, 100).await;
+        assert_eq!(media_bytes(&storage).await, 100);
+        write_picture(&storage, 2_000, 50).await;
+        drop(storage);
+
+        let storage = open_in(&dir).await;
+        assert_eq!(media_bytes(&storage).await, 100, "the saved total");
+        storage.refresh_media_total().await;
+        assert_eq!(media_bytes(&storage).await, 150);
+    }
+
+    #[tokio::test]
+    async fn a_saved_total_that_is_zero_or_unreadable_is_measured_again() {
+        for saved in ["0", "-1", "lots"] {
+            let dir = tempdir().unwrap();
+            let storage = open_in(&dir).await;
+            storage.set_config(MEDIA_BYTES_KEY, saved).await.unwrap();
+            write_picture(&storage, 1_000, 100).await;
+            assert_eq!(media_bytes(&storage).await, 100, "{saved}");
+        }
     }
 
     #[tokio::test]
