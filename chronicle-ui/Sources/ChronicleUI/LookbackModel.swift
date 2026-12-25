@@ -150,6 +150,12 @@ final class LookbackModel {
     @ObservationIgnored private let now: @MainActor () -> Date
 
     @ObservationIgnored private var clock = LookbackClock(positionMs: 0)
+    /// The display last opened, clicked, focused, or kept when side by side was
+    /// turned off. Side by side, another can be in view while this one has nothing
+    /// recorded nearby.
+    @ObservationIgnored private var chosen: String?
+    /// The display of the last opening. It keeps its pane until the next move.
+    @ObservationIgnored private var opened: String?
     /// By display, one for each pane once a display is chosen.
     @ObservationIgnored private var frameLists: [String: FrameList] = [:]
     private var frames: FrameList? { displayId.flatMap { frameLists[$0] } }
@@ -165,9 +171,14 @@ final class LookbackModel {
     private enum Reopen {
         /// The target never finished opening.
         case target(Target)
-        /// The connection went away while the player was at a time. `rowId` is set
+        /// The connection went away while the player was at a time. `removed` is set
         /// when the result there was no longer stored.
-        case position(ms: Int64, displayId: String?, rowId: Int64?)
+        case position(ms: Int64, displayId: String?, removed: Removed?)
+    }
+    private struct Removed: Equatable {
+        let rowId: Int64
+        let ms: Int64
+        let displayId: String?
     }
     /// What to open when the connection is back. It stays until an open succeeds.
     @ObservationIgnored private var reopen: Reopen?
@@ -208,7 +219,7 @@ final class LookbackModel {
     @ObservationIgnored private var isLoadingTimeline = false
 
     /// The result that is no longer stored, its time and its display.
-    @ObservationIgnored private var removed: (rowId: Int64, ms: Int64, displayId: String?)?
+    @ObservationIgnored private var removed: Removed?
     /// The picture asked for last, and its request, by pane.
     @ObservationIgnored private var wanted: [Pane.ID: (frame: ScreenFrame, request: FrameLoader.Request)] = [:]
     @ObservationIgnored private var prepared: [Pane.ID: [FrameLoader.Request]] = [:]
@@ -296,7 +307,10 @@ final class LookbackModel {
         if (error as? IPCError)?.isConnectionLoss != true { phase = .failed(LookbackCopy.couldNotOpen) }
     }
 
-    private func open(at ms: Int64, displayId wantedDisplay: String?, rowId: Int64?, plays: Bool) async {
+    /// `known` is a result that an earlier opening found to be removed.
+    private func open(
+        at ms: Int64, displayId wantedDisplay: String?, rowId: Int64?, known: Removed? = nil, plays: Bool
+    ) async {
         release()
         let mine = generation
         phase = .opening
@@ -319,6 +333,8 @@ final class LookbackModel {
             if display == nil { display = try await chooseDisplay(at: ms) }
             guard mine == generation else { return }
             displayId = display
+            chosen = display
+            opened = display
             updateDisplays()
             if let frames {
                 try await frames.load(fromMs: ms - Self.loadBeforeMs, toMs: ms + Self.loadAfterMs, stepMs: 0)
@@ -332,7 +348,11 @@ final class LookbackModel {
         reopen = nil
         if let rowId {
             let frame = frames?.frame(at: ms)
-            if frame?.screenshotId != rowId, frame?.capturedAtMs != ms { removed = (rowId, ms, displayId) }
+            if frame?.screenshotId != rowId, frame?.capturedAtMs != ms {
+                removed = Removed(rowId: rowId, ms: ms, displayId: displayId)
+            }
+        } else {
+            removed = known
         }
         phase = .paused
         sound = PlaybackController(
@@ -383,6 +403,8 @@ final class LookbackModel {
         actualSize = false
         isSideBySide = false
         nearbyDisplays = []
+        chosen = nil
+        opened = nil
         setPanes([nil])
         phase = .opening
     }
@@ -428,7 +450,7 @@ final class LookbackModel {
             stopClock()
             sound?.teardown()
             phase = .paused
-            reopen = .position(ms: positionMs, displayId: displayId, rowId: removed?.rowId)
+            reopen = .position(ms: positionMs, displayId: displayId, removed: removed)
         }
     }
 
@@ -437,12 +459,15 @@ final class LookbackModel {
         switch reopen {
         case .target(let target):
             await openAgain(target)
-        case .position(let ms, let displayId, let rowId):
+        case .position(let ms, let lastDisplay, let removed):
             // The user can have moved on while there was no connection.
             let at = isAtATime ? clockMs : ms
-            let row = at == ms ? rowId : nil
-            reopen = .position(ms: at, displayId: displayId, rowId: row)
-            await open(at: at, displayId: displayId, rowId: row, plays: false)
+            let display = isAtATime ? displayId : lastDisplay
+            let known = at == ms ? removed : nil
+            reopen = .position(ms: at, displayId: display, removed: known)
+            await open(
+                at: at, displayId: display, rowId: known?.displayId == display ? known?.rowId : nil, known: known,
+                plays: false)
         case nil:
             break
         }
@@ -518,6 +543,7 @@ final class LookbackModel {
         positionMs = clockMs
         runEndMs = nil
         removed = nil
+        opened = nil
         timeNotice = nil
         typedMs = nil
         if scrubbing {
@@ -622,7 +648,6 @@ final class LookbackModel {
             guard mine == generation else { return }
             isLoadingTimeline = false
             lookNearby()
-            showPictures()
         }
     }
 
@@ -803,15 +828,15 @@ final class LookbackModel {
             loadTimeline(around: positionMs)
         }
         lookNearby()
-        showPictures()
     }
 
     // MARK: Displays
 
-    /// Shows the displays recorded nearby, at most four, or only the one in view.
+    /// Shows several displays, at most four, or only the one in view.
     func setSideBySide(_ on: Bool) {
         guard isAtATime, on != isSideBySide else { return }
         isSideBySide = on
+        if !on { chosen = displayId }
         updateDisplays()
         showPictures()
         if !on, case .shown = pane.picture { memory.lastDisplayId = displayId }
@@ -822,13 +847,15 @@ final class LookbackModel {
     /// turned off.
     func choose(_ display: String) {
         guard isAtATime, isSideBySide, frameLists[display] != nil else { return }
+        chosen = display
         if displayId != display { displayId = display }
         memory.lastDisplayId = display
     }
 
-    /// Loads the days that say which displays were recorded nearby.
+    /// Brings the panes up to date, and loads the days that say which displays were
+    /// recorded nearby.
     private func lookNearby() {
-        updateDisplays()
+        showNearby()
         guard needsNearby else { return }
         let ms = positionMs, mine = generation
         Task {
@@ -852,16 +879,17 @@ final class LookbackModel {
 
     private func updateDisplays() {
         let ms = positionMs, connected = connected()
-        // Every display with recordings is in each reply, so the numbers stay.
         let stored = timeline.displayIds(around: ms)
-        if !stored.isEmpty {
-            let names = DisplayChoice.names(stored, connected: connected.names)
-            if names != displayNames { displayNames = names }
-        }
         let isKnown = stored.count == 1 || timeline.isNearbyLoaded(around: ms)
         if isKnown {
             let near = DisplayChoice.ordered(timeline.displaysRecorded(near: ms), connected: connected.order)
             if near != nearbyDisplays { nearbyDisplays = near }
+        }
+        if !stored.isEmpty {
+            // Every display with recordings is in each reply, so the numbers stay. Only
+            // a new one can be missing from an older reply.
+            let names = DisplayChoice.names(Set(stored).union(nearbyDisplays), connected: connected.names)
+            if names != displayNames { displayNames = names }
         }
         guard isSideBySide else { return setPanes([displayId]) }
         guard isKnown else {
@@ -869,13 +897,25 @@ final class LookbackModel {
             if !panes.contains(where: { $0.displayId == displayId }) || frameLists.isEmpty { setPanes([displayId]) }
             return
         }
-        guard !nearbyDisplays.isEmpty else { return setPanes([displayId]) }
-        var shown = Array(nearbyDisplays.prefix(Self.maxPanes))
-        if let displayId, !shown.contains(displayId), nearbyDisplays.contains(displayId) {
-            shown[shown.count - 1] = displayId
-        }
-        if displayId.map(shown.contains) != true { displayId = shown[0] }
-        setPanes(shown)
+        showPanes(connected: connected.order)
+    }
+
+    private func showPanes(connected: [String]) {
+        let current = panes.compactMap(\.displayId)
+        var wanted = Set(nearbyDisplays)
+        if let opened { wanted.insert(opened) }
+        // Taking a pane away would end a drag that began on it.
+        if isScrubbing { wanted.formUnion(current) }
+        guard !wanted.isEmpty else { return setPanes([displayId]) }
+        let all = DisplayChoice.ordered(wanted, connected: connected)
+        // With more than fit, those already shown go before new ones.
+        var shown: Set<String> = []
+        for id in [chosen, displayId].compactMap({ $0 }) + current + all
+        where wanted.contains(id) && shown.count < Self.maxPanes { shown.insert(id) }
+        let ids = all.filter(shown.contains)
+        let inView = [chosen, displayId].compactMap { $0 }.first(where: shown.contains) ?? ids[0]
+        if inView != displayId { displayId = inView }
+        setPanes(ids)
     }
 
     private func setPanes(_ displays: [String?]) {
@@ -989,7 +1029,7 @@ final class LookbackModel {
                     pane.image = image
                     pane.imageIsFull = isFull
                     pane.picture = .shown(frame)
-                    if !self.isSideBySide { self.memory.lastDisplayId = pane.displayId }
+                    if self.panes.count == 1 || pane.displayId == self.chosen { self.memory.lastDisplayId = pane.displayId }
                 }
             } else if request == self.wanted[id]?.request {
                 self.change(id) {

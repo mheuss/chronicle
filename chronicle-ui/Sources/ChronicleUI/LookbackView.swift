@@ -215,6 +215,10 @@ struct LookbackView: View {
             }
         }
         .onChange(of: paneFocus) { if let paneFocus { model.choose(paneFocus) } }
+        .onChange(of: model.panes.map(\.id)) { _, shown in
+            // Without a new place for the focus, the keys do nothing.
+            if let paneFocus, !shown.contains(paneFocus) { focusStrip() }
+        }
     }
 
     private var showsPanes: Bool { model.panes.count > 1 }

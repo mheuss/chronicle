@@ -167,6 +167,11 @@ final class FrameLoader {
     }
 
     private func hold(_ image: CGImage, for request: Request) {
+        // Two panes can have asked for the same one in turn.
+        if let old = images[request] {
+            heldBytes -= Self.bytes(old)
+            order.removeAll { $0 == request }
+        }
         images[request] = image
         heldBytes += Self.bytes(image)
         order.append(request)

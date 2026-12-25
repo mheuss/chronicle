@@ -64,6 +64,21 @@ struct LookbackFocusTests {
 
     private func pressRight() async throws { try await press("\u{F703}", code: 124, [.numericPad, .function]) }
 
+    /// Counts the panes from the left.
+    private func click(pane index: Int) throws {
+        func panes(in view: NSView) -> [StripEventView] {
+            if let view = view as? StripEventView { return view.takesClicks ? [] : [view] }
+            return view.subviews.flatMap { panes(in: $0) }
+        }
+        let all = panes(in: try #require(window.contentView))
+            .sorted { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX }
+        let pane = all[index]
+        pane.mouseDown(with: try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: pane.convert(NSPoint(x: pane.bounds.midX, y: pane.bounds.midY), to: nil),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+            clickCount: 1, pressure: 1)))
+    }
+
     @Test func theKeysWorkRightAfterAResultOpens() async throws {
         await show()
         state.wanted = .strip
@@ -195,17 +210,7 @@ struct LookbackFocusTests {
         await settle()
         try await press("l", code: 37, .command)
         #expect(await waitUntil { isTyping })
-        func panes(in view: NSView) -> [StripEventView] {
-            if let view = view as? StripEventView { return view.takesClicks ? [] : [view] }
-            return view.subviews.flatMap { panes(in: $0) }
-        }
-        let content = try #require(window.contentView)
-        let right = try #require(panes(in: content).max { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX })
-        let click = try #require(NSEvent.mouseEvent(
-            with: .leftMouseDown, location: right.convert(NSPoint(x: right.bounds.midX, y: right.bounds.midY), to: nil),
-            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
-            clickCount: 1, pressure: 1))
-        right.mouseDown(with: click)
+        try click(pane: 1)
         await settle()
         #expect(w.model.displayId == "2")
         try await pressRight()
@@ -213,6 +218,27 @@ struct LookbackFocusTests {
         try await press(" ", code: 49)
         #expect(await waitUntil { w.model.phase == .playing })
         #expect(!window.isVisible)
+        window.contentView = nil
+    }
+
+    @Test func theKeysWorkAfterTheFocusedPaneGoes() async throws {
+        let hour: Int64 = 3_600_000
+        w.runs = [ClockRange(fromMs: LookbackWorld.base - 20 * hour, toMs: LookbackWorld.base + 600_000)]
+        w.displays = ["1": w.runs, "2": [ClockRange(fromMs: LookbackWorld.base - 1_000, toMs: LookbackWorld.base + 600_000)]]
+        await show()
+        state.wanted = .strip
+        await w.openScreen()
+        w.model.setSideBySide(true)
+        await settle()
+        try click(pane: 1)
+        await settle()
+        #expect(w.model.displayId == "2")
+        w.model.move(to: LookbackWorld.base - 13 * hour, scrubbing: false)
+        await settle()
+        #expect(w.model.panes.map(\.id) == ["1"])
+        let at = w.at
+        try await pressRight()
+        #expect(await waitUntil { w.at == at + 2_000 })
         window.contentView = nil
     }
 

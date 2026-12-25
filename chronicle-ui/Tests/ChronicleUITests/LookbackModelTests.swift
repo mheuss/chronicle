@@ -2079,6 +2079,140 @@ struct LookbackPanesTests {
         #expect(await waitUntil { frame("1") != nil })
     }
 
+    /// Display 3 starts after the last timeline reply. The player stands paused.
+    @Test func aPaneAddedLaterLoadsItsPictureAtOnce() async {
+        await openBoth()
+        w.model.move(to: B + 599_000, scrubbing: false)
+        await w.settle()
+        w.nowMs = B + 3_700_000
+        w.runs = [range(-600_000, 3_700_000)]
+        w.displays = ["1": w.runs, "2": w.runs, "3": [range(3_600_000, 3_700_000)]]
+        w.model.move(to: B + 3_650_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2", "3"])
+        #expect(await waitUntil { frame("3") != nil })
+    }
+
+    let hour: Int64 = 3_600_000
+
+    /// Display 2 has nothing within 12 h of the place in between.
+    func recordTwoOnlyLate() {
+        w.runs = [range(-20 * hour, 600_000)]
+        w.displays = ["1": w.runs, "2": [range(-1_000, 600_000)]]
+    }
+
+    @Test func theChosenDisplayComesBackIntoView() async {
+        recordTwoOnlyLate()
+        await openBoth()
+        w.model.choose("2")
+        w.model.move(to: B - 13 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1"])
+        #expect(w.model.displayId == "1")
+        w.model.move(to: B, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2"])
+        #expect(w.model.displayId == "2")
+    }
+
+    @Test func aScrubKeepsThePanesUntilItEnds() async {
+        recordTwoOnlyLate()
+        await openBoth()
+        w.model.move(to: B - 13 * hour, scrubbing: true)
+        await w.settle()
+        #expect(ids == ["1", "2"])
+        w.model.move(to: B - 13 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1"])
+    }
+
+    @Test func choosingAPaneLeavesTheOthersInPlace() async {
+        for id in 1...6 { w.displays["\(id)"] = w.runs }
+        await w.openScreen(display: "6")
+        w.model.setSideBySide(true)
+        w.model.choose("1")
+        w.model.move(to: B + 10_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2", "3", "6"])
+    }
+
+    @Test func aReconnectKeepsTheDisplayChosenMeanwhile() async {
+        await openBoth()
+        await w.model.connectionChanged(false)
+        w.model.choose("2")
+        w.model.setSideBySide(false)
+        await w.model.connectionChanged(true)
+        await w.settle()
+        #expect(ids == ["2"])
+        #expect(await waitUntil { frame("2") != nil })
+    }
+
+    @Test func aReconnectKeepsARemovedResultOnItsDisplay() async {
+        await openBoth()
+        await w.model.open(.screen(rowId: 77, displayId: "1", ms: B + 1_000))
+        await w.settle()
+        w.model.choose("2")
+        await w.model.connectionChanged(false)
+        await w.model.connectionChanged(true)
+        await w.settle()
+        #expect(w.model.panes.first?.picture == .removed)
+        #expect(await waitUntil { frame("2") != nil })
+    }
+
+    /// Display 3 has nothing else to show, so only the result brings its pane.
+    @Test func aRemovedResultKeepsItsPaneUntilTheNextMove() async {
+        await openBoth()
+        w.displays["3"] = [range(-40 * hour, -39 * hour)]
+        await w.model.refreshLive()
+        await w.model.open(.screen(rowId: 77, displayId: "3", ms: B + 1_000))
+        await w.settle()
+        #expect(ids == ["1", "2", "3"])
+        #expect(w.model.displayId == "3")
+        #expect(w.model.pane.picture == .removed)
+        w.model.move(to: B + 10_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2"])
+    }
+
+    @Test func oneRecordedDisplayIsTheLastViewedThoughSideBySideIsOn() async {
+        recordTwoOnlyLate()
+        await openBoth()
+        w.model.choose("2")
+        #expect(w.memory.lastDisplayId == "2")
+        w.model.move(to: B - 13 * hour, scrubbing: false)
+        #expect(await waitUntil { w.memory.lastDisplayId == "1" })
+    }
+
+    /// Yesterday's reply is older than display 3.
+    @Test func aNewDisplayHasItsNameOnTheDayBefore() async {
+        w.runs = [range(-20 * hour, 600_000)]
+        w.displays = ["1": w.runs, "2": w.runs]
+        await w.openScreen(-11 * hour)
+        w.model.setSideBySide(true)
+        await w.settle()
+        w.displays["3"] = [range(0, 600_000)]
+        w.connected = ConnectedDisplays([.init(id: "3", name: "Dell", minX: 0)])
+        await w.model.refreshLive()
+        await w.settle()
+        #expect(ids == ["3", "1", "2"])
+        #expect(w.model.displayNames["3"] == "Dell")
+    }
+
+    @Test func togglingWhileDecodesAreHeldShowsEachItsOwn() async {
+        let paths = ["1", "2"].map { LookbackWorld.path(B, display: $0) }
+        w.heldPaths = Set(paths)
+        await w.openScreen()
+        for _ in 0..<3 {
+            w.model.setSideBySide(true)
+            await w.settle()
+            w.model.setSideBySide(false)
+        }
+        w.model.setSideBySide(true)
+        await w.settle()
+        for path in paths { w.finishDecode(path) }
+        #expect(await waitUntil { frame("1")?.path == paths[0] && frame("2")?.path == paths[1] })
+    }
+
     @Test func closingStartsAtOneDisplayAgain() async {
         await openBoth()
         w.model.close()

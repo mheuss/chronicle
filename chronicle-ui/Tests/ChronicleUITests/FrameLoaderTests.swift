@@ -343,6 +343,35 @@ struct FrameLoaderTests {
         #expect(await waitUntil { shown.paths == ["a1", "b1"] })
     }
 
+    @Test func aPictureTwoPanesAskForIsCountedOnce() async {
+        let loader = loader()
+        for path in ["a", "b"] { show(path, in: loader) }
+        await started(["a", "b"])
+        show("shared", in: loader)
+        show("shared", in: loader, pane: "2")
+        decoder.finish("a")
+        await started(["a", "b", "shared"])
+        decoder.finish("shared")
+        await started(["a", "b", "shared", "shared"])
+        #expect(loader.heldBytes == 800)
+        decoder.finish("shared")
+        #expect(await waitUntil { shown.paths.filter { $0 == "shared" }.count == 2 })
+        #expect(loader.heldBytes == 800)
+        decoder.finish("b")
+    }
+
+    @Test func aPaneRemovedDuringADecodeGetsNothing() async {
+        let loader = loader()
+        show("a", in: loader)
+        await started(["a"])
+        loader.remove(pane: "1")
+        show("b", in: loader)
+        await started(["a", "b"])
+        for path in ["a", "b"] { decoder.finish(path) }
+        #expect(await waitUntil { loader.heldBytes == 800 })
+        #expect(shown.paths == ["b"])
+    }
+
     @Test func aCancelLeavesTheOtherPane() async {
         let loader = loader()
         show("a1", in: loader)
