@@ -116,4 +116,12 @@ struct StripSegmentTests {
         let runs = [ClockRange(fromMs: 0, toMs: 5), ClockRange(fromMs: 0, toMs: .max / 2)]
         #expect(LookbackStrip.segments(scale: scale, runs: runs, known: []) == [.init(points: 0...1_000, isRecorded: true)])
     }
+
+    @MainActor @Test func aLabelCutAtAnEndIsLeftOut() {
+        func fits(_ x: Double) -> Bool { LookbackStripView.labelFits(at: x, labelWidth: 40, stripWidth: 500) }
+        #expect(fits(20))
+        #expect(!fits(19))
+        #expect(fits(480))
+        #expect(!fits(481))
+    }
 }
