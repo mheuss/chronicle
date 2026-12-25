@@ -890,6 +890,31 @@ struct LookbackModelPictureTests {
         #expect(w.model.picture == .loading)
     }
 
+    @Test func aLoadAheadFromBeforeAMoveDoesNotBlankThePicture() async {
+        w.sounds = []
+        await w.openScreen()
+        #expect(await w.shows(0))
+        w.model.play()
+        await w.settle()
+        let asks = w.source.frameAsks.count
+        let ahead = HeldRead(), moved = HeldRead()
+        w.source.heldFrames = [asks: ahead, asks + 1: moved]
+        let page = w.source.frames
+        w.source.frames = { ask in
+            if ask.from < B + 200_000 { throw IPCError.daemonError("made up", code: .invalidRequest) }
+            return try page(ask)
+        }
+        for _ in 0..<12 where w.source.frameAsks.count == asks { await w.advance(5_000) }
+        #expect(w.source.frameAsks.count == asks + 1)
+        w.model.move(to: B + 400_000, scrubbing: false)
+        await w.settle()
+        await ahead.release()
+        await w.settle()
+        #expect(w.shownId != nil)
+        await moved.release()
+        #expect(await w.shows(400_000))
+    }
+
     @Test func aFailedTimelineRequestTakesTheOldPictureDown() async {
         await w.openScreen()
         #expect(await w.shows(0))

@@ -100,6 +100,7 @@ struct LookbackCopyTests {
         #expect(LookbackCopy.notice(for: .playing, sound: "No sound", isConnected: true) == "No sound")
         #expect(LookbackCopy.notice(for: .playing, sound: nil, isConnected: true) == nil)
         #expect(LookbackCopy.notice(for: .paused, sound: "No sound", isConnected: false) == "Waiting for Chronicle…")
+        #expect(LookbackCopy.notice(for: .opening, sound: nil, isConnected: false) == nil)
         #expect(LookbackCopy.loading(isConnected: true) == "Loading…")
         #expect(LookbackCopy.loading(isConnected: false) == "Waiting for Chronicle…")
     }

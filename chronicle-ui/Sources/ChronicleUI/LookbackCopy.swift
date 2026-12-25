@@ -77,7 +77,8 @@ enum LookbackCopy {
 
     /// The short text beside the controls.
     static func notice(for phase: LookbackModel.Phase, sound: String?, isConnected: Bool) -> String? {
-        if !isConnected { return waiting }
+        // While the player opens, the text stands in the picture's place.
+        if !isConnected { return phase == .opening ? nil : waiting }
         return phase == .atEnd ? "End of recording" : sound
     }
 

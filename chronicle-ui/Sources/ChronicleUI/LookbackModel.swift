@@ -627,7 +627,7 @@ final class LookbackModel {
         }
         guard !isLoadingAhead, uptime() >= loadAheadAfter else { return }
         isLoadingAhead = true
-        let ms = positionMs, mine = generation
+        let ms = positionMs, mine = generation, loads = pictureLoads
         Task {
             var failure: (any Error)?
             do {
@@ -640,7 +640,7 @@ final class LookbackModel {
             isLoadingAhead = false
             guard let failure else { return }
             loadAheadAfter = uptime() + .seconds(5)
-            if phase == .playing { hideOldPicture(after: failure) }
+            if phase == .playing, loads == pictureLoads { hideOldPicture(after: failure) }
         }
     }
 
