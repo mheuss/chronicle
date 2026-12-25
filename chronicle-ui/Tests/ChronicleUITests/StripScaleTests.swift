@@ -41,6 +41,18 @@ struct StripScaleTests {
         for (a, b) in zip(labels, labels.dropFirst()) { #expect(scale.x(of: b) - scale.x(of: a) >= 90) }
     }
 
+    /// In Cairo this day begins at 1:00. The strip ends at 0:30 on the next.
+    @Test func theMidnightAfterADayWithoutOneIsLabeled() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Africa/Cairo"))
+        func ms(_ text: String) throws -> Int64 {
+            Int64(try Date(text, strategy: .iso8601).timeIntervalSince1970 * 1000)
+        }
+        let scale = StripScale(centerMs: try ms("2026-04-24T09:30:00Z"), spanMs: StripScale.longest, width: 800)
+        let midnight = try ms("2026-04-24T21:00:00Z")
+        #expect(scale.labels(calendar: calendar).last == midnight)
+    }
+
     /// Noon on the days the clocks go forward and back in New York.
     @Test(arguments: ["2026-03-08T16:00:00Z", "2026-11-01T17:00:00Z"])
     func labelsStayOnRoundHoursWhenTheClocksChange(noon: String) throws {

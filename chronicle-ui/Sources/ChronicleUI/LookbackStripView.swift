@@ -107,7 +107,7 @@ struct LookbackStripView: View {
         .onGeometryChange(for: Double.self) { $0.size.width } action: { control.width = max(1, $0) }
         .onAppear { model.stripSpanMs = control.spanMs }
         .task(id: model.isAtATime ? control.days : []) {
-            while await !control.loadTimeline(), !Task.isCancelled {
+            while !Task.isCancelled, await !control.loadTimeline() {
                 try? await Task.sleep(for: Self.retryEvery)
             }
         }
@@ -230,5 +230,15 @@ final class StripEventView: NSView {
     override func mouseUp(with event: NSEvent) {
         send(gesture.mouseUp(x: x(event)))
         dragEnded()
+    }
+
+    /// The picture at actual size takes this view away, and then no mouse up may come.
+    override func viewWillMove(toWindow window: NSWindow?) {
+        super.viewWillMove(toWindow: window)
+        guard window == nil, gesture.mouseIsDown else { return }
+        gesture = StripGesture()
+        let dragEnded = dragEnded
+        // SwiftUI is in the middle of an update here.
+        Task { dragEnded() }
     }
 }

@@ -257,6 +257,12 @@ struct StripControlTests {
 @Suite("Strip events", .watchdog)
 @MainActor
 struct StripEventTests {
+    func event(_ type: NSEvent.EventType, x: Double) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(
+            with: type, location: NSPoint(x: x, y: 5), modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+    }
+
     @Test func aClickOverThePictureDoesNotMoveTime() throws {
         let view = StripEventView()
         var inputs: [StripInput] = []
@@ -264,12 +270,8 @@ struct StripEventTests {
         var presses = 0
         view.pressed = { presses += 1 }
         func click() throws {
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                let event = try #require(NSEvent.mouseEvent(
-                    with: type, location: NSPoint(x: 40, y: 5), modifierFlags: [], timestamp: 0, windowNumber: 0,
-                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
-                if type == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
-            }
+            view.mouseDown(with: try event(.leftMouseDown, x: 40))
+            view.mouseUp(with: try event(.leftMouseUp, x: 40))
         }
         view.takesClicks = false
         try click()
@@ -279,5 +281,57 @@ struct StripEventTests {
         #expect(inputs == [.go(x: 40)])
         // Each press gives the strip the keys.
         #expect(presses == 2)
+    }
+
+    /// The windows in these tests are never put on screen.
+    func window(_ view: NSView) -> NSWindow {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        return window
+    }
+
+    @Test func aDragEndsWhenItsViewGoesAway() async throws {
+        let view = StripEventView()
+        var ends = 0
+        view.dragEnded = { ends += 1 }
+        let window = window(NSView())
+        window.contentView?.addSubview(view)
+        view.removeFromSuperview()
+        window.contentView?.addSubview(view)
+        view.mouseDown(with: try event(.leftMouseDown, x: 40))
+        view.mouseDragged(with: try event(.leftMouseDragged, x: 80))
+        view.removeFromSuperview()
+        #expect(await waitUntil { ends == 1 })
+    }
+
+    @Test func oneViewTakesTheEventsAcrossABreak() async throws {
+        let w = LookbackWorld()
+        await w.openScreen()
+        #expect(await w.shows(0))
+        let host = NSHostingView(
+            rootView: LookbackView(model: w.model, isConnected: true, retry: {}, openTranscript: { _ in }))
+        let window = window(host)
+        func pictureEvents(in view: NSView) -> StripEventView? {
+            if let view = view as? StripEventView, !view.takesClicks { return view }
+            return view.subviews.lazy.compactMap { pictureEvents(in: $0) }.first
+        }
+        func settledEvents() async -> StripEventView? {
+            for _ in 0..<5 {
+                host.layoutSubtreeIfNeeded()
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            return pictureEvents(in: host)
+        }
+        let first = try #require(await settledEvents())
+        w.model.move(to: LookbackWorld.base + 700_000, scrubbing: true)
+        #expect(await waitUntil { w.isNotRecorded })
+        #expect(await settledEvents() === first)
+        w.model.move(to: LookbackWorld.base + 100_000, scrubbing: true)
+        #expect(await w.shows(100_000))
+        #expect(await settledEvents() === first)
+        #expect(!window.isVisible)
+        window.contentView = nil
     }
 }

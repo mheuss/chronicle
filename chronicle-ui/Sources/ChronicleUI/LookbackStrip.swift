@@ -22,6 +22,7 @@ struct StripGesture {
     private var downX: Double?
     private var lastX: Double = 0
     private var isDragging = false
+    var mouseIsDown: Bool { downX != nil }
     /// Whether the gesture that is going on zooms. Nil before the first.
     private var scrollZooms: Bool?
 

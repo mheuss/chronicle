@@ -109,9 +109,10 @@ struct LookbackView: View {
 
     private var player: some View {
         VStack(spacing: 0) {
-            picture
+            // The stack makes one overlay for every state. Without it each state gets
+            // its own, and a swipe or drag stops at a break.
+            ZStack { picture }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // One view for every state, so a swipe goes on across a break.
                 .overlay { if !showsActualSize { timeEvents } }
                 .onGeometryChange(for: CGSize.self) { $0.size } action: {
                     pictureSize = $0

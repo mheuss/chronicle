@@ -53,7 +53,8 @@ struct StripScale: Equatable {
                 if fromMs <= ms, ms <= toMs { labels.append(ms) }
             }
             guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
-            day = next
+            // A day can begin at 1:00.
+            day = calendar.startOfDay(for: next)
         }
         return labels
     }
