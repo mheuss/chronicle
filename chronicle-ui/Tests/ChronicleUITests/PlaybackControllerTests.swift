@@ -1304,6 +1304,33 @@ struct PlaybackControllerTests {
         #expect(h.prepareCalls == 2)
     }
 
+    @Test func aJoinAtTheRangesStartDoesNotRestoreTheRetry() async throws {
+        let h = Harness()
+        h.clockMs = Harness.start
+        let first = try await h.playToReady()
+        h.clockMs = Harness.start + 70_000
+        let later = Harness.range(Harness.start + 70_000, Harness.start + 130_000)
+        h.replies = [Harness.reply(Harness.first), Harness.reply(later)]
+        first.send(.failed)
+        await h.waitUntil { h.prepareCalls == 3 && h.controller.state == .ready }
+        let third = try #require(h.players.last)
+        third.send(.progressed(0))
+        third.send(.failed)
+        #expect(h.controller.state == .failed(PlaybackController.couldNotPlay))
+        #expect(h.prepareCalls == 3)
+    }
+
+    @Test func oneSecondPlayedAfterAJoinRestoresTheRetry() async throws {
+        let h = Harness()
+        h.clockMs = Harness.start
+        let first = try await h.playToReady()
+        h.clockMs = Harness.start + 2_000
+        let second = try await failAndRecover(h, first)
+        second.send(.progressed(3))
+        _ = try await failAndRecover(h, second, count: 3)
+        #expect(h.prepareCalls == 3)
+    }
+
     @Test func aJoinDoesNotRestoreAQueuedRetry() async throws {
         let h = Harness()
         h.clockMs = Harness.start

@@ -281,9 +281,9 @@ final class PlaybackController {
             if target > current.range.fromMs || positionMs > target {
                 player?.seek(id: current.id, to: Self.seconds(target - current.range.fromMs))
                 positionMs = target
-                // A join is not progress, so it must not restore the retry.
-                lastFailureAtMs = lastFailureAtMs.map { max($0, target) }
             }
+            // A join is not progress, so it must not restore the retry.
+            lastFailureAtMs = lastFailureAtMs.map { max($0, target) }
         }
         player?.play()
         isPlaying = true
