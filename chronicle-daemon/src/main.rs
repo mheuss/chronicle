@@ -940,10 +940,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
 
     // Outlives every capture runtime, so a capture stop never waits for OCR.
     let (ocr_tx, ocr_rx) = tokio::sync::mpsc::channel(1024);
+    let live_ocr = Arc::new(pipeline::sinks::LiveOcr::new());
     let mut ocr_handle = tokio::spawn(pipeline::ocr_loop(
         Arc::clone(&storage),
         ocr_rx,
         ocr_worker::OcrClient::new(),
+        Arc::clone(&live_ocr),
     ));
 
     let mut supervisor: CaptureSupervisor<
@@ -954,7 +956,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::clone(&storage),
         Arc::clone(&metadata_provider),
         Arc::clone(&counters),
-        Arc::new(pipeline::sinks::TokioOcrSink(ocr_tx)),
+        Arc::new(pipeline::sinks::TokioOcrSink::new(
+            ocr_tx,
+            Arc::clone(&live_ocr),
+        )),
         Arc::clone(&capture_probe_holder),
         Arc::clone(&capture_paused),
         Arc::clone(&mic_state_atom),
@@ -1099,6 +1104,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         backfill_tx,
         cancel.clone(),
     ));
+    let ocr_backfill =
+        pipeline::ocr_backfill::OcrBackfill::new(Arc::clone(&storage), Arc::clone(&live_ocr));
+    let ocr_backfill_handle = tokio::spawn(ocr_backfill.run(cancel.clone()));
     let audio_store_handle = tokio::spawn(pipeline::audio_store_loop(
         audio_storage,
         audio_rx,
@@ -1849,6 +1857,11 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         shutdown_failed = true;
         log::error!("Backfill task failed: {e}");
     }
+    // It ended when `cancel` fired, and its OCR child with it.
+    if let Err(e) = ocr_backfill_handle.await {
+        shutdown_failed = true;
+        log::error!("OCR backfill task failed: {e}");
+    }
 
     // Transcription drains LAST, and that ordering is load-bearing.
     // `audio_pipeline.stop()` above flushed the session's final partial segments
@@ -1868,11 +1881,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         // headroom inside the launch agent's 30s ExitTimeOut — which this was
         // never the sole consumer of, and is less so now that the provision
         // wait above can add up to 5s. The other steps between them
-        // (`ipc_server.shutdown`, the engine stop in `supervisor.shutdown`,
-        // `stop_ocr`, the bridge join, the audio-store await, the backfill
-        // join) have no ceiling of their own. The store loop join in `supervisor.shutdown`
-        // stops at `STOP_JOIN_LIMIT`. The loop watchdog ends the process if the
-        // whole shutdown outruns `SIGNAL_DEADLINE` or `SHUTDOWN_LIMIT`.
+        // (`ipc_server.shutdown`, `stop_ocr`, the bridge join, the audio-store
+        // await, the two backfill joins) have no ceiling of their own. In
+        // `supervisor.shutdown`, the engine stop waits up to 5 s for each stream,
+        // and the store loop join stops at `STOP_JOIN_LIMIT`. The loop watchdog
+        // ends the process if the whole shutdown outruns `SIGNAL_DEADLINE` or
+        // `SHUTDOWN_LIMIT`.
         // The three graces (provision, drain, cleanup) differ in what expiry
         // does. The provision wait
         // aborts its task, though not a `spawn_blocking` load already running.
@@ -2000,14 +2014,22 @@ mod tests {
         let long = Duration::from_secs(600);
         let mut img = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut img, b"x").unwrap();
+        use super::pipeline::sinks::{LiveOcr, OcrEnqueueResult, OcrJob, OcrSink, TokioOcrSink};
+        let live = std::sync::Arc::new(LiveOcr::new());
         let (ocr_tx, ocr_rx) = tokio::sync::mpsc::channel(8);
+        let sink = TokioOcrSink::new(ocr_tx, std::sync::Arc::clone(&live));
         for row_id in 1..=3 {
-            ocr_tx.try_send((row_id, img.path().to_owned())).unwrap();
+            let image_path = img.path().to_owned();
+            assert!(matches!(
+                sink.try_enqueue(OcrJob { row_id, image_path }),
+                OcrEnqueueResult::Enqueued
+            ));
         }
         let handle = tokio::spawn(super::pipeline::ocr_loop(
             std::sync::Arc::new(storage),
             ocr_rx,
             super::ocr_worker::scripted(&hang, long, long),
+            std::sync::Arc::clone(&live),
         ));
         let pid = || {
             std::fs::read_to_string(&pid_file)
@@ -2026,7 +2048,8 @@ mod tests {
         // SAFETY: signal 0 sends nothing.
         let gone = || unsafe { libc::kill(pid, 0) } == -1;
         wait_for("the worker outlived stop_ocr", gone).await;
-        drop(ocr_tx);
+        assert!(!live.is_idle(), "the jobs it cut off still count");
+        drop(sink);
     }
 
     /// Reading the setting before taking the lock would publish the old period
@@ -2124,7 +2147,12 @@ mod tests {
         let storage = std::sync::Arc::new(super::Storage::open(config).await.unwrap());
         let (ocr_tx, ocr_rx) = tokio::sync::mpsc::channel(1);
         drop(ocr_tx);
-        let ended = super::pipeline::ocr_loop(storage, ocr_rx, super::ocr_worker::unlaunchable());
+        let ended = super::pipeline::ocr_loop(
+            storage,
+            ocr_rx,
+            super::ocr_worker::unlaunchable(),
+            std::sync::Arc::new(super::pipeline::sinks::LiveOcr::new()),
+        );
         let panicked = async { panic!("on purpose") };
         for mut handle in [tokio::spawn(ended), tokio::spawn(panicked)] {
             let stopped = super::ocr_loop_stopped(&mut handle).await;

@@ -50,7 +50,7 @@ async fn full_workflow() {
     std::fs::write(&screenshot_path, b"fake screenshot data").unwrap();
     std::fs::write(&audio_path, b"fake audio data").unwrap();
 
-    // 4. Insert screenshot metadata with OCR text
+    // 4. Insert screenshot metadata, then its OCR text
     let screenshot_id = storage
         .insert_screenshot(ScreenshotMetadata {
             timestamp: ts,
@@ -59,13 +59,22 @@ async fn full_workflow() {
             app_bundle_id: Some("com.apple.Terminal".into()),
             window_title: Some("kubectl".into()),
             image_path: screenshot_path_str.to_string(),
-            ocr_text: Some("kubernetes deployment pipeline".into()),
+            ocr_text: None,
             phash: None,
             resolution: Some("2560x1440".into()),
         })
         .await
         .unwrap();
     assert!(screenshot_id > 0);
+    let stored = storage
+        .complete_ocr(
+            screenshot_id,
+            &screenshot_path,
+            "kubernetes deployment pipeline".into(),
+        )
+        .await
+        .unwrap();
+    assert!(stored);
 
     // 5. Insert audio segment metadata with transcript
     let audio_id = storage
@@ -101,32 +110,25 @@ async fn full_workflow() {
     assert_eq!(results.len(), 1, "ScreenOnly filter should find 1 result");
     assert!(matches!(results[0].source, SearchSource::Screen(_)));
 
-    // 8. Update OCR text
-    storage
-        .update_ocr_text(screenshot_id, "updated content grafana dashboard".into())
+    // 8. A second OCR result does not replace the first
+    let stored = storage
+        .complete_ocr(
+            screenshot_id,
+            &screenshot_path,
+            "updated content grafana dashboard".into(),
+        )
         .await
         .unwrap();
+    assert!(!stored);
 
-    // 9. Verify old term "pipeline" not found in ScreenOnly, new term "grafana" found
-    let results = storage
-        .search("pipeline", SearchFilter::ScreenOnly, 10, 0)
-        .await
-        .unwrap();
-    assert_eq!(
-        results.len(),
-        0,
-        "old term 'pipeline' should no longer match in ScreenOnly"
-    );
-
-    let results = storage
-        .search("grafana", SearchFilter::ScreenOnly, 10, 0)
-        .await
-        .unwrap();
-    assert_eq!(
-        results.len(),
-        1,
-        "'grafana' should match in ScreenOnly after OCR update"
-    );
+    // 9. Verify the first text is still the one search finds
+    for (word, hits) in [("pipeline", 1), ("grafana", 0)] {
+        let results = storage
+            .search(word, SearchFilter::ScreenOnly, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), hits, "ScreenOnly hits for {word}");
+    }
 
     // 10. Update transcript
     storage
