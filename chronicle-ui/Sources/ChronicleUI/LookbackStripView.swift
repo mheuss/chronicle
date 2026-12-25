@@ -71,8 +71,8 @@ final class StripControl {
     /// The days the strip shows a part of, so the view knows when to load.
     var days: [Int64] { [scale.fromMs / TimelineStore.blockMs, scale.toMs / TimelineStore.blockMs] }
 
-    /// Loads the timeline at both ends of the strip. False when a part failed or
-    /// the task was cancelled.
+    /// Loads the timeline at both ends of the strip. False when a part failed, or
+    /// when a cancel left one out.
     @discardableResult
     func loadTimeline() async -> Bool {
         guard model.isAtATime else { return true }

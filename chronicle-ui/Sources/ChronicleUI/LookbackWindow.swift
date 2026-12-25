@@ -16,6 +16,30 @@ final class LookbackRequests {
     }
 }
 
+/// Puts the window back where it was, also after a quit. SwiftUI does so only for
+/// windows it may restore at launch, and the player is not one.
+struct RememberedFrame: NSViewRepresentable {
+    let name: String
+
+    final class FrameView: NSView {
+        var name = ""
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.setFrameUsingName(name)
+            window?.setFrameAutosaveName(name)
+        }
+    }
+
+    func makeNSView(context: Context) -> FrameView {
+        let view = FrameView()
+        view.name = name
+        return view
+    }
+
+    func updateNSView(_ view: FrameView, context: Context) {}
+}
+
 /// The "Look Back" window: one player, and the timers that drive it.
 struct LookbackWindow: View {
     static let id = "lookback"

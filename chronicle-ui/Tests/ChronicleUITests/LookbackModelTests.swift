@@ -461,6 +461,21 @@ struct LookbackModelSoundTests {
         #expect(w.players.last?.seeks.last == 2)
     }
 
+    @Test func aPauseDuringTheRetryDoesNotKeepTheNotice() async {
+        let real = w.source.playback
+        w.source.playback = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await w.openAudio()
+        w.source.playback = real
+        let held = HeldRead()
+        w.source.heldPlaybacks = [1: held]
+        await w.advance(30_000)
+        #expect(w.model.soundNotice != nil)
+        w.model.pause()
+        await held.release()
+        await w.settle()
+        #expect(w.model.soundNotice == nil)
+    }
+
     @Test func failedSoundIsAskedForEvery30Seconds() async {
         w.source.playback = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
         await w.openAudio()
@@ -844,6 +859,28 @@ struct LookbackModelPictureTests {
         #expect(await w.shows(shown))
     }
 
+    /// The first picture after a removed one can stand for its time too.
+    @Test(arguments: [(1, 2_000), (2, 4_000), (-1, -2_000)]) func aStepFromARemovedRowSeesALaterPictureInItsPlace(
+        count: Int, shown: Int64
+    ) async {
+        let page = w.source.frames
+        w.source.frames = { ask in
+            let reply = try page(ask)
+            return FramePage(frames: reply.frames.compactMap { frame in
+                if frame.shownFromMs == B { return nil }
+                guard frame.shownFromMs == B + 2_000 else { return frame }
+                return ScreenFrame(
+                    path: frame.path, mediaOffsetMs: 0, shownFromMs: B, shownToMs: frame.shownToMs,
+                    capturedAtMs: frame.capturedAtMs, screenshotId: frame.screenshotId, appName: nil, windowTitle: nil)
+            }, completeToMs: reply.completeToMs, more: false)
+        }
+        await w.model.open(.screen(rowId: 5, displayId: "1", ms: B + 1_000))
+        await w.settle()
+        #expect(w.model.picture == .removed)
+        w.model.step(by: count)
+        #expect(await w.shows(shown))
+    }
+
     @Test func aRowSharingItsTimeIsNotRemoved() async {
         await w.model.open(.screen(rowId: 5, displayId: "1", ms: B + 2_000))
         #expect(await w.shows(2_000))
@@ -1097,6 +1134,25 @@ struct LookbackModelPictureTests {
         #expect(await w.shows(-2_000))
         w.model.step(by: -1)
         #expect(await w.shows(-4_000))
+    }
+
+    @Test(arguments: [1, -1]) func aStepWhoseRequestFailsStays(count: Int) async {
+        await w.openScreen(-300_000)
+        let frames = w.source.frames
+        w.source.frames = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        w.model.move(to: B + 300_000, scrubbing: false)
+        await w.settle()
+        // The step's first request fails, and any after it would work.
+        var failed = false
+        w.source.frames = { ask in
+            defer { failed = true }
+            if !failed { throw IPCError.daemonError("made up", code: .invalidRequest) }
+            return try frames(ask)
+        }
+        w.model.step(by: count)
+        await w.settle()
+        #expect(failed)
+        #expect(w.at == 300_000)
     }
 
     @Test func aStepPassesAPictureThatStoodForLong() async {
@@ -1381,6 +1437,46 @@ struct LookbackModelErrorTests {
         #expect(asks.count <= 2)
         #expect(asks.last?.from == B + 270_000)
         #expect(await w.shows(300_000))
+    }
+
+    /// The daemon leaves the player out of captures on each of these.
+    @Test func aRefreshAsksInEveryState() async {
+        func asks(_ state: Comment) async {
+            let before = w.source.timelineAsks.count
+            let refresh = Task { await w.model.refreshLive() }
+            await w.settle()
+            #expect(w.source.timelineAsks.count > before, state)
+            _ = refresh
+        }
+        await asks("before anything is open")
+        let held = HeldRead()
+        w.source.heldFrames = [0: held]
+        let open = Task { await w.model.open(.screen(rowId: 0, displayId: "1", ms: B)) }
+        await w.settle()
+        #expect(w.model.phase == .opening)
+        await asks("while opening")
+        await held.release()
+        await open.value
+        #expect(w.model.phase == .paused)
+        await asks("while paused")
+        w.model.play()
+        await asks("while playing")
+        await w.model.connectionChanged(false)
+        await asks("while waiting for the daemon")
+        w.source.frames = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await w.model.open(.screen(rowId: 0, displayId: "1", ms: B))
+        #expect(w.model.phase == .failed("Couldn't load this recording"))
+        await asks("after a failed open")
+    }
+
+    @Test func tryAgainAfterAFailedOpenAsksToBeLeftOut() async {
+        let frames = w.source.frames
+        w.source.frames = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await w.openScreen()
+        w.source.frames = frames
+        await w.model.tryAgain()
+        #expect(await w.shows(0))
+        #expect(w.source.timelineAsks.map(\.opening) == [true, true])
     }
 
     @Test func anEmptyStoreSaysNothingRecorded() async {

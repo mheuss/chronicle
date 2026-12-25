@@ -93,7 +93,7 @@ final class LookbackModel {
 
     var soundNotice: String? {
         if case .failed = sound?.state { return LookbackCopy.noSound }
-        return isRetryingSound ? LookbackCopy.noSound : nil
+        return isRetryingSound && sound?.state == .preparing ? LookbackCopy.noSound : nil
     }
 
     /// The segments that sound at the current time, for the Transcript button. The
@@ -238,6 +238,8 @@ final class LookbackModel {
             }
         } catch {
             guard mine == generation else { return }
+            // The next open asks the daemon again to leave the player out of captures.
+            needsOpening = true
             // A lost connection leaves it opening. The next one opens it again.
             if (error as? IPCError)?.isConnectionLoss != true { phase = .failed(LookbackCopy.couldNotOpen) }
             return
@@ -626,18 +628,15 @@ final class LookbackModel {
         }
     }
 
-    /// The window calls this every 30 s while it is visible.
+    /// The window calls this every 30 s while it is visible. The request goes out in
+    /// every state, since the daemon uses it to leave the player out of captures.
     func refreshLive() async {
         let mine = generation
-        if phase == .nothingRecorded {
-            await timeline.refreshLive()
-            if mine == generation, timeline.hasRecording { await tryAgain() }
-            return
-        }
-        guard isAtATime, reopen == nil else { return }
         let before = timeline.run(at: positionMs)?.toMs
         await timeline.refreshLive()
         guard mine == generation else { return }
+        if phase == .nothingRecorded, timeline.hasRecording { return await tryAgain() }
+        guard isAtATime, reopen == nil else { return }
         if timeline.run(at: positionMs)?.toMs != before { try? await frames?.refreshEdge() }
         guard mine == generation else { return }
         // A request that failed is sent again here.
@@ -764,8 +763,9 @@ final class LookbackModel {
         let mine = intent
         var start = positionMs, steps = abs(count)
         // The picture that stands where a removed one was has not been shown yet.
-        if count < 0, removed != nil, let frame = frames.frame(at: start) {
-            start = frame.shownFromMs
+        if let removed, let frame = frames.frame(at: start),
+           count < 0 ? frame.capturedAtMs < removed.ms : frame.capturedAtMs > removed.ms {
+            if count < 0 { start = frame.shownFromMs }
             steps -= 1
             if steps == 0 { return move(to: start, scrubbing: false) }
         }
@@ -801,7 +801,11 @@ final class LookbackModel {
             let from = forward ? ms : max(0, ms - length)
             var to = forward ? ms + length : ms
             guard from < to, from < nowMs else { return nil }
-            try? await frames.load(fromMs: from, toMs: to, stepMs: 0)
+            do {
+                try await frames.load(fromMs: from, toMs: to, stepMs: 0)
+            } catch {
+                return nil
+            }
             if forward {
                 if let frame = frames.frame(at: ms), frame.shownFromMs > start { return frame }
                 if let frame = frames.next(after: ms) { return frame }

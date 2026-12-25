@@ -47,6 +47,39 @@ struct LookbackPictureTests {
         #expect(next() == .zero)
     }
 
+    /// The same through SwiftUI, which makes and drops the views. No window is used.
+    @Test func swiftUIKeepsTheScrollPlaceAcrossABreak() async throws {
+        let shown = Shown()
+        let host = NSHostingView(rootView: PictureHost(shown: shown, scroller: PictureScroller()))
+        host.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        func find(_ view: NSView) -> PictureScrollView? {
+            host.layoutSubtreeIfNeeded()
+            return (view as? PictureScrollView) ?? view.subviews.lazy.compactMap(find).first
+        }
+        #expect(await waitUntil { find(host) != nil })
+        try #require(find(host)).scroll(dx: 500, dy: 300)
+        shown.isAtBreak = true
+        #expect(await waitUntil { find(host) == nil })
+        shown.isAtBreak = false
+        #expect(await waitUntil { find(host)?.contentView.bounds.origin == NSPoint(x: 500, y: 300) })
+    }
+
+    @Observable final class Shown { var isAtBreak = false }
+
+    struct PictureHost: View {
+        let shown: Shown
+        let scroller: PictureScroller
+
+        var body: some View {
+            if shown.isAtBreak {
+                Text("Nothing was recorded")
+            } else {
+                ActualSizePicture(
+                    image: FrameLoaderTests.image(width: 3_440, height: 1_440), label: "", scroller: scroller)
+            }
+        }
+    }
+
     @Test func everyEdgeCanBeReached() {
         let visible = view.contentView.bounds.size
         view.scroll(dx: 10_000, dy: 10_000)
@@ -259,7 +292,8 @@ struct StripControlTests {
         let asked = w.source.timelineAsks.count
         let held = HeldRead()
         w.source.heldTimelines = [asked: held]
-        w.model.move(to: LookbackWorld.base - 20 * LookbackWorld.day, scrubbing: true)
+        // 14:00, so the strip's right end is in the next day.
+        w.model.move(to: LookbackWorld.base - 20 * LookbackWorld.day + 4 * 3_600_000, scrubbing: true)
         await w.settle()
         let load = Task { await control.loadTimeline() }
         await w.settle()
