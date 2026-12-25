@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
@@ -412,146 +413,177 @@ fn cleanup_spans(
     }
 }
 
-/// Walk media directories and delete files not tracked in the database.
-pub(crate) fn sweep_orphans(conn: &Connection, media_mgr: &MediaManager) -> Result<u64> {
-    let mut bytes_freed: u64 = 0;
-    bytes_freed += sweep_media_orphans(conn, &SCREENSHOT_TABLE, media_mgr)?;
-    bytes_freed += sweep_media_orphans(conn, &AUDIO_TABLE, media_mgr)?;
-    Ok(bytes_freed)
-}
+/// The most files that one sweep deletes. A crash leaves at most a file or two
+/// per display and audio source. More than this is a power cut that lost rows, a
+/// cleanup that couldn't delete its files, or rows that are wrong, as after a
+/// restored database. The sweep can't tell which. A fixed number and not a share
+/// of the store, which new captures would dilute until the old files went after
+/// all.
+const MAX_ORPHANS: usize = 20;
 
-/// Was `path` modified at or after `cutoff`?
+/// Walk media directories and delete files not tracked in the database. Safe
+/// beside capture, because of [`MediaManager::delete_orphan`].
 ///
-/// Fails CLOSED: if the metadata or the timestamp is unreadable, report `true`
-/// so the caller keeps the file. The cost of a wrong `true` is one retained
-/// orphan until the next sweep; the cost of a wrong `false` is a deleted
-/// capture.
-fn modified_since(path: &Path, cutoff: std::time::SystemTime) -> bool {
-    match std::fs::metadata(path).and_then(|m| m.modified()) {
-        Ok(modified) => modified >= cutoff,
-        Err(_) => true,
-    }
-}
-
-fn sweep_media_orphans(
+/// Deletes nothing if a folder can't be listed in full, a file with no row can't
+/// be read, or a row can't be read or matched with a file. Nor does it if `stop`
+/// turns true before the first delete. A listing that has begun runs to the end.
+///
+/// Safe beside a cleanup too. A cleanup only removes files and rows, and no
+/// row is ever added for an old file, so an old file with no row never gets one.
+pub(crate) fn sweep_orphans(
     conn: &Connection,
-    media: &MediaTable,
     media_mgr: &MediaManager,
+    stop: &StopSignal,
 ) -> Result<u64> {
-    // Walk BEFORE reading the tracked set, never after. Both media writers go
-    // file-then-row — screenshots in `process_frame`, which encodes the file
-    // before calling `insert_and_enqueue`, and audio in `process_audio_segment`,
-    // which moves the file into place before inserting its row — so "file on
-    // disk, row not yet committed" is a real transient state,
-    // and a file is deleted here iff it is in the walk list AND absent from the
-    // set.
-    //
-    // Reading the set first loses any capture whose file lands between the SELECT
-    // and the walk reaching that file's directory: its row commits after its file
-    // by construction, so it can never be in the set. Walking first removes that
-    // window.
-    //
-    // It does NOT close the race. A residual window remains when a writer's
-    // file-then-row gap spans the walk-to-SELECT interval: the file makes the
-    // list and the row misses the set. Note this is also less forgiving than the
-    // per-file COUNT(*) this replaced, where each row had until its own file's
-    // turn in the loop — minutes, which was the CHR-54 bug.
-    //
-    // Tolerability rests on two assumptions, and both hold today:
-    //   1. HOLDS, in-process: the sole production caller is the daemon's `run`,
-    //      awaited before the capture runtime spawns, so this process writes no
-    //      media while the sweep runs. A periodic or IPC-triggered sweep breaks
-    //      this.
-    //   2. HOLDS, cross-process: the daemon's `main` takes `chronicle.lock`
-    //      through `instance_lock::acquire` before `Storage::open`, so a second
-    //      daemon exits before it can sweep. If that guard is ever bypassed, the
-    //      symptom is worse than a lost file — neither insert checks that the
-    //      file still exists, so the row still commits and leaves a row pointing
-    //      at nothing, plus an OCR or transcription job that can never succeed.
-    //
-    // `sweep_walks_before_reading_tracked_set` pins the ordering.
-    //
-    // The age guard below NARROWS that window. It does not close it. A genuine
-    // orphan is left behind by a crash, so it predates the sweep that finds it;
-    // a capture still being written does not.
-    //
-    // With the guard, deletion requires BOTH: the file's last write predates
-    // `sweep_start`, AND its row has not committed by the SELECT. Since
-    // `sweep_start` is taken before the walk, everything written during the walk
-    // is now safe — the walk dominates the walk-to-SELECT window, so that is
-    // most of the old exposure. What remains at risk is a file written
-    // before the sweep began whose row commits after the SELECT: the writer's
-    // file-then-row gap has to span the entire walk. That gap is normally an
-    // encode plus an insert, but nothing bounds it tightly — `busy_timeout` is
-    // 5000 ms, so a contended insert can block for seconds.
-    //
-    // Two caveats on what the mtime actually measures. Audio is encoded in a
-    // staging directory (`audio-staging`) and `rename`d into place by
-    // `MediaManager::move_file`, and rename preserves mtime — so for audio this is
-    // the staging-encode time, milliseconds before the file appeared at the
-    // swept path, not the moment it landed there. And `SystemTime::now()` is
-    // wall-clock: a backward step only spares files, but a forward step (an NTP
-    // correction at boot, which is exactly when this runs) can make an
-    // in-flight file look older than it is. Both only bite if either
-    // assumption above stops holding.
-    //
-    // Reclaiming a true orphan created in that same instant is deferred to the
-    // next sweep — which, with no periodic sweep, means the next daemon start.
-    // Worth it: the other direction deletes real captures.
+    if stop() {
+        return Ok(0);
+    }
     let sweep_start = std::time::SystemTime::now();
 
-    let files = media_mgr.walk_files(media.subdir);
+    // Walk before reading the rows. A file goes on disk before its row, so rows
+    // read first would miss the row of a file that lands before the walk ends.
+    let mut files = media_mgr.walk_files(SCREENSHOT_TABLE.subdir)?;
+    files.extend(media_mgr.walk_files(AUDIO_TABLE.subdir)?);
     if files.is_empty() {
-        // Nothing to classify — skip the table read entirely. A fresh install or
-        // a relocated media directory would otherwise pay a full scan for nothing.
         return Ok(0);
     }
 
-    // One query for every tracked path in this table. Covered by
-    // idx_<table>_<path_col> (migration 002), so this reads the index rather
-    // than scanning the table. Previously this function ran one
-    // `SELECT COUNT(*)` per file on disk, which is O(files x rows) — see
-    // CHR-54.
-    let tracked: HashSet<String> = {
-        let select_sql = format!("SELECT {} FROM {}", media.path_col, media.table);
-        let mut stmt = conn.prepare(&select_sql)?;
-        stmt.query_map([], |row| row.get::<_, String>(0))?
-            .collect::<std::result::Result<HashSet<_>, _>>()?
-    };
-
-    let mut bytes_freed: u64 = 0;
-
-    for file_path in files {
-        // Canonicalize before comparing: the DB stores canonical paths (see
-        // MediaManager::allocate_path). Fall back to the walked path if
-        // canonicalize fails — the file may have been deleted between the walk
-        // and this call.
-        let canonical = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
-
-        if !tracked.contains(canonical.to_string_lossy().as_ref()) {
-            if modified_since(&file_path, sweep_start) {
-                // Untracked but freshly written — treat as a capture in flight,
-                // not an orphan. See the age-guard note above.
-                continue;
-            }
-            // Pass the ORIGINAL walked path, not the canonical one. Either form
-            // validates (MediaManager::validate_path canonicalizes before
-            // comparing against base_dir), but the walked path is what the rest
-            // of this loop reports and what walk_files handed us.
-            match media_mgr.delete_file(&file_path) {
-                Ok(freed) => bytes_freed += freed,
-                Err(e) => {
-                    log::warn!(
-                        "orphan sweep: failed to delete {}: {}",
-                        file_path.display(),
-                        e
-                    );
-                }
-            }
-        }
+    // Both tables together, so a row protects its file in either folder.
+    let mut tracked = TrackedFiles::default();
+    if !tracked.add_rows(conn, &SCREENSHOT_TABLE, stop)?
+        || !tracked.add_rows(conn, &AUDIO_TABLE, stop)?
+    {
+        return Ok(0);
     }
 
+    // Only files that would be deleted count toward the limit.
+    let mut orphans = Vec::new();
+    for file in files {
+        if stop() {
+            return Ok(0);
+        }
+        if tracked.has_name(&file) {
+            continue;
+        }
+        let Some(meta) = metadata_if_exists(&file)? else {
+            // A cleanup deleted it after the walk.
+            continue;
+        };
+        // The age check is a second guard, for a file that some other process
+        // is writing.
+        if tracked.ids.contains(&file_id(&meta))
+            || modified_since(&meta, sweep_start).map_err(|e| cannot_read(&file, &e))?
+            || media_mgr.may_be_writing(&file)
+        {
+            continue;
+        }
+        orphans.push(file);
+    }
+    if orphans.len() > MAX_ORPHANS {
+        log::error!(
+            "orphan sweep: {} media files have no database row. That is too many to be leftovers \
+             from a crash, so none were deleted. The first is {}",
+            orphans.len(),
+            orphans[0].display()
+        );
+        return Ok(0);
+    }
+
+    let mut bytes_freed: u64 = 0;
+    for path in &orphans {
+        if stop() {
+            break;
+        }
+        match media_mgr.delete_orphan(path) {
+            Ok(freed) => bytes_freed += freed.unwrap_or(0),
+            Err(e) => log::warn!("orphan sweep: failed to delete {}: {}", path.display(), e),
+        }
+    }
     Ok(bytes_freed)
+}
+
+/// The files that rows name.
+#[derive(Default)]
+struct TrackedFiles {
+    names: HashSet<String>,
+    /// Device and inode of the files that the rows' paths open.
+    ids: HashSet<(u64, u64)>,
+}
+
+impl TrackedFiles {
+    /// A row protects the stored files with its file name, and the file that its
+    /// path opens. The name covers a path that opens nothing, as after the data
+    /// folder moved. The file covers a path that goes through a link.
+    ///
+    /// False if `stop` ended it before the last row.
+    fn add_rows(
+        &mut self,
+        conn: &Connection,
+        media: &MediaTable,
+        stop: &StopSignal,
+    ) -> Result<bool> {
+        let select_sql = format!("SELECT {} FROM {}", media.path_col, media.table);
+        let mut stmt = conn.prepare(&select_sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if stop() {
+                return Ok(false);
+            }
+            let path: String = row.get(0)?;
+            let name = match_name(Path::new(&path)).ok_or_else(|| {
+                StorageError::Other(format!(
+                    "a path in {} can't be matched with a file: {path:?}",
+                    media.table
+                ))
+            })?;
+            // `components` drops a trailing slash, which would fail on a file.
+            let plain: PathBuf = Path::new(&path).components().collect();
+            if let Some(meta) = metadata_if_exists(&plain)? {
+                self.ids.insert(file_id(&meta));
+            }
+            self.names.insert(name);
+        }
+        Ok(true)
+    }
+
+    /// True too for a name that isn't plain ASCII, and for Finder's .DS_Store.
+    fn has_name(&self, file: &Path) -> bool {
+        match_name(file).is_none_or(|name| name == ".ds_store" || self.names.contains(&name))
+    }
+}
+
+fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+fn cannot_read(path: &Path, e: &std::io::Error) -> StorageError {
+    StorageError::Other(format!("can't read {path:?}: {e}"))
+}
+
+/// `None` only if there is no such file. Any other failure is an error, because
+/// the file may be there.
+fn metadata_if_exists(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(cannot_read(path, &e)),
+    }
+}
+
+/// The file name of `path` in lower case, for matching a file with its row.
+/// `None` without a plain ASCII name. The daemon writes no other names, and
+/// Unicode can spell one name in two ways.
+fn match_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    name.is_ascii().then(|| name.to_ascii_lowercase())
+}
+
+/// True on a tie, since the file may have been written just after `cutoff`.
+fn modified_since(
+    meta: &std::fs::Metadata,
+    cutoff: std::time::SystemTime,
+) -> std::io::Result<bool> {
+    Ok(meta.modified()? >= cutoff)
 }
 
 #[cfg(test)]
@@ -561,7 +593,7 @@ mod tests {
     use crate::schema;
     use crate::{audio, screenshots};
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    use std::path::PathBuf;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::{Arc, Mutex};
 
@@ -631,10 +663,8 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
         {
-            // One-shot: `take()` clears the target so only the FIRST statement
-            // creates the file. Firing on every statement would let the second
-            // media table's SELECT re-create a file the first table's sweep had
-            // correctly deleted, which silently defeats the assertion below.
+            // One-shot: `take()` clears the target so only the first statement
+            // creates the file.
             let _ = std::fs::write(&path, b"late capture");
             // Backdate past the age guard. A file created here is newer than
             // `sweep_start` either way, so without this the guard spares it
@@ -655,10 +685,7 @@ mod tests {
     /// Takes `&HookGuard` rather than locking: the caller already holds
     /// `HOOK_LOCK`, and re-taking a non-reentrant mutex would hang.
     ///
-    /// Both counts must be **> 0**. An empty media directory short-circuits
-    /// before its `SELECT` (the early return in `sweep_media_orphans`), so a zero
-    /// here yields one statement, not two, and the caller's assertion fails with
-    /// a message about scaling that has nothing to do with the real cause.
+    /// Both counts must be above 0, so that both folders have files to match.
     fn sweep_query_count(_hooks: &HookGuard, shots: usize, audio_files: usize) -> usize {
         assert!(
             shots > 0 && audio_files > 0,
@@ -683,7 +710,7 @@ mod tests {
         SWEEP_QUERY_COUNT.store(0, AtomicOrdering::Relaxed);
         conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_stmt))
             .unwrap();
-        let swept = sweep_orphans(&conn, &media_mgr);
+        let swept = sweep_orphans(&conn, &media_mgr, &never());
         conn.trace_v2(
             TraceEventCodes::SQLITE_TRACE_STMT,
             None::<fn(TraceEvent<'_>)>,
@@ -703,6 +730,10 @@ mod tests {
 
     fn now_millis() -> i64 {
         chrono::Utc::now().timestamp_millis()
+    }
+
+    fn never() -> StopSignal {
+        std::sync::Arc::new(|| false)
     }
 
     fn dummy_media_mgr() -> crate::media::MediaManager {
@@ -905,20 +936,13 @@ mod tests {
         assert!(orphan_file.exists());
 
         let media_mgr = crate::media::MediaManager::new(dir.path().to_path_buf()).unwrap();
-        let bytes_freed = sweep_orphans(&conn, &media_mgr).unwrap();
+        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never()).unwrap();
         assert!(bytes_freed > 0);
         assert!(!orphan_file.exists());
     }
 
-    /// Insert a screenshots row pointing at `path`'s canonical form.
-    ///
-    /// Storing the CANONICAL path mirrors `MediaManager::allocate_path`, and it
-    /// is load-bearing: `MediaManager::walk_files` joins from the base_dir as
-    /// passed, not the canonical one, so walked paths keep the
-    /// unresolved form while the DB holds the resolved one. The sweep
-    /// canonicalizes each walked file to bridge that. Storing the unresolved
-    /// path here would make the sweep treat every live file as an orphan and
-    /// delete it. See docs/use-cases/storage.md.
+    /// Insert a screenshots row pointing at `path`'s canonical form, as
+    /// `MediaManager::allocate_path` returns it.
     fn track_screenshot(conn: &Connection, path: &Path) {
         let canonical = std::fs::canonicalize(path).unwrap();
         screenshots::insert(
@@ -960,12 +984,8 @@ mod tests {
         let conn = setup_db();
         let dir = tempfile::tempdir().unwrap();
 
-        // Reach the storage root through a symlink so the sweep's
-        // canonicalization is genuinely exercised no matter where TMPDIR points.
-        // Without this the test leans on macOS happening to put temp dirs under
-        // /var (a symlink to /private/var); on a non-symlinked TMPDIR
-        // canonicalize becomes a no-op and every canonicalization assertion
-        // below silently degrades to trivially true.
+        // Reach the storage root through a symlink, so the walked paths differ
+        // from the resolved ones in the rows.
         let real_root = dir.path().join("real_root");
         std::fs::create_dir_all(&real_root).unwrap();
         let root = dir.path().join("link_root");
@@ -997,7 +1017,7 @@ mod tests {
         // Orphan payloads are distinct powers of two, so a short total names
         // exactly which orphans were missed. This is a diagnostic aid, not a
         // classification check on its own — the fixture also holds 501 one-byte
-        // tracked files, so other wrong classifications can still sum to 60.
+        // tracked files, so other wrong classifications can still sum to 28.
         // The per-file existence assertions below are what catch those, and
         // they fire before the byte check.
         let orphan_shot_a = screenshots_dir.join("orphan_a.heif");
@@ -1007,17 +1027,14 @@ mod tests {
         let orphan_audio = audio_dir.join("orphan.opus");
         std::fs::write(&orphan_audio, [b'x'; 16]).unwrap();
 
-        // A file under audio/ whose path is recorded in the SCREENSHOTS table.
-        // The audio sweep must still delete it: membership is per-table, and a
-        // single set merged across both tables would wrongly spare it. This is
-        // what proves SCREENSHOT_TABLE and AUDIO_TABLE stay separate descriptors
-        // for membership, not just for the directory walk.
+        // A file under audio/ whose row is in the screenshots table. A row
+        // protects its file in either folder.
         let cross_table = audio_dir.join("cross_table.opus");
         std::fs::write(&cross_table, [b'x'; 32]).unwrap();
         track_screenshot(&conn, &cross_table);
 
         let media_mgr = crate::media::MediaManager::new(root.clone()).unwrap();
-        let bytes_freed = sweep_orphans(&conn, &media_mgr).unwrap();
+        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never()).unwrap();
 
         for path in &tracked_shots {
             assert!(
@@ -1041,15 +1058,233 @@ mod tests {
             !orphan_audio.exists(),
             "an audio file with no DB row must be deleted"
         );
-        assert!(
-            !cross_table.exists(),
-            "an audio-dir file tracked only in the screenshots table is an \
-             orphan to the audio sweep and must be deleted"
-        );
+        assert!(cross_table.exists());
         assert_eq!(
-            bytes_freed, 60,
-            "only the orphans' bytes should be counted as freed (4 + 8 + 16 + 32)"
+            bytes_freed, 28,
+            "only the orphans' bytes should be counted as freed (4 + 8 + 16)"
         );
+    }
+
+    /// A store with `rows` screenshots and their rows, in one folder.
+    fn store_with_rows(rows: usize) -> (Connection, tempfile::TempDir, MediaManager, PathBuf) {
+        let conn = setup_db();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("screenshots/2020/01/01");
+        std::fs::create_dir_all(&folder).unwrap();
+        for i in 0..rows {
+            let path = folder.join(format!("{i}_1.heif"));
+            std::fs::write(&path, b"kept").unwrap();
+            track_screenshot(&conn, &path);
+        }
+        let media_mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
+        (conn, dir, media_mgr, folder)
+    }
+
+    fn add_orphans(folder: &Path, count: usize) {
+        for i in 0..count {
+            std::fs::write(folder.join(format!("orphan{i}_1.heif")), b"x").unwrap();
+        }
+    }
+
+    fn file_count(folder: &Path) -> usize {
+        std::fs::read_dir(folder).unwrap().count()
+    }
+
+    #[test]
+    fn a_file_is_matched_with_a_row_that_spells_its_path_another_way() {
+        let (conn, dir, media_mgr, folder) = store_with_rows(0);
+        let real = folder.display();
+        for (name, row) in [
+            ("1_1.heif", format!("{real}/../01/1_1.heif")),
+            (
+                "2_1.heif",
+                "/a/moved/root/screenshots/2020/01/01/2_1.heif".into(),
+            ),
+            ("3_ab.heif", format!("{real}/3_AB.heif")),
+            ("4_1.heif", format!("{real}/4_1.heif/")),
+            ("5_1.heif", format!("{real}/5_1.heif/.")),
+        ] {
+            std::fs::write(folder.join(name), b"kept").unwrap();
+            add_row(&conn, &row);
+        }
+        add_row(
+            &conn,
+            &format!("{}/no/such/folder/6_1.heif", dir.path().display()),
+        );
+        std::fs::write(folder.join("7_e\u{301}.heif"), b"kept").unwrap();
+        std::fs::write(folder.join(".DS_Store"), b"kept").unwrap();
+        add_orphans(&folder, 1);
+
+        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        assert_eq!(file_count(&folder), 7, "only the orphan goes");
+        assert!(!folder.join("orphan0_1.heif").exists());
+    }
+
+    fn add_row(conn: &Connection, image_path: &str) {
+        conn.execute(
+            "INSERT INTO screenshots (timestamp, display_id, image_path) VALUES (1, '1', ?1)",
+            [image_path],
+        )
+        .unwrap();
+    }
+
+    /// U+212A is another spelling of K to the file system. `..` and an empty path
+    /// have no file name. No path can hold a NUL.
+    #[test]
+    fn a_row_that_cannot_be_matched_stops_the_sweep() {
+        for row in ["/x/1_\u{212a}.heif", "/x/..", "", "/x/1_K.heif\0"] {
+            let (conn, _dir, media_mgr, folder) = store_with_rows(0);
+            std::fs::write(folder.join("1_K.heif"), b"kept").unwrap();
+            add_row(&conn, row);
+            assert!(sweep_orphans(&conn, &media_mgr, &never()).is_err(), "{row}");
+            assert_eq!(file_count(&folder), 1, "{row}");
+        }
+    }
+
+    #[test]
+    fn a_sweep_deletes_nothing_when_a_folder_cannot_be_listed_in_full() {
+        let (conn, dir, media_mgr, folder) = store_with_rows(0);
+        std::fs::write(folder.join("real.heif"), b"kept").unwrap();
+        std::os::unix::fs::symlink(folder.join("real.heif"), folder.join("1_1.heif")).unwrap();
+        add_row(&conn, &folder.join("1_1.heif").display().to_string());
+        std::fs::create_dir(dir.path().join("audio")).unwrap();
+        std::fs::write(dir.path().join("audio/1_mic.opus"), b"x").unwrap();
+
+        assert!(sweep_orphans(&conn, &media_mgr, &never()).is_err());
+        assert_eq!(file_count(&folder), 2);
+        assert!(dir.path().join("audio/1_mic.opus").exists());
+    }
+
+    #[test]
+    fn a_sweep_that_cannot_read_every_row_deletes_nothing() {
+        for insert in [
+            "INSERT INTO screenshots (timestamp, display_id, image_path) VALUES (1, '1', x'ff')",
+            "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path)
+             VALUES (1, 2, 'mic', x'ff')",
+        ] {
+            let (conn, _dir, media_mgr, folder) = store_with_rows(3);
+            add_orphans(&folder, 1);
+            conn.execute(insert, []).unwrap();
+
+            assert!(sweep_orphans(&conn, &media_mgr, &never()).is_err());
+            assert_eq!(file_count(&folder), 4, "{insert}");
+        }
+    }
+
+    #[test]
+    fn a_sweep_deletes_nothing_when_too_many_files_have_no_row() {
+        for (rows, orphans, deletes) in [
+            (0, MAX_ORPHANS, true),
+            (0, MAX_ORPHANS + 1, false),
+            (300, MAX_ORPHANS + 1, false),
+        ] {
+            let (conn, _dir, media_mgr, folder) = store_with_rows(rows);
+            add_orphans(&folder, orphans);
+            sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+            let left = if deletes { rows } else { rows + orphans };
+            assert_eq!(file_count(&folder), left, "{orphans} orphans, {rows} rows");
+        }
+    }
+
+    #[test]
+    fn files_the_sweep_keeps_do_not_count_toward_the_limit() {
+        let (conn, _dir, media_mgr, folder) = store_with_rows(0);
+        let today = media_mgr
+            .allocate_path("screenshots", now_millis(), "1", "heif")
+            .unwrap();
+        let today = today.parent().unwrap();
+        add_orphans(today, MAX_ORPHANS);
+        add_orphans(&folder, 1);
+        let new = folder.parent().unwrap().join("02");
+        std::fs::create_dir(&new).unwrap();
+        for i in 0..MAX_ORPHANS {
+            let file = std::fs::File::create(new.join(format!("new{i}_1.heif"))).unwrap();
+            file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+                .unwrap();
+        }
+        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        assert_eq!(file_count(today), MAX_ORPHANS);
+        assert_eq!(file_count(&new), MAX_ORPHANS);
+        assert_eq!(file_count(&folder), 0);
+    }
+
+    /// The files in a folder with mode 600 can be listed but not read. They must
+    /// not drop out of the count and let the rest be deleted.
+    #[test]
+    fn a_sweep_deletes_nothing_when_a_file_cannot_be_read() {
+        let (conn, _dir, media_mgr, folder) = store_with_rows(0);
+        add_orphans(&folder, 1);
+        let locked = folder.parent().unwrap().join("02");
+        std::fs::create_dir(&locked).unwrap();
+        add_orphans(&locked, MAX_ORPHANS);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let swept = sweep_orphans(&conn, &media_mgr, &never());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(swept.is_err());
+        assert_eq!(file_count(&folder), 1);
+    }
+
+    #[test]
+    fn a_row_protects_a_file_that_it_reaches_under_another_name() {
+        let (conn, dir, media_mgr, folder) = store_with_rows(0);
+        let [linked, hard, inode, same_name] =
+            ["1_1.heif", "2_1.heif", "3_1.heif", "4_1.heif"].map(|n| folder.join(n));
+        for file in [&linked, &hard, &inode, &same_name] {
+            std::fs::write(file, b"kept").unwrap();
+        }
+        let alias = dir.path().join("alias.heif");
+        std::os::unix::fs::symlink(&linked, &alias).unwrap();
+        let hard_alias = dir.path().join("hard.heif");
+        std::fs::hard_link(&hard, &hard_alias).unwrap();
+        // Named like another stored file, which must not hide the one it opens.
+        let same_name_alias = dir.path().join("1_1.heif");
+        std::os::unix::fs::symlink(&same_name, &same_name_alias).unwrap();
+        add_row(&conn, &same_name_alias.display().to_string());
+        let (dev, ino) = file_id(&std::fs::metadata(&inode).unwrap());
+        add_row(&conn, &alias.display().to_string());
+        add_row(&conn, &hard_alias.display().to_string());
+        add_row(&conn, &format!("/.vol/{dev}/{ino}"));
+        add_orphans(&folder, 1);
+
+        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        assert!(linked.exists() && hard.exists() && inode.exists() && same_name.exists());
+        assert_eq!(file_count(&folder), 4, "only the orphan goes");
+    }
+
+    #[test]
+    fn the_orphan_limit_counts_pictures_and_sound_together() {
+        let (conn, dir, media_mgr, folder) = store_with_rows(0);
+        add_orphans(&folder, MAX_ORPHANS);
+        std::fs::create_dir(dir.path().join("audio")).unwrap();
+        std::fs::write(dir.path().join("audio/1_mic.opus"), b"x").unwrap();
+        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        assert_eq!(file_count(&folder), MAX_ORPHANS);
+    }
+
+    /// The signal is true for one check only, so a sweep that went on after it
+    /// would delete files.
+    #[test]
+    fn a_sweep_stops_on_the_signal() {
+        // One check at the start, one for each of the 3 rows and the 5 files,
+        // then one per delete.
+        let checks_before_deletes = 1 + 3 + 5;
+        for at in 0..=checks_before_deletes + 1 {
+            let (conn, _dir, media_mgr, folder) = store_with_rows(2);
+            add_orphans(&folder, 3);
+            conn.execute(
+                "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path)
+                 VALUES (1, 2, 'mic', '/gone/1_mic.opus')",
+                [],
+            )
+            .unwrap();
+            let asked = AtomicUsize::new(0);
+            let stop: StopSignal =
+                Arc::new(move || asked.fetch_add(1, AtomicOrdering::Relaxed) == at);
+
+            sweep_orphans(&conn, &media_mgr, &stop).unwrap();
+            let deleted = at.saturating_sub(checks_before_deletes);
+            assert_eq!(file_count(&folder), 5 - deleted, "stopped at check {at}");
+        }
     }
 
     /// The sweep must not scale its query count with the number of files on disk.
@@ -1080,17 +1315,12 @@ mod tests {
         );
     }
 
-    /// The walk must run BEFORE the tracked-set SELECT. Moving it back below the
-    /// SELECT keeps the query count at 2 and leaves every other test in this file
-    /// green, so without this the ordering is protected by a comment alone — and
-    /// the ordering is the whole fix.
+    /// The walk must run before the `SELECT`. The trace hook creates a file with
+    /// no row while the `SELECT` runs. Walk first, and the file never enters the
+    /// list. Read the rows first, and it is deleted.
     ///
-    /// Drives the race deterministically with the trace hook: when the sweep's
-    /// SELECT executes, create a file with no DB row. Walk-first, that file
-    /// postdates the walk, never enters the list, and survives. Select-first, it
-    /// predates the walk, lands in the list, is absent from the set, and is
-    /// deleted — which is exactly the concurrent-capture loss this ordering
-    /// exists to prevent.
+    /// The file is in a folder that `allocate_path` never returned, so the
+    /// folder rule, which protects the daemon's own captures, can't spare it.
     #[test]
     fn sweep_walks_before_reading_tracked_set() {
         let mut conn = setup_db();
@@ -1114,7 +1344,7 @@ mod tests {
             Some(create_file_on_stmt),
         )
         .unwrap();
-        let swept = sweep_orphans(&conn, &media_mgr);
+        let swept = sweep_orphans(&conn, &media_mgr, &never());
         conn.trace_v2(
             TraceEventCodes::SQLITE_TRACE_STMT,
             None::<fn(TraceEvent<'_>)>,
@@ -1130,8 +1360,7 @@ mod tests {
         assert_eq!(
             LATE_WRITE_FIRES.load(AtomicOrdering::Relaxed),
             1,
-            "the hook must create the file exactly once; a second firing would \
-             re-create a file an earlier table's sweep had correctly deleted"
+            "the hook must create the file exactly once"
         );
         assert_eq!(
             std::fs::metadata(&late_file).unwrap().modified().unwrap(),
@@ -1151,41 +1380,20 @@ mod tests {
 
     #[test]
     fn modified_since_reports_age_against_the_cutoff() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("f");
-        std::fs::write(&file, b"x").unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let meta = file.as_file().metadata().unwrap();
+        let written = meta.modified().unwrap();
+        let tick = std::time::Duration::from_secs(1);
 
-        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
-        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
-
-        assert!(
-            !modified_since(&file, future),
-            "a file written before the cutoff is older than it"
-        );
-        assert!(
-            modified_since(&file, past),
-            "a file written after the cutoff is newer than it"
-        );
-        assert!(
-            modified_since(&dir.path().join("does_not_exist"), past),
-            "unreadable metadata must fail CLOSED (report newer, so the caller keeps the file)"
-        );
-
-        // Equality must count as "newer", or a filesystem whose mtime resolution
-        // lands a just-written file exactly on the cutoff would let the sweep
-        // delete it. This is the whole reason the comparison is `>=`, and a `>`
-        // mutant passes every other test in the suite.
-        let own_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
-        assert!(
-            modified_since(&file, own_mtime),
-            "a file whose mtime equals the cutoff must be treated as newer"
-        );
+        assert!(!modified_since(&meta, written + tick).unwrap());
+        assert!(modified_since(&meta, written - tick).unwrap());
+        assert!(modified_since(&meta, written).unwrap());
     }
 
-    /// An untracked file that is newer than the sweep is a capture in flight, not
-    /// an orphan — the pipeline writes the file before committing its row, so
-    /// deleting it destroys a real capture. This guard is what keeps the sweep's
-    /// residual race from costing data.
+    /// The age check spares a file with no row that is newer than the sweep. It
+    /// is the second guard. The daemon's own captures are protected by the folder
+    /// rule, which can't apply here, because `allocate_path` never returned this
+    /// folder.
     ///
     /// The fixture stamps the file's mtime forward rather than racing the sweep.
     /// That is deliberate: the file has to be present when the walk enumerates it
@@ -1216,7 +1424,7 @@ mod tests {
             .unwrap();
 
         let media_mgr = crate::media::MediaManager::new(dir.path().to_path_buf()).unwrap();
-        let bytes_freed = sweep_orphans(&conn, &media_mgr).unwrap();
+        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never()).unwrap();
 
         assert!(
             in_flight.exists(),
