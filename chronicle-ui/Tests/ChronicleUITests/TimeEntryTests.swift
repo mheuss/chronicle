@@ -1,0 +1,76 @@
+import Foundation
+import Testing
+@testable import ChronicleUI
+
+@Suite("Typed times", .watchdog)
+struct TimeEntryTests {
+    let calendar: Calendar = {
+        var c = Calendar(identifier: .gregorian)
+        c.locale = Locale(identifier: "en_US")
+        c.timeZone = .current
+        return c
+    }()
+
+    func at(_ y: Int, _ mo: Int, _ d: Int, _ h: Int = 0, _ mi: Int = 0, _ s: Int = 0) -> Date {
+        calendar.date(from: DateComponents(year: y, month: mo, day: d, hour: h, minute: mi, second: s))!
+    }
+
+    /// Thursday, December 24, 2026, 17:00.
+    var now: Date { at(2026, 12, 24, 17) }
+    var dayInView: Date { at(2026, 12, 20, 9) }
+
+    func read(_ text: String) -> Date? {
+        TimeEntry.time(text, now: now, dayInView: dayInView, calendar: calendar)
+    }
+
+    func read(_ text: String, as date: Date, duration: TimeInterval = 0, whole: Bool = true) -> Date? {
+        TimeEntry.time(text, now: now, dayInView: dayInView, calendar: calendar) { _ in
+            TimeEntry.Reading(date: date, duration: duration, isWholeText: whole)
+        }
+    }
+
+    @Test func timesAgoAreWorkedOutFromNow() {
+        #expect(read("20 minutes ago") == at(2026, 12, 24, 16, 40))
+        #expect(read("An hour ago") == at(2026, 12, 24, 16))
+        #expect(read("a week ago") == at(2026, 12, 17, 17))
+        #expect(read("45 seconds ago") == at(2026, 12, 24, 16, 59, 15))
+        #expect(read(" 2 days ago ") == at(2026, 12, 22, 17))
+    }
+
+    @Test func aBareTimeMeansTheDayInView() {
+        #expect(read("2:30 pm") == at(2026, 12, 20, 14, 30))
+        #expect(read("14:30") == at(2026, 12, 20, 14, 30))
+        #expect(read("9am") == at(2026, 12, 20, 9))
+        #expect(read("14:30:15") == at(2026, 12, 20, 14, 30, 15))
+    }
+
+    @Test func aFullDateIsReadAsWritten() {
+        #expect(read("2025-12-30 10:00") == at(2025, 12, 30, 10))
+        #expect(read("december 3 2026 at 9") == at(2026, 12, 3, 9))
+    }
+
+    @Test func aFullDateWithNoTimeMeansNoon() {
+        #expect(read("dec 3 2026") == at(2026, 12, 3, 12))
+    }
+
+    @Test func aFutureWeekdayMovesBackSevenDays() {
+        #expect(read("friday", as: at(2026, 12, 25, 12)) == at(2026, 12, 18, 12))
+        #expect(read("mon 10am", as: at(2026, 12, 28, 10)) == at(2026, 12, 21, 10))
+        #expect(read("last friday 3pm", as: at(2026, 12, 18, 15)) == at(2026, 12, 18, 15))
+    }
+
+    @Test func aFutureDateWithNoYearMovesBackAYear() {
+        #expect(read("dec 30", as: at(2026, 12, 30, 12)) == at(2025, 12, 30, 12))
+        #expect(read("12/30 4pm", as: at(2026, 12, 30, 16)) == at(2025, 12, 30, 16))
+        #expect(read("dec 3", as: at(2026, 12, 3, 12)) == at(2026, 12, 3, 12))
+        #expect(read("dec 30 2026", as: at(2026, 12, 30, 12)) == at(2026, 12, 30, 12))
+        #expect(read("tomorrow", as: at(2026, 12, 25, 12)) == at(2026, 12, 25, 12))
+    }
+
+    @Test func textThatIsNotOneTimeIsNotRead() {
+        #expect(read("hello") == nil)
+        #expect(read("") == nil)
+        #expect(read("meeting dec 3 2026") == nil)
+        #expect(read("2pm to 3pm", as: at(2026, 12, 24, 14), duration: 3600) == nil)
+    }
+}

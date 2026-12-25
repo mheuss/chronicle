@@ -67,6 +67,7 @@
 - chronicle-ui/Sources/ChronicleUI/SettingsView.swift
 - chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift
 - chronicle-ui/Sources/ChronicleUI/StartupAlertState.swift
+- chronicle-ui/Sources/ChronicleUI/TimeEntry.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptDetailModel.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptDetailView.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptionAlertState.swift
