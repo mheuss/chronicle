@@ -209,7 +209,7 @@ OCR.
   a screenshot" in [the storage guide](storage-engine.md) for the reset query.
 - **If `taskpolicy` breaks:** the backfill never runs at normal priority. If
   `taskpolicy` doesn't launch, the pass ends and no attempt counts. If it launches
-  but exits at once every time, each pass costs 3 screenshots an attempt. After it
+  but exits at once every time, each pass costs up to 3 screenshots an attempt. After it
   works again, the reset query makes the given-up ones pending.
 - **After an app update:** it runs no image until the daemon restarts. A child of
   the new build could write over the model cache that live OCR is using. A
@@ -217,8 +217,9 @@ OCR.
 - **Log:** each pass that did something logs one line when it ends. The line
   starts with `OCR backfill pass:`. A pass that a shutdown cuts off logs none.
   `OCR backfill is paused` means that the Mac is not on external power. Lines
-  about "the OCR worker", or that say `OCR is paused for`, don't say whether they
-  are about live OCR or the backfill.
+  about "the OCR worker", and those that start with `OCR is paused for` or `OCR
+  failed for screenshot`, don't say whether they are about live OCR or the
+  backfill.
   `OCR backfill is off` means that the app was updated or can't be read.
 
 ### Shutdown

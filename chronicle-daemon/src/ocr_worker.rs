@@ -415,7 +415,7 @@ impl OcrClient {
     /// Stops holding workers down, unless `never_plain` rules that out.
     fn doubt_hold_down(&mut self, why: &dyn std::error::Error) {
         if self.hold_down && !self.never_plain {
-            log::warn!("OCR workers run at normal priority from now on: {why}");
+            log::warn!("live OCR workers run at normal priority from now on: {why}");
             self.hold_down = false;
         }
     }
