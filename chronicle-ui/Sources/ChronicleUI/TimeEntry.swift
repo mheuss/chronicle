@@ -117,7 +117,7 @@ enum TimeEntry {
     }
 
     nonisolated(unsafe) private static let guessedHour =
-        /(?:^|\s)[1-7]:\d{2}(?::\d{2})?(?!\S)(?!\s*[ap](?:\.?m\.?)?(?:\s|$))/
+        /(?:^|[\s,@])(?:[1-7][:.h]\d{2}(?::\d{2})?|at\s+[1-7]|[1-7](?=\s*o['\u{2019}]?clock))(?![\w:.\/\-])(?!\s*(?:o['\u{2019}]?clock\s*)?[ap](?:\.?m)?(?!\w))/
 
     /// True when a time beside a date doesn't say which half of the day it is in.
     private static func hasGuessedHour(_ text: String) -> Bool {

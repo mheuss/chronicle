@@ -125,7 +125,12 @@ struct TimeEntryTests {
         #expect(read("friday 7:30", hour: 5, as: at(2027, 1, 1, 19, 30)) == at(2026, 12, 18, 19, 30))
     }
 
-    @Test(arguments: ["today 7:30 pm", "today 7:30pm", "today 7:30 p.m.", "7:30 pm today", "tonight 7:30", "today 7:30 in the evening", "today 19:30"])
+    @Test(arguments: ["today at 7", "today 7 o'clock", "dec 25 at 7", "7, dec 25 at 7", "7:30, dec 25", "dec 25,7:30", "today 7.30", "today @7:30", "today 7h30"])
+    func otherSpellingsOfAGuessedHourMeanTheMorning(text: String) {
+        #expect(read(text, as: at(2026, 12, 24, 19)) == at(2026, 12, 24, 7))
+    }
+
+    @Test(arguments: ["today 7:30 pm", "today 7:30pm", "today 7:30 p.m.", "7:30 pm today", "tonight 7:30", "today 7:30 in the evening", "today 19:30", "7:30 pm, today", "7:30 p.m., today", "Today 7:30 PM", "today at 7 pm", "today 7 o'clock pm"])
     func aNamedHalfOfTheDayIsKept(text: String) {
         let evening = at(2026, 12, 24, 19, 30)
         #expect(read(text, as: evening) == evening)
