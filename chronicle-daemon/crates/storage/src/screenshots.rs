@@ -40,6 +40,7 @@ pub(crate) fn insert(conn: &Connection, meta: &ScreenshotMetadata) -> Result<i64
     Ok(conn.last_insert_rowid())
 }
 
+#[cfg(test)]
 pub(crate) fn get(conn: &Connection, id: i64) -> Result<Screenshot> {
     let screenshot = conn.query_row(
         "SELECT id, timestamp, display_id, app_name, app_bundle_id, window_title, image_path, ocr_text, phash, resolution, created_at

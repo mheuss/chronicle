@@ -20,7 +20,7 @@
 - inside: running every microphone operation one at a time: toggles, the consent request and re-checks — `chronicle-ui/Sources/ChronicleUI/MicController.swift` — `MicController`
 - inside: changing the retention period one request at a time, asking before a shorter one, and saying why a change failed — `chronicle-ui/Sources/ChronicleUI/RetentionModel.swift` — `RetentionModel`
 - inside: what the Microphone row shows, chosen from the permission read, Status and the connection — `chronicle-ui/Sources/ChronicleUI/MicRowState.swift` — `MicRowState`
-- inside: playing a Transcript window's audio as back-to-back clock-time ranges, holding stops, and recovering when a file goes away — `chronicle-ui/Sources/ChronicleUI/PlaybackController.swift` — `PlaybackController`
+- inside: playing stored audio as back-to-back clock-time ranges, holding stops, and recovering when a file goes away — `chronicle-ui/Sources/ChronicleUI/PlaybackController.swift` — `PlaybackController`
 - inside: asking macOS for microphone access — `chronicle-ui/Sources/ChronicleUI/MicrophonePermission.swift` — `MicrophonePermission`
 - inside: whether macOS has a default input device, read before the microphone prompt — `chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift` — `InputDeviceCheck`
 - inside: the bundle keys that make this process a menu bar agent with no Dock icon — `chronicle-ui/Sources/ChronicleUI/Info.plist` — `LSUIElement`
@@ -38,8 +38,19 @@
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureListingWindow.swift
 - chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift
+- chronicle-ui/Sources/ChronicleUI/DisplayChoice.swift
+- chronicle-ui/Sources/ChronicleUI/FrameList.swift
+- chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
 - chronicle-ui/Sources/ChronicleUI/Info.plist
 - chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackClock.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackCopy.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackModel.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackPicture.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackStrip.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackStripView.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackView.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackWindow.swift
 - chronicle-ui/Sources/ChronicleUI/MenuBarIcon.swift
 - chronicle-ui/Sources/ChronicleUI/MicController.swift
 - chronicle-ui/Sources/ChronicleUI/MicRowState.swift
@@ -59,7 +70,7 @@
 - chronicle-ui/Sources/ChronicleUI/RetentionModel.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenRecordingPermission.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenRecordingPrompt.swift
-- chronicle-ui/Sources/ChronicleUI/ScreenshotDetailView.swift
+- chronicle-ui/Sources/ChronicleUI/ScreenTimeline.swift
 - chronicle-ui/Sources/ChronicleUI/SearchFilterState.swift
 - chronicle-ui/Sources/ChronicleUI/SearchPaging.swift
 - chronicle-ui/Sources/ChronicleUI/SearchPanel.swift
@@ -67,6 +78,8 @@
 - chronicle-ui/Sources/ChronicleUI/SettingsView.swift
 - chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift
 - chronicle-ui/Sources/ChronicleUI/StartupAlertState.swift
+- chronicle-ui/Sources/ChronicleUI/StripScale.swift
+- chronicle-ui/Sources/ChronicleUI/TimelineStore.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptDetailModel.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptDetailView.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptionAlertState.swift

@@ -5,7 +5,7 @@ struct SearchPopoverView: View {
     @Environment(DaemonConnection.self) private var connection
     @Environment(StartupAlertState.self) private var startupAlert
     @Environment(TranscriptionAlertState.self) private var transcriptionAlert
-    @Environment(AutoplayRequests.self) private var autoplay
+    @Environment(LookbackRequests.self) private var lookback
     @Environment(BackgroundService.self) private var background
     @Environment(OnboardingWindowController.self) private var onboarding
     @Environment(\.openWindow) private var openWindow
@@ -20,16 +20,14 @@ struct SearchPopoverView: View {
     @FocusState private var focus: SearchPanel.SearchFocus?
     @State private var selection: RowKey?
 
-    /// Where a result row opens.
-    enum OpenTarget: Equatable {
-        case screenshot(Int64)
-        case transcript(TranscriptRef)
-    }
-
-    nonisolated static func openTarget(for hit: SearchHit) -> OpenTarget? {
+    /// Where a result opens in the player.
+    nonisolated static func target(for hit: SearchHit) -> LookbackModel.Target? {
         switch hit.source {
-        case .screen: .screenshot(hit.id)
-        case .audio: .transcript(TranscriptRef(id: hit.id, startTimestampMs: hit.timestampMs))
+        case .screen: .screen(rowId: hit.id, displayId: hit.displayId, ms: hit.timestampMs)
+        case .audio:
+            .audio(ms: hit.timestampMs, segment: hit.endTimestampMs.map {
+                PlaybackSegment(id: hit.id, startMs: hit.timestampMs, endMs: $0, source: hit.audioSource ?? "")
+            })
         case .unknown: nil
         }
     }
@@ -90,7 +88,8 @@ struct SearchPopoverView: View {
             // still use Cmd+, when the popover is focused.
             HStack(spacing: 8) {
                 Button {
-                    NSApp.activate(ignoringOtherApps: true)
+                    dismiss()
+                    comeForward()
                     openSettings()
                 } label: {
                     Label("Settings…", systemImage: "gear")
@@ -230,15 +229,32 @@ struct SearchPopoverView: View {
     }
 
     private func open(_ hit: SearchHit) {
-        guard let target = Self.openTarget(for: hit) else { return }
-        NSApp.activate(ignoringOtherApps: true)
-        switch target {
-        case .screenshot(let id):
-            openWindow(id: "screenshot", value: id)
-        case .transcript(let ref):
-            autoplay.request(ref)
-            openWindow(id: "transcript", value: ref)
+        if let target = Self.target(for: hit) { show(target) }
+    }
+
+    private func show(_ target: LookbackModel.Target) {
+        Self.show(target, in: lookback, closePopover: { dismiss() }) {
+            comeForward()
+            openWindow(id: LookbackWindow.id)
         }
+    }
+
+    /// After a click on a minimized window in the Dock and then a screen lock,
+    /// macOS dates every `NSApp.activate` from that click and refuses it as
+    /// expired. The first call clears the old date. Alone it is not always enough.
+    private func comeForward() {
+        NSRunningApplication.current.activate(options: .activateAllWindows)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// The popover stays on top of a window it opens, so it has to be closed.
+    static func show(
+        _ target: LookbackModel.Target, in requests: LookbackRequests,
+        closePopover: () -> Void, openPlayer: () -> Void
+    ) {
+        closePopover()
+        requests.request(target)
+        openPlayer()
     }
 }
 

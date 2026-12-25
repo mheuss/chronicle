@@ -162,9 +162,9 @@ struct ReplyDeadlineTests {
             stalledRequest = "status"
             await mic.recheck()
         case .queued:
-            stalledRequest = "get_screenshot"
-            Task { _ = try? await conn.getScreenshot(id: 1) }
-            try #require(await waitUntil { first.types.last == "get_screenshot" })
+            stalledRequest = "get_audio_segment"
+            Task { _ = try? await conn.getAudioSegment(id: 1) }
+            try #require(await waitUntil { first.types.last == "get_audio_segment" })
         case .inFlight:
             stalledRequest = "set_mic_enabled"
         }
