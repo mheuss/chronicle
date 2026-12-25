@@ -159,3 +159,27 @@ struct StripControlTests {
         ])
     }
 }
+
+@Suite("Strip events", .watchdog)
+@MainActor
+struct StripEventTests {
+    @Test func aClickOverThePictureDoesNotMoveTime() throws {
+        let view = StripEventView()
+        var inputs: [StripInput] = []
+        view.handle = { inputs.append($0) }
+        func click() throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(
+                    with: type, location: NSPoint(x: 40, y: 5), modifierFlags: [], timestamp: 0, windowNumber: 0,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+                if type == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
+            }
+        }
+        view.takesClicks = false
+        try click()
+        #expect(inputs == [])
+        view.takesClicks = true
+        try click()
+        #expect(inputs == [.go(x: 40)])
+    }
+}

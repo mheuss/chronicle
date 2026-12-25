@@ -131,6 +131,10 @@ final class LookbackModel {
 
     @ObservationIgnored private let soundRequests = NewestRequest()
     @ObservationIgnored private var isScrubbing = false
+    /// A scrub moved the time, and the sound has not followed.
+    @ObservationIgnored private var soundIsElsewhere = false
+    /// Counts the loads around a new time, so an old one's failure is ignored.
+    @ObservationIgnored private var pictureLoads = 0
     /// The uptime at which the clock stops waiting for sound.
     @ObservationIgnored private var waitingForSoundUntil: Duration?
     /// The sound's position when it was last loaded, sought or read, so only
@@ -271,6 +275,7 @@ final class LookbackModel {
         sound?.teardown()
         sound = nil
         soundRequests.dropWaiting()
+        soundIsElsewhere = false
         pendingSkipMs = nil
         frames?.reset()
         frames = nil
@@ -314,7 +319,9 @@ final class LookbackModel {
         case .position(let ms, let displayId, let rowId):
             // The user can have moved on while there was no connection.
             let at = isAtATime ? clockMs : ms
-            await open(at: at, displayId: displayId, rowId: at == ms ? rowId : nil, plays: false)
+            let row = at == ms ? rowId : nil
+            reopen = .position(ms: at, displayId: displayId, rowId: row)
+            await open(at: at, displayId: displayId, rowId: row, plays: false)
         case nil:
             break
         }
@@ -341,7 +348,7 @@ final class LookbackModel {
     func play() {
         guard isAtATime, phase != .playing, reopen == nil else { return }
         if case .atBreak = phase { return continueAtNextRun() }
-        if isScrubbing { move(to: positionMs, scrubbing: false) }
+        if soundIsElsewhere { move(to: positionMs, scrubbing: false) }
         endIntent()
         phase = .playing
         switch sound?.state {
@@ -384,6 +391,7 @@ final class LookbackModel {
         runEndMs = nil
         removed = nil
         if scrubbing {
+            soundIsElsewhere = true
             sound?.pause()
         } else {
             moveSound()
@@ -400,17 +408,25 @@ final class LookbackModel {
         let step = isScrubbing ? span / 600 : 0
         let from = isScrubbing ? (ms - span / 2) / step * step : ms - Self.loadBeforeMs
         let to = isScrubbing ? from + step * 600 : ms + Self.loadAfterMs
+        pictureLoads += 1
+        let load = pictureLoads
         loadTimeline(around: ms)
         Task {
             do {
                 try await frames.load(fromMs: max(0, from), toMs: to, stepMs: step)
             } catch {
-                guard mine == generation, (error as? IPCError)?.isConnectionLoss != true else { return }
-                // The last picture belongs to another time.
-                if ms == positionMs, frames.frame(at: ms) == nil { dropPicture(for: .loading) }
+                guard mine == generation, load == pictureLoads else { return }
+                hideOldPicture(after: error)
             }
             if mine == generation { showPicture() }
         }
+    }
+
+    /// Takes down a picture from another time when a request for the current one
+    /// failed. A lost connection keeps it, since the player opens again there.
+    private func hideOldPicture(after error: any Error) {
+        guard (error as? IPCError)?.isConnectionLoss != true, case .shown = picture else { return }
+        if frames?.frame(at: positionMs) == nil { dropPicture(for: .loading) }
     }
 
     /// Sends one timeline request at a time, and then only the newest wanted.
@@ -422,10 +438,14 @@ final class LookbackModel {
         Task {
             while mine == generation, let ms = timelineWantedMs {
                 timelineWantedMs = nil
-                if timeline.isLoaded(at: ms), !timeline.isKnown(at: ms) {
-                    try? await timeline.refresh(around: ms)
-                } else {
-                    try? await timeline.load(around: ms, opening: false)
+                do {
+                    if timeline.isLoaded(at: ms), !timeline.isKnown(at: ms) {
+                        try await timeline.refresh(around: ms)
+                    } else {
+                        try await timeline.load(around: ms, opening: false)
+                    }
+                } catch {
+                    if mine == generation, timelineWantedMs == nil { hideOldPicture(after: error) }
                 }
             }
             guard mine == generation else { return }
@@ -452,6 +472,7 @@ final class LookbackModel {
     // MARK: Sound
 
     private func loadSound(at ms: Int64, showing skip: Int64? = nil) {
+        soundIsElsewhere = false
         pendingSkipMs = skip
         soundAskedMs = ms
         soundSeenMs = ms
@@ -461,6 +482,7 @@ final class LookbackModel {
 
     private func moveSound() {
         guard let sound else { return }
+        soundIsElsewhere = false
         pendingSkipMs = nil
         if sound.holds(positionMs) {
             sound.seek(toMs: positionMs)
@@ -583,7 +605,13 @@ final class LookbackModel {
         if timeline.run(at: positionMs)?.toMs != before { try? await frames?.refreshEdge() }
         guard mine == generation else { return }
         // A request that failed is sent again here.
-        if frames?.frame(at: positionMs) == nil, frames?.isLoaded(at: positionMs) == false { loadAroundPosition() }
+        if frames?.frame(at: positionMs) == nil {
+            if frames?.isLoaded(at: positionMs) == false {
+                loadAroundPosition()
+            } else if !timeline.isKnown(at: positionMs) {
+                loadTimeline(around: positionMs)
+            }
+        }
         showPicture()
     }
 
@@ -601,16 +629,18 @@ final class LookbackModel {
         isLoadingAhead = true
         let ms = positionMs, mine = generation
         Task {
-            var failed = false
+            var failure: (any Error)?
             do {
                 try await timeline.load(around: ms + Self.loadAfterMs, opening: false)
                 try await frames?.loadAhead(of: ms)
             } catch {
-                failed = true
+                failure = error
             }
             guard mine == generation else { return }
             isLoadingAhead = false
-            if failed { loadAheadAfter = uptime() + .seconds(5) }
+            guard let failure else { return }
+            loadAheadAfter = uptime() + .seconds(5)
+            if phase == .playing { hideOldPicture(after: failure) }
         }
     }
 

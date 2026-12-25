@@ -291,6 +291,29 @@ struct LookbackModelSoundTests {
         #expect(w.at == 20_000)
     }
 
+    @Test func playAfterAPauseDuringAScrubTakesTheSoundOfThePlace() async {
+        await w.openScreen(100_000)
+        w.model.play()
+        await w.settle()
+        w.model.move(to: B + 20_000, scrubbing: true)
+        w.model.pause()
+        w.model.play()
+        await w.settle()
+        #expect(asks == [100_000, 20_000])
+    }
+
+    @Test func playAfterAStepThatFoundNothingTakesTheSoundOfThePlace() async {
+        w.unsaved = [range(-600_000, 99_000)]
+        await w.openScreen(100_000)
+        w.model.move(to: B + 20_000, scrubbing: true)
+        w.model.step(by: -1)
+        await w.settle()
+        #expect(w.at == 20_000)
+        w.model.play()
+        await w.settle()
+        #expect(asks == [100_000, 20_000])
+    }
+
     /// A key held down steps many times while one prepare is slow.
     @Test func quickMovesKeepOneSoundRequestOut() async {
         await w.openScreen()
@@ -834,6 +857,52 @@ struct LookbackModelPictureTests {
         #expect(await w.shows(300_000))
     }
 
+    @Test func aFrameRequestThatFailsLateTakesTheOldPictureDown() async {
+        w.sounds = []
+        await w.openScreen()
+        #expect(await w.shows(0))
+        w.model.play()
+        let held = HeldRead()
+        w.source.heldFrames = [w.source.frameAsks.count: held]
+        w.source.frames = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        w.model.move(to: B + 300_000, scrubbing: false)
+        await w.settle()
+        await w.advance(0)
+        await w.advance(1_000)
+        w.model.pause()
+        #expect(w.at == 301_000)
+        await held.release()
+        await w.settle()
+        #expect(w.model.picture == .loading)
+        #expect(w.model.image == nil)
+    }
+
+    @Test func playPastTheLoadedPicturesTakesTheLastOneDown() async {
+        w.sounds = []
+        await w.openScreen()
+        #expect(await w.shows(0))
+        w.source.frames = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        w.model.play()
+        await w.settle()
+        await w.advance(0)
+        for _ in 0..<15 { await w.advance(5_000) }
+        #expect(w.at == 75_000)
+        #expect(w.model.picture == .loading)
+    }
+
+    @Test func aFailedTimelineRequestTakesTheOldPictureDown() async {
+        await w.openScreen()
+        #expect(await w.shows(0))
+        let timeline = w.source.timeline
+        w.source.timeline = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        w.model.move(to: B - 2 * LookbackWorld.day, scrubbing: false)
+        await w.settle()
+        #expect(w.model.picture == .loading)
+        w.source.timeline = timeline
+        await w.model.refreshLive()
+        #expect(await waitUntil { w.isNotRecorded })
+    }
+
     @Test func aMoveToTheNewestTimeWaitsForItsPicture() async {
         w.nowMs = B + 10_000
         w.runs = [range(-60_000, 40_000)]
@@ -1047,6 +1116,19 @@ struct LookbackModelErrorTests {
         #expect(w.model.displayId == "9")
         #expect(w.model.picture == .removed)
         #expect(w.at == 1_000)
+    }
+
+    @Test(arguments: [true, false]) func aMoveWithNoConnectionOutlivesAFailedReopen(isLoss: Bool) async {
+        await w.openScreen(10_000)
+        await w.model.connectionChanged(false)
+        w.model.move(to: B + 50_000, scrubbing: false)
+        let timeline = w.source.timeline
+        w.source.timeline = { _ in throw isLoss ? IPCError.connectionClosed : IPCError.daemonError("made up", code: .invalidRequest) }
+        await w.model.connectionChanged(true)
+        if isLoss { await w.model.connectionChanged(false) }
+        w.source.timeline = timeline
+        await w.model.tryAgain()
+        #expect(w.at == 50_000)
     }
 
     @Test func tryAgainOpensWhatFailed() async {
