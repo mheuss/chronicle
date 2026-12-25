@@ -65,11 +65,18 @@ struct TimelineStoreTests {
 
     @Test func aBlockIsAskedForOnce() async throws {
         let store = store()
-        async let first: Void = store.load(around: Self.base + 5, opening: true)
-        async let second: Void = store.load(around: Self.base + 6, opening: true)
+        async let first: Void = store.load(around: Self.base + 5, opening: false)
+        async let second: Void = store.load(around: Self.base + 6, opening: false)
         _ = try await (first, second)
         try await store.load(around: Self.base + Self.day - 1, opening: false)
-        #expect(source.timelineAsks == [.init(from: Self.base, to: Self.base + Self.day, opening: true)])
+        #expect(source.timelineAsks == [.init(from: Self.base, to: Self.base + Self.day)])
+    }
+
+    @Test func anOpeningIsAskedForThoughTheBlockIsHeld() async throws {
+        let store = store()
+        try await store.load(around: Self.base, opening: false)
+        try await store.load(around: Self.base, opening: true)
+        #expect(source.timelineAsks.map(\.opening) == [false, true])
     }
 
     @Test func theFiveNearestBlocksAreKept() async throws {

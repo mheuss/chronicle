@@ -46,13 +46,15 @@ final class TimelineStore {
 
     // MARK: Loading
 
-    /// Loads the block that holds `ms`, unless it is held already.
+    /// Loads the block that holds `ms`, unless it is held already. With `opening`
+    /// it always asks, so the daemon gets to leave the player out of captures.
     func load(around ms: Int64, opening: Bool) async throws {
         let n = Self.block(ms)
         center = n
+        if opening { return try await fetch(n, opening: true) }
         if blocks[n] != nil { return }
         if let task = loading[n] { return try await task.value }
-        let task = Task { try await fetch(n, opening: opening) }
+        let task = Task { try await fetch(n, opening: false) }
         loading[n] = task
         defer { loading[n] = nil }
         try await task.value
@@ -103,6 +105,22 @@ final class TimelineStore {
     }
 
     // MARK: Asking
+
+    func isLoaded(at ms: Int64) -> Bool { timeline(Self.block(ms)) != nil }
+
+    /// False when no held reply knows of any recording.
+    var hasRecording: Bool {
+        blocks.values.contains {
+            let timeline = $0.timeline
+            return !timeline.runs.isEmpty || timeline.oldestMs != nil
+                || timeline.previousRunEndMs != nil || timeline.nextRunStartMs != nil
+        }
+    }
+
+    /// The displays the block around `ms` knows of.
+    func displayIds(around ms: Int64) -> [String] {
+        timeline(Self.block(ms))?.displays.map(\.displayId) ?? []
+    }
 
     func isRecorded(displayId: String, at ms: Int64) -> Bool {
         display(displayId, in: Self.block(ms))?.recorded.contains { $0.holds(ms) } ?? false
@@ -172,6 +190,7 @@ final class TimelineStore {
     // MARK: Blocks
 
     private var nowMs: Int64 { Int64(now().timeIntervalSince1970 * 1000) }
+    static func isSameBlock(_ a: Int64, _ b: Int64) -> Bool { block(a) == block(b) }
     private static func block(_ ms: Int64) -> Int64 { ms / blockMs }
     private static func start(_ n: Int64) -> Int64 { n * blockMs }
     private func timeline(_ n: Int64) -> ScreenTimeline? { blocks[n]?.timeline }

@@ -19,8 +19,9 @@ struct LookbackCopyTests {
     @Test func theTimesFollowTheBreak() throws {
         let zone = try #require(TimeZone(identifier: "UTC"))
         let us = Locale(identifier: "en_US")
-        func times(_ from: Int64?, _ to: Int64?) -> String? {
-            LookbackCopy.breakTimes(fromMs: from, toMs: to, timeZone: zone, locale: us)?
+        func times(_ from: Int64?, _ to: Int64?, in zone: TimeZone = zone) -> String? {
+            LookbackCopy.breakTimes(
+                fromMs: from, toMs: to, calendar: Calendar(identifier: .gregorian), timeZone: zone, locale: us)?
                 .replacingOccurrences(of: "\u{202F}", with: " ")
         }
         let start: Int64 = 1_798_121_400_000  // 2026-12-24 14:10 UTC
@@ -29,5 +30,12 @@ struct LookbackCopyTests {
         #expect(times(start, nil) == "From Dec 24, 2026 at 2:10 PM")
         #expect(times(nil, start) == "Until Dec 24, 2026 at 2:10 PM")
         #expect(times(nil, nil) == nil)
+        #expect(times(start, start + 20_000) == "At 2:10 PM")
+        // 20 minutes across midnight in Tokyo, and in the middle of the day in Los Angeles.
+        let midnight: Int64 = start + 50 * 60_000
+        let tokyo = try #require(TimeZone(identifier: "Asia/Tokyo"))
+        let losAngeles = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        #expect(times(midnight - 600_000, midnight + 600_000, in: tokyo) == "Dec 24, 2026 at 11:50 PM to Dec 25, 2026 at 12:10 AM")
+        #expect(times(midnight - 600_000, midnight + 600_000, in: losAngeles) == "6:50 AM to 7:10 AM")
     }
 }

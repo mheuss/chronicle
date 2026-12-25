@@ -64,6 +64,15 @@ final class PlaybackController {
         }
     }
 
+    /// True when a seek to `ms` stays inside the loaded sound.
+    func holds(_ ms: Int64) -> Bool { state == .ready && items.contains { $0.range.covers(ms) } }
+
+    /// The stored segments that sound at `ms`, from the loaded ranges.
+    func segments(at ms: Int64) -> [PlaybackSegment] {
+        let range = items.first { $0.range.covers(ms) }?.range
+        return (range?.segments ?? []).filter { $0.startMs <= ms && ms < $0.endMs }
+    }
+
     private struct Item {
         let id: Int
         let range: PlaybackRange

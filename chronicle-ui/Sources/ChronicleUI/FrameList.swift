@@ -40,7 +40,8 @@ final class FrameList {
     private var steppedBy: Int64 = 0
     /// Where to ask again when the exact frames end at the present: the start of
     /// the last one, since it grows and a later picture can still land in it. An
-    /// edge refresh that stops early leaves the place it reached.
+    /// edge refresh that stops early leaves the place it reached. Any other load
+    /// that goes past it and ends short of the present clears it.
     private var edgeMs: Int64?
     /// The positions after an ask ahead that send no other.
     private var askedAhead: ClockRange?
@@ -69,6 +70,21 @@ final class FrameList {
         return Array(both.sorted { $0.shownFromMs < $1.shownFromMs }.prefix(count))
     }
 
+    /// True when a nil `frame(at:)` means that no picture was stored.
+    func isLoaded(at ms: Int64) -> Bool { exact.loaded.contains { $0.holds(ms) } }
+
+    /// The next exact frame that starts after `ms`, or nil when time in between
+    /// is not held.
+    func next(after ms: Int64) -> ScreenFrame? {
+        exact.frames(after: ms, count: 1).first { $0.shownFromMs <= exact.end(from: ms) }
+    }
+
+    /// The last exact frame that starts before `ms`, or nil when time in between
+    /// is not held.
+    func previous(before ms: Int64) -> ScreenFrame? {
+        exact.lastFrame(before: ms).flatMap { exact.end(from: $0.shownFromMs) >= ms ? $0 : nil }
+    }
+
     // MARK: Loading
 
     /// Loads the range up to the present, at most 24 h of it. Leaves out what is
@@ -89,8 +105,7 @@ final class FrameList {
     }
 
     /// Asks again from `edgeMs`, after recording has grown.
-    /// Does nothing when no load has reached the present, or when a range is
-    /// waiting.
+    /// Does nothing when there is no edge, or when a range is waiting.
     func refreshEdge() async throws {
         guard let edgeMs, waiting == nil else { return }
         try await send(Wanted(fromMs: edgeMs, toMs: .max, stepMs: 0, kind: .edge))
@@ -135,8 +150,9 @@ final class FrameList {
 
     private func fetch(_ wanted: Wanted) async throws {
         let end = min(wanted.toMs, nowMs)
+        // The edge can have moved while this waited.
         guard let range = wanted.kind == .edge
-            ? ClockRange(fromMs: wanted.fromMs, toMs: end)
+            ? edgeMs.map({ ClockRange(fromMs: $0, toMs: end) })
             : missing(from: wanted.fromMs, to: end, stepMs: wanted.stepMs),
             range.fromMs < range.toMs
         else { return }
@@ -210,6 +226,11 @@ private struct FrameLayer {
 
     func frames(after ms: Int64, count: Int) -> [ScreenFrame] {
         Array(frames[firstIndex(after: ms)...].prefix(count))
+    }
+
+    func lastFrame(before ms: Int64) -> ScreenFrame? {
+        let i = firstIndex(after: ms - 1) - 1
+        return i >= 0 ? frames[i] : nil
     }
 
     /// The end of the time without a hole that starts at `ms`.

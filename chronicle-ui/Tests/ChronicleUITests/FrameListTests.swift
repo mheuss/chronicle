@@ -39,6 +39,21 @@ struct FrameListTests {
         #expect(list.upcoming(after: 0, count: 1).map(\.screenshotId) == [1])
     }
 
+    @Test func theFrameNextToATimeIsKnownOnlyWhereNothingIsMissing() async throws {
+        source.frames = { ask in
+            FramePage(frames: Self.page(ask, every: 100).frames.filter { $0.shownFromMs != 300 }, completeToMs: ask.to, more: false)
+        }
+        let list = list()
+        try await list.load(fromMs: 0, toMs: 1_000, stepMs: 0)
+        try await list.load(fromMs: 2_000, toMs: 3_000, stepMs: 0)
+        #expect(list.next(after: 200)?.shownFromMs == 400)
+        #expect(list.previous(before: 400)?.shownFromMs == 200)
+        #expect(list.next(after: 900) == nil)
+        #expect(list.previous(before: 2_000) == nil)
+        #expect(list.isLoaded(at: 350))
+        #expect(!list.isLoaded(at: 1_500))
+    }
+
     @Test func aCutPageIsAskedForAgain() async throws {
         source.frames = { ask in
             ask.from == 0
@@ -427,6 +442,30 @@ struct FrameListTests {
         try await edge.value
         try await ahead.value
         #expect(ranges().dropFirst(2) == [ClockRange(fromMs: 45_000, toMs: 105_000)])
+    }
+
+    @Test func aWaitingEdgeRefreshGoesOnFromWhereTheFirstOneEnds() async throws {
+        clock.ms = 60_000
+        source.frames = { Self.page($0, every: 1_000) }
+        let list = list()
+        try await list.load(fromMs: 50_000, toMs: 60_000, stepMs: 0)
+        clock.ms = 200_000
+        source.frames = { ask in
+            let frames = Array(Self.page(ask, every: 1_000).frames.prefix(40))
+            let end = frames.last?.shownToMs ?? ask.to
+            return FramePage(frames: frames, completeToMs: end, more: end < ask.to)
+        }
+        let held = HeldRead()
+        source.heldFrames = [1: held]
+        let first = Task { try await list.refreshEdge() }
+        #expect(await waitUntil { source.frameAsks.count == 2 })
+        let started = StartSignal()
+        let second = Task { started.started = true; try await list.refreshEdge() }
+        #expect(await waitUntil { started.started })
+        await held.release()
+        try await first.value
+        try await second.value
+        #expect(ranges().dropFirst().map(\.fromMs) == [59_000, 99_000, 139_000, 179_000, 199_000])
     }
 
     // MARK: Loading ahead
