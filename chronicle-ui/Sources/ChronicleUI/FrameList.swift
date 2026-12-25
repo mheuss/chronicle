@@ -14,12 +14,20 @@ final class FrameList {
     static let storeLagMs: Int64 = 10_000
     private static let askAheadAgainMs: Int64 = 5_000
 
+    /// The least urgent first.
+    private enum Kind: Int {
+        /// Asks for the last frame again, though it is held.
+        case edge
+        case ahead
+        /// A range the player has to show now.
+        case asked
+    }
+
     private struct Wanted {
         let fromMs: Int64
         let toMs: Int64
         let stepMs: Int64
-        /// Asks for the last frame again, though it is held.
-        var isEdge = false
+        let kind: Kind
     }
 
     private let source: any LookbackSource
@@ -31,7 +39,8 @@ final class FrameList {
     /// The step of the time `stepped` counts as loaded.
     private var steppedBy: Int64 = 0
     /// Where to ask again when the exact frames end at the present: the start of
-    /// the last one, since it grows and a later picture can still land in it.
+    /// the last one, since it grows and a later picture can still land in it. An
+    /// edge refresh that stops early leaves the place it reached.
     private var edgeMs: Int64?
     /// The positions after an ask ahead that send no other.
     private var askedAhead: ClockRange?
@@ -63,10 +72,10 @@ final class FrameList {
     // MARK: Loading
 
     /// Loads the part of the range that is not held and not after the present, at
-    /// most 24 h of it. Returns with less, and no error, when a newer range or a
-    /// reset replaced this one.
+    /// most 24 h of it. Returns with less, and no error, after a cancel, or when a
+    /// newer range or a reset replaced this one.
     func load(fromMs: Int64, toMs: Int64, stepMs: Int64) async throws {
-        try await send(Wanted(fromMs: fromMs, toMs: toMs, stepMs: stepMs))
+        try await send(Wanted(fromMs: fromMs, toMs: toMs, stepMs: stepMs, kind: .asked))
     }
 
     /// Asks for the next 60 s when 20 s or less remain after `ms`. Asks at most
@@ -75,15 +84,16 @@ final class FrameList {
         let end = exact.end(from: ms)
         guard waiting == nil, end - ms <= Self.aheadLeadMs, askedAhead?.holds(ms) != true else { return }
         askedAhead = ClockRange(fromMs: ms, toMs: ms + Self.askAheadAgainMs)
-        try await load(fromMs: endsAtPresent(end) ? edgeMs ?? end : end, toMs: end + Self.aheadMs, stepMs: 0)
+        let from = endsAtPresent(end) ? edgeMs ?? end : end
+        try await send(Wanted(fromMs: from, toMs: end + Self.aheadMs, stepMs: 0, kind: .ahead))
     }
 
     /// Asks again from the start of the last frame, after recording has grown.
-    /// Does nothing when the frames do not reach the present, or when a range is
+    /// Does nothing when no load has reached the present, or when a range is
     /// waiting.
     func refreshEdge() async throws {
         guard let edgeMs, waiting == nil else { return }
-        try await send(Wanted(fromMs: edgeMs, toMs: .max, stepMs: 0, isEdge: true))
+        try await send(Wanted(fromMs: edgeMs, toMs: .max, stepMs: 0, kind: .edge))
     }
 
     /// Drops the frames, the waiting range and any late reply.
@@ -125,7 +135,7 @@ final class FrameList {
 
     private func fetch(_ wanted: Wanted) async throws {
         let end = min(wanted.toMs, nowMs)
-        guard let range = wanted.isEdge
+        guard let range = wanted.kind == .edge
             ? ClockRange(fromMs: wanted.fromMs, toMs: end)
             : missing(from: wanted.fromMs, to: end, stepMs: wanted.stepMs),
             range.fromMs < range.toMs
@@ -139,7 +149,7 @@ final class FrameList {
             keep(page, from: from, to: toMs, for: wanted)
             guard page.more else { return }
             guard page.completeToMs > from else { throw LookbackError.noProgress }
-            if let waiting, !waiting.wanted.isEdge { return }
+            if let next = waiting?.wanted.kind, next == .asked || next.rawValue > wanted.kind.rawValue { return }
             from = page.completeToMs
         }
     }
@@ -164,7 +174,7 @@ final class FrameList {
             changed = exact.insert(page.frames, fromMs: from, toMs: completeTo, wholeTo: wholeTo)
             if isAtPresent {
                 edgeMs = edge
-            } else if wanted.isEdge {
+            } else if wanted.kind == .edge {
                 // The next refresh goes on from here if this one stops.
                 edgeMs = wholeTo
             } else if let old = edgeMs, from <= old, old < wholeTo {

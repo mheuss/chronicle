@@ -387,6 +387,48 @@ struct FrameListTests {
         #expect(source.frameAsks.count == 4)
     }
 
+    @Test func aWaitingAskAheadDoesNotStopPaging() async throws {
+        source.frames = { ask in
+            ask.from == 0 ? FramePage(frames: [Self.frame(1, 0, 500)], completeToMs: 500, more: true) : Self.page(ask, every: 500)
+        }
+        let held = HeldRead()
+        source.heldFrames = [0: held]
+        let list = list()
+        let first = Task { try await list.load(fromMs: 0, toMs: 1_000, stepMs: 0) }
+        #expect(await waitUntil { source.frameAsks.count == 1 })
+        let started = StartSignal()
+        let ahead = Task { started.started = true; try await list.loadAhead(of: 2_000) }
+        #expect(await waitUntil { started.started })
+        await held.release()
+        try await first.value
+        try await ahead.value
+        #expect(ranges().dropFirst() == [ClockRange(fromMs: 500, toMs: 1_000), ClockRange(fromMs: 2_000, toMs: 62_000)])
+    }
+
+    @Test func anAskAheadGoesBeforeTheRestOfALongEdgeRefresh() async throws {
+        clock.ms = 60_000
+        source.frames = { Self.page($0, every: 1_000) }
+        let list = list()
+        try await list.load(fromMs: 50_000, toMs: 60_000, stepMs: 0)
+        clock.ms = 200_000
+        source.frames = { ask in
+            guard ask.from == 59_000 else { return Self.page(ask, every: 1_000) }
+            let page = Self.page(ask, every: 1_000)
+            return FramePage(frames: page.frames.filter { $0.shownToMs <= 100_000 }, completeToMs: 100_000, more: true)
+        }
+        let held = HeldRead()
+        source.heldFrames = [1: held]
+        let edge = Task { try await list.refreshEdge() }
+        #expect(await waitUntil { source.frameAsks.count == 2 })
+        let started = StartSignal()
+        let ahead = Task { started.started = true; try await list.loadAhead(of: 45_000) }
+        #expect(await waitUntil { started.started })
+        await held.release()
+        try await edge.value
+        try await ahead.value
+        #expect(ranges().dropFirst(2) == [ClockRange(fromMs: 45_000, toMs: 105_000)])
+    }
+
     // MARK: Loading ahead
 
     @Test func playbackAsksForMoreAt20Seconds() async throws {
