@@ -100,7 +100,8 @@ struct LookbackView: View {
             // must not take the focus from the list.
             Divider()
             TimeEntryBox(
-                dayInView: dayInView, hasFocus: $timeBoxHasFocus,
+                dayInView: dayInView, notice: model.timeNotice, noticeCount: model.timeNoticeCount,
+                hasFocus: $timeBoxHasFocus,
                 go: { model.goTo(Int64($0.timeIntervalSince1970 * 1000)) }, leave: focusStrip)
                 .padding(8)
             Divider()
@@ -149,12 +150,6 @@ struct LookbackView: View {
                 .focusable()
                 .focused($stripHasFocus)
                 .padding(.horizontal, 8)
-            if let notice = model.timeNotice {
-                Text(notice)
-                    .font(.callout)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 8)
-            }
             controls
                 .padding(8)
         }

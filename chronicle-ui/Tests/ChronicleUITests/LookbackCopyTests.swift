@@ -88,6 +88,15 @@ struct LookbackCopyTests {
         #expect(LookbackCopy.understood("  ", as: nil) == nil)
     }
 
+    @MainActor @Test func theNoticeStandsUnderTheTimeBoxUntilTheTextChanges() {
+        func line(_ notice: String?, typed: Bool) -> String? {
+            TimeEntryBox.line(understood: "a time", notice: notice, hasTypedSinceNotice: typed)
+        }
+        #expect(line("a notice", typed: false) == "a notice")
+        #expect(line("a notice", typed: true) == "a time")
+        #expect(line(nil, typed: false) == "a time")
+    }
+
     @Test func eachPictureStateHasItsMessage() throws {
         let gap = ScreenTimeline.Break(startMs: Self.start - 60_000, endMs: Self.start + 1_860_000, reasons: [
             .init(fromMs: Self.start - 60_000, toMs: Self.start, reason: "paused"),
