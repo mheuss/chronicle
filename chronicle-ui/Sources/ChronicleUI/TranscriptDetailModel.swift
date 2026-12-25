@@ -59,6 +59,14 @@ extension TranscriptLoadState {
     }
 }
 
+extension PlaybackController {
+    /// `true` when the daemon found no stored audio at the segment's time. A
+    /// reply with a run rules it out for good.
+    var foundNoAudio: Bool {
+        if case .stopped = state { run == nil } else { false }
+    }
+}
+
 /// Transcript windows a search-result click asked to play. In memory only, so
 /// a window macOS restores at launch finds nothing here.
 @MainActor
