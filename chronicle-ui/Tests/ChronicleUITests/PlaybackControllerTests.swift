@@ -201,12 +201,14 @@ struct PlaybackControllerTests {
         #expect(h.controller.isPlaying)
     }
 
-    @Test func noRunAtTheMatchedStartMovesToRemoved() async {
+    @Test func noRunAtTheMatchedStartKeepsItsStop() async {
         let h = Harness()
-        h.replies = [Harness.reply(nil, stop: PlaybackStop(kind: .gap, resumeAtMs: 5, resumeFound: true), run: nil)]
+        let stop = PlaybackStop(kind: .gap, resumeAtMs: 5, resumeFound: true)
+        h.replies = [Harness.reply(nil, stop: stop, run: nil)]
         h.controller.play()
-        await h.waitUntil { h.controller.state == .removed }
-        #expect(h.controller.state == .removed)
+        await h.waitUntil { h.controller.state != .preparing }
+        #expect(h.controller.state == .stopped(stop))
+        #expect(h.controller.foundNoAudio)
         #expect(h.players.isEmpty)
     }
 
@@ -270,22 +272,45 @@ struct PlaybackControllerTests {
         #expect(!h.controller.isPlaying)
     }
 
-    @Test func aFirstReplyWithNoRunAndNoRangeIsRemovedWhateverItsStop() async {
+    @Test func aFirstEndStopWithNoRunFoundNoAudio() async {
         let h = Harness()
-        h.replies = [Harness.reply(nil, stop: PlaybackStop(kind: .end, resumeAtMs: nil, resumeFound: false), run: nil)]
+        h.replies = [Harness.reply(nil, stop: Self.endStop, run: nil)]
         h.controller.play()
         await h.waitUntil { h.controller.state != .preparing }
-        #expect(h.controller.state == .removed)
+        #expect(h.controller.foundNoAudio)
     }
 
-    @Test func playAtAGapStopPreparesFromResumeAt() async throws {
+    @Test func aStopAfterARunDoesNotMeanNoAudio() async {
+        let h = Harness()
+        h.replies = [Harness.reply(nil, stop: Self.gapStop)]
+        h.controller.play()
+        await h.waitUntil { h.controller.state != .preparing }
+        #expect(!h.controller.foundNoAudio)
+        h.replies = [Harness.reply(nil, stop: Self.gapStop, run: nil)]
+        h.controller.play()
+        await h.waitUntil { h.prepareCalls == 2 && h.controller.state != .preparing }
+        #expect(!h.controller.foundNoAudio)
+    }
+
+    @Test func playAtAGapStopStaysAtThePlayHead() async {
+        let h = Harness()
+        h.replies = [Harness.reply(nil, stop: Self.gapStop)]
+        h.controller.play()
+        await h.waitUntil { h.controller.state != .preparing }
+        h.replies = [Harness.reply(nil, stop: Self.gapStop)]
+        h.controller.play()
+        await h.waitUntil { h.prepareCalls == 2 && h.controller.state != .preparing }
+        #expect(h.requests == [Harness.start, Harness.start])
+    }
+
+    @Test func continueAtAFirstGapStopPreparesFromResumeAt() async throws {
         let h = Harness()
         h.replies = [Harness.reply(nil, stop: Self.gapStop)]
         h.controller.play()
         await h.waitUntil { h.controller.state != .preparing }
         let later = Harness.range(Harness.start + 900_000, Harness.start + 960_000)
         h.replies = [Harness.reply(later)]
-        h.controller.play()
+        h.controller.continuePlaying()
         await h.waitUntil { h.controller.state == .ready }
         #expect(h.requests == [Harness.start, Harness.start + 900_000])
         #expect(h.players.last?.plays == 1)
@@ -675,7 +700,7 @@ struct PlaybackControllerTests {
         player.send(.ended)
         let later = Harness.range(Harness.start + 900_000, Harness.start + 960_000)
         h.replies = [Harness.reply(later)]
-        h.controller.play()
+        h.controller.continuePlaying()
         await h.waitUntil { h.controller.state == .ready }
         #expect(h.requests.last == Harness.start + 900_000)
         #expect(h.players.last?.plays == 1)
@@ -688,7 +713,7 @@ struct PlaybackControllerTests {
         h.controller.play()
         await h.waitUntil { h.controller.state != .preparing }
         h.replies = [Harness.reply(nil, stop: Self.skipStop)]
-        h.controller.play()
+        h.controller.continuePlaying()
         await h.waitUntil { h.prepareCalls == 2 && h.controller.state != .preparing }
         #expect(h.requests == [Harness.start, Harness.start + 720_000])
         #expect(h.controller.state == .stopped(Self.skipStop))
@@ -768,24 +793,24 @@ struct PlaybackControllerTests {
         #expect(h.requests == [Harness.start, Harness.first.toMs, Harness.first.toMs])
     }
 
-    @Test func playAtAnEndStopAsksAgainAndPlaysAudioStoredSince() async throws {
+    @Test func continueAtAnEndStopAsksAgainAndPlaysAudioStoredSince() async throws {
         let h = Harness()
         _ = try await endFirstRange(h, secondAsk: Harness.reply(nil, stop: Self.endStop))
         await h.waitUntil { h.controller.state != .ready }
         h.replies = [Harness.reply(Harness.second)]
-        h.controller.play()
+        h.controller.continuePlaying()
         await h.waitUntil { h.controller.state == .ready }
         #expect(h.requests == [Harness.start, Harness.first.toMs, Harness.first.toMs])
         #expect(h.players.last?.loadedURL == URL(fileURLWithPath: Harness.second.path))
         #expect(h.controller.isPlaying)
     }
 
-    @Test func playAtAnEndStopWithNothingNewStaysStopped() async throws {
+    @Test func continueAtAnEndStopWithNothingNewStaysStopped() async throws {
         let h = Harness()
         _ = try await endFirstRange(h, secondAsk: Harness.reply(nil, stop: Self.endStop))
         await h.waitUntil { h.controller.state != .ready }
         h.replies = [Harness.reply(nil, stop: Self.endStop)]
-        h.controller.play()
+        h.controller.continuePlaying()
         await h.waitUntil { h.prepareCalls == 3 && h.controller.state != .preparing }
         #expect(h.controller.state == .stopped(Self.endStop))
         #expect(!h.controller.isPlaying)
@@ -1092,7 +1117,7 @@ struct PlaybackControllerTests {
         let h = Harness()
         let target = Harness.start + 200_000
         try await failASeek(h, to: target)
-        #expect(h.controller.state.showsPlayerBar)
+        #expect(!h.controller.foundNoAudio)
         #expect(h.controller.state.errorText == PlaybackController.couldNotPlay)
         #expect(!h.controller.isPlaying)
         #expect(h.controller.positionMs == target)
@@ -1112,11 +1137,11 @@ struct PlaybackControllerTests {
         await h.waitUntil { h.controller.state == .stopped(Self.gapStop) }
         let resumeAt = try #require(Self.gapStop.resumeAtMs)
         h.replies = [Self.failure]
-        h.controller.play()
+        h.controller.continuePlaying()
         await h.waitUntil { h.controller.state.errorText != nil }
-        #expect(h.controller.state.showsPlayerBar)
+        #expect(!h.controller.foundNoAudio)
         h.replies = [Harness.reply(Harness.range(resumeAt, resumeAt + 60_000))]
-        h.controller.play()
+        h.controller.continuePlaying()
         await h.waitUntil { h.controller.state == .ready }
         #expect(h.requests == [Harness.start, resumeAt, resumeAt])
         #expect(h.controller.isPlaying)
@@ -1139,7 +1164,7 @@ struct PlaybackControllerTests {
         h.replies = [Self.failure]
         h.controller.play()
         await h.waitUntil { h.controller.state.errorText != nil }
-        #expect(h.controller.state.showsPlayerBar)
+        #expect(!h.controller.foundNoAudio)
         #expect(!h.controller.canSeek)
     }
 
@@ -1166,10 +1191,6 @@ struct PlaybackControllerTests {
         await h.waitUntil { h.repliesByFrom.isEmpty }
         try await Task.sleep(for: .milliseconds(100))
         #expect(h.controller.state == .failed(PlaybackController.couldNotPlay))
-    }
-
-    @Test func removedAudioShowsNoBar() {
-        #expect(!PlaybackController.State.removed.showsPlayerBar)
     }
 
     // MARK: Teardown
