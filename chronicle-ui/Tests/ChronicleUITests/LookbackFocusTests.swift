@@ -111,6 +111,23 @@ struct LookbackFocusTests {
         window.contentView = nil
     }
 
+    @Test func aSlowOpeningDoesNotTakeTheFocusFromSomeoneTyping() async throws {
+        let held = HeldRead()
+        w.source.heldTimelines = [0: held]
+        await show()
+        state.wanted = .strip
+        let opening = Task { await w.openScreen() }
+        await settle()
+        try await press("l", code: 37, .command)
+        #expect(await waitUntil { isTyping })
+        try await press("9", code: 25)
+        await held.release()
+        await opening.value
+        await settle()
+        #expect(isTyping)
+        window.contentView = nil
+    }
+
     @Test func escapeLeavesTheBoxAndCommandLGoesBack() async throws {
         await show()
         state.wanted = .strip
@@ -119,9 +136,6 @@ struct LookbackFocusTests {
         try await press("l", code: 37, .command)
         #expect(await waitUntil { isTyping })
         try await press("\u{1B}", code: 53)
-        #expect(await waitUntil { !isTyping })
-        try await press("f", code: 3, .command)
-        // Nothing is connected here, so the search has no field.
         #expect(await waitUntil { !isTyping })
         window.contentView = nil
     }

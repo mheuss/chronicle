@@ -107,6 +107,8 @@ struct LookbackView: View {
             SearchPanel(focus: $searchFocus, selection: $selection, open: open, resultsAbove: true, leave: focusStrip)
         }
         .onKeyPress(phases: [.down, .repeat]) { press in
+            // Someone is typing, so a slow opening must not take the focus away.
+            if isInABox { wantedFocus = nil }
             guard model.isAtATime else { return .ignored }
             switch LookbackKey.response(
                 to: press.key, modifiers: press.modifiers, isRepeat: press.phase == .repeat, stripHasFocus: stripHasFocus,

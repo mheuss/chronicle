@@ -19,7 +19,13 @@ enum TimeEntry {
         if let ago = timeAgo(text, now: now, calendar: calendar) { return ago }
         if let bare = bareTime(text) {
             guard let bare else { return nil }
-            return calendar.date(bySettingHour: bare.hour, minute: bare.minute, second: bare.second, of: dayInView)
+            func date(_ hour: Int) -> Date? {
+                calendar.date(bySettingHour: hour, minute: bare.minute, second: bare.second, of: dayInView)
+            }
+            if bare.isGuess, let afternoon = date(bare.hour), afternoon > now, let morning = date(bare.hour - 12), morning <= now {
+                return morning
+            }
+            return date(bare.hour)
         }
         guard let reading = read(text), reading.isWholeText, reading.duration == 0 else { return nil }
         guard reading.date > now else { return reading.date }
@@ -62,7 +68,8 @@ enum TimeEntry {
         Set(text.split { !$0.isLetter && !$0.isNumber }.map(String.init))
     }
 
-    private typealias Clock = (hour: Int, minute: Int, second: Int)
+    /// `isGuess` is true when the text had no am or pm, and the afternoon was taken.
+    private typealias Clock = (hour: Int, minute: Int, second: Int, isGuess: Bool)
 
     nonisolated(unsafe) private static let withColon =
         /(\d{1,2})[:h](\d{2})(?::(\d{2}))?\s*(?:([ap])(?:\.?m\.?)?)?/
@@ -89,12 +96,12 @@ enum TimeEntry {
     ) -> Clock? {
         guard var h = Int(hour), let m = Int(minute ?? "0"), let s = Int(second ?? "0"), m < 60, s < 60 else { return nil }
         if let half {
-            guard (1...12).contains(h) else { return nil }
+            guard (1...12).contains(h) || (h == 0 && half == "a") else { return nil }
             h = h % 12 + (half == "p" ? 12 : 0)
         } else if (1...7).contains(h), !hour.hasPrefix("0") {
-            h += 12
+            return (h + 12, m, s, true)
         }
-        return h < 24 ? (h, m, s) : nil
+        return h < 24 ? (h, m, s, false) : nil
     }
 
     private static func namesWeekday(_ text: String, calendar: Calendar) -> Bool {

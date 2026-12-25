@@ -1437,6 +1437,63 @@ struct LookbackTypedTimeTests {
         #expect(await waitUntil { w.at == 123_000 })
     }
 
+    @Test(arguments: [true, false]) func aTypedTimeIsKeptWhenTheConnectionDrops(errorComesFirst: Bool) async {
+        await w.openScreen()
+        let timeline = w.source.timeline
+        let held = HeldRead()
+        w.source.heldTimelines = [w.source.timelineAsks.count: held]
+        w.source.timeline = { _ in throw IPCError.connectionClosed }
+        await go(-3 * LookbackWorld.day)
+        if errorComesFirst {
+            await held.release()
+            await w.settle()
+            #expect(w.model.timeNotice == nil)
+            await w.model.connectionChanged(false)
+        } else {
+            await w.model.connectionChanged(false)
+            await held.release()
+            await w.settle()
+        }
+        w.source.timeline = timeline
+        await w.model.connectionChanged(true)
+        #expect(await waitUntil { w.at == -600_000 })
+    }
+
+    @Test(arguments: [true, false]) func playOrAStepDropsATypedTimeThatLoads(plays: Bool) async {
+        await w.openScreen()
+        let held = HeldRead()
+        w.source.heldTimelines = [w.source.timelineAsks.count: held]
+        await go(-3 * LookbackWorld.day)
+        if plays { w.model.play() } else { w.model.step(by: 1) }
+        await held.release()
+        await w.settle()
+        let at = w.at
+        await w.model.connectionChanged(false)
+        await w.model.connectionChanged(true)
+        await w.settle()
+        #expect(w.at == at)
+        #expect(at >= 0)
+    }
+
+    @Test(arguments: [true, false]) func aTimeTypedInAnEmptyStoreIsDropped(whileOpening: Bool) async {
+        let runs = w.runs, displays = w.displays
+        w.runs = []
+        w.displays = [:]
+        let held = HeldRead()
+        if whileOpening { w.source.heldTimelines = [0: held] }
+        let opening = Task { await w.openScreen() }
+        await w.settle()
+        w.model.goTo(B + 123_000)
+        await held.release()
+        await opening.value
+        #expect(w.model.phase == .nothingRecorded)
+        w.runs = runs
+        w.displays = displays
+        await w.model.refreshLive()
+        await w.settle()
+        #expect(w.at == 0)
+    }
+
     @Test func aNewerTargetOrMoveDropsAKeptTime() async {
         await w.openScreen()
         await w.model.connectionChanged(false)

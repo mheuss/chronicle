@@ -139,7 +139,8 @@ final class LookbackModel {
     @ObservationIgnored private var needsOpening = true
 
     @ObservationIgnored private let soundRequests = NewestRequest()
-    /// A time typed while the player could not go there yet.
+    /// A typed time the player has not reached yet. It waits for the day to load,
+    /// or for the player to open.
     @ObservationIgnored private var typedMs: Int64?
     @ObservationIgnored private(set) var isScrubbing = false
     /// A scrub moved the time, and the sound has not followed.
@@ -256,6 +257,7 @@ final class LookbackModel {
             needsOpening = false
             guard timeline.hasRecording else {
                 phase = .nothingRecorded
+                typedMs = nil
                 return
             }
             var display = wantedDisplay
@@ -288,6 +290,8 @@ final class LookbackModel {
             joinAt: { [weak self] in self?.clockMs ?? 0 })
         loadSound(at: ms)
         showPicture()
+        // Playing drops a typed time.
+        let typedMs = typedMs
         if plays { play() }
         if let typedMs { goTo(typedMs) }
     }
@@ -404,6 +408,7 @@ final class LookbackModel {
         guard isAtATime, phase != .playing, reopen == nil else { return }
         if case .atBreak = phase { return continueAtNextRun() }
         timeNotice = nil
+        typedMs = nil
         if soundIsElsewhere { move(to: positionMs, scrubbing: false) }
         endIntent()
         phase = .playing
@@ -418,6 +423,7 @@ final class LookbackModel {
 
     func pause() {
         guard phase == .playing else { return }
+        typedMs = nil
         endIntent()
         sound?.pause()
         stopClock()
@@ -465,18 +471,18 @@ final class LookbackModel {
 
     /// Goes to a typed time, or to the nearest recorded moment with a notice.
     func goTo(_ ms: Int64) {
-        guard isAtATime, reopen == nil else {
-            typedMs = ms
-            return
-        }
-        typedMs = nil
+        guard phase != .nothingRecorded else { return }
+        typedMs = ms
+        guard isAtATime, reopen == nil else { return }
         endIntent()
         let mine = intent, target = min(max(0, ms), nowMs)
         Task {
             do {
                 try await bringTimeline(to: target)
             } catch {
-                guard mine == intent else { return }
+                // After a lost connection the player opens again, and then goes there.
+                guard mine == intent, (error as? IPCError)?.isConnectionLoss != true else { return }
+                typedMs = nil
                 // This also ends a scrub that the typed time cut short.
                 if soundIsElsewhere { move(to: positionMs, scrubbing: false) }
                 say(LookbackCopy.couldNotOpen)
@@ -822,6 +828,7 @@ final class LookbackModel {
     /// Goes to the next picture, or to the one before with a negative count.
     func step(by count: Int) {
         guard isAtATime, count != 0, let displayId, let frames else { return }
+        typedMs = nil
         pause()
         endIntent()
         let mine = intent

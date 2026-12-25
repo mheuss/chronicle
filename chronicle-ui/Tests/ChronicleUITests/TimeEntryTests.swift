@@ -67,9 +67,21 @@ struct TimeEntryTests {
         #expect(read("12:15") == at(2026, 12, 20, 12, 15))
         #expect(read("12:15 am") == at(2026, 12, 20, 0, 15))
         #expect(read("12 pm") == at(2026, 12, 20, 12))
+        #expect(read("0:15 am") == at(2026, 12, 20, 0, 15))
     }
 
-    @Test(arguments: ["25:00", "10:75", "14:30 pm", "0 am", "14", "13 o'clock pm"]) func aTimeThatIsNoneIsNotRead(text: String) {
+    @Test func aGuessedAfternoonStillToComeMeansTheMorning() {
+        func read(_ text: String, hour: Int) -> Date? {
+            TimeEntry.time(text, now: at(2026, 12, 24, hour), dayInView: at(2026, 12, 24, 1), calendar: calendar)
+        }
+        #expect(read("7:30", hour: 10) == at(2026, 12, 24, 7, 30))
+        #expect(read("7:30", hour: 21) == at(2026, 12, 24, 19, 30))
+        #expect(read("7:30", hour: 5) == at(2026, 12, 24, 19, 30))
+        #expect(read("7:30 pm", hour: 10) == at(2026, 12, 24, 19, 30))
+        #expect(read("9:30", hour: 5) == at(2026, 12, 24, 9, 30))
+    }
+
+    @Test(arguments: ["25:00", "10:75", "14:30 pm", "0 pm", "14", "13 o'clock pm"]) func aTimeThatIsNoneIsNotRead(text: String) {
         #expect(read(text) == nil)
     }
 
