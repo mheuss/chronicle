@@ -139,8 +139,8 @@ final class LookbackModel {
     }
     /// What to open when the connection is back. It stays until an open succeeds.
     @ObservationIgnored private var reopen: Reopen?
-    /// No request with `opening` was answered since the last close or lost
-    /// connection.
+    /// The next open asks with `opening`. Set again by a close, a lost connection
+    /// or a failed open.
     @ObservationIgnored private var needsOpening = true
 
     @ObservationIgnored private let soundRequests = NewestRequest()
