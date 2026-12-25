@@ -109,10 +109,11 @@ each stretch of capture, with its start, end and end reason.
 - The daemon's `span_recorder` moves the end forward every 30 s while capture runs.
 - `end_reason` is NULL while a span is open. It stays NULL after a crash.
 - `Storage` remembers which rows this process has open. Those end now. A row that a
-  crash left open ends where it was last extended. So does a row whose last write
-  failed, until a retry works.
+  crash left open ends where it was last extended. So does a row whose closing
+  write failed, until a retry works.
 - `spans_since` in the `config` table is when the table was added. A picture from
-  before it stands for 60 s at most.
+  before it covers 60 s at most. If a span starts within that time, the picture
+  stands on into the span.
 
 `Storage::screen_timeline` returns recorded time, breaks with their reasons, and
 runs. `Storage::screen_frames` returns the pictures for a range and the time each
