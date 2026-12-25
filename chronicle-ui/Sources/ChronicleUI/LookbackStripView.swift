@@ -71,13 +71,15 @@ final class StripControl {
     /// The days the strip shows a part of, so the view knows when to load.
     var days: [Int64] { [scale.fromMs / TimelineStore.blockMs, scale.toMs / TimelineStore.blockMs] }
 
-    /// Loads the timeline at both ends of the strip. False when a part failed.
+    /// Loads the timeline at both ends of the strip. False when a part failed or
+    /// the task was cancelled.
     @discardableResult
     func loadTimeline() async -> Bool {
         guard model.isAtATime else { return true }
         var isComplete = true
         // The middle goes last, since the store keeps the days nearest to it.
         for ms in [scale.fromMs, scale.toMs, model.positionMs] {
+            guard !Task.isCancelled else { return false }
             do {
                 try await model.timeline.load(around: ms, opening: false)
             } catch {
@@ -96,6 +98,8 @@ struct LookbackStripView: View {
 
     private static let barHeight: Double = 22
     private static let retryEvery: Duration = .seconds(30)
+    /// A fast scrub passes days that never need loading.
+    private static let settles: Duration = .milliseconds(100)
 
     var body: some View {
         let scale = control.scale
@@ -107,6 +111,7 @@ struct LookbackStripView: View {
         .onGeometryChange(for: Double.self) { $0.size.width } action: { control.width = max(1, $0) }
         .onAppear { model.stripSpanMs = control.spanMs }
         .task(id: model.isAtATime ? control.days : []) {
+            try? await Task.sleep(for: Self.settles)
             while !Task.isCancelled, await !control.loadTimeline() {
                 try? await Task.sleep(for: Self.retryEvery)
             }

@@ -24,7 +24,10 @@ struct SearchPopoverView: View {
     nonisolated static func target(for hit: SearchHit) -> LookbackModel.Target? {
         switch hit.source {
         case .screen: .screen(rowId: hit.id, displayId: hit.displayId, ms: hit.timestampMs)
-        case .audio: .audio(ms: hit.timestampMs)
+        case .audio:
+            .audio(ms: hit.timestampMs, segment: hit.endTimestampMs.map {
+                PlaybackSegment(id: hit.id, startMs: hit.timestampMs, endMs: $0, source: hit.audioSource ?? "")
+            })
         case .unknown: nil
         }
     }

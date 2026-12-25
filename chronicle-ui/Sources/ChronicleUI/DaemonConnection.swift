@@ -1234,7 +1234,6 @@ struct SearchHit: Codable, Sendable, Hashable {
     let appName: String?
     let appBundleId: String?
     let windowTitle: String?
-    let imagePath: String?
     /// The display a screen hit came from. Nil for an audio hit or an older daemon.
     let displayId: String?
     let endTimestampMs: Int64?

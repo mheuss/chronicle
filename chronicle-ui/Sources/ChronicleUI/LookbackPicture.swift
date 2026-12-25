@@ -46,6 +46,22 @@ final class PictureScrollView: NSScrollView {
         picture.setAccessibilityLabel(label)
     }
 
+    /// The scroll place, and the picture size it belongs to.
+    struct Place {
+        let origin: NSPoint
+        let size: NSSize
+    }
+
+    var place: Place { Place(origin: contentView.bounds.origin, size: picture.frame.size) }
+
+    /// Does nothing for a picture of another size.
+    func go(to place: Place) {
+        guard place.size == picture.frame.size else { return }
+        contentView.scroll(to: contentView.constrainBoundsRect(
+            NSRect(origin: place.origin, size: contentView.bounds.size)).origin)
+        reflectScrolledClipView(contentView)
+    }
+
     /// Scrolls by a tenth of what is visible.
     func scrollStep(_ direction: Direction) {
         let visible = contentView.bounds.size
@@ -102,10 +118,22 @@ private final class CenteringClipView: NSClipView {
     }
 }
 
-/// Lets the player's keys scroll the picture on screen.
+/// Lets the player's keys scroll the picture on screen, and keeps the scroll place
+/// while a break's text stands there.
 @MainActor
 final class PictureScroller {
-    fileprivate weak var view: PictureScrollView?
+    private weak var view: PictureScrollView?
+    private var place: PictureScrollView.Place?
+
+    func appeared(_ view: PictureScrollView) {
+        self.view = view
+        if let place { view.go(to: place) }
+    }
+
+    func disappeared(_ view: PictureScrollView) { place = view.place }
+
+    /// The next picture starts at its corner again.
+    func forget() { place = nil }
 
     func scroll(_ direction: PictureScrollView.Direction) { view?.scrollStep(direction) }
 }
@@ -115,10 +143,17 @@ struct ActualSizePicture: NSViewRepresentable {
     let label: String
     let scroller: PictureScroller
 
+    func makeCoordinator() -> PictureScroller { scroller }
+
     func makeNSView(context: Context) -> PictureScrollView {
         let view = PictureScrollView(frame: .zero)
-        scroller.view = view
+        view.show(image, label: label)
+        scroller.appeared(view)
         return view
+    }
+
+    static func dismantleNSView(_ view: PictureScrollView, coordinator: PictureScroller) {
+        coordinator.disappeared(view)
     }
 
     func updateNSView(_ view: PictureScrollView, context: Context) { view.show(image, label: label) }

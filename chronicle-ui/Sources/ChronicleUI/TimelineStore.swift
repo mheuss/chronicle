@@ -67,12 +67,14 @@ final class TimelineStore {
 
     /// Asks again for the block that holds the present, and for each held block
     /// that was not over when its reply came. Skips those too far away to be kept.
-    /// A failure keeps the old blocks.
+    /// A failure keeps the old blocks. It always sends a request, since the daemon
+    /// uses each one to check that the player is left out of captures.
     func refreshLive() async {
         let live = Self.block(nowMs)
         let unfinished = blocks.filter { $0.value.timeline.completeToMs < Self.start($0.key + 1) }.keys
         let nearest = Set(blocks.keys).union([live]).sorted(by: isNearer).prefix(Self.maxBlocks)
-        for n in Set(unfinished).union([live]).intersection(nearest).sorted() {
+        let wanted = Set(unfinished).union([live]).intersection(nearest)
+        for n in wanted.isEmpty ? [center] : wanted.sorted() {
             try? await fetch(n, opening: false)
         }
     }

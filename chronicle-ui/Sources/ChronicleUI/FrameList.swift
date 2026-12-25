@@ -41,6 +41,8 @@ final class FrameList {
     /// Where an edge refresh asks from: the last frame's start, since a later picture
     /// can still land in it, or the place that a refresh which stopped early reached.
     private var edgeMs: Int64?
+    /// How far the reply that set `edgeMs` reached. It had no picture after its last.
+    private var edgeReplyEndMs: Int64?
     /// The positions after an ask ahead that send no other.
     private var askedAhead: ClockRange?
     /// Raised by a reset, so a reply to an older request is dropped.
@@ -79,7 +81,12 @@ final class FrameList {
     /// The last exact frame that starts before `ms`, or nil when time in between
     /// is not held.
     func previous(before ms: Int64) -> ScreenFrame? {
-        exact.lastFrame(before: ms).flatMap { exact.end(from: $0.shownFromMs) >= ms ? $0 : nil }
+        guard let frame = exact.lastFrame(before: ms) else { return nil }
+        let end = exact.end(from: frame.shownFromMs)
+        if end >= ms { return frame }
+        // Time after the edge is not held, though the last reply knew it.
+        guard let edgeMs, let edgeReplyEndMs, end >= edgeMs, edgeReplyEndMs >= ms else { return nil }
+        return frame
     }
 
     // MARK: Loading
@@ -114,6 +121,7 @@ final class FrameList {
         exact = FrameLayer()
         stepped = FrameLayer()
         edgeMs = nil
+        edgeReplyEndMs = nil
         askedAhead = nil
         waiting?.turn.resume(returning: false)
         waiting = nil
@@ -187,11 +195,14 @@ final class FrameList {
             changed = exact.insert(page.frames, fromMs: from, toMs: completeTo, wholeTo: wholeTo)
             if isAtPresent {
                 edgeMs = edge
+                edgeReplyEndMs = completeTo
             } else if wanted.kind == .edge {
                 // The next refresh goes on from here if this one stops.
                 edgeMs = wholeTo
+                edgeReplyEndMs = nil
             } else if let old = edgeMs, from <= old, old < wholeTo {
                 edgeMs = nil
+                edgeReplyEndMs = nil
             }
         } else {
             if wanted.stepMs != steppedBy {

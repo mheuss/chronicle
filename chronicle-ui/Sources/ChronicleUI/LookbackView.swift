@@ -209,7 +209,10 @@ struct LookbackView: View {
             iconButton("Next picture", "forward.frame") { model.step(by: 1) }
             iconButton("Zoom out", "minus.magnifyingglass") { strip.zoom(by: 1 / StripControl.zoomStep) }
             iconButton("Zoom in", "plus.magnifyingglass") { strip.zoom(by: StripControl.zoomStep) }
-            Button(model.actualSize ? "Fit" : "Actual size") { model.actualSize.toggle() }
+            Button(model.actualSize ? "Fit" : "Actual size") {
+                scroller.forget()
+                model.actualSize.toggle()
+            }
                 .keyboardShortcut(model.actualSize ? "9" : "0", modifiers: .command)
                 .accessibilityValue(model.actualSize ? "Shown at actual size" : "Shown to fit")
                 .labelStyle(.titleOnly)
