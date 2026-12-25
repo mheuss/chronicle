@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
@@ -412,15 +412,18 @@ fn cleanup_spans(
     }
 }
 
-/// The most files with no row that a sweep deletes. A crash leaves at most a
-/// file or two per display and audio source. More than this means the rows are
-/// wrong and not the files, as after a restored database. A fixed number and
-/// not a share of the store, which new captures would dilute until the old
-/// files went after all.
+/// The most files that one sweep deletes. A crash leaves at most a file or two
+/// per display and audio source. More than this is a cleanup that couldn't
+/// delete its files, or rows that are wrong, as after a restored database. The
+/// sweep can't tell which. A fixed number and not a share of the store, which
+/// new captures would dilute until the old files went after all.
 const MAX_ORPHANS: usize = 20;
 
 /// Walk media directories and delete files not tracked in the database. Safe
 /// beside capture, because of [`MediaManager::delete_orphan`].
+///
+/// Deletes nothing if a folder can't be listed in full, or if a row can't be
+/// read or matched with a file.
 ///
 /// Safe beside a cleanup too. A cleanup only removes files and rows, and no
 /// row is ever added for an old file, so an old file with no row never gets one.
@@ -431,26 +434,41 @@ pub(crate) fn sweep_orphans(
 ) -> Result<u64> {
     let sweep_start = std::time::SystemTime::now();
 
-    // Both tables before the first delete, so an error in either deletes nothing.
-    let mut orphans = find_orphans(conn, &SCREENSHOT_TABLE, media_mgr)?;
-    orphans.extend(find_orphans(conn, &AUDIO_TABLE, media_mgr)?);
-    if orphans.len() > MAX_ORPHANS {
+    // Walk before reading the rows. A file goes on disk before its row, so rows
+    // read first would miss the row of a file that lands before the walk ends.
+    let mut files = media_mgr.walk_files(SCREENSHOT_TABLE.subdir)?;
+    files.extend(media_mgr.walk_files(AUDIO_TABLE.subdir)?);
+    if files.is_empty() {
+        return Ok(0);
+    }
+
+    // One set for both tables, so a row protects its file in either folder.
+    let mut named_by_rows = HashSet::new();
+    read_row_names(conn, &SCREENSHOT_TABLE, &mut named_by_rows)?;
+    read_row_names(conn, &AUDIO_TABLE, &mut named_by_rows)?;
+
+    // Only files that would be deleted count toward the limit. The age check
+    // is a second guard, for a file that some other process is writing. It also
+    // drops a file that a cleanup deleted after the walk.
+    files.retain(|file| {
+        is_orphan_name(file, &named_by_rows)
+            && !modified_since(file, sweep_start)
+            && !media_mgr.may_be_writing(file)
+    });
+    if files.len() > MAX_ORPHANS {
         log::error!(
             "orphan sweep: {} media files have no database row. That is too many to be leftovers \
-             from a crash, so none were deleted.",
-            orphans.len()
+             from a crash, so none were deleted. The first is {}",
+            files.len(),
+            files[0].display()
         );
         return Ok(0);
     }
 
     let mut bytes_freed: u64 = 0;
-    for path in &orphans {
+    for path in &files {
         if stop() {
             break;
-        }
-        // A second guard, for a file that some other process is writing.
-        if modified_since(path, sweep_start) {
-            continue;
         }
         match media_mgr.delete_orphan(path) {
             Ok(freed) => bytes_freed += freed.unwrap_or(0),
@@ -460,10 +478,43 @@ pub(crate) fn sweep_orphans(
     Ok(bytes_freed)
 }
 
-/// The file name of `path`, for matching a file with its row. ASCII case is
-/// ignored, as macOS does.
-fn match_name(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase()
+/// Add the file name of every row in `media` to `names`.
+///
+/// Names are compared and not paths. A row whose path is written another way,
+/// or a data folder that moved, would otherwise turn good files into orphans.
+/// The name holds the time in ms and the display or audio source.
+fn read_row_names(
+    conn: &Connection,
+    media: &MediaTable,
+    names: &mut HashSet<String>,
+) -> Result<()> {
+    let select_sql = format!("SELECT {} FROM {}", media.path_col, media.table);
+    let mut stmt = conn.prepare(&select_sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let name = match_name(Path::new(&path)).ok_or_else(|| {
+            StorageError::Other(format!(
+                "a path in {} can't be matched with a file: {path:?}",
+                media.table
+            ))
+        })?;
+        names.insert(name);
+    }
+    Ok(())
+}
+
+/// The file name of `path` in lower case, for matching a file with its row.
+/// `None` without a plain ASCII name. The daemon writes no other names, and
+/// Unicode can spell one name in two ways.
+fn match_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    name.is_ascii().then(|| name.to_ascii_lowercase())
+}
+
+fn is_orphan_name(file: &Path, named_by_rows: &HashSet<String>) -> bool {
+    // Finder writes .DS_Store files.
+    match_name(file).is_some_and(|name| name != ".ds_store" && !named_by_rows.contains(&name))
 }
 
 /// Was `path` modified at or after `cutoff`?
@@ -477,49 +528,6 @@ fn modified_since(path: &Path, cutoff: std::time::SystemTime) -> bool {
         Ok(modified) => modified >= cutoff,
         Err(_) => true,
     }
-}
-
-/// The files of one media table that no row names.
-fn find_orphans(
-    conn: &Connection,
-    media: &MediaTable,
-    media_mgr: &MediaManager,
-) -> Result<Vec<PathBuf>> {
-    // Walk before reading the rows. A file goes on disk before its row, so rows
-    // read first would miss the row of a file that lands before the walk ends.
-    let mut files = media_mgr.walk_files(media.subdir);
-    if files.is_empty() {
-        return Ok(files);
-    }
-
-    // Compared by file name, not by path. A row whose path is written another
-    // way, or a data folder that moved, would otherwise turn good files into
-    // orphans. The name holds the time in ms and the display or audio source.
-    //
-    // One query, which reads the index on the path column.
-    let named_by_rows: HashSet<String> = {
-        let select_sql = format!("SELECT {} FROM {}", media.path_col, media.table);
-        let mut stmt = conn.prepare(&select_sql)?;
-        stmt.query_map([], |row| {
-            Ok(match_name(row.get_ref(0)?.as_str().map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?))
-        })?
-        .collect::<std::result::Result<_, _>>()?
-    };
-
-    // The daemon only writes ASCII names. Any other name is kept, because
-    // Unicode can spell one name in two ways.
-    files.retain(|file| {
-        file.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.is_ascii() && !named_by_rows.contains(&match_name(name)))
-    });
-    Ok(files)
 }
 
 #[cfg(test)]
@@ -623,10 +631,8 @@ mod tests {
     /// Takes `&HookGuard` rather than locking: the caller already holds
     /// `HOOK_LOCK`, and re-taking a non-reentrant mutex would hang.
     ///
-    /// Both counts must be **> 0**. An empty media directory short-circuits
-    /// before its `SELECT` (the early return in `find_orphans`), so a zero
-    /// here yields one statement, not two, and the caller's assertion fails with
-    /// a message about scaling that has nothing to do with the real cause.
+    /// The counts must not both be 0. An empty store returns before the first
+    /// `SELECT`.
     fn sweep_query_count(_hooks: &HookGuard, shots: usize, audio_files: usize) -> usize {
         assert!(
             shots > 0 && audio_files > 0,
@@ -958,7 +964,7 @@ mod tests {
         // Orphan payloads are distinct powers of two, so a short total names
         // exactly which orphans were missed. This is a diagnostic aid, not a
         // classification check on its own — the fixture also holds 501 one-byte
-        // tracked files, so other wrong classifications can still sum to 60.
+        // tracked files, so other wrong classifications can still sum to 28.
         // The per-file existence assertions below are what catch those, and
         // they fire before the byte check.
         let orphan_shot_a = screenshots_dir.join("orphan_a.heif");
@@ -968,11 +974,8 @@ mod tests {
         let orphan_audio = audio_dir.join("orphan.opus");
         std::fs::write(&orphan_audio, [b'x'; 16]).unwrap();
 
-        // A file under audio/ whose path is recorded in the SCREENSHOTS table.
-        // The audio sweep must still delete it: membership is per-table, and a
-        // single set merged across both tables would wrongly spare it. This is
-        // what proves SCREENSHOT_TABLE and AUDIO_TABLE stay separate descriptors
-        // for membership, not just for the directory walk.
+        // A file under audio/ whose row is in the screenshots table. A row
+        // protects its file in either folder.
         let cross_table = audio_dir.join("cross_table.opus");
         std::fs::write(&cross_table, [b'x'; 32]).unwrap();
         track_screenshot(&conn, &cross_table);
@@ -1002,14 +1005,10 @@ mod tests {
             !orphan_audio.exists(),
             "an audio file with no DB row must be deleted"
         );
-        assert!(
-            !cross_table.exists(),
-            "an audio-dir file tracked only in the screenshots table is an \
-             orphan to the audio sweep and must be deleted"
-        );
+        assert!(cross_table.exists());
         assert_eq!(
-            bytes_freed, 60,
-            "only the orphans' bytes should be counted as freed (4 + 8 + 16 + 32)"
+            bytes_freed, 28,
+            "only the orphans' bytes should be counted as freed (4 + 8 + 16)"
         );
     }
 
@@ -1041,41 +1040,66 @@ mod tests {
     #[test]
     fn a_file_is_matched_with_a_row_that_spells_its_path_another_way() {
         let (conn, dir, media_mgr, folder) = store_with_rows(0);
-        let root = dir.path().display();
+        let real = folder.display();
         for (name, row) in [
-            (
-                "1_1.heif",
-                format!("{root}/screenshots/../screenshots/2020/01/01/1_1.heif"),
-            ),
+            ("1_1.heif", format!("{real}/../01/1_1.heif")),
             (
                 "2_1.heif",
                 "/a/moved/root/screenshots/2020/01/01/2_1.heif".into(),
             ),
-            (
-                "3_ab.heif",
-                format!("{root}/screenshots/2020/01/01/3_AB.heif"),
-            ),
-            (
-                "4_e\u{301}.heif",
-                format!("{root}/screenshots/2020/01/01/4_\u{e9}.heif"),
-            ),
+            ("3_ab.heif", format!("{real}/3_AB.heif")),
+            ("4_1.heif", format!("{real}/4_1.heif/")),
+            ("5_1.heif", format!("{real}/5_1.heif/.")),
         ] {
             std::fs::write(folder.join(name), b"kept").unwrap();
-            conn.execute(
-                "INSERT INTO screenshots (timestamp, display_id, image_path) VALUES (1, '1', ?1)",
-                [row],
-            )
-            .unwrap();
+            add_row(&conn, &row);
         }
-        let elsewhere = dir.path().join("elsewhere.heif");
-        std::fs::write(&elsewhere, b"kept").unwrap();
-        std::os::unix::fs::symlink(&elsewhere, folder.join("5_1.heif")).unwrap();
+        add_row(
+            &conn,
+            &format!("{}/no/such/folder/6_1.heif", dir.path().display()),
+        );
+        std::fs::write(folder.join("7_e\u{301}.heif"), b"kept").unwrap();
+        std::fs::write(folder.join(".DS_Store"), b"kept").unwrap();
         add_orphans(&folder, 1);
 
         sweep_orphans(&conn, &media_mgr, &never()).unwrap();
-        assert_eq!(file_count(&folder), 5, "only the orphan goes");
+        assert_eq!(file_count(&folder), 7, "only the orphan goes");
         assert!(!folder.join("orphan0_1.heif").exists());
-        assert!(elsewhere.exists());
+    }
+
+    fn add_row(conn: &Connection, image_path: &str) {
+        conn.execute(
+            "INSERT INTO screenshots (timestamp, display_id, image_path) VALUES (1, '1', ?1)",
+            [image_path],
+        )
+        .unwrap();
+    }
+
+    /// U+212A is another spelling of K to the file system. `..` and an empty path
+    /// have no file name.
+    #[test]
+    fn a_row_that_cannot_be_matched_stops_the_sweep() {
+        for row in ["/x/1_\u{212a}.heif", "/x/..", ""] {
+            let (conn, _dir, media_mgr, folder) = store_with_rows(0);
+            std::fs::write(folder.join("1_K.heif"), b"kept").unwrap();
+            add_row(&conn, row);
+            assert!(sweep_orphans(&conn, &media_mgr, &never()).is_err(), "{row}");
+            assert_eq!(file_count(&folder), 1, "{row}");
+        }
+    }
+
+    #[test]
+    fn a_sweep_deletes_nothing_when_a_folder_cannot_be_listed_in_full() {
+        let (conn, dir, media_mgr, folder) = store_with_rows(0);
+        std::fs::write(folder.join("real.heif"), b"kept").unwrap();
+        std::os::unix::fs::symlink(folder.join("real.heif"), folder.join("1_1.heif")).unwrap();
+        add_row(&conn, &folder.join("1_1.heif").display().to_string());
+        std::fs::create_dir(dir.path().join("audio")).unwrap();
+        std::fs::write(dir.path().join("audio/1_mic.opus"), b"x").unwrap();
+
+        assert!(sweep_orphans(&conn, &media_mgr, &never()).is_err());
+        assert_eq!(file_count(&folder), 2);
+        assert!(dir.path().join("audio/1_mic.opus").exists());
     }
 
     #[test]
@@ -1085,10 +1109,8 @@ mod tests {
             "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path)
              VALUES (1, 2, 'mic', x'ff')",
         ] {
-            let (conn, dir, media_mgr, folder) = store_with_rows(3);
+            let (conn, _dir, media_mgr, folder) = store_with_rows(3);
             add_orphans(&folder, 1);
-            std::fs::create_dir(dir.path().join("audio")).unwrap();
-            std::fs::write(dir.path().join("audio/1_mic.opus"), b"x").unwrap();
             conn.execute(insert, []).unwrap();
 
             assert!(sweep_orphans(&conn, &media_mgr, &never()).is_err());
@@ -1109,6 +1131,20 @@ mod tests {
             let left = if deletes { rows } else { rows + orphans };
             assert_eq!(file_count(&folder), left, "{orphans} orphans, {rows} rows");
         }
+    }
+
+    #[test]
+    fn files_the_sweep_keeps_do_not_count_toward_the_limit() {
+        let (conn, _dir, media_mgr, folder) = store_with_rows(0);
+        let today = media_mgr
+            .allocate_path("screenshots", now_millis(), "1", "heif")
+            .unwrap();
+        let today = today.parent().unwrap();
+        add_orphans(today, MAX_ORPHANS);
+        add_orphans(&folder, 1);
+        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        assert_eq!(file_count(today), MAX_ORPHANS);
+        assert_eq!(file_count(&folder), 0);
     }
 
     #[test]

@@ -780,7 +780,8 @@ impl Storage {
 
     /// Walk the media folders and correct the disk use that
     /// [`Storage::status`] reports, if something made it stale. The daemon
-    /// starts with it stale, and every cleanup run marks it again.
+    /// starts with it stale, and every cleanup run marks it again. So does an
+    /// orphan sweep that deleted something.
     pub async fn refresh_media_total(&self) {
         let media_mgr = self.media_mgr.clone();
         let media_total = Arc::clone(&self.media_total);

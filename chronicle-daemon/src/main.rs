@@ -2121,14 +2121,17 @@ mod tests {
         drop(sink);
     }
 
+    /// A refresh publishes under the retention lock. With the lock held, only a
+    /// sweep that runs before the first refresh can delete the file.
     #[tokio::test]
-    async fn the_status_task_runs_the_startup_sweep() {
+    async fn the_startup_sweep_runs_before_the_first_status_refresh() {
         use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("audio/2020/01/01");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("1_mic.opus"), [0u8; 50]).unwrap();
+        let orphan = folder.join("1_mic.opus");
+        std::fs::write(&orphan, [0u8; 50]).unwrap();
         let config = chronicle_storage::StorageConfig {
             base_dir: dir.path().to_path_buf(),
             pool_size: 2,
@@ -2137,21 +2140,31 @@ mod tests {
         let snapshot = Arc::new(super::ArcSwap::from_pointee(
             super::ipc_handler::StorageStatusSnapshot::default(),
         ));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
         let cancel = chronicle_ipc::CancellationToken::new();
+        let held = lock.lock().await;
         let task = tokio::spawn(super::sweep_then_refresh_status(
             storage,
             Arc::clone(&snapshot),
-            Arc::default(),
+            Arc::clone(&lock),
             cancel.clone(),
         ));
+        let wait = std::time::Duration::from_millis(5);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while orphan.exists() {
+                tokio::time::sleep(wait).await;
+            }
+        })
+        .await
+        .expect("the sweep must not wait for a refresh");
+
+        drop(held);
         while snapshot.load().db_size_bytes == 0 {
             assert!(!task.is_finished());
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::time::sleep(wait).await;
         }
         let status = snapshot.load();
         assert_eq!(status.total_disk_usage_bytes, status.db_size_bytes);
-        assert!(!folder.join("1_mic.opus").exists());
-
         cancel.cancel();
         task.await.unwrap();
     }

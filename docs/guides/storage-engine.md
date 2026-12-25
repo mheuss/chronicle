@@ -342,8 +342,8 @@ ways a batch can fail leave different wreckage, and it is worth being precise
 about which:
 
 - **An unlink fails and the rows are deleted anyway** — the file survives with
-  no row pointing at it. That is a plain orphan, and the startup sweep below
-  reclaims it.
+  no row pointing at it. That is a plain orphan. The startup sweep below
+  reclaims it, unless there are more than 20.
 - **The unlinks succeed and the transaction then fails, or the process dies** —
   the rows survive with no files behind them. There is no dedicated reverse
   sweep — the orphan sweep only walks the filesystem looking for untracked
@@ -455,17 +455,22 @@ The sweep deletes media files that no database row names. A crash leaves them
 behind, and so does a cleanup that can't delete a file. It runs once per start,
 in the background, while capture runs.
 
-For each media table, `find_orphans` lists the files under `screenshots/` or
-`audio/`, then reads every path in the table with one query. Covering indexes on
-the two path columns (migration 002) keep the query off the table itself. Both
-tables are read before anything is deleted, so if a row in either can't be read,
-nothing is.
+`sweep_orphans` lists the files under `screenshots/` and `audio/`, then reads
+every path in each media table with one query. Covering indexes on the two path
+columns (migration 002) keep the queries off the tables themselves. All of that
+comes before the first delete. The sweep fails with an error in the log, and
+deletes nothing, in these cases:
+
+- A folder can't be listed.
+- There is a symlink in a media folder. A row may name a file through it.
+- A row can't be read, or its path has no plain ASCII file name.
 
 A file is deleted only if all of these hold:
 
-- **No row in its table has its file name.** Names are compared and not paths,
-  so a row whose path is written another way still protects its file. A name
-  that isn't plain ASCII is kept, because the daemon never writes one.
+- **No row in either table has its file name.** Names are compared and not paths,
+  so a row whose path is written another way still protects its file. ASCII case
+  is ignored. A name that isn't plain ASCII is kept, because the daemon never
+  writes one. So is `.DS_Store`.
 - **This process has not captured into its folder.** `MediaManager::allocate_path`
   records the day folder before it returns a path, and every media file is
   written to such a path. `delete_orphan` holds the same lock while it checks
@@ -480,11 +485,13 @@ ended, because each daemon locks `chronicle.lock` before it opens storage. So no
 row for the file can still arrive. The cost is that an orphan in today's folder
 can stay until a start on a later day.
 
-**A sweep that finds more than 20 orphans deletes none.** It logs an error
-instead, at every start. A crash leaves a few files. More than that means the
-rows are wrong, such as after a restored database. The limit is a fixed number.
-A share of the store would let new captures dilute the count, and the old files
-would go at a later start. Someone has to look and remove the files by hand.
+**A sweep that finds more than 20 such files deletes none.** It logs an error
+with the count and one path instead, at every start. A crash leaves a few files.
+More than that is a cleanup that couldn't delete its files, or rows that are
+wrong, such as after a restored database. The sweep can't tell which, so someone
+has to look and remove the files by hand. The limit is a fixed number. A share of
+the store would let new captures dilute the count, and the old files would go at
+a later start.
 
 A cleanup can run at the same time. It only removes files and rows, and no row is
 ever added for an old file. So an old file with no row never gets one.
