@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import ChronicleUI
 
-/// Answers look-back requests from a queue, or from a closure that knows the
-/// range. A test can hold any request by its start.
+/// Answers look-back requests from closures that see what was asked. A test can
+/// hold any request by its number.
 @MainActor
 final class FakeLookbackSource: LookbackSource {
     struct TimelineAsk: Equatable { let from: Int64; let to: Int64; var opening = false }
@@ -184,7 +184,7 @@ struct TimelineStoreTests {
         #expect(store.run(at: Self.base) == ClockRange(fromMs: Self.base, toMs: Self.base + 20))
     }
 
-    @Test func nearestRecordedPrefersTheEarlierOnATie() async throws {
+    @Test func nearestRecordedPrefersTheEarlierEdgeOnATie() async throws {
         let at = Self.base + 100
         source.timeline = { .recorded(to: $0.to, [at..<at + 100, at + 200..<at + 300]) }
         let store = store()

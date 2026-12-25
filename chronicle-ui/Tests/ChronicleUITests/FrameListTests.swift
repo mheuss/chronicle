@@ -81,6 +81,17 @@ struct FrameListTests {
         #expect(list.frame(at: 1_500)?.screenshotId == 1_500)
     }
 
+    @Test func upcomingFramesAreExactWhereHeldAndSteppedElsewhere() async throws {
+        source.frames = { Self.page($0, every: $0.step == 0 ? 500 : 1_000) }
+        let list = list()
+        try await list.load(fromMs: 1_000, toMs: 2_000, stepMs: 0)
+        try await list.load(fromMs: 0, toMs: 5_000, stepMs: 1_000)
+        try await list.load(fromMs: 3_250, toMs: 3_750, stepMs: 0)
+        let frames = list.upcoming(after: 500, count: 6)
+        #expect(frames.map(\.shownFromMs) == [1_000, 1_500, 2_000, 3_000, 3_500, 4_000])
+        #expect(frames.map(\.shownToMs) == [1_500, 2_000, 3_000, 3_500, 4_000, 5_000])
+    }
+
     @Test func anExactGapHidesASteppedFrame() async throws {
         source.frames = { ask in
             ask.step == 0 ? FramePage(frames: [], completeToMs: ask.to, more: false) : Self.page(ask, every: 1_000)

@@ -155,15 +155,15 @@ final class TimelineStore {
         return nil
     }
 
-    /// `ms` when it was recorded, or else the nearest recorded moment. The
-    /// earlier one wins a tie.
+    /// `ms` when it was recorded, or else the moment at the nearest edge of a
+    /// run. The earlier edge wins a tie. A run does not hold its own end, so the
+    /// moment there is 1 ms before it.
     func nearestRecorded(to ms: Int64) -> Int64? {
         if run(at: ms) != nil { return ms }
         guard let timeline = timeline(Self.block(ms)) else { return nil }
         let previousEnd = timeline.runs.last { $0.toMs <= ms }?.toMs ?? timeline.previousRunEndMs
         guard let next = nextRunStart(after: ms) else { return previousEnd.map { $0 - 1 } }
         guard let previousEnd, ms - previousEnd <= next - ms else { return next }
-        // A run does not hold its own end.
         return previousEnd - 1
     }
 

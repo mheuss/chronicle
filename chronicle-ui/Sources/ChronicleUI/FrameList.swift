@@ -26,6 +26,7 @@ final class FrameList {
     private let displayId: String
     private let now: @MainActor () -> Date
     private var exact = FrameLayer()
+    /// Never overlaps `exact`.
     private var stepped = FrameLayer()
     /// The step of the time `stepped` counts as loaded.
     private var steppedBy: Int64 = 0
@@ -37,7 +38,8 @@ final class FrameList {
     /// Raised by a reset, so a reply to an older request is dropped.
     private var generation = 0
     private var isBusy = false
-    /// The newest wanted range. True lets it go, and false means it was replaced.
+    /// The newest wanted range. True lets it go. False drops it, after a newer
+    /// range or a reset.
     private var waiting: (wanted: Wanted, turn: CheckedContinuation<Bool, Never>)?
 
     init(source: any LookbackSource, displayId: String, now: @escaping @MainActor () -> Date) {
@@ -49,12 +51,13 @@ final class FrameList {
     // MARK: Asking
 
     func frame(at ms: Int64) -> ScreenFrame? {
-        exact.covers(ms) ? exact.frame(at: ms) : stepped.frame(at: ms)
+        exact.frame(at: ms) ?? stepped.frame(at: ms)
     }
 
     /// The next frames that start after `ms`.
     func upcoming(after ms: Int64, count: Int) -> [ScreenFrame] {
-        (exact.covers(ms) ? exact : stepped).frames(after: ms, count: count)
+        let both = exact.frames(after: ms, count: count) + stepped.frames(after: ms, count: count)
+        return Array(both.sorted { $0.shownFromMs < $1.shownFromMs }.prefix(count))
     }
 
     // MARK: Loading
@@ -78,7 +81,7 @@ final class FrameList {
             if generation == self.generation { quiet = retrySoon }
             throw error
         }
-        // A newer range took its place.
+        // Nothing was loaded, such as when a newer range took its place.
         let reached = exact.end(from: ms)
         if generation == self.generation, reached == end, !endsAtPresent(end) { quiet = retrySoon }
     }
@@ -162,6 +165,7 @@ final class FrameList {
         let wholeTo = isAtPresent ? edge : page.completeToMs
         if stepMs == 0 {
             exact.insert(page.frames, fromMs: from, toMs: page.completeToMs, wholeTo: wholeTo)
+            for range in exact.held { stepped.cut(range) }
             if isAtPresent {
                 edgeMs = edge
             } else if let old = edgeMs, from <= old, old < wholeTo {
@@ -173,18 +177,20 @@ final class FrameList {
                 stepped.loaded = []
             }
             stepped.insert(page.frames, fromMs: from, toMs: page.completeToMs, wholeTo: wholeTo)
+            for range in exact.held { stepped.cut(range) }
         }
     }
 
     private var nowMs: Int64 { Int64(now().timeIntervalSince1970 * 1000) }
 }
 
-/// Frames in time order that do not overlap, and the time asked for so far.
+/// Frames in time order that do not overlap.
 private struct FrameLayer {
     private var frames: [ScreenFrame] = []
+    /// Time that needs no other request.
     var loaded: [ClockRange] = []
-
-    func covers(_ ms: Int64) -> Bool { frame(at: ms) != nil || loaded.contains { $0.holds(ms) } }
+    /// Time that is loaded or has a frame.
+    private(set) var held: [ClockRange] = []
 
     func frame(at ms: Int64) -> ScreenFrame? {
         let i = firstIndex(after: ms) - 1
@@ -197,21 +203,29 @@ private struct FrameLayer {
 
     /// The end of the time without a hole that starts at `ms`.
     func end(from ms: Int64) -> Int64 {
-        var end = ms
-        while let next = loaded.first(where: { $0.holds(end) })?.toMs ?? frame(at: end)?.shownToMs { end = next }
-        return end
+        held.first { $0.holds(ms) }?.toMs ?? ms
     }
 
     /// Puts `new` in place of what was held between `fromMs` and `toMs`. Only the
     /// time up to `wholeTo` counts as loaded. A frame that reaches outside the
     /// range replaces what was there too.
     mutating func insert(_ new: [ScreenFrame], fromMs: Int64, toMs: Int64, wholeTo: Int64) {
-        let start = min(fromMs, new.first?.shownFromMs ?? fromMs)
-        let end = max(toMs, new.last?.shownToMs ?? toMs)
-        let before = frames.filter { $0.shownFromMs < start }.map { $0.shown(from: $0.shownFromMs, to: min($0.shownToMs, start)) }
-        let after = frames.filter { $0.shownToMs > end }.map { $0.shown(from: max($0.shownFromMs, end), to: $0.shownToMs) }
-        frames = before + new + after
+        cut(ClockRange(
+            fromMs: min(fromMs, new.first?.shownFromMs ?? fromMs), toMs: max(toMs, new.last?.shownToMs ?? toMs)))
+        frames.insert(contentsOf: new, at: firstIndex(after: fromMs))
         if fromMs < wholeTo { loaded.add(ClockRange(fromMs: fromMs, toMs: wholeTo)) }
+        for range in loaded { held.add(range) }
+        for frame in new { held.add(ClockRange(fromMs: frame.shownFromMs, toMs: frame.shownToMs)) }
+    }
+
+    /// Drops the frames in `range`, and shortens those that reach into it.
+    mutating func cut(_ range: ClockRange) {
+        frames = frames.flatMap { frame in
+            ClockRange(fromMs: frame.shownFromMs, toMs: frame.shownToMs).without(range).map {
+                frame.shown(from: $0.fromMs, to: $0.toMs)
+            }
+        }
+        held = held.flatMap { $0.without(range) }
     }
 
     /// The index of the first frame that starts after `ms`.
@@ -223,6 +237,14 @@ private struct FrameLayer {
             if frames[middle].shownFromMs > ms { high = middle } else { low = middle + 1 }
         }
         return low
+    }
+}
+
+extension ClockRange {
+    /// What is left of this range, in up to two parts.
+    fileprivate func without(_ other: ClockRange) -> [ClockRange] {
+        [ClockRange(fromMs: fromMs, toMs: min(toMs, other.fromMs)), ClockRange(fromMs: max(fromMs, other.toMs), toMs: toMs)]
+            .filter { $0.fromMs < $0.toMs }
     }
 }
 
