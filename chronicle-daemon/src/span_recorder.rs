@@ -303,6 +303,9 @@ pub async fn write_spans(
             }
         }
     }
+    if !pending.is_empty() {
+        log::warn!("the last {} capture spans were never stored", pending.len());
+    }
 }
 
 #[cfg(test)]
