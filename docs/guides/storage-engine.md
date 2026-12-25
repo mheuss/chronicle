@@ -171,6 +171,16 @@ keep its last stored reason while another display is recorded. The break then
 reads `clock_changed` or `paused`, for example. It should read
 `display_not_recorded`. The recorded time is right.
 
+Three more limits need a clock change, a short sleep or a crash at the wrong moment:
+
+- If the clock is set back and the daemon crashes soon after, up to about 30 seconds
+  of real recording can show as a break.
+- If the Mac wakes before the daemon has handled the sleep, one of two displays can
+  read `display_not_recorded` where it should read `asleep`. The recorded time is
+  right.
+- A clock jump or a sleep of under a minute shows as recorded time if the daemon
+  crashes within seconds of it.
+
 ## How search works
 
 Search uses external content FTS5 tables.
