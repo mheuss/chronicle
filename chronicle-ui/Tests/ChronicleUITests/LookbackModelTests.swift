@@ -18,6 +18,8 @@ final class LookbackWorld {
     /// Recorded time without pictures, on every display.
     var unsaved: [ClockRange] = []
     var sounds: [ClockRange] = []
+    /// The newest picture's time by display.
+    var newestPictures: [String: Int64] = [:]
 
     let source = FakeLookbackSource()
     let memory = LookbackMemory()
@@ -78,7 +80,8 @@ final class LookbackWorld {
         return ScreenTimeline(
             completeToMs: end, more: false,
             displays: displays.keys.sorted().map {
-                .init(displayId: $0, recorded: inside(displays[$0]!), breaks: breaks(displays[$0]!), newestPictureMs: nil)
+                .init(displayId: $0, recorded: inside(displays[$0]!), breaks: breaks(displays[$0]!),
+                      newestPictureMs: newestPictures[$0])
             },
             runs: inside(runs), previousRunEndMs: runs.last { $0.toMs <= ask.from }?.toMs,
             nextRunStartMs: runs.first { $0.fromMs >= ask.to }?.fromMs,
@@ -603,6 +606,23 @@ struct LookbackModelRunTests {
         await w.settle()
         #expect(w.at == 100_000)
         #expect(w.model.phase == .playing)
+    }
+
+    @Test func aLateTickDoesNotRunThroughABreak() async {
+        w.runs = [range(-60_000, 10_000), range(21_000, 200_000)]
+        w.displays = ["1": w.runs]
+        await w.openAudio()
+        await w.advance(9_900)
+        #expect(w.at == 9_900)
+        await w.advance(12_000)
+        #expect(w.model.phase == .atBreak(continueAtMs: B + 21_000))
+        #expect(w.at == 10_000)
+        w.model.continueAtNextRun()
+        await w.settle()
+        await w.advance(0)
+        await w.advance(100)
+        #expect(w.model.phase == .playing)
+        #expect(w.at == 21_100)
     }
 
     @Test func soundWithNoPictureKeepsPlaying() async {
@@ -1155,6 +1175,22 @@ struct LookbackModelPictureTests {
         #expect(w.at == 300_000)
     }
 
+    @Test(arguments: [1, -1]) func aRefreshInTheMiddleOfAStepSkipsNothing(count: Int) async {
+        await w.openScreen(-300_000)
+        let held = HeldRead()
+        w.source.heldFrames = [w.source.frameAsks.count: held]
+        w.model.move(to: B + 300_000, scrubbing: false)
+        await w.settle()
+        w.model.step(by: count)
+        await w.settle()
+        // It finds no picture, and its range takes the place of the step's.
+        let refresh = Task { await w.model.refreshLive() }
+        await w.settle()
+        await held.release()
+        await refresh.value
+        #expect(await waitUntil { w.at == 300_000 + Int64(count) * 2_000 })
+    }
+
     @Test func aStepPassesAPictureThatStoodForLong() async {
         w.source.frames = { ask in
             let frames = [(Int64(0), Int64(1_800_000)), (1_800_000, 1_802_000)].map { from, to in
@@ -1486,6 +1522,19 @@ struct LookbackModelErrorTests {
         #expect(w.model.phase == .nothingRecorded)
     }
 
+    @Test func anOpenThatHasNotBegunIsDroppedByAClose() async {
+        w.sounds = w.runs
+        w.model.openSoon(.audio(ms: B))
+        w.model.close()
+        await w.settle()
+        #expect(w.source.timelineAsks.isEmpty)
+        #expect(w.model.phase == .opening)
+        #expect(w.players.isEmpty)
+        w.model.openSoon(.audio(ms: B))
+        await w.settle()
+        #expect(w.model.phase == .playing)
+    }
+
     @Test func closeStopsSoundAndDropsLateReplies() async {
         w.sounds = [range(-600_000, 600_000)]
         await w.openAudio()
@@ -1513,5 +1562,372 @@ struct LookbackModelErrorTests {
         await w.model.refreshLive()
         w.model.move(to: B + 30_000, scrubbing: false)
         #expect(await w.shows(30_000))
+    }
+}
+
+@Suite("Look-back model: typed times", .watchdog)
+@MainActor
+struct LookbackTypedTimeTests {
+    let w = LookbackWorld()
+
+    /// Recorded time with a break from 100 s to 400 s.
+    func openWithABreak() async {
+        w.runs = [ClockRange(fromMs: B - 600_000, toMs: B + 100_000), ClockRange(fromMs: B + 400_000, toMs: B + 600_000)]
+        w.displays = ["1": w.runs]
+        await w.openScreen()
+    }
+
+    func go(_ ms: Int64) async {
+        w.model.goTo(B + ms)
+        await w.settle()
+    }
+
+    func notice(_ typed: Int64, _ opened: Int64) -> String {
+        LookbackCopy.timeNotice(typedMs: B + typed, openedMs: B + opened)
+    }
+
+    @Test func aTimeInsideARunIsKept() async {
+        await w.openScreen()
+        await go(123_000)
+        #expect(w.at == 123_000)
+        #expect(w.model.timeNotice == nil)
+    }
+
+    @Test func aTimeInsideARunKeepsTheDisplay() async {
+        w.displays = ["1": [ClockRange(fromMs: B - 600_000, toMs: B + 100_000)], "2": w.runs]
+        await w.openScreen()
+        #expect(w.model.displayId == "1")
+        await go(300_000)
+        #expect(w.at == 300_000)
+        #expect(w.model.displayId == "1")
+        #expect(w.model.timeNotice == nil)
+    }
+
+    @Test func aTimeInABreakGoesToTheNearerEdge() async {
+        await openWithABreak()
+        await go(380_000)
+        #expect(w.at == 400_000)
+        #expect(w.model.timeNotice == notice(380_000, 400_000))
+        await go(150_000)
+        #expect(w.at == 99_999)
+        #expect(w.model.timeNotice == notice(150_000, 99_999))
+    }
+
+    /// The player's own requests go on around the old time while the typed day loads.
+    @Test func aFarDayTypedWhilePlayingKeepsItsNotice() async {
+        let day = LookbackWorld.day
+        w.runs = [range(-9 * day, -9 * day + 100_000), range(-9 * day + 400_000, -9 * day + 500_000), range(-600_000, 600_000)]
+        await w.openAudio()
+        for n in Int64(1)...4 { w.model.move(to: B - n * day, scrubbing: false); await w.settle() }
+        w.model.move(to: B, scrubbing: false)
+        w.model.play()
+        await w.settle()
+        #expect(w.model.phase == .playing)
+        let held = HeldRead()
+        w.source.heldTimelines = [w.source.timelineAsks.count: held]
+        w.model.goTo(B - 9 * day + 380_000)
+        await w.settle()
+        await w.advance(0)
+        await w.advance(100)
+        await held.release()
+        #expect(await waitUntil { w.model.timeNotice != nil })
+        #expect(w.at == -9 * day + 400_000)
+    }
+
+    @Test func aTieGoesToTheEarlierEdge() async {
+        await openWithABreak()
+        await go(250_000)
+        #expect(w.at == 99_999)
+    }
+
+    @Test func aFutureTimeGoesToTheNewestMoment() async {
+        await w.openScreen()
+        let future = 2 * LookbackWorld.day
+        await go(future)
+        #expect(w.at == 599_999)
+        #expect(w.model.timeNotice == notice(future, 599_999))
+    }
+
+    /// The day's timeline can be 30 s old.
+    @Test func aTimeAfterTheLastReplyIsAskedForFirst() async {
+        w.nowMs = B + 10_000
+        w.runs = [ClockRange(fromMs: B - 600_000, toMs: B + 10_000)]
+        w.displays = ["1": w.runs]
+        await w.openScreen()
+        w.nowMs = B + 40_000
+        w.runs = [ClockRange(fromMs: B - 600_000, toMs: B + 40_000)]
+        w.displays = ["1": w.runs]
+        await go(30_000)
+        #expect(w.at == 30_000)
+        #expect(w.model.timeNotice == nil)
+    }
+
+    @Test func aTimeOnAnotherDayIsLoadedFirst() async {
+        await w.openScreen()
+        let typed = -3 * LookbackWorld.day
+        await go(typed)
+        #expect(w.at == -600_000)
+        #expect(w.model.timeNotice == notice(typed, -600_000))
+    }
+
+    @Test func theNoticeGoesAwayOnTheNextMove() async {
+        await openWithABreak()
+        await go(380_000)
+        w.model.move(to: B + 10_000, scrubbing: false)
+        #expect(w.model.timeNotice == nil)
+        await go(380_000)
+        #expect(w.model.timeNotice != nil)
+        w.model.play()
+        #expect(w.model.timeNotice == nil)
+        await go(380_000)
+        #expect(w.model.timeNotice != nil)
+        await w.openScreen()
+        #expect(w.model.timeNotice == nil)
+    }
+
+    @Test func aMoveWhileATypedTimeLoadsWins() async {
+        await w.openScreen()
+        let held = HeldRead()
+        w.source.heldTimelines = [w.source.timelineAsks.count: held]
+        await go(-3 * LookbackWorld.day)
+        w.model.move(to: B + 5_000, scrubbing: false)
+        await held.release()
+        await w.settle()
+        #expect(w.at == 5_000)
+        #expect(w.model.timeNotice == nil)
+    }
+
+    @Test func aTimeTypedWhileThePlayerOpensIsKept() async {
+        let held = HeldRead()
+        w.source.heldTimelines = [0: held]
+        let opening = Task { await w.openScreen() }
+        await w.settle()
+        #expect(w.model.phase == .opening)
+        w.model.goTo(B + 123_000)
+        await held.release()
+        await opening.value
+        #expect(await waitUntil { w.at == 123_000 })
+    }
+
+    @Test func aTimeTypedWithNoConnectionIsKept() async {
+        await w.openScreen()
+        await w.model.connectionChanged(false)
+        w.model.goTo(B + 123_000)
+        await w.settle()
+        #expect(w.at == 0)
+        await w.model.connectionChanged(true)
+        #expect(await waitUntil { w.at == 123_000 })
+    }
+
+    @Test(arguments: [true, false]) func aTypedTimeIsKeptWhenTheConnectionDrops(errorComesFirst: Bool) async {
+        await w.openScreen()
+        let timeline = w.source.timeline
+        let held = HeldRead()
+        w.source.heldTimelines = [w.source.timelineAsks.count: held]
+        w.source.timeline = { _ in throw IPCError.connectionClosed }
+        await go(-3 * LookbackWorld.day)
+        if errorComesFirst {
+            await held.release()
+            await w.settle()
+            #expect(w.model.timeNotice == nil)
+            await w.model.connectionChanged(false)
+        } else {
+            await w.model.connectionChanged(false)
+            await held.release()
+            await w.settle()
+        }
+        w.source.timeline = timeline
+        await w.model.connectionChanged(true)
+        #expect(await waitUntil { w.at == -600_000 })
+    }
+
+    @Test(arguments: [true, false]) func playOrAStepDropsATypedTimeThatLoads(plays: Bool) async {
+        await w.openScreen()
+        let held = HeldRead()
+        w.source.heldTimelines = [w.source.timelineAsks.count: held]
+        await go(-3 * LookbackWorld.day)
+        if plays { w.model.play() } else { w.model.step(by: 1) }
+        await held.release()
+        await w.settle()
+        let at = w.at
+        await w.model.connectionChanged(false)
+        await w.model.connectionChanged(true)
+        await w.settle()
+        #expect(w.at == at)
+        #expect(at >= 0)
+    }
+
+    @Test(arguments: [true, false]) func aTimeTypedInAnEmptyStoreIsDropped(whileOpening: Bool) async {
+        let runs = w.runs, displays = w.displays
+        w.runs = []
+        w.displays = [:]
+        let held = HeldRead()
+        if whileOpening { w.source.heldTimelines = [0: held] }
+        let opening = Task { await w.openScreen() }
+        await w.settle()
+        w.model.goTo(B + 123_000)
+        await held.release()
+        await opening.value
+        #expect(w.model.phase == .nothingRecorded)
+        w.runs = runs
+        w.displays = displays
+        await w.model.refreshLive()
+        await w.settle()
+        #expect(w.at == 0)
+    }
+
+    @Test func aNewerTargetOrMoveDropsAKeptTime() async {
+        await w.openScreen()
+        await w.model.connectionChanged(false)
+        w.model.goTo(B + 123_000)
+        w.model.move(to: B + 5_000, scrubbing: false)
+        await w.model.connectionChanged(true)
+        await w.settle()
+        #expect(w.at == 5_000)
+        await w.model.connectionChanged(false)
+        w.model.goTo(B + 123_000)
+        await w.openScreen(7_000)
+        await w.settle()
+        #expect(w.at == 7_000)
+    }
+
+    /// VoiceOver must hear the second one too.
+    @Test func theSameNoticeTwiceCountsTwice() async {
+        await openWithABreak()
+        await go(380_000)
+        let notice = w.model.timeNotice, count = w.model.timeNoticeCount
+        await go(380_000)
+        #expect(w.model.timeNotice == notice)
+        #expect(w.model.timeNoticeCount == count + 1)
+    }
+
+    @Test func aTypedTimeThatFailsToLoadSaysSo() async {
+        await w.openScreen()
+        w.source.timeline = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await go(-3 * LookbackWorld.day)
+        #expect(w.at == 0)
+        #expect(w.model.timeNotice == LookbackCopy.couldNotOpen)
+    }
+}
+
+@Suite("Look-back model: Look Back", .watchdog)
+@MainActor
+struct LookBackTests {
+    let w = LookbackWorld()
+
+    init() { w.nowMs = B + 601_000 }
+
+    func lookBack(pointer: String?) async {
+        await w.model.open(.latest(pointer: pointer))
+        await w.settle()
+    }
+
+    @Test func lookBackOpensPausedOnTheNewestPicture() async {
+        w.newestPictures = ["1": B + 598_000]
+        await lookBack(pointer: "1")
+        #expect(w.model.phase == .paused)
+        #expect(w.at == 598_000)
+        #expect(w.model.displayId == "1")
+        #expect(await w.shows(598_000))
+        #expect(w.players.allSatisfy { $0.plays == 0 })
+    }
+
+    @Test func lookBackSkipsADisplayWithNoPictures() async {
+        w.displays["2"] = w.runs
+        w.displays["9"] = w.runs
+        w.newestPictures = ["1": B + 100_000, "2": B + 200_000]
+        await lookBack(pointer: "9")
+        #expect(w.model.displayId == "1")
+        #expect(w.at == 100_000)
+        w.mainDisplay = "9"
+        await lookBack(pointer: "9")
+        #expect(w.model.displayId == "2")
+        #expect(w.at == 200_000)
+    }
+
+    @Test func lookBackWithNoDataSaysSo() async {
+        w.runs = []
+        w.displays = [:]
+        await lookBack(pointer: "1")
+        #expect(w.model.phase == .nothingRecorded)
+    }
+
+    @Test func lookBackWithSoundAloneOpensAtItsEnd() async {
+        w.displays = [:]
+        await lookBack(pointer: "1")
+        #expect(w.model.phase == .paused)
+        #expect(w.at == 599_999)
+        #expect(w.isNotRecorded)
+    }
+
+    @Test func lookBackAfterFiveOldDaysFindsTheNewestPicture() async {
+        w.displays["2"] = w.runs
+        w.newestPictures = ["1": B + 100_000, "2": B + 200_000]
+        await lookBack(pointer: "2")
+        for n in Int64(1)...5 { w.model.move(to: B - n * LookbackWorld.day, scrubbing: false); await w.settle() }
+        await lookBack(pointer: "2")
+        #expect(w.model.displayId == "2")
+        #expect(w.at == 200_000)
+    }
+
+    @Test func aFailedLookBackAsksToBeLeftOutAgain() async {
+        w.newestPictures = ["1": B + 100_000]
+        await lookBack(pointer: "1")
+        let timeline = w.source.timeline
+        w.source.timeline = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await lookBack(pointer: "1")
+        #expect(w.model.phase == .failed(LookbackCopy.couldNotOpen))
+        w.source.timeline = timeline
+        let before = w.source.timelineAsks.count
+        await w.model.tryAgain()
+        #expect(await w.shows(100_000))
+        #expect(w.source.timelineAsks[before].opening)
+    }
+
+    @Test func lookBackDropsTheOldResultsTranscript() async {
+        let own = PlaybackSegment(id: 9, startMs: B, endMs: B + 200_000, source: "mic")
+        await w.model.open(.audio(ms: B, segment: own))
+        await w.settle()
+        #expect(w.model.transcripts.contains(own))
+        w.newestPictures = ["1": B + 100_000]
+        await lookBack(pointer: "1")
+        #expect(w.at == 100_000)
+        #expect(!w.model.transcripts.contains(own))
+    }
+
+    /// The window is open, and the held timeline is 30 s old.
+    @Test func lookBackAgainFindsTheNewestPicture() async {
+        w.newestPictures = ["1": B + 100_000]
+        await lookBack(pointer: "1")
+        #expect(w.at == 100_000)
+        w.newestPictures = ["1": B + 130_000]
+        await lookBack(pointer: "1")
+        #expect(w.at == 130_000)
+        #expect(w.source.timelineAsks.filter(\.opening).count == 1)
+    }
+
+    @Test func aFailedLookBackCanBeTriedAgain() async {
+        w.newestPictures = ["1": B + 100_000]
+        let timeline = w.source.timeline
+        w.source.timeline = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        await lookBack(pointer: "1")
+        #expect(w.model.phase == .failed(LookbackCopy.couldNotOpen))
+        w.source.timeline = timeline
+        await w.model.tryAgain()
+        #expect(w.at == 100_000)
+    }
+
+    @Test func aNewerTargetReplacesALookBackThatIsStillLoading() async {
+        w.newestPictures = ["1": B + 100_000]
+        let held = HeldRead()
+        w.source.heldTimelines = [0: held]
+        let opening = Task { await lookBack(pointer: "1") }
+        await w.settle()
+        let newer = Task { await w.openScreen(4_000) }
+        await w.settle()
+        await held.release()
+        await opening.value
+        await newer.value
+        #expect(w.at == 4_000)
     }
 }

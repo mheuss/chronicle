@@ -31,13 +31,20 @@ enum LookbackCopy {
         let day = Date.FormatStyle(date: .abbreviated, time: .shortened, locale: locale, calendar: calendar, timeZone: timeZone)
         switch (fromMs, toMs) {
         case (let from?, let to?):
-            let style = calendar.isDate(date(from), inSameDayAs: date(to)) ? time : day
+            let isSameDay = calendar.isDate(date(from), inSameDayAs: date(to))
+            var style = isSameDay ? time : day
+            if isSameDay, clocksChange(from: date(from), to: date(to), in: timeZone) { style = style.timeZone(.specificName(.short)) }
             let start = date(from).formatted(style), end = date(to).formatted(style)
             return start == end ? "At \(start)" : "\(start) to \(end)"
         case (let from?, nil): return "From \(date(from).formatted(day))"
         case (nil, let to?): return "Until \(date(to).formatted(day))"
         case (nil, nil): return nil
         }
+    }
+
+    /// An hour comes twice when the clocks go back, so both times need their zone.
+    private static func clocksChange(from: Date, to: Date, in zone: TimeZone) -> Bool {
+        zone.secondsFromGMT(for: from) != zone.secondsFromGMT(for: to)
     }
 
     // MARK: The player's texts
@@ -96,6 +103,32 @@ enum LookbackCopy {
         atMs: Int64, fromMs: Int64, timeZone: TimeZone = .current, locale: Locale = .current
     ) -> String {
         "Continue at \(clockText(atMs, near: fromMs, timeZone: timeZone, locale: locale))"
+    }
+
+    /// Both times get their date when their days differ.
+    static func timeNotice(
+        typedMs: Int64, openedMs: Int64, timeZone: TimeZone = .current, locale: Locale = .current
+    ) -> String {
+        var calendar = Calendar.current
+        calendar.timeZone = timeZone
+        func date(_ ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
+        let isSameDay = calendar.isDate(date(typedMs), inSameDayAs: date(openedMs))
+        var style = Date.FormatStyle(
+            date: isSameDay ? .omitted : .abbreviated, time: .standard, locale: locale, timeZone: timeZone)
+        if isSameDay, clocksChange(from: date(typedMs), to: date(openedMs), in: timeZone) {
+            style = style.timeZone(.specificName(.short))
+        }
+        return "Nothing was recorded at \(date(typedMs).formatted(style)). Showing \(date(openedMs).formatted(style))."
+    }
+
+    /// The line under the "Go to" box. Nil for an empty box.
+    static func understood(
+        _ text: String, as time: Date?, timeZone: TimeZone = .current, locale: Locale = .current
+    ) -> String? {
+        if text.allSatisfy(\.isWhitespace) { return nil }
+        guard let time else { return "Can't read that as a time" }
+        return time.formatted(
+            Date.FormatStyle(date: .abbreviated, time: .standard, locale: locale, timeZone: timeZone).weekday(.wide))
     }
 
     static func pictureLabel(_ frame: ScreenFrame, timeZone: TimeZone = .current, locale: Locale = .current) -> String {

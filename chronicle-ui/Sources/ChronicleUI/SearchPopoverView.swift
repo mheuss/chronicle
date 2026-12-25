@@ -98,6 +98,13 @@ struct SearchPopoverView: View {
                 .buttonStyle(.borderless)
                 Spacer()
                 Button {
+                    show(.latest(pointer: NSScreen.underPointer?.displayId))
+                } label: {
+                    Label("Look Back", systemImage: "clock.arrow.circlepath")
+                }
+                .buttonStyle(.borderless)
+                Spacer()
+                Button {
                     connection.disconnect()
                     NSApp.terminate(nil)
                 } label: {
@@ -196,7 +203,7 @@ struct SearchPopoverView: View {
         a == .held && !dismissed
     }
 
-    /// Keeps the panel out of the desktop reveal (CHR-223). `.moveToActiveSpace`
+    /// Keeps the popover's window out of the desktop reveal (CHR-223). `.moveToActiveSpace`
     /// stops `.stationary` from pinning it to one Space.
     nonisolated static func popoverCollectionBehavior(
         from current: NSWindow.CollectionBehavior

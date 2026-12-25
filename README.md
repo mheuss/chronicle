@@ -22,7 +22,9 @@ Chronicle uses a two-process design:
   transcripts, with an All / Screen / Audio filter. Right-click or `Cmd+,` for
   a Settings window (disk usage, retention, pause / resume capture). Click a
   result to open it in the Look Back window. A screen result shows that
-  moment. An audio result plays from its start.
+  moment. An audio result plays from its start. The popover's Look Back button
+  opens the window on the newest picture. The window has the same search. It
+  also has a box that goes to a typed time.
 
 The two-process split gives us crash isolation (a UI crash doesn't stop
 capture), clean separation of concerns and independent testability.

@@ -152,8 +152,11 @@ struct LookbackKeyTests {
 }
 
 extension LookbackKeyTests {
-    func response(_ key: KeyEquivalent, isRepeat: Bool = false, stripHasFocus: Bool = true) -> LookbackKey.Response {
-        LookbackKey.response(to: key, modifiers: [], isRepeat: isRepeat, stripHasFocus: stripHasFocus)
+    func response(
+        _ key: KeyEquivalent, isRepeat: Bool = false, stripHasFocus: Bool = true
+    ) -> LookbackKey.Response {
+        LookbackKey.response(
+            to: key, modifiers: [], isRepeat: isRepeat, stripHasFocus: stripHasFocus)
     }
 
     @Test func aHeldSpacePlaysOrPausesOnce() {
@@ -385,7 +388,9 @@ struct StripEventTests {
         await w.openScreen()
         #expect(await w.shows(0))
         let host = NSHostingView(
-            rootView: LookbackView(model: w.model, isConnected: true, retry: {}, openTranscript: { _ in }))
+            rootView: LookbackView(
+                model: w.model, isConnected: true, wantedFocus: .constant(nil), retry: {}, openTranscript: { _ in })
+                .withSearchEnvironment())
         let window = window(host)
         func pictureEvents(in view: NSView) -> StripEventView? {
             if let view = view as? StripEventView, !view.takesClicks { return view }

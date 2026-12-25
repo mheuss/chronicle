@@ -37,6 +37,12 @@ struct LookbackCopyTests {
         let losAngeles = try #require(TimeZone(identifier: "America/Los_Angeles"))
         #expect(times(midnight - 600_000, midnight + 600_000, in: tokyo) == "Dec 24, 2026 at 11:50 PM to Dec 25, 2026 at 12:10 AM")
         #expect(times(midnight - 600_000, midnight + 600_000, in: losAngeles) == "6:50 AM to 7:10 AM")
+        // 1:10 AM comes twice when the clocks go back.
+        let newYork = try #require(TimeZone(identifier: "America/New_York"))
+        let first: Int64 = 1_793_509_800_000  // 2026-11-01 05:10 UTC
+        #expect(times(first, first + 3_600_000, in: newYork) == "1:10 AM EDT to 1:10 AM EST")
+        #expect(times(first, first + 70 * 60_000, in: newYork) == "1:10 AM EDT to 1:20 AM EST")
+        #expect(times(first, first + 20_000, in: newYork) == "At 1:10 AM")
     }
 
     // MARK: The player's texts
@@ -69,6 +75,41 @@ struct LookbackCopyTests {
             == "Dec 24, 2026 at 2:10:00 PM, not recorded")
         #expect(try utc { LookbackCopy.stripValue(atMs: Self.start, isRecorded: nil, timeZone: $0, locale: $1) }
             == "Dec 24, 2026 at 2:10:00 PM")
+    }
+
+    @Test func aTypedTimeWithNothingRecordedNamesBothTimes() throws {
+        #expect(try utc {
+            LookbackCopy.timeNotice(typedMs: Self.start, openedMs: Self.start + 90_000, timeZone: $0, locale: $1)
+        } == "Nothing was recorded at 2:10:00 PM. Showing 2:11:30 PM.")
+        #expect(try utc {
+            LookbackCopy.timeNotice(typedMs: Self.start, openedMs: Self.start - 86_400_000, timeZone: $0, locale: $1)
+        } == "Nothing was recorded at Dec 24, 2026 at 2:10:00 PM. Showing Dec 23, 2026 at 2:10:00 PM.")
+    }
+
+    @Test func theNoticeNamesTheZonesWhenTheClocksChange() throws {
+        let newYork = try #require(TimeZone(identifier: "America/New_York"))
+        let first: Int64 = 1_793_509_800_000  // 2026-11-01 05:10 UTC
+        let notice = LookbackCopy.timeNotice(
+            typedMs: first, openedMs: first + 3_600_000, timeZone: newYork, locale: Locale(identifier: "en_US"))
+        #expect(notice.replacingOccurrences(of: "\u{202F}", with: " ")
+            == "Nothing was recorded at 1:10:00 AM EDT. Showing 1:10:00 AM EST.")
+    }
+
+    @Test func theTimeBoxSaysWhatItUnderstood() throws {
+        let date = Date(timeIntervalSince1970: Double(Self.start) / 1000)
+        #expect(try utc { LookbackCopy.understood("2:10 pm", as: date, timeZone: $0, locale: $1) ?? "" }
+            == "Thursday, Dec 24, 2026 at 2:10:00 PM")
+        #expect(LookbackCopy.understood("soonish", as: nil) == "Can't read that as a time")
+        #expect(LookbackCopy.understood("  ", as: nil) == nil)
+    }
+
+    @MainActor @Test func theNoticeStandsUnderTheTimeBoxUntilTheTextChanges() {
+        func line(_ notice: String?, typed: Bool) -> String? {
+            TimeEntryBox.line(understood: "a time", notice: notice, hasTypedSinceNotice: typed)
+        }
+        #expect(line("a notice", typed: false) == "a notice")
+        #expect(line("a notice", typed: true) == "a time")
+        #expect(line(nil, typed: false) == "a time")
     }
 
     @Test func eachPictureStateHasItsMessage() throws {

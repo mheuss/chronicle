@@ -22,7 +22,7 @@ struct SearchPaging {
     /// The first page of the current search failed.
     private(set) var searchFailed = false
     /// Goes up each time the first page of a new search lands. The same search
-    /// run again, as when the popover reopens, does not count.
+    /// run again, as when its window opens again, does not count.
     private(set) var searchesLoaded = 0
     /// Goes up each time a reload replaces the list.
     private(set) var reloads = 0

@@ -17,6 +17,8 @@ final class LookbackModel {
     enum Target: Equatable, Sendable {
         case screen(rowId: Int64, displayId: String?, ms: Int64)
         case audio(ms: Int64, segment: PlaybackSegment? = nil)
+        /// The newest picture. `pointer` is the display the pointer is on.
+        case latest(pointer: String?)
     }
 
     enum Phase: Equatable {
@@ -62,6 +64,11 @@ final class LookbackModel {
     private(set) var phase: Phase = .opening
     private(set) var displayId: String?
     private(set) var picture: Picture = .loading
+    /// Says why the player is not at the time the user typed. The next move takes
+    /// it away.
+    private(set) var timeNotice: String?
+    /// Goes up with each notice, so the same text twice is announced twice.
+    private(set) var timeNoticeCount = 0
     /// The last loaded image. It stays up while the next one loads.
     private(set) var image: CGImage?
     /// `image` has every pixel, not only those that Fit needs.
@@ -126,6 +133,8 @@ final class LookbackModel {
     /// Raised by each open, lost connection and close. A reply for an older
     /// one is dropped.
     @ObservationIgnored private var generation = 0
+    /// Counts the closes, so an open that has not begun by then is dropped.
+    @ObservationIgnored private var closes = 0
     /// Raised by each open, move, step, play and pause as well. A check at a
     /// run's end, and a step, stop when it has changed.
     @ObservationIgnored private var intent = 0
@@ -144,6 +153,9 @@ final class LookbackModel {
     @ObservationIgnored private var needsOpening = true
 
     @ObservationIgnored private let soundRequests = NewestRequest()
+    /// A typed time the player has not reached yet. It waits for the day to load,
+    /// or for the player to open.
+    @ObservationIgnored private var typedMs: Int64?
     @ObservationIgnored private(set) var isScrubbing = false
     /// A scrub moved the time, and the sound has not followed.
     @ObservationIgnored private var soundIsElsewhere = false
@@ -196,7 +208,19 @@ final class LookbackModel {
 
     // MARK: Opening and closing
 
+    /// Opens in a task of its own, unless the player closes before it begins.
+    func openSoon(_ target: Target) {
+        let closes = closes
+        Task { if closes == self.closes { await open(target) } }
+    }
+
     func open(_ target: Target) async {
+        typedMs = nil
+        await openAgain(target)
+    }
+
+    /// Keeps a typed time that waits for the player to open.
+    private func openAgain(_ target: Target) async {
         reopen = .target(target)
         switch target {
         case .screen(let rowId, let displayId, let ms):
@@ -205,7 +229,46 @@ final class LookbackModel {
         case .audio(let ms, let segment):
             resultSegment = segment
             await open(at: ms, displayId: nil, rowId: nil, plays: true)
+        case .latest(let pointer):
+            resultSegment = nil
+            await openLatest(pointer: pointer)
         }
+    }
+
+    /// Opens on the newest picture, or on the newest sound when there is none.
+    private func openLatest(pointer: String?) async {
+        release()
+        let mine = generation, now = nowMs
+        phase = .opening
+        displayId = nil
+        clock = LookbackClock(positionMs: now)
+        positionMs = now
+        do {
+            if needsOpening {
+                try await timeline.load(around: now, opening: true)
+            } else {
+                // The held reply can be 30 s old.
+                try await timeline.refresh(around: now)
+            }
+        } catch {
+            guard mine == generation else { return }
+            openingFailed(error)
+            return
+        }
+        guard mine == generation else { return }
+        needsOpening = false
+        let newest = timeline.newestPictures(around: now)
+        let display = DisplayChoice.forLatest(pointer: pointer, main: mainDisplay(), newestPicture: newest)
+        // A run does not hold its own end.
+        let ms = display.flatMap { newest[$0] } ?? timeline.newestMs(around: now).map { $0 - 1 } ?? now
+        await open(at: ms, displayId: display, rowId: nil, plays: false)
+    }
+
+    /// A lost connection leaves the player opening. The next one opens it again.
+    private func openingFailed(_ error: any Error) {
+        // The next open asks the daemon again to leave the player out of captures.
+        needsOpening = true
+        if (error as? IPCError)?.isConnectionLoss != true { phase = .failed(LookbackCopy.couldNotOpen) }
     }
 
     private func open(at ms: Int64, displayId wantedDisplay: String?, rowId: Int64?, plays: Bool) async {
@@ -224,6 +287,7 @@ final class LookbackModel {
             needsOpening = false
             guard timeline.hasRecording else {
                 phase = .nothingRecorded
+                typedMs = nil
                 return
             }
             var display = wantedDisplay
@@ -238,10 +302,7 @@ final class LookbackModel {
             }
         } catch {
             guard mine == generation else { return }
-            // The next open asks the daemon again to leave the player out of captures.
-            needsOpening = true
-            // A lost connection leaves it opening. The next one opens it again.
-            if (error as? IPCError)?.isConnectionLoss != true { phase = .failed(LookbackCopy.couldNotOpen) }
+            openingFailed(error)
             return
         }
         reopen = nil
@@ -259,7 +320,10 @@ final class LookbackModel {
             joinAt: { [weak self] in self?.clockMs ?? 0 })
         loadSound(at: ms)
         showPicture()
+        // Playing drops a typed time.
+        let typedMs = typedMs
         if plays { play() }
+        if let typedMs { goTo(typedMs) }
     }
 
     /// For a result with no display of its own.
@@ -283,7 +347,9 @@ final class LookbackModel {
     }
 
     func close() {
+        closes += 1
         reopen = nil
+        typedMs = nil
         resultSegment = nil
         release()
         loader.empty()
@@ -306,6 +372,7 @@ final class LookbackModel {
         frames = nil
         runEndMs = nil
         removed = nil
+        timeNotice = nil
         isLoadingAhead = false
         loadAheadAfter = .zero
         timelineWantedMs = nil
@@ -340,7 +407,7 @@ final class LookbackModel {
     func tryAgain() async {
         switch reopen {
         case .target(let target):
-            await open(target)
+            await openAgain(target)
         case .position(let ms, let displayId, let rowId):
             // The user can have moved on while there was no connection.
             let at = isAtATime ? clockMs : ms
@@ -373,6 +440,8 @@ final class LookbackModel {
     func play() {
         guard isAtATime, phase != .playing, reopen == nil else { return }
         if case .atBreak = phase { return continueAtNextRun() }
+        timeNotice = nil
+        typedMs = nil
         if soundIsElsewhere { move(to: positionMs, scrubbing: false) }
         endIntent()
         phase = .playing
@@ -387,6 +456,7 @@ final class LookbackModel {
 
     func pause() {
         guard phase == .playing else { return }
+        typedMs = nil
         endIntent()
         sound?.pause()
         stopClock()
@@ -419,6 +489,8 @@ final class LookbackModel {
         positionMs = clockMs
         runEndMs = nil
         removed = nil
+        timeNotice = nil
+        typedMs = nil
         if scrubbing {
             soundIsElsewhere = true
             sound?.pause()
@@ -428,6 +500,38 @@ final class LookbackModel {
         }
         showPicture()
         loadAroundPosition()
+    }
+
+    /// Goes to a typed time, or to the nearest recorded moment with a notice.
+    func goTo(_ ms: Int64) {
+        guard phase != .nothingRecorded else { return }
+        typedMs = ms
+        guard isAtATime, reopen == nil else { return }
+        endIntent()
+        let mine = intent, target = min(max(0, ms), nowMs)
+        Task {
+            do {
+                try await bringTimeline(to: target)
+            } catch {
+                // After a lost connection the player opens again, and then goes there.
+                guard mine == intent, (error as? IPCError)?.isConnectionLoss != true else { return }
+                typedMs = nil
+                // This also ends a scrub that the typed time cut short.
+                if soundIsElsewhere { move(to: positionMs, scrubbing: false) }
+                say(LookbackCopy.couldNotOpen)
+                return
+            }
+            guard mine == intent else { return }
+            let nearest = timeline.nearestRecorded(to: target) ?? target
+            move(to: nearest, scrubbing: false)
+            // The notice shows whole seconds.
+            if abs(nearest - ms) >= 1_000 { say(LookbackCopy.timeNotice(typedMs: ms, openedMs: nearest)) }
+        }
+    }
+
+    private func say(_ notice: String) {
+        timeNotice = notice
+        timeNoticeCount += 1
     }
 
     private func loadAroundPosition() {
@@ -468,11 +572,7 @@ final class LookbackModel {
             while mine == generation, let ms = timelineWantedMs {
                 timelineWantedMs = nil
                 do {
-                    if timeline.isLoaded(at: ms), !timeline.isKnown(at: ms) {
-                        try await timeline.refresh(around: ms)
-                    } else {
-                        try await timeline.load(around: ms, opening: false)
-                    }
+                    try await bringTimeline(to: ms)
                 } catch {
                     if mine == generation, timelineWantedMs == nil { hideOldPicture(after: error) }
                 }
@@ -480,6 +580,15 @@ final class LookbackModel {
             guard mine == generation else { return }
             isLoadingTimeline = false
             showPicture()
+        }
+    }
+
+    /// Loads the day that holds `ms`, again if the last reply ended before it.
+    private func bringTimeline(to ms: Int64) async throws {
+        if timeline.isLoaded(at: ms), !timeline.isKnown(at: ms) {
+            try await timeline.refresh(around: ms)
+        } else {
+            try await timeline.load(around: ms, opening: false)
         }
     }
 
@@ -595,6 +704,8 @@ final class LookbackModel {
     /// where the timeline is not loaded.
     private func endedRun() -> Int64? {
         if let run = timeline.run(at: positionMs) {
+            // A late tick can land in the next run.
+            if let end = runEndMs, end < run.fromMs { return end }
             runEndMs = run.toMs
             return nil
         }
@@ -758,6 +869,7 @@ final class LookbackModel {
     /// Goes to the next picture, or to the one before with a negative count.
     func step(by count: Int) {
         guard isAtATime, count != 0, let displayId, let frames else { return }
+        typedMs = nil
         pause()
         endIntent()
         let mine = intent
@@ -802,7 +914,11 @@ final class LookbackModel {
             var to = forward ? ms + length : ms
             guard from < to, from < nowMs else { return nil }
             do {
-                try await frames.load(fromMs: from, toMs: to, stepMs: 0)
+                guard try await frames.load(fromMs: from, toMs: to, stepMs: 0) else {
+                    // Another range took its place, so it asks again.
+                    guard mine == intent else { return nil }
+                    continue
+                }
             } catch {
                 return nil
             }

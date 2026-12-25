@@ -36,7 +36,7 @@ final class TimelineStore {
     /// Requests are numbered in the order they were sent, so a late reply can't
     /// replace a newer one.
     @ObservationIgnored private var lastRequest = 0
-    /// The block last loaded around. The blocks farthest from it go first.
+    /// The block last loaded around. The blocks farthest from it go first, but never the one that just came.
     @ObservationIgnored private var center: Int64 = 0
 
     init(source: any LookbackSource, now: @escaping @MainActor () -> Date) {
@@ -95,7 +95,9 @@ final class TimelineStore {
         }
         guard let whole, request > blocks[n]?.request ?? 0 else { return }
         blocks[n] = Block(timeline: whole, request: request)
-        while blocks.count > Self.maxBlocks, let farthest = blocks.keys.max(by: { isNearer($0, than: $1) }) {
+        // The one that just came stays, since its caller reads it next.
+        while blocks.count > Self.maxBlocks,
+              let farthest = blocks.keys.filter({ $0 != n }).max(by: { isNearer($0, than: $1) }) {
             blocks[farthest] = nil
         }
     }
@@ -143,6 +145,17 @@ final class TimelineStore {
     func displayIds(around ms: Int64) -> [String] {
         timeline(Self.block(ms))?.displays.map(\.displayId) ?? []
     }
+
+    /// The newest picture of each display that has one, from the reply around `ms`.
+    func newestPictures(around ms: Int64) -> [String: Int64] {
+        let displays = timeline(Self.block(ms))?.displays ?? []
+        return Dictionary(uniqueKeysWithValues: displays.compactMap { display in
+            display.newestPictureMs.map { (display.displayId, $0) }
+        })
+    }
+
+    /// The end of everything recorded, from the reply around `ms`.
+    func newestMs(around ms: Int64) -> Int64? { timeline(Self.block(ms))?.newestMs }
 
     func isRecorded(displayId: String, at ms: Int64) -> Bool {
         display(displayId, in: Self.block(ms))?.recorded.contains { $0.holds(ms) } ?? false

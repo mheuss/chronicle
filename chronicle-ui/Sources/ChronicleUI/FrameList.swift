@@ -92,9 +92,10 @@ final class FrameList {
     // MARK: Loading
 
     /// Loads the range up to the present, at most 24 h of it. Leaves out what is
-    /// already loaded at either end. Returns with less, and no error, when a newer
+    /// already loaded at either end. Returns false, with less loaded, when a newer
     /// range or a reset replaced this one, or after a cancel while it waited.
-    func load(fromMs: Int64, toMs: Int64, stepMs: Int64) async throws {
+    @discardableResult
+    func load(fromMs: Int64, toMs: Int64, stepMs: Int64) async throws -> Bool {
         try await send(Wanted(fromMs: fromMs, toMs: toMs, stepMs: stepMs, kind: .asked))
     }
 
@@ -133,11 +134,12 @@ final class FrameList {
 
     // MARK: One request at a time
 
-    private func send(_ wanted: Wanted) async throws {
+    @discardableResult
+    private func send(_ wanted: Wanted) async throws -> Bool {
         let generation = generation
         if isBusy {
             waiting?.turn.resume(returning: false)
-            guard await withCheckedContinuation({ waiting = (wanted, $0) }) else { return }
+            guard await withCheckedContinuation({ waiting = (wanted, $0) }) else { return false }
         }
         isBusy = true
         defer {
@@ -149,28 +151,28 @@ final class FrameList {
                 isBusy = false
             }
         }
-        guard generation == self.generation, !Task.isCancelled else { return }
-        try await fetch(wanted)
+        guard generation == self.generation, !Task.isCancelled else { return false }
+        return try await fetch(wanted)
     }
 
-    private func fetch(_ wanted: Wanted) async throws {
+    private func fetch(_ wanted: Wanted) async throws -> Bool {
         let end = min(wanted.toMs, nowMs)
         // The edge can have moved while this waited.
         guard let range = wanted.kind == .edge
             ? edgeMs.map({ ClockRange(fromMs: $0, toMs: end) })
             : missing(from: wanted.fromMs, to: end, stepMs: wanted.stepMs),
             range.fromMs < range.toMs
-        else { return }
+        else { return true }
         let toMs = min(range.toMs, range.fromMs + Self.maxRangeMs)
         let generation = generation
         var from = range.fromMs
         while true {
             let page = try await source.getFrames(displayId: displayId, fromMs: from, toMs: toMs, stepMs: wanted.stepMs)
-            guard generation == self.generation else { return }
+            guard generation == self.generation else { return false }
             keep(page, from: from, to: toMs, for: wanted)
-            guard page.more else { return }
+            guard page.more else { return true }
             guard page.completeToMs > from else { throw LookbackError.noProgress }
-            if let next = waiting?.wanted.kind, next == .asked || next.rawValue > wanted.kind.rawValue { return }
+            if let next = waiting?.wanted.kind, next == .asked || next.rawValue > wanted.kind.rawValue { return false }
             from = page.completeToMs
         }
     }
