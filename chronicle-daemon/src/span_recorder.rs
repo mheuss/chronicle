@@ -67,7 +67,7 @@ impl Live {
 
 pub struct SpanRecorder {
     updates: mpsc::UnboundedSender<Vec<SpanUpdate>>,
-    /// A display quiet for this long is frozen.
+    /// A display quiet for this long at a stop is frozen.
     frozen_after: Duration,
     live: Vec<Live>,
     checked: Option<Moment>,
@@ -76,10 +76,13 @@ pub struct SpanRecorder {
 }
 
 impl SpanRecorder {
-    pub fn new(updates: mpsc::UnboundedSender<Vec<SpanUpdate>>, frozen_after: Duration) -> Self {
+    /// `heartbeat` is the time between two stall checks.
+    pub fn new(updates: mpsc::UnboundedSender<Vec<SpanUpdate>>, heartbeat: Duration) -> Self {
         Self {
             updates,
-            frozen_after,
+            // Two frame intervals or more. It is under one heartbeat, so one quiet
+            // check is enough, even one that ran early.
+            frozen_after: heartbeat * 4 / 5,
             live: Vec::new(),
             checked: None,
             extended: None,
@@ -87,22 +90,26 @@ impl SpanRecorder {
         }
     }
 
-    /// Capture started. Opens one span for each display at `began_ms`, or now if
-    /// that is earlier. A real start must pass a time from before its first stream,
-    /// because a display can send pictures while the next one is still starting.
+    /// Capture started. Opens one span for each display. A real start must pass a
+    /// `began` from before its first stream, because a display can send pictures
+    /// while the next one is still starting. The span reaches back only as far as
+    /// the uptime clock moved, so a sleep during the start isn't recorded time.
     pub fn started(
         &mut self,
-        began_ms: i64,
+        began: Moment,
         now: Moment,
         counts: impl Iterator<Item = (u32, u64)>,
     ) {
+        debug_assert!(self.live.is_empty(), "spans left open by the last stop");
+        let took = now.uptime.saturating_duration_since(began.uptime);
+        let start = now.wall_ms - took.as_millis() as i64;
         self.live = counts
             .map(|(display_id, count)| {
                 self.next_key += 1;
                 Live {
                     key: self.next_key,
                     display_id,
-                    start: began_ms.min(now.wall_ms),
+                    start,
                     end: now.wall_ms,
                     count,
                     moved: now,
@@ -122,7 +129,7 @@ impl SpanRecorder {
         if self.clock_stepped(now) {
             log::info!("the wall clock jumped; starting new capture spans");
             self.close_at_last_end(EndReason::ClockChanged);
-            self.started(now.wall_ms, now, counts);
+            self.started(now, now, counts);
             return;
         }
         self.checked = Some(now);
@@ -225,7 +232,7 @@ mod tests {
     use super::*;
 
     const WALL: i64 = 1_700_000_000_000;
-    const FROZEN: Duration = Duration::from_secs(10);
+    const HEARTBEAT: Duration = Duration::from_secs(5);
 
     /// A recorder with a clock the test moves.
     struct Rig {
@@ -239,7 +246,7 @@ mod tests {
         fn started(displays: &[u32]) -> Self {
             let (tx, sent) = mpsc::unbounded_channel();
             let mut rig = Self {
-                recorder: SpanRecorder::new(tx, FROZEN),
+                recorder: SpanRecorder::new(tx, HEARTBEAT),
                 sent,
                 now: Moment {
                     wall_ms: WALL,
@@ -248,7 +255,7 @@ mod tests {
                 counts: displays.iter().map(|&d| (d, 0)).collect(),
             };
             rig.recorder
-                .started(WALL, rig.now, rig.counts.clone().into_iter());
+                .started(rig.now, rig.now, rig.counts.clone().into_iter());
             rig
         }
 
@@ -346,7 +353,7 @@ mod tests {
         rig.tick(&[1]);
         rig.stop(EndReason::Paused);
         rig.pass(20);
-        let began = rig.now.wall_ms;
+        let began = rig.now;
         rig.pass(3);
         rig.recorder
             .started(began, rig.now, rig.counts.clone().into_iter());
@@ -372,20 +379,25 @@ mod tests {
         assert_eq!(found.len(), 1, "{own:?}");
         assert_eq!(
             (found[0].start, found[0].end),
-            (Some(WALL + 5_000), Some(began))
+            (Some(WALL + 5_000), Some(began.wall_ms))
         );
         let reason = Some(BreakReason::Ended(EndReason::Paused));
         assert!(found[0].parts.iter().all(|p| p.reason == reason));
     }
 
     #[test]
-    fn a_clock_set_back_during_a_start_opens_the_span_now() {
-        let mut rig = Rig::started(&[1]);
-        rig.stop(EndReason::Paused);
-        rig.take();
-        rig.recorder
-            .started(WALL + 60_000, rig.now, rig.counts.clone().into_iter());
-        assert_eq!(rig.take(), [(2, 1, 0, 0, None)]);
+    fn a_sleep_or_clock_change_during_a_start_is_not_recorded_time() {
+        for jump in [28_800, -3_600] {
+            let mut rig = Rig::started(&[1]);
+            rig.stop(EndReason::Paused);
+            rig.take();
+            let began = rig.now;
+            rig.pass(3);
+            rig.now.wall_ms += jump * 1_000;
+            rig.recorder
+                .started(began, rig.now, rig.counts.clone().into_iter());
+            assert_eq!(rig.take(), [(2, 1, jump, jump + 3, None)], "jump {jump}");
+        }
     }
 
     #[test]
@@ -398,6 +410,34 @@ mod tests {
         rig.stop(EndReason::Fault);
         let fault = Some(EndReason::Fault);
         assert_eq!(rig.take(), [(1, 1, 0, 15, fault), (2, 2, 0, 5, fault)]);
+    }
+
+    #[test]
+    fn displays_that_freeze_one_check_apart_each_end_where_they_last_moved() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.tick(&[2]);
+        rig.tick(&[]);
+        rig.take();
+        rig.stop(EndReason::Fault);
+        let fault = Some(EndReason::Fault);
+        assert_eq!(rig.take(), [(1, 1, 0, 5, fault), (2, 2, 0, 10, fault)]);
+    }
+
+    #[test]
+    fn a_display_frozen_across_a_clock_change_gets_no_time_after_it() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.now.wall_ms += 3_600_000;
+        rig.tick(&[1]);
+        rig.tick(&[1]);
+        rig.take();
+        rig.stop(EndReason::Fault);
+        let fault = Some(EndReason::Fault);
+        assert_eq!(
+            rig.take(),
+            [(3, 1, 3_610, 3_615, fault), (4, 2, 3_610, 3_610, fault)]
+        );
     }
 
     #[test]
