@@ -28,7 +28,17 @@ enum TimeEntry {
             return date(bare.hour)
         }
         guard let reading = read(text), reading.isWholeText, reading.duration == 0 else { return nil }
-        guard reading.date > now else { return reading.date }
+        let isGuess = hasGuessedHour(text)
+        /// `date`, or that morning when the afternoon was a guess. Nil when both are to come.
+        func past(_ date: Date?) -> Date? {
+            guard let date, date > now else { return date }
+            let hour = calendar.component(.hour, from: date)
+            guard isGuess, hour >= 12, let morning = calendar.date(
+                bySettingHour: hour - 12, minute: calendar.component(.minute, from: date),
+                second: calendar.component(.second, from: date), of: date), morning <= now else { return nil }
+            return morning
+        }
+        if let date = past(reading.date) { return date }
         // A weekday beside a date says nothing more.
         if namesDate(text, calendar: calendar) {
             if namesYear(text, of: reading.date, calendar: calendar) { return reading.date }
@@ -36,9 +46,8 @@ enum TimeEntry {
         }
         if namesWeekday(text, calendar: calendar) {
             // macOS's reader skips to next week for today's weekday.
-            let last = calendar.date(byAdding: .day, value: -7, to: reading.date)
-            guard let last, last > now else { return last }
-            return calendar.date(byAdding: .day, value: -14, to: reading.date)
+            return past(calendar.date(byAdding: .day, value: -7, to: reading.date))
+                ?? calendar.date(byAdding: .day, value: -14, to: reading.date)
         }
         return reading.date
     }
@@ -105,6 +114,14 @@ enum TimeEntry {
             return (h + 12, m, s, true)
         }
         return h < 24 ? (h, m, s, false) : nil
+    }
+
+    nonisolated(unsafe) private static let guessedHour =
+        /(?:^|\s)[1-7]:\d{2}(?::\d{2})?(?!\S)(?!\s*[ap](?:\.?m\.?)?(?:\s|$))/
+
+    /// True when a time beside a date doesn't say which half of the day it is in.
+    private static func hasGuessedHour(_ text: String) -> Bool {
+        text.contains(guessedHour) && words(text).isDisjoint(with: ["afternoon", "evening", "night", "tonight"])
     }
 
     private static func namesWeekday(_ text: String, calendar: Calendar) -> Bool {

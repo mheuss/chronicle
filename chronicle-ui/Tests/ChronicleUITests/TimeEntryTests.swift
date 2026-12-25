@@ -107,6 +107,30 @@ struct TimeEntryTests {
         #expect(read("fri 2.30 pm", as: at(2026, 12, 25, 14, 30)) == at(2026, 12, 18, 14, 30))
     }
 
+    @Test func aGuessedAfternoonBesideADateMeansTheMorningToo() {
+        func read(_ text: String, hour: Int, as date: Date) -> Date? {
+            TimeEntry.time(text, now: at(2026, 12, 25, hour), dayInView: dayInView, calendar: calendar) { _ in
+                TimeEntry.Reading(date: date, duration: 0, isWholeText: true)
+            }
+        }
+        let morning = at(2026, 12, 25, 7, 30), evening = at(2026, 12, 25, 19, 30)
+        #expect(read("dec 25 7:30", hour: 12, as: evening) == morning)
+        #expect(read("today 7:30", hour: 12, as: evening) == morning)
+        #expect(read("friday 7:30", hour: 12, as: at(2027, 1, 1, 19, 30)) == morning)
+        #expect(read("dec 25 7:30", hour: 21, as: evening) == evening)
+        #expect(read("today 7:30", hour: 21, as: evening) == evening)
+        #expect(read("friday 7:30", hour: 21, as: at(2027, 1, 1, 19, 30)) == evening)
+        // Neither has come, so the date moves as it did.
+        #expect(read("dec 25 7:30", hour: 5, as: evening) == at(2025, 12, 25, 19, 30))
+        #expect(read("friday 7:30", hour: 5, as: at(2027, 1, 1, 19, 30)) == at(2026, 12, 18, 19, 30))
+    }
+
+    @Test(arguments: ["today 7:30 pm", "today 7:30pm", "today 7:30 p.m.", "7:30 pm today", "tonight 7:30", "today 7:30 in the evening", "today 19:30"])
+    func aNamedHalfOfTheDayIsKept(text: String) {
+        let evening = at(2026, 12, 24, 19, 30)
+        #expect(read(text, as: evening) == evening)
+    }
+
     /// It is Thursday, 17:00. macOS's reader gives next Thursday.
     @Test func todaysWeekdayWithALaterTimeMeansLastWeek() {
         #expect(read("thursday 6pm", as: at(2026, 12, 31, 18)) == at(2026, 12, 17, 18))
