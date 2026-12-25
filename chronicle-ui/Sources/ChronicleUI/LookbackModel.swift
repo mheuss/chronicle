@@ -294,7 +294,8 @@ final class LookbackModel {
 
     // MARK: Playing
 
-    private var isAtATime: Bool {
+    /// False while nothing is open, so there is no time to move from.
+    var isAtATime: Bool {
         switch phase {
         case .paused, .playing, .atBreak, .atEnd: true
         case .opening, .failed, .nothingRecorded: false

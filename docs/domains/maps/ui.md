@@ -46,7 +46,10 @@
 - chronicle-ui/Sources/ChronicleUI/LookbackClock.swift
 - chronicle-ui/Sources/ChronicleUI/LookbackCopy.swift
 - chronicle-ui/Sources/ChronicleUI/LookbackModel.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackPicture.swift
 - chronicle-ui/Sources/ChronicleUI/LookbackStrip.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackStripView.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackView.swift
 - chronicle-ui/Sources/ChronicleUI/MenuBarIcon.swift
 - chronicle-ui/Sources/ChronicleUI/MicController.swift
 - chronicle-ui/Sources/ChronicleUI/MicRowState.swift
