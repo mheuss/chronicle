@@ -86,7 +86,7 @@ struct SearchPopoverView: View {
             HStack(spacing: 8) {
                 Button {
                     dismiss()
-                    NSApp.activate(ignoringOtherApps: true)
+                    comeForward()
                     openSettings()
                 } label: {
                     Label("Settings…", systemImage: "gear")
@@ -238,9 +238,17 @@ struct SearchPopoverView: View {
 
     private func show(_ target: LookbackModel.Target) {
         Self.show(target, in: lookback, closePopover: { dismiss() }) {
-            NSApp.activate(ignoringOtherApps: true)
+            comeForward()
             openWindow(id: LookbackWindow.id)
         }
+    }
+
+    /// After a click on a minimized window in the Dock and then a screen lock,
+    /// macOS dates every `NSApp.activate` from that click and refuses it as
+    /// expired. The first call clears the old date. Alone it is not always enough.
+    private func comeForward() {
+        NSRunningApplication.current.activate(options: .activateAllWindows)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     /// The popover stays on top of a window it opens, so it has to be closed.
