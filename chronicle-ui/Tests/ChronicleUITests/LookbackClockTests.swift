@@ -36,4 +36,23 @@ struct LookbackClockTests {
         clock.start(at: .zero)
         #expect(clock.position(at: .seconds(3)) == 6_000)
     }
+
+    @Test func aMoveLeavesAStoppedClockStopped() {
+        var clock = LookbackClock(positionMs: 0)
+        clock.move(to: 60_000, at: .seconds(5))
+        #expect(!clock.isRunning)
+        #expect(clock.position(at: .seconds(9)) == 60_000)
+    }
+
+    @Test func anEarlierUptimeDoesNotRunItBackward() {
+        var clock = LookbackClock(positionMs: 1_000)
+        clock.start(at: .seconds(10))
+        #expect(clock.position(at: .seconds(9)) == 1_000)
+    }
+
+    @Test func aRealClockTimeKeepsItsMilliseconds() {
+        var clock = LookbackClock(positionMs: 1_800_000_000_001)
+        clock.start(at: .zero)
+        #expect(clock.position(at: .microseconds(1_600)) == 1_800_000_000_003)
+    }
 }
