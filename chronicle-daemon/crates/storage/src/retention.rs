@@ -234,6 +234,13 @@ fn run_cleanup_with_pause(
     stats.bytes_freed += audio.freed;
     if audio.stopped {
         stats.outcome = CleanupOutcome::StopObserved;
+        return Ok(stats);
+    }
+
+    let spans = cleanup_spans(conn, window, stop, &mut before_batch)?;
+    stats.capture_spans_deleted += spans.deleted;
+    if spans.stopped {
+        stats.outcome = CleanupOutcome::StopObserved;
     }
 
     Ok(stats)
@@ -360,6 +367,47 @@ fn cleanup_media(
         freed,
         stopped: false,
     })
+}
+
+/// Delete the capture spans that ended before the cutoff, by the batch rules of
+/// `cleanup_media`. Spans have no files. A span that crosses the cutoff stays.
+fn cleanup_spans(
+    conn: &Connection,
+    window: &mut RunWindow,
+    stop: &StopSignal,
+    before_batch: &mut dyn FnMut(),
+) -> Result<TableCleanup> {
+    let mut out = TableCleanup {
+        deleted: 0,
+        freed: 0,
+        stopped: false,
+    };
+    loop {
+        before_batch();
+        if stop() {
+            out.stopped = true;
+            return Ok(out);
+        }
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let Some(cutoff) = window.next_cutoff(&tx)? else {
+            return Ok(out);
+        };
+        let count = tx.execute(
+            "DELETE FROM capture_spans WHERE id IN (
+                 SELECT id FROM capture_spans WHERE end_timestamp < ?1
+                 ORDER BY end_timestamp, id LIMIT ?2)",
+            params![cutoff, CLEANUP_BATCH_SIZE as i64],
+        )?;
+        tx.commit()?;
+        out.deleted += count;
+        if count < CLEANUP_BATCH_SIZE {
+            return Ok(out);
+        }
+        if stop() {
+            out.stopped = true;
+            return Ok(out);
+        }
+    }
 }
 
 /// Walk media directories and delete files not tracked in the database.
@@ -2056,7 +2104,7 @@ mod tests {
         // more pre-batch check before its own empty SELECT.
         assert_eq!(
             calls.load(AtomicOrdering::Relaxed),
-            2 * 2 + 1 + 1,
+            2 * 2 + 1 + 1 + 1,
             "two calls per committed batch, plus one per empty probe — pinned \
              exactly, because an upper bound would admit a cached predicate"
         );
@@ -2091,12 +2139,13 @@ mod tests {
         })
         .unwrap();
 
-        // The last two come before the empty screenshot batch and the audio one.
+        // The last three come before the empty screenshot batch, the audio one
+        // and the span one.
         assert_eq!(
             left.into_inner(),
-            [2 * CLEANUP_BATCH_SIZE, CLEANUP_BATCH_SIZE, 0, 0]
+            [2 * CLEANUP_BATCH_SIZE, CLEANUP_BATCH_SIZE, 0, 0, 0]
         );
-        assert_eq!(surviving_audio(&conn), 4);
+        assert_eq!(surviving_audio(&conn), 5);
     }
 
     #[test]
@@ -2139,6 +2188,192 @@ mod tests {
 
         assert_eq!(stats.screenshots_deleted, 1);
         assert_eq!(surviving_audio(&conn), 1);
+    }
+
+    /// Spans on one display that ended `age_days` ago, a millisecond apart.
+    fn insert_aged_spans(conn: &Connection, age_days: i64, count: usize) {
+        let end = now_millis() - age_days * 86_400 * 1000;
+        let rows: Vec<crate::SpanWrite> = (0..count as i64)
+            .map(|i| crate::SpanWrite {
+                id: None,
+                display_id: "1".into(),
+                start: end - i - 1_000,
+                end: end - i,
+                reason: Some(crate::screen_timeline::EndReason::Paused),
+            })
+            .collect();
+        crate::capture_spans::write(conn, &rows).unwrap();
+    }
+
+    fn surviving_spans(conn: &Connection) -> usize {
+        conn.query_row("SELECT COUNT(*) FROM capture_spans", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap() as usize
+    }
+
+    #[test]
+    fn old_spans_go_and_one_across_the_cutoff_stays() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        insert_aged_spans(&conn, 100, CLEANUP_BATCH_SIZE + 1);
+        insert_aged_spans(&conn, 1, 1);
+        conn.execute(
+            "UPDATE capture_spans SET start_timestamp = 0 WHERE id = (
+                 SELECT MAX(id) FROM capture_spans)",
+            [],
+        )
+        .unwrap();
+        let never: StopSignal = Arc::new(|| false);
+
+        let stats = run_cleanup_with_pause(&conn, &mgr, &mut month(), &never, &|| ()).unwrap();
+
+        assert_eq!(stats.capture_spans_deleted, CLEANUP_BATCH_SIZE + 1);
+        assert_eq!(stats.outcome, CleanupOutcome::Completed);
+        assert_eq!(surviving_spans(&conn), 1);
+    }
+
+    #[test]
+    fn a_stopped_run_leaves_the_newest_spans() {
+        let conn = setup_db();
+        insert_aged_spans(&conn, 100, CLEANUP_BATCH_SIZE + 1);
+        let newest = "SELECT MAX(end_timestamp) FROM capture_spans";
+        let last = || conn.query_row(newest, [], |r| r.get::<_, i64>(0)).unwrap();
+        let before = last();
+        let found = cleanup_spans(&conn, &mut month(), &stop_after(1), &mut || ()).unwrap();
+        assert!(found.stopped);
+        assert_eq!((surviving_spans(&conn), last()), (1, before));
+    }
+
+    #[test]
+    fn a_span_that_ends_at_the_cutoff_stays() {
+        let conn = setup_db();
+        let mut window = month();
+        let cutoff = window.cutoff.unwrap();
+        insert_aged_spans(&conn, 100, 2);
+        for (id, end) in [(1, cutoff), (2, cutoff - 1)] {
+            conn.execute(
+                "UPDATE capture_spans SET end_timestamp = ?1 WHERE id = ?2",
+                [end, id],
+            )
+            .unwrap();
+        }
+        let never: StopSignal = Arc::new(|| false);
+        let found = cleanup_spans(&conn, &mut window, &never, &mut || ()).unwrap();
+        assert_eq!((found.deleted, surviving_spans(&conn)), (1, 1));
+    }
+
+    #[test]
+    fn forever_picked_after_the_last_audio_batch_saves_the_spans() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        insert_aged_audio(&conn, 100);
+        insert_aged_spans(&conn, 100, 1);
+        let never: StopSignal = Arc::new(|| false);
+
+        let stats = run_cleanup_with_pause(&conn, &mgr, &mut month(), &never, &|| {
+            if surviving_audio(&conn) == 0 {
+                conn.execute(
+                    "UPDATE config SET value = '0' WHERE key = 'retention_days'",
+                    [],
+                )
+                .unwrap();
+            }
+        })
+        .unwrap();
+
+        assert_eq!(stats.audio_segments_deleted, 1);
+        assert_eq!(surviving_spans(&conn), 1);
+    }
+
+    #[test]
+    fn a_longer_period_picked_during_the_run_saves_newer_spans() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        insert_aged_audio(&conn, 100);
+        insert_aged_spans(&conn, 100, 1);
+        insert_aged_spans(&conn, 40, 1);
+        let never: StopSignal = Arc::new(|| false);
+
+        let stats = run_cleanup_with_pause(&conn, &mgr, &mut month(), &never, &|| {
+            conn.execute(
+                "UPDATE config SET value = '60' WHERE key = 'retention_days'",
+                [],
+            )
+            .unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(stats.capture_spans_deleted, 1);
+        assert_eq!(surviving_spans(&conn), 1);
+    }
+
+    #[test]
+    fn a_stop_ends_the_span_batches() {
+        // Two empty tables take one check each. The next three are the first
+        // span batch before and after, and the second batch before.
+        for (checks, deleted) in [(2, 0), (3, 1), (4, 1)] {
+            let conn = setup_db();
+            let (_dir, mgr) = temp_media_mgr();
+            insert_aged_spans(&conn, 100, CLEANUP_BATCH_SIZE * 2);
+            let stats =
+                run_cleanup_with_pause(&conn, &mgr, &mut month(), &stop_after(checks), &|| ())
+                    .unwrap();
+            assert_eq!(stats.outcome, CleanupOutcome::StopObserved, "{checks}");
+            assert_eq!(
+                stats.capture_spans_deleted,
+                deleted * CLEANUP_BATCH_SIZE,
+                "{checks}"
+            );
+        }
+    }
+
+    /// The stop turns false again, so only the early return spares the span.
+    #[test]
+    fn an_audio_table_stop_does_not_fall_through_to_spans() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        insert_aged_audio(&conn, 100);
+        insert_aged_spans(&conn, 100, 1);
+        let checks = AtomicUsize::new(0);
+        // The empty screenshot table takes the first check.
+        let stop: StopSignal = Arc::new(move || checks.fetch_add(1, AtomicOrdering::Relaxed) == 1);
+        let stats = run_cleanup_with_pause(&conn, &mgr, &mut month(), &stop, &|| ()).unwrap();
+        assert_eq!(stats.outcome, CleanupOutcome::StopObserved);
+        assert_eq!(surviving_spans(&conn), 1);
+    }
+
+    #[test]
+    fn a_span_batch_waits_for_the_lock_and_reads_the_setting_again() {
+        let (dir, mgr) = temp_media_mgr();
+        let open = || {
+            let conn = Connection::open(dir.path().join("t.db")).unwrap();
+            schema::setup_connection(&conn).unwrap();
+            conn
+        };
+        let writer = open();
+        schema::migrate(&writer).unwrap();
+        insert_aged_spans(&writer, 100, 1);
+        let conn = open();
+        writer
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 UPDATE config SET value = '0' WHERE key = 'retention_days';",
+            )
+            .unwrap();
+        let mut window = month();
+        std::thread::scope(|scope| {
+            let run = scope.spawn(move || {
+                conn.pragma_update(None, "busy_timeout", 60_000).unwrap();
+                let never: StopSignal = Arc::new(|| false);
+                cleanup_spans(&conn, &mut window, &never, &mut || ()).unwrap()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            writer.execute_batch("COMMIT").unwrap();
+            assert_eq!(run.join().unwrap().deleted, 0);
+        });
+        drop(mgr);
+        assert_eq!(surviving_spans(&writer), 1);
     }
 
     #[test]
@@ -2233,8 +2468,9 @@ mod tests {
             pauses.set(pauses.get() + 1)
         })
         .unwrap();
-        // Three screenshot batches and two audio ones, each table's last empty.
-        assert_eq!(pauses.get(), 4);
+        // Three screenshot batches, two audio ones and one for spans, each
+        // table's last empty.
+        assert_eq!(pauses.get(), 5);
     }
 
     /// The run is empty, so its two batches take almost no time of their own.

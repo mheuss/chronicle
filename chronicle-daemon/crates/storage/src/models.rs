@@ -267,6 +267,8 @@ pub struct CleanupStats {
     pub screenshots_deleted: usize,
     /// Number of audio segment records deleted.
     pub audio_segments_deleted: usize,
+    /// Number of capture spans deleted.
+    pub capture_spans_deleted: usize,
     /// Total bytes freed from disk.
     pub bytes_freed: u64,
     /// How the run ended.
@@ -344,6 +346,7 @@ mod tests {
         let stats = CleanupStats::default();
         assert_eq!(stats.screenshots_deleted, 0);
         assert_eq!(stats.audio_segments_deleted, 0);
+        assert_eq!(stats.capture_spans_deleted, 0);
         assert_eq!(stats.bytes_freed, 0);
     }
 }
