@@ -794,7 +794,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // refresher task below ticks every 30 s; without this prime, the first
     // `Status` request that lands during boot would see Default zeros. The disk
     // use is the total saved by an earlier run, and the refresher corrects it.
-    // With none saved, this walks the media folders once.
+    // With none saved, or a saved 0, this walks the media folders once.
     {
         let snapshot = match storage.status().await {
             Ok(s) => crate::ipc_handler::StorageStatusSnapshot {

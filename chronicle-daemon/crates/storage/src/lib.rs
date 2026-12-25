@@ -792,7 +792,7 @@ impl Storage {
     }
 
     /// The size of the media folders. Walks them only when this process has no
-    /// total yet and none was saved.
+    /// total yet and no saved one above 0 can be read.
     async fn media_bytes(&self) -> Result<u64> {
         if let Some(bytes) = self.media_total.bytes() {
             return Ok(bytes);
@@ -810,7 +810,7 @@ impl Storage {
         let started = std::time::Instant::now();
         self.refresh_media_total().await;
         log::info!(
-            "No disk use was saved, so the media folders were walked first: {:.1} s",
+            "No usable disk use was saved, so the media folders were walked first: {:.1} s",
             started.elapsed().as_secs_f64()
         );
         Ok(self.media_total.bytes().unwrap_or(0))
