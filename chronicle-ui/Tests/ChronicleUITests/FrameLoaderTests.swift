@@ -218,6 +218,47 @@ struct FrameLoaderTests {
         #expect(shown.paths.isEmpty)
     }
 
+    @Test func emptyDropsThePicturesHeld() async {
+        let loader = loader()
+        show("a", in: loader)
+        await started(["a"])
+        decoder.finish("a")
+        _ = await waitUntil { shown.paths == ["a"] }
+        loader.empty()
+        #expect(loader.heldBytes == 0)
+        show("a", in: loader)
+        await started(["a", "a"])
+        #expect(decoder.started == ["a", "a"])
+        #expect(shown.paths == ["a"])
+        decoder.finish("a")
+    }
+
+    /// `b` starts once `a` has landed, so the size is read after that.
+    @Test func aDecodeRunningAtAnEmptyPutsNothingBack() async {
+        let loader = loader()
+        loader.prepare([request("a"), request("x")])
+        await started(["a", "x"])
+        loader.empty()
+        show("b", in: loader)
+        decoder.finish("a")
+        await started(["a", "x", "b"])
+        #expect(decoder.started == ["a", "x", "b"])
+        #expect(loader.heldBytes == 0)
+        for path in ["x", "b"] { decoder.finish(path) }
+    }
+
+    @Test func aPictureAskedForAgainAfterAnEmptyIsDeliveredAndHeld() async {
+        let loader = loader()
+        show("a", in: loader)
+        await started(["a"])
+        loader.empty()
+        show("a", in: loader)
+        decoder.finish("a")
+        #expect(await waitUntil { shown.paths == ["a"] })
+        #expect(loader.heldBytes == 400)
+        #expect(decoder.started == ["a"])
+    }
+
     @Test func aPictureToShowGoesBeforeOnesDecodedAhead() async {
         let loader = loader()
         loader.prepare([request("n1"), request("n2"), request("n3")])

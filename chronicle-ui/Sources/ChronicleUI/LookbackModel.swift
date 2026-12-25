@@ -264,6 +264,7 @@ final class LookbackModel {
     func close() {
         reopen = nil
         release()
+        loader.empty()
         needsOpening = true
         actualSize = false
         phase = .opening
