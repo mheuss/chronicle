@@ -133,6 +133,8 @@ final class LookbackModel {
     /// Raised by each open, lost connection and close. A reply for an older
     /// one is dropped.
     @ObservationIgnored private var generation = 0
+    /// Counts the closes, so an open that has not begun by then is dropped.
+    @ObservationIgnored private var closes = 0
     /// Raised by each open, move, step, play and pause as well. A check at a
     /// run's end, and a step, stop when it has changed.
     @ObservationIgnored private var intent = 0
@@ -205,6 +207,12 @@ final class LookbackModel {
     }
 
     // MARK: Opening and closing
+
+    /// Opens in a task of its own, unless the player closes before it begins.
+    func openSoon(_ target: Target) {
+        let closes = closes
+        Task { if closes == self.closes { await open(target) } }
+    }
 
     func open(_ target: Target) async {
         typedMs = nil
@@ -339,6 +347,7 @@ final class LookbackModel {
     }
 
     func close() {
+        closes += 1
         reopen = nil
         typedMs = nil
         resultSegment = nil
@@ -695,6 +704,8 @@ final class LookbackModel {
     /// where the timeline is not loaded.
     private func endedRun() -> Int64? {
         if let run = timeline.run(at: positionMs) {
+            // A late tick can land in the next run.
+            if let end = runEndMs, end < run.fromMs { return end }
             runEndMs = run.toMs
             return nil
         }
@@ -903,7 +914,11 @@ final class LookbackModel {
             var to = forward ? ms + length : ms
             guard from < to, from < nowMs else { return nil }
             do {
-                try await frames.load(fromMs: from, toMs: to, stepMs: 0)
+                guard try await frames.load(fromMs: from, toMs: to, stepMs: 0) else {
+                    // Another range took its place, so it asks again.
+                    guard mine == intent else { return nil }
+                    continue
+                }
             } catch {
                 return nil
             }

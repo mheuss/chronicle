@@ -608,6 +608,23 @@ struct LookbackModelRunTests {
         #expect(w.model.phase == .playing)
     }
 
+    @Test func aLateTickDoesNotRunThroughABreak() async {
+        w.runs = [range(-60_000, 10_000), range(21_000, 200_000)]
+        w.displays = ["1": w.runs]
+        await w.openAudio()
+        await w.advance(9_900)
+        #expect(w.at == 9_900)
+        await w.advance(12_000)
+        #expect(w.model.phase == .atBreak(continueAtMs: B + 21_000))
+        #expect(w.at == 10_000)
+        w.model.continueAtNextRun()
+        await w.settle()
+        await w.advance(0)
+        await w.advance(100)
+        #expect(w.model.phase == .playing)
+        #expect(w.at == 21_100)
+    }
+
     @Test func soundWithNoPictureKeepsPlaying() async {
         w.displays = ["1": [range(-60_000, 5_000)]]
         w.sounds = w.runs
@@ -1158,6 +1175,22 @@ struct LookbackModelPictureTests {
         #expect(w.at == 300_000)
     }
 
+    @Test(arguments: [1, -1]) func aRefreshInTheMiddleOfAStepSkipsNothing(count: Int) async {
+        await w.openScreen(-300_000)
+        let held = HeldRead()
+        w.source.heldFrames = [w.source.frameAsks.count: held]
+        w.model.move(to: B + 300_000, scrubbing: false)
+        await w.settle()
+        w.model.step(by: count)
+        await w.settle()
+        // It finds no picture, and its range takes the place of the step's.
+        let refresh = Task { await w.model.refreshLive() }
+        await w.settle()
+        await held.release()
+        await refresh.value
+        #expect(await waitUntil { w.at == 300_000 + Int64(count) * 2_000 })
+    }
+
     @Test func aStepPassesAPictureThatStoodForLong() async {
         w.source.frames = { ask in
             let frames = [(Int64(0), Int64(1_800_000)), (1_800_000, 1_802_000)].map { from, to in
@@ -1487,6 +1520,19 @@ struct LookbackModelErrorTests {
         w.displays = [:]
         await w.openAudio()
         #expect(w.model.phase == .nothingRecorded)
+    }
+
+    @Test func anOpenThatHasNotBegunIsDroppedByAClose() async {
+        w.sounds = w.runs
+        w.model.openSoon(.audio(ms: B))
+        w.model.close()
+        await w.settle()
+        #expect(w.source.timelineAsks.isEmpty)
+        #expect(w.model.phase == .opening)
+        #expect(w.players.isEmpty)
+        w.model.openSoon(.audio(ms: B))
+        await w.settle()
+        #expect(w.model.phase == .playing)
     }
 
     @Test func closeStopsSoundAndDropsLateReplies() async {

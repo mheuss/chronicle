@@ -33,7 +33,11 @@ enum LookbackCopy {
         case (let from?, let to?):
             let style = calendar.isDate(date(from), inSameDayAs: date(to)) ? time : day
             let start = date(from).formatted(style), end = date(to).formatted(style)
-            return start == end ? "At \(start)" : "\(start) to \(end)"
+            guard start == end else { return "\(start) to \(end)" }
+            guard to - from >= 60_000 else { return "At \(start)" }
+            // When the clocks go back, an hour comes twice.
+            let zoned = style.timeZone(.specificName(.short))
+            return "\(date(from).formatted(zoned)) to \(date(to).formatted(zoned))"
         case (let from?, nil): return "From \(date(from).formatted(day))"
         case (nil, let to?): return "Until \(date(to).formatted(day))"
         case (nil, nil): return nil

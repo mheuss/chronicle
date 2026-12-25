@@ -109,7 +109,7 @@ struct LookbackWindow: View {
         guard let target = requests.take() else { return }
         tookRequest = true
         wantedFocus = if case .latest = target { .timeBox } else { .strip }
-        Task { await model.open(target) }
+        model.openSoon(target)
     }
 
     /// False while the window is covered or in the Dock.
