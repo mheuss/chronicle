@@ -115,7 +115,7 @@ extension LookbackKeyTests {
 
     @Test(arguments: [.space, .leftArrow, .rightArrow, "+", "=", "-"] as [KeyEquivalent])
     func everyKeyIsLeftToATextBox(key: KeyEquivalent) {
-        #expect(response(key, stripHasFocus: false, isTyping: true) == .ignore)
+        #expect(response(key, isTyping: true) == .ignore)
     }
 
     @Test func spaceIsLeftToAFocusedButton() {
@@ -320,7 +320,7 @@ struct StripEventTests {
         #expect(await w.shows(0))
         let host = NSHostingView(
             rootView: LookbackView(
-                model: w.model, isConnected: true, wantsTimeBox: .constant(false), retry: {}, openTranscript: { _ in })
+                model: w.model, isConnected: true, wantedFocus: .constant(nil), retry: {}, openTranscript: { _ in })
                 .withSearchEnvironment())
         let window = window(host)
         func pictureEvents(in view: NSView) -> StripEventView? {

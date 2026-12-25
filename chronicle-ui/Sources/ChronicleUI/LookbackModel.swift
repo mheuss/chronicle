@@ -65,6 +65,8 @@ final class LookbackModel {
     /// Says why the player is not at the time the user typed. The next move takes
     /// it away.
     private(set) var timeNotice: String?
+    /// Goes up with each notice, so the same text twice is announced twice.
+    private(set) var timeNoticeCount = 0
     /// The last loaded image. It stays up while the next one loads.
     private(set) var image: CGImage?
     /// `image` has every pixel, not only those that Fit needs.
@@ -137,6 +139,8 @@ final class LookbackModel {
     @ObservationIgnored private var needsOpening = true
 
     @ObservationIgnored private let soundRequests = NewestRequest()
+    /// A time typed while the player could not go there yet.
+    @ObservationIgnored private var typedMs: Int64?
     @ObservationIgnored private(set) var isScrubbing = false
     /// A scrub moved the time, and the sound has not followed.
     @ObservationIgnored private var soundIsElsewhere = false
@@ -188,6 +192,12 @@ final class LookbackModel {
     // MARK: Opening and closing
 
     func open(_ target: Target) async {
+        typedMs = nil
+        await openAgain(target)
+    }
+
+    /// Keeps a typed time that waits for the player to open.
+    private func openAgain(_ target: Target) async {
         reopen = .target(target)
         switch target {
         case .screen(let rowId, let displayId, let ms):
@@ -279,6 +289,7 @@ final class LookbackModel {
         loadSound(at: ms)
         showPicture()
         if plays { play() }
+        if let typedMs { goTo(typedMs) }
     }
 
     /// For a result with no display of its own.
@@ -303,6 +314,7 @@ final class LookbackModel {
 
     func close() {
         reopen = nil
+        typedMs = nil
         release()
         needsOpening = true
         actualSize = false
@@ -358,7 +370,7 @@ final class LookbackModel {
     func tryAgain() async {
         switch reopen {
         case .target(let target):
-            await open(target)
+            await openAgain(target)
         case .position(let ms, let displayId, let rowId):
             // The user can have moved on while there was no connection.
             let at = isAtATime ? clockMs : ms
@@ -439,6 +451,7 @@ final class LookbackModel {
         runEndMs = nil
         removed = nil
         timeNotice = nil
+        typedMs = nil
         if scrubbing {
             soundIsElsewhere = true
             sound?.pause()
@@ -452,7 +465,11 @@ final class LookbackModel {
 
     /// Goes to a typed time, or to the nearest recorded moment with a notice.
     func goTo(_ ms: Int64) {
-        guard isAtATime, reopen == nil else { return }
+        guard isAtATime, reopen == nil else {
+            typedMs = ms
+            return
+        }
+        typedMs = nil
         endIntent()
         let mine = intent, target = min(max(0, ms), nowMs)
         Task {
@@ -462,15 +479,20 @@ final class LookbackModel {
                 guard mine == intent else { return }
                 // This also ends a scrub that the typed time cut short.
                 if soundIsElsewhere { move(to: positionMs, scrubbing: false) }
-                timeNotice = LookbackCopy.couldNotOpen
+                say(LookbackCopy.couldNotOpen)
                 return
             }
             guard mine == intent else { return }
             let nearest = timeline.nearestRecorded(to: target) ?? target
             move(to: nearest, scrubbing: false)
             // The notice shows whole seconds.
-            if abs(nearest - ms) >= 1_000 { timeNotice = LookbackCopy.timeNotice(typedMs: ms, openedMs: nearest) }
+            if abs(nearest - ms) >= 1_000 { say(LookbackCopy.timeNotice(typedMs: ms, openedMs: nearest)) }
         }
+    }
+
+    private func say(_ notice: String) {
+        timeNotice = notice
+        timeNoticeCount += 1
     }
 
     private func loadAroundPosition() {

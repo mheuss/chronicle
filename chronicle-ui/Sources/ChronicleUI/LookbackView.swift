@@ -60,8 +60,10 @@ struct LookbackView: View {
     let model: LookbackModel
     /// Nothing can load or play without the daemon.
     let isConnected: Bool
-    /// "Look Back" opened the player, so the "Go to" box takes the focus once.
-    @Binding var wantsTimeBox: Bool
+    enum FocusPlace { case strip, timeBox }
+
+    /// Where a request from outside the window puts the focus, once.
+    @Binding var wantedFocus: FocusPlace?
     let retry: @MainActor () -> Void
     let openTranscript: @MainActor (PlaybackSegment) -> Void
     @State private var strip: StripControl
@@ -74,12 +76,12 @@ struct LookbackView: View {
     @Environment(\.displayScale) private var displayScale
 
     init(
-        model: LookbackModel, isConnected: Bool, wantsTimeBox: Binding<Bool>, retry: @escaping @MainActor () -> Void,
+        model: LookbackModel, isConnected: Bool, wantedFocus: Binding<FocusPlace?>, retry: @escaping @MainActor () -> Void,
         openTranscript: @escaping @MainActor (PlaybackSegment) -> Void
     ) {
         self.model = model
         self.isConnected = isConnected
-        _wantsTimeBox = wantsTimeBox
+        _wantedFocus = wantedFocus
         self.retry = retry
         self.openTranscript = openTranscript
         _strip = State(initialValue: StripControl(model: model))
@@ -120,11 +122,11 @@ struct LookbackView: View {
         .onChange(of: model.isAtATime, initial: true) {
             placeFocus()
         }
-        .onChange(of: wantsTimeBox) { placeFocus() }
+        .onChange(of: wantedFocus) { if wantedFocus != nil { placeFocus() } }
         .onChange(of: displayScale) { fit(pictureSize) }
-        .onChange(of: model.timeNotice) { _, notice in
+        .onChange(of: model.timeNoticeCount) {
             // The focus stays in the box, so VoiceOver would not reach the notice.
-            if let notice { AccessibilityNotification.Announcement(notice).post() }
+            if let notice = model.timeNotice { AccessibilityNotification.Announcement(notice).post() }
         }
     }
 
@@ -168,20 +170,30 @@ struct LookbackView: View {
 
     private func placeFocus() {
         guard model.isAtATime else { return }
-        if wantsTimeBox {
-            wantsTimeBox = false
-            timeBoxHasFocus = true
-        } else if !isInABox {
-            focusStrip()
+        switch wantedFocus {
+        case .strip: focusStrip()
+        case .timeBox: timeBoxHasFocus = true
+        case nil: if !isInABox { focusStrip() }
         }
+        wantedFocus = nil
     }
 
     private func open(_ hit: SearchHit) {
         guard let target = SearchPopoverView.target(for: hit) else { return }
+        // The list keeps the focus.
+        wantedFocus = nil
         Task { await model.open(target) }
     }
 
-    private func focusStrip() { stripHasFocus = true }
+    private func focusStrip() {
+        if model.isAtATime {
+            stripHasFocus = true
+        } else {
+            // There is no strip to go to.
+            timeBoxHasFocus = false
+            searchFocus = nil
+        }
+    }
 
     private func fit(_ size: CGSize) {
         let pixels = Int((max(size.width, size.height) * displayScale).rounded())

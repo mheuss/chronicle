@@ -18,6 +18,7 @@ struct TimeEntryBox: View {
                 Button("Go to") { hasFocus = true }
                     .buttonStyle(.plain)
                     .keyboardShortcut("l", modifiers: .command)
+                    .focusable(false)
                     .accessibilityHidden(true)
                 TextField("Go to", text: $text, prompt: Text(verbatim: "2:30 pm"))
                     .labelsHidden()

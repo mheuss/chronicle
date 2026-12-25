@@ -239,6 +239,7 @@ struct SearchPanel: View {
                         Button("Search") { focus = .field }
                             .buttonStyle(.plain)
                             .keyboardShortcut("f", modifiers: .command)
+                            .focusable(false)
                             .accessibilityHidden(true)
                     }
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)

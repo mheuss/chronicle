@@ -44,12 +44,38 @@ struct TimeEntryTests {
         #expect(read("14:30:15") == at(2026, 12, 20, 14, 30, 15))
     }
 
-    @Test(arguments: ["2.30 pm", "14h30"]) func otherBareTimesMeanTheDayInViewToo(text: String) {
+    @Test(arguments: ["2.30 pm", "14h30", "2:30p", "2:30 p.m.", "at 2:30 pm", "2:30"]) func otherBareTimesMeanTheDayInViewToo(text: String) {
         #expect(read(text) == at(2026, 12, 20, 14, 30))
     }
 
     @Test(arguments: ["9 o'clock", "9 o\u{2019}clock"]) func oClockMeansTheDayInView(text: String) {
         #expect(read(text) == at(2026, 12, 20, 9))
+    }
+
+    /// As in macOS's reader when a date stands beside the time. The time of day
+    /// it is typed must not matter.
+    @Test(arguments: [3, 12, 17, 22]) func aTimeWithNoAmOrPmIsTheSameAllDay(hour: Int) {
+        func read(_ text: String) -> Date? {
+            TimeEntry.time(text, now: at(2026, 12, 24, hour), dayInView: dayInView, calendar: calendar)
+        }
+        #expect(read("10:15") == at(2026, 12, 20, 10, 15))
+        #expect(read("8:15") == at(2026, 12, 20, 8, 15))
+        #expect(read("7:15") == at(2026, 12, 20, 19, 15))
+        #expect(read("1 o'clock") == at(2026, 12, 20, 13))
+        #expect(read("07:15") == at(2026, 12, 20, 7, 15))
+        #expect(read("0:15") == at(2026, 12, 20, 0, 15))
+        #expect(read("12:15") == at(2026, 12, 20, 12, 15))
+        #expect(read("12:15 am") == at(2026, 12, 20, 0, 15))
+        #expect(read("12 pm") == at(2026, 12, 20, 12))
+    }
+
+    @Test(arguments: ["25:00", "10:75", "14:30 pm", "0 am", "14", "13 o'clock pm"]) func aTimeThatIsNoneIsNotRead(text: String) {
+        #expect(read(text) == nil)
+    }
+
+    @Test func aDottedDateIsNotATime() {
+        #expect(read("03.12.26", as: at(2026, 3, 12, 12)) == at(2026, 3, 12, 12))
+        #expect(read("12.30.26", as: at(2026, 12, 30, 12)) == at(2026, 12, 30, 12))
     }
 
     @Test func aFullDateIsReadAsWritten() {
@@ -65,6 +91,29 @@ struct TimeEntryTests {
         #expect(read("friday", as: at(2026, 12, 25, 12)) == at(2026, 12, 18, 12))
         #expect(read("mon 10am", as: at(2026, 12, 28, 10)) == at(2026, 12, 21, 10))
         #expect(read("last friday 3pm", as: at(2026, 12, 18, 15)) == at(2026, 12, 18, 15))
+        #expect(read("on monday", as: at(2026, 12, 28, 12)) == at(2026, 12, 21, 12))
+        #expect(read("fri 2.30 pm", as: at(2026, 12, 25, 14, 30)) == at(2026, 12, 18, 14, 30))
+    }
+
+    @Test func aWeekdayBesideADateDoesNotCount() {
+        #expect(read("fri mar 6", as: at(2027, 3, 6, 12)) == at(2026, 3, 6, 12))
+        #expect(read("wed 12/30", as: at(2026, 12, 30, 12)) == at(2025, 12, 30, 12))
+        #expect(read("wed 12.30.26", as: at(2026, 12, 30, 12)) == at(2026, 12, 30, 12))
+        #expect(read("tue dec 29 2026", as: at(2026, 12, 29, 12)) == at(2026, 12, 29, 12))
+    }
+
+    /// macOS's reader knows English whatever the Mac's language is.
+    @Test func englishNamesCountInEveryLanguage() {
+        var german = calendar
+        german.locale = Locale(identifier: "de_DE")
+        func read(_ text: String, as date: Date) -> Date? {
+            TimeEntry.time(text, now: now, dayInView: dayInView, calendar: german) { _ in
+                TimeEntry.Reading(date: date, duration: 0, isWholeText: true)
+            }
+        }
+        #expect(read("friday", as: at(2026, 12, 25, 12)) == at(2026, 12, 18, 12))
+        #expect(read("freitag", as: at(2026, 12, 25, 12)) == at(2026, 12, 18, 12))
+        #expect(read("mar 6", as: at(2027, 3, 6, 12)) == at(2026, 3, 6, 12))
     }
 
     @Test(arguments: ["thurs 3pm", "thur 3pm", "thu 3pm"]) func shortWeekdaysMoveBackToo(text: String) {

@@ -15,20 +15,21 @@ enum TimeEntry {
         read: (String) -> Reading? = systemReading
     ) -> Date? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacing(/^(at|on)\s+/, with: "")
         if let ago = timeAgo(text, now: now, calendar: calendar) { return ago }
-        guard let reading = read(text), reading.isWholeText, reading.duration == 0 else { return nil }
-        if text.wholeMatch(of: bareTime) != nil {
-            let parts = calendar.dateComponents([.hour, .minute, .second], from: reading.date)
-            return calendar.date(
-                bySettingHour: parts.hour ?? 0, minute: parts.minute ?? 0, second: parts.second ?? 0,
-                of: dayInView)
+        if let bare = bareTime(text) {
+            guard let bare else { return nil }
+            return calendar.date(bySettingHour: bare.hour, minute: bare.minute, second: bare.second, of: dayInView)
         }
+        guard let reading = read(text), reading.isWholeText, reading.duration == 0 else { return nil }
         guard reading.date > now else { return reading.date }
+        // A weekday beside a date says nothing more.
+        if namesDate(text, calendar: calendar) {
+            if namesYear(text, of: reading.date, calendar: calendar) { return reading.date }
+            return calendar.date(byAdding: .year, value: -1, to: reading.date)
+        }
         if namesWeekday(text, calendar: calendar) {
             return calendar.date(byAdding: .day, value: -7, to: reading.date)
-        }
-        if namesDayWithoutYear(text, read: reading.date, calendar: calendar) {
-            return calendar.date(byAdding: .year, value: -1, to: reading.date)
         }
         return reading.date
     }
@@ -41,8 +42,6 @@ enum TimeEntry {
         return Reading(date: date, duration: match.duration, isWholeText: match.range == all)
     }
 
-    nonisolated(unsafe) private static let bareTime =
-        /\d{1,2}([:.]\d{2}){1,2}(\s*[ap]\.?m\.?)?|\d{1,2}h\d{2}|\d{1,2}\s*([ap]\.?m\.?|o['\u{2019}]?clock)/
     nonisolated(unsafe) private static let ago = /(\d{1,4}|an?)\s+(second|minute|hour|day|week)s?\s+ago/
 
     private static func timeAgo(_ text: String, now: Date, calendar: Calendar) -> Date? {
@@ -63,25 +62,72 @@ enum TimeEntry {
         Set(text.split { !$0.isLetter && !$0.isNumber }.map(String.init))
     }
 
+    private typealias Clock = (hour: Int, minute: Int, second: Int)
+
+    nonisolated(unsafe) private static let withColon =
+        /(\d{1,2})[:h](\d{2})(?::(\d{2}))?\s*(?:([ap])(?:\.?m\.?)?)?/
+    nonisolated(unsafe) private static let withDot = /(\d{1,2})\.(\d{2})\s*([ap])(?:\.?m\.?)?/
+    nonisolated(unsafe) private static let hourAlone =
+        /(\d{1,2})\s*(?:o['\u{2019}]?clock(?:\s*([ap])(?:\.?m\.?)?)?|([ap])(?:\.?m\.?)?)/
+
+    /// A time with no date. Nil when `text` is something else, and a nil inside
+    /// when it is a time that no clock shows.
+    private static func bareTime(_ text: String) -> Clock?? {
+        if let m = text.wholeMatch(of: withColon) {
+            return clock(m.1, m.2, m.3, half: m.4)
+        }
+        if let m = text.wholeMatch(of: withDot) { return clock(m.1, m.2, nil, half: m.3) }
+        if let m = text.wholeMatch(of: hourAlone) { return clock(m.1, nil, nil, half: m.2 ?? m.3) }
+        return .none
+    }
+
+    /// With no am or pm, 1 to 7 is in the afternoon unless it has a leading zero.
+    /// macOS's reader does the same when a date stands beside the time. Without a
+    /// date its answer depends on the time of day.
+    private static func clock(
+        _ hour: Substring, _ minute: Substring?, _ second: Substring?, half: Substring?
+    ) -> Clock? {
+        guard var h = Int(hour), let m = Int(minute ?? "0"), let s = Int(second ?? "0"), m < 60, s < 60 else { return nil }
+        if let half {
+            guard (1...12).contains(h) else { return nil }
+            h = h % 12 + (half == "p" ? 12 : 0)
+        } else if (1...7).contains(h), !hour.hasPrefix("0") {
+            h += 12
+        }
+        return h < 24 ? (h, m, s) : nil
+    }
+
     private static func namesWeekday(_ text: String, calendar: Calendar) -> Bool {
-        words(text).contains("weds") || names(calendar.weekdaySymbols + calendar.shortWeekdaySymbols, in: text)
+        words(text).contains("weds") || names(\.weekdaySymbols, \.shortWeekdaySymbols, in: text, calendar: calendar)
+    }
+
+    private static func namesDate(_ text: String, calendar: Calendar) -> Bool {
+        text.contains(/\d{1,2}[\/\-]\d{1,2}/) || text.contains(threeParts)
+            || names(\.monthSymbols, \.shortMonthSymbols, in: text, calendar: calendar)
     }
 
     /// Four digits can be a time, such as "1430". They name a year only when it
     /// is the one that was read.
-    private static func namesDayWithoutYear(_ text: String, read date: Date, calendar: Calendar) -> Bool {
-        if text.contains(String(calendar.component(.year, from: date))) { return false }
-        if text.contains(/\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2}/) { return false }
-        return text.contains(/\d{1,2}[\/\-]\d{1,2}/)
-            || names(calendar.monthSymbols + calendar.shortMonthSymbols, in: text)
+    private static func namesYear(_ text: String, of date: Date, calendar: Calendar) -> Bool {
+        text.contains(String(calendar.component(.year, from: date))) || text.contains(threeParts)
     }
 
-    /// Whether a word is one of `symbols`, or its first three letters or more,
-    /// such as "thurs" and "sept".
-    private static func names(_ symbols: [String], in text: String) -> Bool {
-        let symbols = symbols.map { $0.lowercased() }
+    nonisolated(unsafe) private static let threeParts = /\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2}/
+
+    private static let english: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = Locale(identifier: "en_US")
+        return calendar
+    }()
+
+    /// Whether a word is a name in the calendar's language or in English, or its
+    /// first three letters or more, such as "thurs" and "sept".
+    private static func names(
+        _ full: KeyPath<Calendar, [String]>, _ short: KeyPath<Calendar, [String]>, in text: String, calendar: Calendar
+    ) -> Bool {
+        let names = [calendar, english].flatMap { $0[keyPath: full] + $0[keyPath: short] }.map { $0.lowercased() }
         return words(text).contains { word in
-            symbols.contains { $0 == word || (word.count >= 3 && $0.hasPrefix(word)) }
+            names.contains { $0 == word || (word.count >= 3 && $0.hasPrefix(word)) }
         }
     }
 }

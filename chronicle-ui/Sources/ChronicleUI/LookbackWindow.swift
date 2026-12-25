@@ -28,7 +28,7 @@ struct LookbackWindow: View {
     @State private var model: LookbackModel
     /// A request was taken since the window last closed.
     @State private var tookRequest = false
-    @State private var wantsTimeBox = false
+    @State private var wantedFocus: LookbackView.FocusPlace?
 
     init(connection: DaemonConnection, memory: LookbackMemory) {
         self.connection = connection
@@ -42,7 +42,7 @@ struct LookbackWindow: View {
 
     var body: some View {
         LookbackView(
-            model: model, isConnected: connection.isConnected, wantsTimeBox: $wantsTimeBox,
+            model: model, isConnected: connection.isConnected, wantedFocus: $wantedFocus,
             retry: { Task { await model.tryAgain() } },
             openTranscript: { segment in
                 model.pause()
@@ -78,7 +78,7 @@ struct LookbackWindow: View {
     private func openPending() {
         guard let target = requests.take() else { return }
         tookRequest = true
-        if case .latest = target { wantsTimeBox = true } else { wantsTimeBox = false }
+        wantedFocus = if case .latest = target { .timeBox } else { .strip }
         Task { await model.open(target) }
     }
 

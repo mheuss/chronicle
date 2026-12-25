@@ -1415,6 +1415,53 @@ struct LookbackTypedTimeTests {
         #expect(w.model.timeNotice == nil)
     }
 
+    @Test func aTimeTypedWhileThePlayerOpensIsKept() async {
+        let held = HeldRead()
+        w.source.heldTimelines = [0: held]
+        let opening = Task { await w.openScreen() }
+        await w.settle()
+        #expect(w.model.phase == .opening)
+        w.model.goTo(B + 123_000)
+        await held.release()
+        await opening.value
+        #expect(await waitUntil { w.at == 123_000 })
+    }
+
+    @Test func aTimeTypedWithNoConnectionIsKept() async {
+        await w.openScreen()
+        await w.model.connectionChanged(false)
+        w.model.goTo(B + 123_000)
+        await w.settle()
+        #expect(w.at == 0)
+        await w.model.connectionChanged(true)
+        #expect(await waitUntil { w.at == 123_000 })
+    }
+
+    @Test func aNewerTargetOrMoveDropsAKeptTime() async {
+        await w.openScreen()
+        await w.model.connectionChanged(false)
+        w.model.goTo(B + 123_000)
+        w.model.move(to: B + 5_000, scrubbing: false)
+        await w.model.connectionChanged(true)
+        await w.settle()
+        #expect(w.at == 5_000)
+        await w.model.connectionChanged(false)
+        w.model.goTo(B + 123_000)
+        await w.openScreen(7_000)
+        await w.settle()
+        #expect(w.at == 7_000)
+    }
+
+    /// VoiceOver must hear the second one too.
+    @Test func theSameNoticeTwiceCountsTwice() async {
+        await openWithABreak()
+        await go(380_000)
+        let notice = w.model.timeNotice, count = w.model.timeNoticeCount
+        await go(380_000)
+        #expect(w.model.timeNotice == notice)
+        #expect(w.model.timeNoticeCount == count + 1)
+    }
+
     @Test func aTypedTimeThatFailsToLoadSaysSo() async {
         await w.openScreen()
         w.source.timeline = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
