@@ -98,6 +98,10 @@ async fn sweep_then_refresh_status(
         .sweep_orphans(cancellation_stop_signal(&cancel))
         .await
     {
+        Ok(stats) if cancel.is_cancelled() => log::info!(
+            "Shutdown came during the startup orphan sweep. It freed {} bytes",
+            stats.bytes_freed
+        ),
         Ok(stats) => log::info!(
             "Startup orphan sweep took {:.1} s and freed {} bytes",
             started.elapsed().as_secs_f64(),

@@ -425,7 +425,8 @@ const MAX_ORPHANS: usize = 20;
 /// beside capture, because of [`MediaManager::delete_orphan`].
 ///
 /// Deletes nothing if a folder can't be listed in full, a file with no row can't
-/// be read, or a row can't be read or matched with a file.
+/// be read, or a row can't be read or matched with a file. Nor does it if `stop`
+/// turns true before the first delete. Only the listing doesn't check `stop`.
 ///
 /// Safe beside a cleanup too. A cleanup only removes files and rows, and no
 /// row is ever added for an old file, so an old file with no row never gets one.
@@ -446,12 +447,18 @@ pub(crate) fn sweep_orphans(
 
     // Both tables together, so a row protects its file in either folder.
     let mut tracked = TrackedFiles::default();
-    tracked.add_rows(conn, &SCREENSHOT_TABLE)?;
-    tracked.add_rows(conn, &AUDIO_TABLE)?;
+    if !tracked.add_rows(conn, &SCREENSHOT_TABLE, stop)?
+        || !tracked.add_rows(conn, &AUDIO_TABLE, stop)?
+    {
+        return Ok(0);
+    }
 
     // Only files that would be deleted count toward the limit.
     let mut orphans = Vec::new();
     for file in files {
+        if stop() {
+            return Ok(0);
+        }
         if tracked.has_name(&file) {
             continue;
         }
@@ -504,11 +511,21 @@ impl TrackedFiles {
     /// A row protects the stored files with its file name, and the file that its
     /// path opens. The name covers a path that opens nothing, as after the data
     /// folder moved. The file covers a path that goes through a link.
-    fn add_rows(&mut self, conn: &Connection, media: &MediaTable) -> Result<()> {
+    ///
+    /// False if `stop` ended it before the last row.
+    fn add_rows(
+        &mut self,
+        conn: &Connection,
+        media: &MediaTable,
+        stop: &StopSignal,
+    ) -> Result<bool> {
         let select_sql = format!("SELECT {} FROM {}", media.path_col, media.table);
         let mut stmt = conn.prepare(&select_sql)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
+            if stop() {
+                return Ok(false);
+            }
             let path: String = row.get(0)?;
             let name = match_name(Path::new(&path)).ok_or_else(|| {
                 StorageError::Other(format!(
@@ -523,7 +540,7 @@ impl TrackedFiles {
             }
             self.names.insert(name);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// True too for a name that isn't plain ASCII, and for Finder's .DS_Store.
@@ -1241,17 +1258,29 @@ mod tests {
         assert_eq!(file_count(&folder), MAX_ORPHANS);
     }
 
+    /// The signal is true for one check only, so a sweep that went on after it
+    /// would delete files.
     #[test]
     fn a_sweep_stops_on_the_signal() {
-        let (conn, _dir, media_mgr, folder) = store_with_rows(0);
-        add_orphans(&folder, 3);
-        let asked = std::sync::Arc::new(AtomicUsize::new(0));
-        let stop: StopSignal = {
-            let asked = std::sync::Arc::clone(&asked);
-            std::sync::Arc::new(move || asked.fetch_add(1, AtomicOrdering::Relaxed) == 1)
-        };
-        sweep_orphans(&conn, &media_mgr, &stop).unwrap();
-        assert_eq!(file_count(&folder), 2, "one deleted before the signal");
+        // One check for each of the 3 rows and the 5 files, then one per delete.
+        let checks_before_deletes = 3 + 5;
+        for at in 0..=checks_before_deletes + 1 {
+            let (conn, _dir, media_mgr, folder) = store_with_rows(2);
+            add_orphans(&folder, 3);
+            conn.execute(
+                "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path)
+                 VALUES (1, 2, 'mic', '/gone/1_mic.opus')",
+                [],
+            )
+            .unwrap();
+            let asked = AtomicUsize::new(0);
+            let stop: StopSignal =
+                Arc::new(move || asked.fetch_add(1, AtomicOrdering::Relaxed) == at);
+
+            sweep_orphans(&conn, &media_mgr, &stop).unwrap();
+            let deleted = at.saturating_sub(checks_before_deletes);
+            assert_eq!(file_count(&folder), 5 - deleted, "stopped at check {at}");
+        }
     }
 
     /// The sweep must not scale its query count with the number of files on disk.

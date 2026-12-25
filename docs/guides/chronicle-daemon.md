@@ -257,7 +257,8 @@ aborted. The two backfill tasks (step 5) and retention cleanup
 `capture_store_loop` in step 1 does drain on a closing channel, but only until
 `STOP_JOIN_LIMIT` runs out.
 The storage status task watches the same token. It is spawned detached. No
-step joins it. An orphan sweep still in progress stops before its next delete.
+step joins it. An orphan sweep still in progress stops at its next row, file or
+delete. Only its listing of the media folders runs to the end.
 `cancel.cancel()` sets that token. It fires after the provisioning wait and the
 channel closes, and before every unbounded step. The batch loop checks the
 token before each batch and again after each commit. An in-flight run therefore
