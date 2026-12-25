@@ -24,6 +24,7 @@ pub(crate) mod playback_cache;
 pub mod playback_timeline;
 pub(crate) mod retention;
 pub(crate) mod schema;
+pub(crate) mod screen_rows;
 pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
@@ -44,6 +45,7 @@ pub use playback_cache::{PreparedPlayback, PreparedRange, RangeFile};
 /// the more precise path and says where the bound is enforced. This re-export
 /// exists for callers outside the crate, which cannot see that module.
 pub use retention::MAX_RETENTION_DAYS;
+pub use screen_rows::{DisplayTimeline, Frame, Frames, ScreenTimeline};
 
 /// A predicate the cleanup batch loop calls to ask whether it should stop.
 ///
@@ -218,6 +220,57 @@ impl Storage {
             let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
             capture_spans::note_open(&mut open, &spans, &ids);
             Ok(ids)
+        })
+        .await?
+    }
+
+    /// What was recorded on every display in `[from, to)` (ADR-027).
+    /// `capture_interval_ms` is the time between two pictures today.
+    pub async fn screen_timeline(
+        &self,
+        from: i64,
+        to: i64,
+        capture_interval_ms: i64,
+    ) -> Result<ScreenTimeline> {
+        self.read_screen(capture_interval_ms, move |conn, now| {
+            screen_rows::timeline(conn, from, to, now)
+        })
+        .await
+    }
+
+    /// The pictures of one display in `[from, to)`, one for each `step_ms` of
+    /// the clock, or every one with a step of 0. The list stops at
+    /// `MAX_FRAMES`, and `complete_to` says where.
+    pub async fn screen_frames(
+        &self,
+        display_id: String,
+        from: i64,
+        to: i64,
+        step_ms: i64,
+        capture_interval_ms: i64,
+    ) -> Result<Frames> {
+        self.read_screen(capture_interval_ms, move |conn, now| {
+            screen_rows::frames_in(conn, &display_id, from, to, step_ms, now)
+        })
+        .await
+    }
+
+    async fn read_screen<T: Send + 'static>(
+        &self,
+        capture_interval_ms: i64,
+        read: impl FnOnce(&rusqlite::Connection, &screen_rows::Now<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let pool = self.pool.clone();
+        let open = Arc::clone(&self.open_spans);
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            let open = open.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let now = screen_rows::Now {
+                at: chrono::Utc::now().timestamp_millis(),
+                capture_interval_ms,
+                open: &open,
+            };
+            read(&conn, &now)
         })
         .await?
     }
@@ -806,7 +859,61 @@ impl r2d2::CustomizeConnection<rusqlite::Connection, rusqlite::Error> for Connec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen_timeline::EndReason;
     use tempfile::tempdir;
+
+    fn span_write(id: Option<i64>, end: i64, reason: Option<EndReason>) -> SpanWrite {
+        SpanWrite {
+            id,
+            display_id: "1".into(),
+            start: 1_000,
+            end,
+            reason,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_span_this_process_has_open_ends_now() {
+        let dir = tempdir().unwrap();
+        let config = || StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = Storage::open(config()).await.unwrap();
+        storage
+            .insert_screenshot(ScreenshotMetadata {
+                timestamp: 1_000,
+                display_id: "1".into(),
+                app_name: None,
+                app_bundle_id: None,
+                window_title: None,
+                image_path: "/a".into(),
+                ocr_text: None,
+                phash: None,
+                resolution: None,
+            })
+            .await
+            .unwrap();
+        async fn end(s: &Storage) -> i64 {
+            // The span started in 1970, so an open one reaches any later range.
+            let t = s.screen_timeline(1_500, 86_401_500, 2_000).await.unwrap();
+            t.displays[0].recorded.last().map_or(0, |r| r.1)
+        }
+
+        let id = storage
+            .write_capture_spans(vec![span_write(None, 5_000, None)])
+            .await
+            .unwrap()[0];
+        assert_eq!(end(&storage).await, 86_401_500);
+
+        let reopened = Storage::open(config()).await.unwrap();
+        assert_eq!(end(&reopened).await, 5_000, "a crash left this one open");
+
+        let paused = span_write(Some(id), 6_000, Some(EndReason::Paused));
+        let ids = storage.write_capture_spans(vec![paused]).await.unwrap();
+        assert_eq!(ids, [id]);
+        assert_eq!(end(&storage).await, 6_000);
+    }
 
     /// The row-state contract must not be breakable through
     /// `update_transcript_full`. `Some("")` and `Some("   ")` would each persist

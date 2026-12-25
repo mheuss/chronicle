@@ -140,7 +140,7 @@ pub(crate) fn parse_any(name: &str) -> Option<CacheName> {
 /// A stored row the timeline can use: longer than zero and at most
 /// `MAX_SEGMENT_MS`. Capture writes none longer. A stop flush under 1 ms can
 /// write an empty row, which holds no audio.
-const VALID_ROW_SQL: &str =
+pub(crate) const VALID_ROW_SQL: &str =
     "end_timestamp > start_timestamp AND end_timestamp - start_timestamp <= 30000";
 const _: () = assert!(MAX_SEGMENT_MS == 30_000, "VALID_ROW_SQL hardcodes 30000");
 

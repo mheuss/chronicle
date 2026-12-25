@@ -37,6 +37,7 @@ chronicle-daemon/crates/storage/src/playback_cache.rs
 chronicle-daemon/crates/storage/src/playback_timeline.rs
 chronicle-daemon/crates/storage/src/retention.rs
 chronicle-daemon/crates/storage/src/schema.rs
+chronicle-daemon/crates/storage/src/screen_rows.rs
 chronicle-daemon/crates/storage/src/screen_timeline.rs
 chronicle-daemon/crates/storage/src/screenshots.rs
 chronicle-daemon/crates/storage/src/search.rs
