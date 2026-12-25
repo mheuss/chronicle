@@ -43,16 +43,19 @@ final class LookbackModel {
     static let soundWait: Duration = .seconds(2)
     /// How long before a resume time its sound is asked for.
     static let resumeLeadMs: Int64 = 5_000
-    /// Reported sound runs a little behind the clock after a join. The clock
-    /// goes back only for a lag past this.
-    static let soundLagMs: Int64 = 200
+    /// Reported sound runs about 90 ms behind the clock after a join, and a
+    /// report can be 100 ms old at a tick. The clock goes back only for a lag
+    /// past this.
+    static let soundLagMs: Int64 = 250
     /// Playback at the present goes on only when at least this much was added.
     /// Less would stop and ask again at once.
     static let growthMs: Int64 = 1_000
     private static let loadBeforeMs: Int64 = 30_000
     private static let loadAfterMs: Int64 = 60_000
-    /// How many stretches a step looks through for a picture.
+    /// How many stretches a step looks through for a picture. Each is twice as
+    /// long as the one before, up to half an hour.
     private static let stepTries = 8
+    private static let longestStepMs: Int64 = 1_800_000
 
     private(set) var phase: Phase = .opening
     private(set) var displayId: String?
@@ -74,10 +77,14 @@ final class LookbackModel {
     /// The strip draws from this.
     let timeline: TimelineStore
 
-    /// Where the sound comes back, or nil when that isn't known.
+    /// Where the sound comes back, or nil when that isn't known or has passed.
     var skipToMs: Int64? {
-        if case .stopped(let stop) = sound?.state { return stop.resumeFound ? stop.resumeAtMs : nil }
-        return pendingSkipMs
+        let ms: Int64? = switch sound?.state {
+        case .stopped(let stop): stop.resumeFound ? stop.resumeAtMs : nil
+        case .preparing, .ready: pendingSkipMs
+        case .idle, .failed, nil: nil
+        }
+        return ms.flatMap { $0 > positionMs ? $0 : nil }
     }
 
     /// Set when a sound request failed.
@@ -112,15 +119,17 @@ final class LookbackModel {
     private enum Reopen {
         /// The target never finished opening.
         case target(Target)
-        /// The connection went away while the player was at a time.
-        case position
+        /// The connection went away while the player was at a time. `rowId` is set
+        /// when the result there was no longer stored.
+        case position(ms: Int64, displayId: String?, rowId: Int64?)
     }
-    /// What to open when the connection is back.
+    /// What to open when the connection is back. It stays until an open succeeds.
     @ObservationIgnored private var reopen: Reopen?
     /// No request with `opening` was answered since the last close or lost
     /// connection.
     @ObservationIgnored private var needsOpening = true
 
+    @ObservationIgnored private let soundRequests = NewestRequest()
     @ObservationIgnored private var isScrubbing = false
     /// The uptime at which the clock stops waiting for sound.
     @ObservationIgnored private var waitingForSoundUntil: Duration?
@@ -139,6 +148,9 @@ final class LookbackModel {
     @ObservationIgnored private var isCheckingEnd = false
     @ObservationIgnored private var isLoadingAhead = false
     @ObservationIgnored private var loadAheadAfter: Duration = .zero
+    /// Where the timeline is wanted next, while a request for it is out.
+    @ObservationIgnored private var timelineWantedMs: Int64?
+    @ObservationIgnored private var isLoadingTimeline = false
 
     /// The result that is no longer stored, and its time.
     @ObservationIgnored private var removed: (rowId: Int64, ms: Int64)?
@@ -213,7 +225,9 @@ final class LookbackModel {
         phase = .paused
         sound = PlaybackController(
             ref: TranscriptRef(id: 0, startTimestampMs: ms),
-            prepare: { [source] in try await source.preparePlaybackRange(fromMs: $0) },
+            prepare: { [source, soundRequests] ms in
+                try await soundRequests.run { try await source.preparePlaybackRange(fromMs: ms) }
+            },
             makePlayer: makePlayer,
             joinAt: { [weak self] in self?.clockMs ?? 0 })
         loadSound(at: ms)
@@ -256,12 +270,16 @@ final class LookbackModel {
         clock.stop(at: uptime())
         sound?.teardown()
         sound = nil
+        soundRequests.dropWaiting()
         pendingSkipMs = nil
+        frames?.reset()
         frames = nil
         runEndMs = nil
         removed = nil
         isLoadingAhead = false
         loadAheadAfter = .zero
+        timelineWantedMs = nil
+        isLoadingTimeline = false
         dropPicture(for: .loading)
     }
 
@@ -275,11 +293,7 @@ final class LookbackModel {
     /// The window calls this on each change of the connection.
     func connectionChanged(_ connected: Bool) async {
         if connected {
-            switch reopen {
-            case .target(let target): await open(target)
-            case .position: await open(at: clockMs, displayId: displayId, rowId: removed?.rowId, plays: false)
-            case nil: break
-            }
+            await tryAgain()
         } else {
             generation += 1
             needsOpening = true
@@ -288,7 +302,21 @@ final class LookbackModel {
             stopClock()
             sound?.teardown()
             phase = .paused
-            reopen = .position
+            reopen = .position(ms: positionMs, displayId: displayId, rowId: removed?.rowId)
+        }
+    }
+
+    /// Opens what failed to open, or the time the last connection left.
+    func tryAgain() async {
+        switch reopen {
+        case .target(let target):
+            await open(target)
+        case .position(let ms, let displayId, let rowId):
+            // The user can have moved on while there was no connection.
+            let at = isAtATime ? clockMs : ms
+            await open(at: at, displayId: displayId, rowId: at == ms ? rowId : nil, plays: false)
+        case nil:
+            break
         }
     }
 
@@ -313,10 +341,13 @@ final class LookbackModel {
     func play() {
         guard isAtATime, phase != .playing, reopen == nil else { return }
         if case .atBreak = phase { return continueAtNextRun() }
+        if isScrubbing { move(to: positionMs, scrubbing: false) }
         endIntent()
         phase = .playing
         switch sound?.state {
         case .idle, .failed: loadSound(at: clockMs)
+        // There may be more by now.
+        case .stopped(let stop) where stop.kind == .end: loadSound(at: clockMs)
         default: break
         }
         startWithSound()
@@ -328,6 +359,7 @@ final class LookbackModel {
         sound?.pause()
         stopClock()
         phase = .paused
+        showPicture()
     }
 
     func continueAtNextRun() {
@@ -368,13 +400,37 @@ final class LookbackModel {
         let step = isScrubbing ? span / 600 : 0
         let from = isScrubbing ? (ms - span / 2) / step * step : ms - Self.loadBeforeMs
         let to = isScrubbing ? from + step * 600 : ms + Self.loadAfterMs
+        loadTimeline(around: ms)
         Task {
-            try? await timeline.load(around: ms, opening: false)
+            do {
+                try await frames.load(fromMs: max(0, from), toMs: to, stepMs: step)
+            } catch {
+                guard mine == generation, (error as? IPCError)?.isConnectionLoss != true else { return }
+                // The last picture belongs to another time.
+                if ms == positionMs, frames.frame(at: ms) == nil { dropPicture(for: .loading) }
+            }
             if mine == generation { showPicture() }
         }
+    }
+
+    /// Sends one timeline request at a time, and then only the newest wanted.
+    private func loadTimeline(around ms: Int64) {
+        timelineWantedMs = ms
+        guard !isLoadingTimeline else { return }
+        isLoadingTimeline = true
+        let mine = generation
         Task {
-            try? await frames.load(fromMs: max(0, from), toMs: to, stepMs: step)
-            if mine == generation { showPicture() }
+            while mine == generation, let ms = timelineWantedMs {
+                timelineWantedMs = nil
+                if timeline.isLoaded(at: ms), !timeline.isKnown(at: ms) {
+                    try? await timeline.refresh(around: ms)
+                } else {
+                    try? await timeline.load(around: ms, opening: false)
+                }
+            }
+            guard mine == generation else { return }
+            isLoadingTimeline = false
+            showPicture()
         }
     }
 
@@ -421,7 +477,7 @@ final class LookbackModel {
     }
 
     /// Moves the clock onto the sound when the sound reports progress, unless it
-    /// lags by 200 ms or less. With no next range queued, the position at a
+    /// lags by `soundLagMs` or less. With no next range queued, the position at a
     /// range's end is in no range, and that is not progress.
     private func followSound() {
         guard let sound, sound.isPlaying, sound.holds(sound.positionMs), sound.positionMs != soundSeenMs else { return }
@@ -514,13 +570,21 @@ final class LookbackModel {
 
     /// The window calls this every 30 s while it is visible.
     func refreshLive() async {
-        guard isAtATime, reopen == nil else { return }
         let mine = generation
+        if phase == .nothingRecorded {
+            await timeline.refreshLive()
+            if mine == generation, timeline.hasRecording { await tryAgain() }
+            return
+        }
+        guard isAtATime, reopen == nil else { return }
         let before = timeline.run(at: positionMs)?.toMs
         await timeline.refreshLive()
         guard mine == generation else { return }
         if timeline.run(at: positionMs)?.toMs != before { try? await frames?.refreshEdge() }
-        if mine == generation { showPicture() }
+        guard mine == generation else { return }
+        // A request that failed is sent again here.
+        if frames?.frame(at: positionMs) == nil, frames?.isLoaded(at: positionMs) == false { loadAroundPosition() }
+        showPicture()
     }
 
     // MARK: Pictures
@@ -563,9 +627,11 @@ final class LookbackModel {
         guard let displayId else { return dropPicture(for: .notRecorded(.unknown)) }
         if let frame = frames?.frame(at: ms) {
             show(frame)
+        } else if !timeline.isKnown(at: ms) {
+            waitForPicture()
         } else if let gap = timeline.gap(displayId: displayId, at: ms) {
             dropPicture(for: .notRecorded(gap))
-        } else if timeline.isLoaded(at: ms), !timeline.isRecorded(displayId: displayId, at: ms) {
+        } else if !timeline.isRecorded(displayId: displayId, at: ms) {
             dropPicture(for: .notRecorded(.unknown))
         } else if frames?.isLoaded(at: ms) == true {
             dropPicture(for: .notSaved)
@@ -577,7 +643,9 @@ final class LookbackModel {
     /// Keeps the last picture up, and takes a message about another time away.
     private func waitForPicture() {
         if case .shown = picture { return }
-        if picture != .loading { picture = .loading }
+        guard picture != .loading else { return }
+        picture = .loading
+        wanted = nil
     }
 
     private func show(_ frame: ScreenFrame) {
@@ -629,11 +697,12 @@ final class LookbackModel {
         Task {
             var ms = positionMs
             for _ in 0..<abs(count) {
-                guard let frame = await neighbor(of: ms, forward: count > 0, displayId: displayId, in: frames),
-                      mine == intent else { return }
+                let frame = await neighbor(of: ms, forward: count > 0, displayId: displayId, in: frames, intent: mine)
+                guard mine == intent else { return }
+                guard let frame else { break }
                 ms = frame.shownFromMs
             }
-            move(to: ms, scrubbing: false)
+            if ms != positionMs { move(to: ms, scrubbing: false) }
         }
     }
 
@@ -642,31 +711,73 @@ final class LookbackModel {
     }
 
     /// Looks on past breaks and time with no picture.
-    private func neighbor(of start: Int64, forward: Bool, displayId: String, in frames: FrameList) async -> ScreenFrame? {
+    private func neighbor(
+        of start: Int64, forward: Bool, displayId: String, in frames: FrameList, intent mine: Int
+    ) async -> ScreenFrame? {
+        guard mine == intent else { return nil }
         if let frame = heldNeighbor(of: start, forward: forward, in: frames) { return frame }
         var ms = forward ? start : frames.frame(at: start)?.shownFromMs ?? start
-        let mine = intent
-        for _ in 0..<Self.stepTries {
-            let from = forward ? ms : max(0, ms - Self.loadAfterMs)
-            let to = forward ? ms + Self.loadAfterMs : ms
+        for attempt in 0..<Self.stepTries {
+            let length = min(Self.loadAfterMs << attempt, Self.longestStepMs)
+            let from = forward ? ms : max(0, ms - length)
+            var to = forward ? ms + length : ms
             guard from < to, from < nowMs else { return nil }
             try? await frames.load(fromMs: from, toMs: to, stepMs: 0)
             if forward {
                 if let frame = frames.frame(at: ms), frame.shownFromMs > start { return frame }
                 if let frame = frames.next(after: ms) { return frame }
+                // A picture can stand for hours while nothing on the screen changes.
+                to = max(to, frames.frame(at: to - 1)?.shownToMs ?? to)
             } else if let frame = frames.previous(before: ms) {
                 return frame
             }
             // On to the far side of a break, however long it is.
             ms = forward ? to : from
-            try? await timeline.load(around: forward ? ms : ms - 1, opening: false)
-            if let gap = timeline.gap(displayId: displayId, at: forward ? ms : ms - 1) {
+            let inside = forward ? ms : ms - 1
+            try? await timeline.load(around: inside, opening: false)
+            guard mine == intent else { return nil }
+            if var gap = timeline.gap(displayId: displayId, at: inside) {
+                if forward, gap.endMs == nil {
+                    // It may have ended since the day was loaded.
+                    try? await timeline.refresh(around: inside)
+                    guard mine == intent else { return nil }
+                    gap = timeline.gap(displayId: displayId, at: inside) ?? gap
+                }
                 guard let edge = forward ? gap.endMs : gap.startMs else { return nil }
                 ms = edge
             }
-            guard mine == intent else { return nil }
         }
         return nil
+    }
+}
+
+/// Lets one request run at a time and keeps only the newest one waiting.
+@MainActor
+private final class NewestRequest {
+    private var isBusy = false
+    private var waiting: CheckedContinuation<Bool, Never>?
+
+    /// Throws `CancellationError` when a newer request takes its place.
+    func run<Reply>(_ ask: @MainActor () async throws -> Reply) async throws -> Reply {
+        if isBusy {
+            dropWaiting()
+            guard await withCheckedContinuation({ waiting = $0 }) else { throw CancellationError() }
+        }
+        isBusy = true
+        defer {
+            if let next = waiting {
+                waiting = nil
+                next.resume(returning: true)
+            } else {
+                isBusy = false
+            }
+        }
+        return try await ask()
+    }
+
+    func dropWaiting() {
+        waiting?.resume(returning: false)
+        waiting = nil
     }
 }
 

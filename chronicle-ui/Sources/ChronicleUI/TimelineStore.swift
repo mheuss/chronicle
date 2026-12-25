@@ -108,6 +108,9 @@ final class TimelineStore {
 
     func isLoaded(at ms: Int64) -> Bool { timeline(Self.block(ms)) != nil }
 
+    /// False past the end of the last reply too, where recording may have gone on.
+    func isKnown(at ms: Int64) -> Bool { timeline(Self.block(ms)).map { ms < $0.completeToMs } ?? false }
+
     /// False when no held reply knows of any recording.
     var hasRecording: Bool {
         blocks.values.contains {
