@@ -24,6 +24,11 @@ pub(crate) const WORKER_FLAG: &str = "--ocr-worker";
 /// stdin closes, even while `extract` is stuck. Returns an exit code only when
 /// it can't start or can't reply.
 pub(crate) fn run_worker(mut extract: impl FnMut(&[u8]) -> Result<String, String>) -> u8 {
+    // Ctrl-C reaches the whole foreground process group. The daemon ends its
+    // workers itself, and a worker that died first would cost its image an
+    // attempt.
+    // SAFETY: ignoring a signal installs no handler.
+    unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
     let Ok(mut replies) = claim_stdout() else {
         return 1;
     };
@@ -252,8 +257,9 @@ pub(crate) struct OcrClient {
     program: Program,
     /// False once the daemon has given up on holding workers to utility QoS.
     hold_down: bool,
-    /// True once a worker held to utility QoS has sent any reply.
-    hold_down_works: bool,
+    /// Rules out workers at normal priority. True once a worker held to utility
+    /// QoS has sent any reply, and always for the backfill.
+    never_plain: bool,
     first_limit: Duration,
     later_limit: Duration,
     worker: Option<Worker>,
@@ -285,11 +291,24 @@ impl OcrClient {
         }))
     }
 
+    /// A client that would rather fail than run a worker at normal priority.
+    pub(crate) fn always_held_down() -> Self {
+        Self {
+            never_plain: true,
+            ..Self::new()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_never_plain(&self) -> bool {
+        self.never_plain
+    }
+
     fn with_program(program: Program) -> Self {
         Self {
             program,
             hold_down: true,
-            hold_down_works: false,
+            never_plain: false,
             first_limit: FIRST_LIMIT,
             later_limit: LATER_LIMIT,
             worker: None,
@@ -341,7 +360,7 @@ impl OcrClient {
         };
         match worker.ask(&bytes, limit).await {
             Ok(reply) => {
-                self.hold_down_works |= self.hold_down;
+                self.never_plain |= self.hold_down;
                 match reply {
                     Reply::Text(_) => {
                         worker.has_succeeded = true;
@@ -382,7 +401,7 @@ impl OcrClient {
         if self.hold_down {
             match (self.program)(true).and_then(Worker::launch) {
                 Ok(worker) => return Ok(worker),
-                Err(e) if self.hold_down_works => return Err(e),
+                Err(e) if self.never_plain => return Err(e),
                 Err(e) => {
                     let worker = (self.program)(false).and_then(Worker::launch)?;
                     self.doubt_hold_down(&e);
@@ -393,9 +412,9 @@ impl OcrClient {
         (self.program)(false).and_then(Worker::launch)
     }
 
-    /// Stops holding workers down, unless that has worked before.
+    /// Stops holding workers down, unless `never_plain` rules that out.
     fn doubt_hold_down(&mut self, why: &dyn std::error::Error) {
-        if self.hold_down && !self.hold_down_works {
+        if self.hold_down && !self.never_plain {
             log::warn!("OCR workers run at normal priority from now on: {why}");
             self.hold_down = false;
         }
@@ -800,11 +819,26 @@ done"#;
     async fn a_crash_keeps_workers_held_down_once_one_has_replied() {
         for program in ["/usr/bin/false", "/no/such/taskpolicy"] {
             let mut client = held_down_as(program);
-            client.hold_down_works = true;
+            client.never_plain = true;
             let (_keep, p) = temp_image(b"a");
             client.extract(&p).await.unwrap_err();
             assert!(client.hold_down, "{program}");
             assert_eq!(client.barren, 1, "{program}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_always_held_down_client_never_starts_a_plain_worker() {
+        for program in ["/usr/bin/false", "/no/such/taskpolicy"] {
+            let mut client = OcrClient {
+                program: held_down_as(program).program,
+                ..OcrClient::always_held_down()
+            };
+            let (_keep, p) = temp_image(b"a");
+            for _ in 0..2 {
+                client.extract(&p).await.unwrap_err();
+                assert!(client.hold_down, "{program}");
+            }
         }
     }
 
@@ -816,9 +850,9 @@ done"#;
             );
             let mut client = scripted(&script, LONG, LONG);
             let (_keep, p) = temp_image(b"x");
-            assert!(!client.hold_down_works);
+            assert!(!client.never_plain);
             client.extract(&p).await.unwrap();
-            assert!(client.hold_down_works, "{reply}");
+            assert!(client.never_plain, "{reply}");
         }
     }
 

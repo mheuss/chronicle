@@ -156,8 +156,9 @@ Apple's Vision framework sometimes hangs forever. A hung call blocks every
 later one in its process. A child can be killed.
 
 - **Limits:** a worker gets 5 minutes per image until its first text reply, then
-  60 s. The first Vision call after an install takes about 27 s. A worker that
-  misses its limit is killed. That counts as a failed attempt for the screenshot.
+  60 s. The first Vision call after an install takes about 27 s. It took 38 to
+  91 s when two workers started together, as live OCR and the OCR backfill can. A
+  worker that misses its limit is killed. That counts as a failed attempt for the screenshot.
   So does a file read that takes over 10 s. While that read stays stuck, the next
   images fail without being read. Live OCR and the OCR backfill read separately.
 - **Errors:** a worker that answers 3 images in a row with an error is killed.
@@ -168,7 +169,8 @@ later one in its process. A child can be killed.
   time, up to 10 minutes. One text reply resets it. Jobs wait in the queue
   meanwhile.
 - **Lifetime:** the live worker starts with the first screenshot. A worker exits
-  when its stdin closes, so it can't outlive the daemon.
+  when its stdin closes, so it can't outlive the daemon. It ignores Ctrl-C and
+  leaves that to the daemon.
 - **Finding it:** it shows up as a second `chronicle-daemon` process. Find it
   with `pgrep -f -- --ocr-worker`. The OCR backfill has one of its own, so there
   can be two.
@@ -197,19 +199,26 @@ OCR.
   its worker and reads the power source again every 60 s. A Mac that can't
   report its power source counts as plugged in.
 - **An image that is already running:** it runs to its end, even if a live job
-  arrives or the Mac is unplugged. A shutdown kills its worker. None of these
-  counts as a failed attempt.
+  arrives or the Mac is unplugged. If it hangs, its worker can stay for up to
+  5 minutes. A shutdown kills its worker. A live job, an unplug or a shutdown
+  doesn't count as a failed attempt.
 - **Order:** screenshots with the fewest failed attempts first, then the newest.
 - **When it stops trying:** 3 failures in a row end the pass. So does a missing
   `screenshots` folder, a worker that doesn't launch, or a failed database call.
   3 failed attempts on one screenshot give that screenshot up. See "OCR states of
   a screenshot" in [the storage guide](storage-engine.md) for the reset query.
+- **If `taskpolicy` breaks:** the backfill never runs at normal priority. If
+  `taskpolicy` doesn't launch, the pass ends and no attempt counts. If it launches
+  but exits at once every time, each pass costs 3 screenshots an attempt. After it
+  works again, the reset query makes the given-up ones pending.
 - **After an app update:** it runs no image until the daemon restarts. A child of
   the new build could write over the model cache that live OCR is using. A
   binary that can't be read counts as an update.
 - **Log:** each pass that did something logs one line when it ends. The line
   starts with `OCR backfill pass:`. A pass that a shutdown cuts off logs none.
-  `OCR backfill is paused` means that the Mac is not on external power.
+  `OCR backfill is paused` means that the Mac is not on external power. Lines
+  about "the OCR worker", or that say `OCR is paused for`, don't say whether they
+  are about live OCR or the backfill.
   `OCR backfill is off` means that the app was updated or can't be read.
 
 ### Shutdown
@@ -324,9 +333,9 @@ limit on a busy Mac. Three misses in a row stop capture. Run heavy work
 through `qos::at_utility`, which lowers the calling thread for that call. GCD
 work that the call starts is lowered too. Plain threads are not. That is why
 whisper runs on one thread. `taskpolicy` lowers each whole OCR worker. If that
-fails before any lowered worker has replied, workers run at normal priority
-until the daemon restarts. Live OCR and the OCR backfill each decide that for
-their own workers. Each logs one warning.
+fails before any lowered live worker has replied, live OCR logs one warning and
+runs its workers at normal priority until the daemon restarts. The OCR backfill
+has no such fallback.
 
 **Two-process architecture:** The daemon and UI are separate
 processes. If the UI crashes, capture continues. The app registers the

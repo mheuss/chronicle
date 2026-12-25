@@ -130,7 +130,7 @@ impl OcrBackfill {
     pub(crate) fn new(storage: Arc<Storage>, live: Arc<LiveOcr>) -> Self {
         Self {
             storage,
-            ocr: OcrClient::new(),
+            ocr: OcrClient::always_held_down(),
             exe: Exe::at(std::env::current_exe().unwrap_or_default()),
             live,
             on_external_power: Box::new(crate::power::on_external_power),
@@ -407,6 +407,13 @@ done"#;
         assert_eq!(pids.len(), 1, "one child for the whole pass");
         assert!(!is_running(pids[0]));
         drop(backfill);
+    }
+
+    #[tokio::test]
+    async fn the_backfill_never_runs_at_normal_priority() {
+        let (storage, _dir) = temp_storage().await;
+        let backfill = OcrBackfill::new(storage, Arc::new(LiveOcr::new()));
+        assert!(backfill.ocr.is_never_plain());
     }
 
     #[tokio::test]
