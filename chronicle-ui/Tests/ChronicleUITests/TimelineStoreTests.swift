@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import ChronicleUI
 
-/// Answers timeline and frame requests from closures that see what was asked. A
-/// test can hold any of them by its number.
+/// Answers look-back requests from closures that see what was asked. A test can
+/// hold any of them by its number.
 @MainActor
 final class FakeLookbackSource: LookbackSource {
     struct TimelineAsk: Equatable { let from: Int64; let to: Int64; var opening = false }
@@ -16,6 +16,10 @@ final class FakeLookbackSource: LookbackSource {
     /// Holds the nth request of its kind, counted from 0.
     var heldTimelines: [Int: HeldRead] = [:]
     var heldFrames: [Int: HeldRead] = [:]
+    var heldPlaybacks: [Int: HeldRead] = [:]
+    /// The start of each sound request, in order.
+    var playbackAsks: [Int64] = []
+    var playback: (Int64) throws -> PlaybackRangeReply = { _ in PlaybackRangeReply(range: nil, run: nil, stop: nil) }
 
     func getScreenTimeline(fromMs: Int64, toMs: Int64, opening: Bool) async throws -> ScreenTimeline {
         let ask = TimelineAsk(from: fromMs, to: toMs, opening: opening)
@@ -34,7 +38,10 @@ final class FakeLookbackSource: LookbackSource {
     }
 
     func preparePlaybackRange(fromMs: Int64) async throws -> PlaybackRangeReply {
-        PlaybackRangeReply(range: nil, run: nil, stop: nil)
+        playbackAsks.append(fromMs)
+        let reply = Result { try playback(fromMs) }
+        await heldPlaybacks[playbackAsks.count - 1]?.wait()
+        return try reply.get()
     }
 }
 
