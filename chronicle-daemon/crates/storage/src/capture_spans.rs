@@ -176,8 +176,8 @@ mod tests {
         assert_eq!(open, HashSet::from([2]));
     }
 
-    /// NFR 5. Not a check. It prints the write-ahead log one extension of two
-    /// displays adds. Run it alone:
+    /// NFR 5. Not a check. It prints the write-ahead log that one extension of
+    /// two displays adds, and the time it takes. Run it alone:
     ///   cargo test --release -p chronicle-storage --lib -- --ignored --exact \
     ///     capture_spans::tests::measure_span_write_cost --nocapture
     #[test]

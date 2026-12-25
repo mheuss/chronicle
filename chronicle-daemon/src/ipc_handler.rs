@@ -3450,8 +3450,10 @@ mod tests {
     }
 
     /// NFR 2. Not a check. It prints the time of whole requests and their
-    /// JSON. It starts with 1.5 million pictures and 5,000 spans a display.
-    /// Run it alone:
+    /// JSON. It starts with 1.5 million pictures in all, with 1,000 characters
+    /// of text each, and 5,000 spans for each of two displays. The store was just
+    /// written, so its pages are likely in memory. It needs about 5 GB of temp
+    /// space. Run it alone:
     ///   cargo test --release -p chronicle-daemon --bin chronicle-daemon -- \
     ///     --ignored --exact ipc_handler::tests::measure_screen_requests --nocapture
     #[tokio::test(flavor = "multi_thread")]
@@ -3472,9 +3474,11 @@ mod tests {
                  BEGIN;
                  WITH RECURSIVE d(d) AS (SELECT 0 UNION ALL SELECT d + 1 FROM d WHERE d < {DAYS} - 1),
                       n(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM n WHERE n < {PER_DAY} - 1)
-                 INSERT INTO screenshots (timestamp, display_id, app_name, window_title, image_path)
+                 INSERT INTO screenshots
+                     (timestamp, display_id, app_name, window_title, image_path, ocr_text)
                  SELECT {first} + d * {DAY} + n * 2000, x.id, 'Application', 'A window title',
-                        '/Users/someone/Library/Group Containers/x/screenshots/2026/12/24/' || d || n
+                        '/Users/someone/Library/Group Containers/x/screenshots/2026/12/24/' || d || n,
+                        printf('%01000d', n)
                  FROM d, n, (SELECT '1' AS id UNION SELECT '2') x;
                  WITH RECURSIVE n(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM n WHERE n < 4999)
                  INSERT INTO capture_spans (display_id, start_timestamp, end_timestamp, end_reason)
@@ -3515,6 +3519,11 @@ mod tests {
                 step_ms,
             }
         };
+        let resp = handler.handle(frames(0)(first, first + 1_200_000));
+        assert!(
+            matches!(&resp, Response::GetFrames { frames, .. } if frames.len() == 600),
+            "20 minutes were meant to hold 600 pictures"
+        );
         time("timeline, 24 h", DAY, &|a, b| timeline_request(a, b, false));
         time("frames, 1 min, every picture", 60_000, &frames(0));
         time("frames, 20 min, every picture", 1_200_000, &frames(0));
