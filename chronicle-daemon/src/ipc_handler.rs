@@ -1018,7 +1018,8 @@ impl RequestHandler for DaemonHandler {
                         }),
                     },
                     Err(e) => {
-                        log::warn!("prepare_playback {id}/{start_timestamp_ms} failed: {e}");
+                        let why = e.for_log();
+                        log::warn!("prepare_playback {id}/{start_timestamp_ms} failed: {why}");
                         playback_failed()
                     }
                 }
@@ -1040,7 +1041,8 @@ impl RequestHandler for DaemonHandler {
                 match result {
                     Ok(p) => range_reply(p),
                     Err(e) => {
-                        log::warn!("prepare_playback_range {from_ms} failed: {e}");
+                        let why = e.for_log();
+                        log::warn!("prepare_playback_range {from_ms} failed: {why}");
                         playback_failed()
                     }
                 }

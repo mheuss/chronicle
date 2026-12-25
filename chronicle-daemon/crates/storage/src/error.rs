@@ -42,7 +42,9 @@ impl StorageError {
                 None => "database error".into(),
             },
             Self::Pool(_) => "no connection".into(),
+            Self::Io(e) => format!("{:?}", e.kind()),
             Self::Join(_) => "task failed".into(),
+            Self::Decode(_) => "audio decode failed".into(),
             _ => "storage error".into(),
         }
     }
@@ -70,13 +72,15 @@ mod tests {
         let errors = [
             StorageError::Database(rusqlite::Error::SqliteFailure(full, Some(path.into()))),
             StorageError::Database(rusqlite::Error::InvalidPath(path.into())),
-            StorageError::Io(std::io::Error::other(path)),
+            StorageError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, path)),
+            StorageError::Decode(path.into()),
             StorageError::Other(path.into()),
         ];
         for e in &errors {
             assert!(!e.for_log().contains('/'), "{}", e.for_log());
         }
         assert_eq!(errors[0].for_log(), "DiskFull");
+        assert_eq!(errors[2].for_log(), "NotFound");
     }
 
     #[test]
