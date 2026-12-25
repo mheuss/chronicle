@@ -38,11 +38,13 @@
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureListingWindow.swift
 - chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift
+- chronicle-ui/Sources/ChronicleUI/DisplayChoice.swift
 - chronicle-ui/Sources/ChronicleUI/FrameList.swift
 - chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
 - chronicle-ui/Sources/ChronicleUI/Info.plist
 - chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift
 - chronicle-ui/Sources/ChronicleUI/LookbackClock.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackCopy.swift
 - chronicle-ui/Sources/ChronicleUI/MenuBarIcon.swift
 - chronicle-ui/Sources/ChronicleUI/MicController.swift
 - chronicle-ui/Sources/ChronicleUI/MicRowState.swift
