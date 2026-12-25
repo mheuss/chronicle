@@ -33,7 +33,8 @@ struct ScreenTimeline: Codable, Sendable, Equatable {
     /// True when the reply was cut. Ask again from `completeToMs`.
     let more: Bool
     let displays: [Display]
-    /// Time when any display or sound source was recorded.
+    /// Time when any display or sound source was recorded. Breaks of 10 s or
+    /// less are joined.
     let runs: [ClockRange]
     let previousRunEndMs: Int64?
     let nextRunStartMs: Int64?

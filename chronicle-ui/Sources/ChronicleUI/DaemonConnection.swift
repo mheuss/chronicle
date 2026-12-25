@@ -91,8 +91,7 @@ final class DaemonConnection {
 
     // MARK: - Constants
 
-    /// The daemon keeps its largest replies, the timeline and the frame lists,
-    /// under 512 KB.
+    /// The daemon keeps a timeline or a frame list to 512 KB.
     private static let maxResponseSize = 1024 * 1024
     static let defaultHeartbeatInterval: Duration = .seconds(5)
     static let backoffFloor: Duration = .seconds(1)
@@ -498,9 +497,9 @@ final class DaemonConnection {
         return PlaybackRangeReply(range: response.range, run: response.run, stop: response.stop)
     }
 
-    /// What was recorded on each display, for at most 24 h. `opening` lets the
-    /// daemon leave this app out of its captures before it replies, so the
-    /// player sends it once, on its first request.
+    /// What was recorded on each display, for at most 24 h. With `opening`, the
+    /// daemon waits up to 500 ms to leave this app out of its captures. Pass it
+    /// only on a player's first request.
     func getScreenTimeline(fromMs: Int64, toMs: Int64, opening: Bool) async throws -> ScreenTimeline {
         struct Req: Codable, Sendable {
             let type: String
@@ -527,7 +526,8 @@ final class DaemonConnection {
     }
 
     /// One display's pictures in a range of at most 24 h. A step of 0 asks for
-    /// every picture. A larger one asks for one picture per step.
+    /// every picture. A larger one asks for one picture for each recorded stretch
+    /// in each step.
     func getFrames(displayId: String, fromMs: Int64, toMs: Int64, stepMs: Int64) async throws -> FramePage {
         struct Req: Codable, Sendable {
             let type: String
