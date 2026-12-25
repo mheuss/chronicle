@@ -85,6 +85,7 @@ struct SearchPopoverView: View {
             // still use Cmd+, when the popover is focused.
             HStack(spacing: 8) {
                 Button {
+                    dismiss()
                     NSApp.activate(ignoringOtherApps: true)
                     openSettings()
                 } label: {

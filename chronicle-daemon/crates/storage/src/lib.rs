@@ -157,16 +157,6 @@ impl Storage {
         .await?
     }
 
-    /// Fetch a single screenshot by row ID.
-    pub async fn get_screenshot(&self, id: i64) -> Result<Screenshot> {
-        let pool = self.pool.clone();
-        tokio::task::spawn_blocking(move || {
-            let conn = pool.get()?;
-            screenshots::get(&conn, id)
-        })
-        .await?
-    }
-
     /// Return screenshots within a time range, optionally filtered by display.
     pub async fn get_timeline(
         &self,
@@ -1277,8 +1267,8 @@ mod tests {
         );
     }
 
-    async fn has_screenshot(storage: &Storage, id: i64) -> bool {
-        match storage.get_screenshot(id).await {
+    fn has_screenshot(storage: &Storage, id: i64) -> bool {
+        match screenshots::get(&storage.pool.get().unwrap(), id) {
             Ok(_) => true,
             Err(StorageError::Database(rusqlite::Error::QueryReturnedNoRows)) => false,
             Err(e) => panic!("reading screenshot {id} failed: {e}"),
@@ -1382,7 +1372,7 @@ mod tests {
         assert_eq!(stats.screenshots_deleted, 0, "stored={stored:?}");
         assert_eq!(stats.audio_segments_deleted, 0, "stored={stored:?}");
         assert!(
-            has_screenshot(&storage, shot_id).await,
+            has_screenshot(&storage, shot_id),
             "an expired screenshot must survive a refused retention; stored={stored:?}"
         );
         assert!(
@@ -1433,7 +1423,7 @@ mod tests {
         assert_eq!(stats.outcome, CleanupOutcome::Completed);
         assert_eq!(stats.screenshots_deleted, 1);
         assert!(
-            !has_screenshot(&storage, shot_id).await,
+            !has_screenshot(&storage, shot_id),
             "an absent row means the default retention, so an expired row goes"
         );
     }
@@ -1459,10 +1449,7 @@ mod tests {
         let stats = storage.run_cleanup().await.unwrap();
         assert_eq!(stats.outcome, CleanupOutcome::Disabled);
         assert_eq!(stats.screenshots_deleted, 0);
-        assert!(
-            has_screenshot(&storage, shot_id).await,
-            "zero means keep forever"
-        );
+        assert!(has_screenshot(&storage, shot_id), "zero means keep forever");
     }
 
     /// Inserts `n` screenshots of the same age, each with a file. Returns the
@@ -1696,7 +1683,7 @@ mod tests {
         // so check the row itself — same standard as `retention.rs`'s tests,
         // which assert on surviving rows rather than on `CleanupStats`.
         assert!(
-            has_screenshot(&storage, aged_id).await,
+            has_screenshot(&storage, aged_id),
             "the aged row must still be in the table after cleanup"
         );
     }
@@ -1743,7 +1730,7 @@ mod tests {
             "the delegating predicate must never report a stop"
         );
         assert!(
-            !has_screenshot(&storage, aged_id).await,
+            !has_screenshot(&storage, aged_id),
             "the expired row must be gone from the table, not merely counted"
         );
     }
