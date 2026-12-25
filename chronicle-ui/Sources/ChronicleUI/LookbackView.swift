@@ -186,7 +186,7 @@ struct LookbackView: View {
         guard let target = SearchPopoverView.target(for: hit) else { return }
         // The list keeps the focus.
         wantedFocus = nil
-        Task { await model.open(target) }
+        model.openSoon(target)
     }
 
     private func focusStrip() {
