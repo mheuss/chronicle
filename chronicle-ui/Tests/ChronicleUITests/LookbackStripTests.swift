@@ -26,6 +26,32 @@ struct StripInputTests {
         #expect(abs(into * out - 1) < 0.000_1)
     }
 
+    /// Command can go up or down while the fingers move or the strip coasts.
+    @Test func aGestureStaysAPanOrAZoom() {
+        var gesture = StripGesture()
+        func scroll(_ stage: StripGesture.Stage, command: Bool) -> StripInput? {
+            gesture.scroll(dx: 0, dy: 40, isPrecise: true, command: command, stage: stage)
+        }
+        #expect(scroll(.began, command: false) == .pan(points: 40))
+        #expect(scroll(.moving, command: true) == .pan(points: 40))
+        #expect(scroll(.coasting, command: true) == .pan(points: 40))
+        #expect(scroll(.began, command: true) == .zoom(factor: 1.1))
+        #expect(scroll(.moving, command: false) == .zoom(factor: 1.1))
+        #expect(scroll(.coasting, command: false) == nil)
+    }
+
+    @Test func eachWheelNotchStandsAlone() {
+        var gesture = StripGesture()
+        #expect(gesture.scroll(dx: 0, dy: 1, isPrecise: false, command: true, stage: .wheel) == .zoom(factor: 1.1))
+        #expect(gesture.scroll(dx: 0, dy: 1, isPrecise: false, command: false, stage: .wheel) == .pan(points: 40))
+    }
+
+    /// It began over the picture at actual size, where it scrolled.
+    @Test func coastingFromElsewhereDoesNothing() {
+        var gesture = StripGesture()
+        #expect(gesture.scroll(dx: 0, dy: 40, isPrecise: true, command: false, stage: .coasting) == nil)
+    }
+
     @Test func aPinchZooms() {
         #expect(StripGesture.pinch(0.1) == .zoom(factor: 1.1))
         #expect(StripGesture.pinch(-1) == nil)
@@ -41,8 +67,8 @@ struct StripInputTests {
     @Test func aDragPansAndDoesNotGo() {
         var gesture = StripGesture()
         gesture.mouseDown(x: 100)
-        #expect(gesture.mouseDragged(x: 104) == .pan(points: 4))
-        #expect(gesture.mouseDragged(x: 101) == .pan(points: -3))
+        #expect(gesture.mouseDragged(x: 104) == .drag(points: 4))
+        #expect(gesture.mouseDragged(x: 101) == .drag(points: -3))
         #expect(gesture.mouseUp(x: 100) == nil)
         #expect(gesture.mouseUp(x: 100) == nil)
     }

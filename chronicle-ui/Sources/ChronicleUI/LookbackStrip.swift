@@ -4,6 +4,8 @@ import Foundation
 enum StripInput: Equatable {
     /// Moves what is drawn to the right, so the time in the middle gets earlier.
     case pan(points: Double)
+    /// A pan by the mouse, which ends when its button comes up.
+    case drag(points: Double)
     /// A factor over 1 shows less time.
     case zoom(factor: Double)
     /// Goes to the time at `x`.
@@ -20,6 +22,28 @@ struct StripGesture {
     private var downX: Double?
     private var lastX: Double = 0
     private var isDragging = false
+    /// Whether the gesture that is going on zooms. Nil before the first.
+    private var scrollZooms: Bool?
+
+    enum Stage {
+        /// A mouse wheel, where each notch stands alone.
+        case wheel
+        case began, moving
+        /// The fingers are off, and macOS sends events that slow down.
+        case coasting
+    }
+
+    /// Command counts when a gesture begins, so it can go up or down later. A
+    /// zoom does not coast.
+    mutating func scroll(dx: Double, dy: Double, isPrecise: Bool, command: Bool, stage: Stage) -> StripInput? {
+        switch stage {
+        case .wheel: return Self.scroll(dx: dx, dy: dy, isPrecise: isPrecise, command: command)
+        case .began: scrollZooms = command
+        case .moving: scrollZooms = scrollZooms ?? command
+        case .coasting: if scrollZooms != false { return nil }
+        }
+        return Self.scroll(dx: dx, dy: dy, isPrecise: isPrecise, command: scrollZooms == true)
+    }
 
     static func scroll(dx: Double, dy: Double, isPrecise: Bool, command: Bool) -> StripInput? {
         let delta = abs(dx) > abs(dy) ? dx : dy
@@ -43,7 +67,7 @@ struct StripGesture {
         if !isDragging, abs(x - downX) <= Self.clickSlop { return nil }
         isDragging = true
         defer { lastX = x }
-        return .pan(points: x - lastX)
+        return .drag(points: x - lastX)
     }
 
     mutating func mouseUp(x: Double) -> StripInput? {

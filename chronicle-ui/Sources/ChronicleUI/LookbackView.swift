@@ -10,7 +10,26 @@ enum LookbackKey: Equatable {
     case zoomOut
     case scroll(PictureScrollView.Direction)
 
-    /// Nil for a combination the player does not use, so it goes on to others.
+    enum Response: Equatable {
+        case perform(LookbackKey)
+        /// The key is the player's, but does nothing now.
+        case swallow
+        /// The key goes on to others.
+        case ignore
+    }
+
+    /// A held Space must not flip between play and pause. A focused button needs
+    /// Space for itself.
+    static func response(
+        to key: KeyEquivalent, modifiers: EventModifiers, isRepeat: Bool, stripHasFocus: Bool
+    ) -> Response {
+        guard let action = action(for: key, modifiers: modifiers) else { return .ignore }
+        guard action == .playOrPause else { return .perform(action) }
+        if !stripHasFocus { return .ignore }
+        return isRepeat ? .swallow : .perform(action)
+    }
+
+    /// Nil for a combination the player does not use.
     static func action(for key: KeyEquivalent, modifiers: EventModifiers) -> LookbackKey? {
         let held = modifiers.intersection([.shift, .command, .option, .control])
         if held == [.option] {
@@ -45,6 +64,7 @@ struct LookbackView: View {
     let openTranscript: @MainActor (PlaybackSegment) -> Void
     @State private var strip: StripControl
     @State private var scroller = PictureScroller()
+    @State private var pictureSize = CGSize.zero
     @FocusState private var stripHasFocus: Bool
     @Environment(\.displayScale) private var displayScale
 
@@ -62,35 +82,44 @@ struct LookbackView: View {
     var body: some View {
         Group {
             if let message = LookbackCopy.message(for: model.phase) {
-                ContentUnavailableView {
-                    Label(message.title, systemImage: "exclamationmark.triangle")
-                } description: {
-                    if let detail = message.detail { Text(detail) }
-                } actions: {
+                MessageView(message: message, systemImage: "exclamationmark.triangle") {
                     if case .failed = model.phase { Button("Try again", action: retry) }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 player
             }
         }
         .onKeyPress(phases: [.down, .repeat]) { press in
-            guard model.isAtATime, let key = LookbackKey.action(for: press.key, modifiers: press.modifiers) else {
-                return .ignored
+            guard model.isAtATime else { return .ignored }
+            switch LookbackKey.response(
+                to: press.key, modifiers: press.modifiers, isRepeat: press.phase == .repeat, stripHasFocus: stripHasFocus) {
+            case .ignore: return .ignored
+            case .swallow: return .handled
+            case .perform(let key):
+                perform(key)
+                return .handled
             }
-            perform(key)
-            return .handled
         }
+        // The player is disabled while it opens, and can't take the focus then.
+        .onChange(of: model.isAtATime, initial: true) {
+            if model.isAtATime { focusStrip() }
+        }
+        .onChange(of: displayScale) { fit(pictureSize) }
     }
 
     private var player: some View {
         VStack(spacing: 0) {
             picture
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onGeometryChange(for: CGSize.self) { $0.size } action: { fit($0) }
+                // One view for every state, so a swipe goes on across a break.
+                .overlay { if !showsActualSize { timeEvents } }
+                .onGeometryChange(for: CGSize.self) { $0.size } action: {
+                    pictureSize = $0
+                    fit($0)
+                }
             Divider()
             line
-            LookbackStripView(model: model, control: strip)
+            LookbackStripView(model: model, control: strip, pressed: focusStrip)
                 .focusable()
                 .focused($stripHasFocus)
                 .padding(.horizontal, 8)
@@ -101,6 +130,8 @@ struct LookbackView: View {
         .defaultFocus($stripHasFocus, true)
     }
 
+    private func focusStrip() { stripHasFocus = true }
+
     private func fit(_ size: CGSize) {
         let pixels = Int((max(size.width, size.height) * displayScale).rounded())
         if pixels > 0 { model.fitPixels = pixels }
@@ -108,24 +139,25 @@ struct LookbackView: View {
 
     // MARK: The picture
 
+    private var pictureMessage: LookbackCopy.Message? {
+        LookbackCopy.message(for: model.picture, atMs: model.positionMs)
+    }
+
+    private var showsActualSize: Bool {
+        model.actualSize && model.imageIsFull && model.image != nil && pictureMessage == nil
+    }
+
     @ViewBuilder private var picture: some View {
-        if let message = LookbackCopy.message(for: model.picture, atMs: model.positionMs) {
-            ContentUnavailableView {
-                Label(message.title, systemImage: "photo")
-            } description: {
-                if let detail = message.detail { Text(detail) }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay { timeEvents }
+        if let message = pictureMessage {
+            MessageView(message: message, systemImage: "photo") {}
         } else if let image = model.image {
-            if model.actualSize {
+            if showsActualSize {
                 ActualSizePicture(image: image, label: pictureLabel, scroller: scroller)
             } else {
                 Image(decorative: image, scale: 1)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .overlay { timeEvents }
                     .accessibilityElement()
                     .accessibilityAddTraits(.isImage)
                     .accessibilityLabel(pictureLabel)
@@ -138,7 +170,7 @@ struct LookbackView: View {
 
     /// Moves through time over the picture too. A click there does nothing.
     private var timeEvents: some View {
-        StripEvents(takesClicks: false, handle: strip.handle, dragEnded: strip.endPan)
+        StripEvents(takesClicks: false, pressed: focusStrip, handle: strip.handle, dragEnded: strip.endPan)
             .accessibilityHidden(true)
     }
 
@@ -170,11 +202,11 @@ struct LookbackView: View {
 
     private var controls: some View {
         HStack {
-            Button("Previous picture", systemImage: "backward.frame") { model.step(by: -1) }
-            Button(isPlaying ? "Pause" : "Play", systemImage: isPlaying ? "pause.fill" : "play.fill", action: playOrPause)
-            Button("Next picture", systemImage: "forward.frame") { model.step(by: 1) }
-            Button("Zoom out", systemImage: "minus.magnifyingglass") { strip.zoom(by: 1 / StripControl.zoomStep) }
-            Button("Zoom in", systemImage: "plus.magnifyingglass") { strip.zoom(by: StripControl.zoomStep) }
+            iconButton("Previous picture", "backward.frame") { model.step(by: -1) }
+            iconButton(isPlaying ? "Pause" : "Play", isPlaying ? "pause.fill" : "play.fill", action: playOrPause)
+            iconButton("Next picture", "forward.frame") { model.step(by: 1) }
+            iconButton("Zoom out", "minus.magnifyingglass") { strip.zoom(by: 1 / StripControl.zoomStep) }
+            iconButton("Zoom in", "plus.magnifyingglass") { strip.zoom(by: StripControl.zoomStep) }
             Button(model.actualSize ? "Fit" : "Actual size") { model.actualSize.toggle() }
                 .keyboardShortcut(model.actualSize ? "9" : "0", modifiers: .command)
                 .accessibilityValue(model.actualSize ? "Shown at actual size" : "Shown to fit")
@@ -194,6 +226,10 @@ struct LookbackView: View {
             transcriptButton
         }
         .labelStyle(.iconOnly)
+    }
+
+    private func iconButton(_ title: String, _ image: String, action: @escaping @MainActor () -> Void) -> some View {
+        Button(title, systemImage: image, action: action).help(title)
     }
 
     @ViewBuilder private var transcriptButton: some View {
@@ -224,5 +260,24 @@ struct LookbackView: View {
         case .zoomOut: strip.zoom(by: 1 / StripControl.zoomStep)
         case .scroll(let direction): scroller.scroll(direction)
         }
+    }
+}
+
+/// A message that fills its place. macOS draws these texts in gray, which is hard
+/// to read on a light window.
+private struct MessageView<Actions: View>: View {
+    let message: LookbackCopy.Message
+    let systemImage: String
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(message.title, systemImage: systemImage).foregroundStyle(.primary)
+        } description: {
+            if let detail = message.detail { Text(detail).foregroundStyle(.primary) }
+        } actions: {
+            actions
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

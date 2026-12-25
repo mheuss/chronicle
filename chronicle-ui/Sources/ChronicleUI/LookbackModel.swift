@@ -62,6 +62,8 @@ final class LookbackModel {
     private(set) var picture: Picture = .loading
     /// The last loaded image. It stays up while the next one loads.
     private(set) var image: CGImage?
+    /// `image` has every pixel, not only those that Fit needs.
+    private(set) var imageIsFull = false
     /// Set on each tick and each move, so the view redraws while only time changes.
     private(set) var positionMs: Int64 = 0
     /// `close()` sets this back to false, so each opening starts at Fit.
@@ -130,7 +132,7 @@ final class LookbackModel {
     @ObservationIgnored private var needsOpening = true
 
     @ObservationIgnored private let soundRequests = NewestRequest()
-    @ObservationIgnored private var isScrubbing = false
+    @ObservationIgnored private(set) var isScrubbing = false
     /// A scrub moved the time, and the sound has not followed.
     @ObservationIgnored private var soundIsElsewhere = false
     /// Counts the loads around a new time, so an old one's failure is ignored.
@@ -366,7 +368,11 @@ final class LookbackModel {
         sound?.pause()
         stopClock()
         phase = .paused
-        showPicture()
+        if soundIsElsewhere {
+            move(to: positionMs, scrubbing: false)
+        } else {
+            showPicture()
+        }
     }
 
     func continueAtNextRun() {
@@ -688,7 +694,11 @@ final class LookbackModel {
             guard let self, mine == self.generation else { return }
             // One that finishes late is drawn too, so a long scrub keeps moving.
             if let image {
+                let isFull = request.maxPixels == nil
+                // A smaller one that finishes late would shrink the picture.
+                if !isFull, self.actualSize, self.imageIsFull { return }
                 self.image = image
+                self.imageIsFull = isFull
                 self.picture = .shown(frame)
                 self.memory.lastDisplayId = self.displayId
             } else if request == self.wanted?.request {
@@ -707,6 +717,7 @@ final class LookbackModel {
     private func dropPicture(for reason: Picture) {
         if picture != reason { picture = reason }
         if image != nil { image = nil }
+        if imageIsFull { imageIsFull = false }
         guard wanted != nil || !prepared.isEmpty else { return }
         wanted = nil
         prepared = []
@@ -732,7 +743,8 @@ final class LookbackModel {
                 guard let frame else { break }
                 ms = frame.shownFromMs
             }
-            if ms != positionMs { move(to: ms, scrubbing: false) }
+            // A step also ends a scrub, which showed fewer pictures.
+            if ms != positionMs || soundIsElsewhere { move(to: ms, scrubbing: false) }
         }
     }
 

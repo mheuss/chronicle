@@ -42,7 +42,7 @@ final class PictureScrollView: NSScrollView {
     func show(_ image: CGImage, label: String) {
         let size = NSSize(width: image.width, height: image.height)
         if picture.frame.size != size { picture.setFrameSize(size) }
-        picture.image = image
+        if picture.image !== image { picture.image = image }
         picture.setAccessibilityLabel(label)
     }
 

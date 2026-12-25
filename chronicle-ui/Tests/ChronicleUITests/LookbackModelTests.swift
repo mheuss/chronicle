@@ -307,7 +307,7 @@ struct LookbackModelSoundTests {
         await w.openScreen(100_000)
         w.model.move(to: B + 20_000, scrubbing: true)
         w.model.step(by: -1)
-        await w.settle()
+        #expect(await waitUntil { asks == [100_000, 20_000] })
         #expect(w.at == 20_000)
         w.model.play()
         await w.settle()
@@ -953,6 +953,16 @@ struct LookbackModelPictureTests {
         #expect(w.model.picture == .loading)
         w.model.move(to: B, scrubbing: true)
         #expect(await waitUntil { isMissing() })
+    }
+
+    /// The view keeps the Fit layout until the full picture is there.
+    @Test func actualSizeWaitsForTheFullPicture() async {
+        await w.openScreen()
+        #expect(await w.shows(0))
+        #expect(!w.model.imageIsFull)
+        w.model.actualSize = true
+        #expect(!w.model.imageIsFull)
+        #expect(await waitUntil { w.model.imageIsFull })
     }
 
     @Test func aLongDragKeepsOneTimelineRequestOut() async {

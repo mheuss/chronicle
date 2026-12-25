@@ -34,8 +34,27 @@ struct StripScale: Equatable {
         let steps: [Double] = [1, 2, 5, 10, 15, 30, 60, 120, 180, 360].map { $0 * 60_000 }
         let step = steps.first { $0 / spanMs * width >= 90 } ?? steps[steps.count - 1]
         let start = Date(timeIntervalSince1970: Double(fromMs) / 1000)
+        if step >= 3_600_000 { return hourLabels(every: Int(step / 3_600_000), from: start, calendar: calendar) }
         let midnight = Int64(calendar.startOfDay(for: start).timeIntervalSince1970 * 1000)
         let first = Int64((Double(fromMs - midnight) / step).rounded(.up))
         return (first...).lazy.map { midnight + $0 * Int64(step) }.prefix { $0 <= toMs }.map { $0 }
+    }
+
+    /// Counts the hours of the clock, so they stay round on a day that is an hour
+    /// longer or shorter.
+    private func hourLabels(every step: Int, from start: Date, calendar: Calendar) -> [Int64] {
+        var labels: [Int64] = []
+        var day = calendar.startOfDay(for: start)
+        while Int64(day.timeIntervalSince1970 * 1000) <= toMs {
+            for hour in stride(from: 0, to: 24, by: step) {
+                guard let time = calendar.date(bySettingHour: hour, minute: 0, second: 0, of: day),
+                      calendar.component(.hour, from: time) == hour else { continue }
+                let ms = Int64(time.timeIntervalSince1970 * 1000)
+                if fromMs <= ms, ms <= toMs { labels.append(ms) }
+            }
+            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            day = next
+        }
+        return labels
     }
 }

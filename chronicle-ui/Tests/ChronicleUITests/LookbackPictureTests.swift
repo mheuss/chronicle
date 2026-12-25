@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Testing
 @testable import ChronicleUI
 
@@ -48,7 +49,6 @@ struct LookbackPictureTests {
 
     @Test func aSmallPictureSitsInTheMiddle() {
         show(width: 200, height: 100)
-        view.scroll(dx: 0, dy: 0)
         let visible = view.contentView.bounds.size
         #expect(origin == NSPoint(x: (200 - visible.width) / 2, y: (100 - visible.height) / 2))
     }
@@ -57,6 +57,17 @@ struct LookbackPictureTests {
         let picture = view.documentView
         #expect(picture?.accessibilityLabel() == "Screenshot from Notes")
         #expect(picture?.accessibilityCustomActions()?.map(\.name) == ["Scroll up", "Scroll down", "Scroll left", "Scroll right"])
+    }
+
+    @Test func eachVoiceOverActionScrollsItsWay() throws {
+        view.scroll(dx: 500, dy: 300)
+        let actions = try #require(view.documentView?.accessibilityCustomActions())
+        for (action, way) in zip(actions, [(0, -1), (0, 1), (-1, 0), (1, 0)]) {
+            let before = origin
+            #expect(action.handler?() == true)
+            #expect((origin.x - before.x).sign(orZero: 1) == way.0)
+            #expect((origin.y - before.y).sign(orZero: 1) == way.1)
+        }
     }
 }
 
@@ -88,6 +99,27 @@ struct LookbackKeyTests {
     }
 }
 
+extension LookbackKeyTests {
+    func response(_ key: KeyEquivalent, isRepeat: Bool = false, stripHasFocus: Bool = true) -> LookbackKey.Response {
+        LookbackKey.response(to: key, modifiers: [], isRepeat: isRepeat, stripHasFocus: stripHasFocus)
+    }
+
+    @Test func aHeldSpacePlaysOrPausesOnce() {
+        #expect(response(.space) == .perform(.playOrPause))
+        #expect(response(.space, isRepeat: true) == .swallow)
+        #expect(response(.rightArrow, isRepeat: true) == .perform(.step(1)))
+    }
+
+    @Test func spaceIsLeftToAFocusedButton() {
+        #expect(response(.space, stripHasFocus: false) == .ignore)
+        #expect(response(.rightArrow, stripHasFocus: false) == .perform(.step(1)))
+    }
+}
+
+private extension CGFloat {
+    func sign(orZero slop: CGFloat) -> Int { abs(self) < slop ? 0 : self < 0 ? -1 : 1 }
+}
+
 @Suite("Look-back strip control", .watchdog)
 @MainActor
 struct StripControlTests {
@@ -102,7 +134,7 @@ struct StripControlTests {
     @Test func aZoomChangesTheScrubStep() async {
         await w.openScreen()
         let control = control()
-        #expect(w.model.stripSpanMs == 3_600_000)
+        #expect(control.spanMs == w.model.stripSpanMs)
         control.zoom(by: 12)
         #expect(w.model.stripSpanMs == 300_000)
         control.handle(.pan(points: -10))
@@ -136,6 +168,68 @@ struct StripControlTests {
         #expect(w.source.playbackAsks.count == asks)
     }
 
+    @Test func aStepAfterAPanIsNotUndone() async {
+        w.unsaved = [ClockRange(fromMs: LookbackWorld.base - 100_000, toMs: LookbackWorld.base + 200_000)]
+        await w.openScreen()
+        let control = control()
+        control.handle(.pan(points: -10))
+        let held = HeldRead()
+        w.source.heldFrames = [w.source.frameAsks.count + 1: held]
+        w.model.step(by: 1)
+        await w.settle()
+        try? await Task.sleep(for: .milliseconds(400))
+        await held.release()
+        #expect(await waitUntil { w.at == 200_000 })
+    }
+
+    @Test func playRightAfterAPanSeeksOnce() async {
+        await w.openScreen()
+        let control = control()
+        control.handle(.pan(points: -10))
+        w.model.play()
+        let moves = w.source.playbackAsks.count
+        try? await Task.sleep(for: .milliseconds(400))
+        #expect(w.source.playbackAsks.count <= moves + 1)
+        #expect(!w.model.isScrubbing)
+        #expect(w.model.phase == .playing)
+    }
+
+    @Test func aDragEndsOnlyWhenTheMouseIsUp() async {
+        await w.openScreen()
+        let control = control()
+        control.handle(.drag(points: 100))
+        try? await Task.sleep(for: .milliseconds(400))
+        #expect(w.model.isScrubbing)
+        control.endPan()
+        #expect(!w.model.isScrubbing)
+        #expect(w.at == -360_000)
+        await w.settle()
+        #expect(w.source.frameAsks.last?.step == 0)
+    }
+
+    @Test func aPauseDuringAPanLoadsExactPictures() async {
+        await w.openScreen()
+        w.model.play()
+        await w.settle()
+        control().handle(.drag(points: 100))
+        w.model.pause()
+        await w.settle()
+        #expect(w.source.frameAsks.last?.step == 0)
+    }
+
+    @Test func aFailedEndOfTheStripIsAskedForAgain() async {
+        w.nowMs = LookbackWorld.base + LookbackWorld.day
+        await w.openScreen()
+        let control = control()
+        control.zoom(by: 0.000_1)
+        let timeline = w.source.timeline
+        w.source.timeline = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
+        #expect(await !control.loadTimeline())
+        w.source.timeline = timeline
+        #expect(await control.loadTimeline())
+        #expect(w.model.timeline.isLoaded(at: LookbackWorld.base - 12 * 3_600_000))
+    }
+
     @Test func aStepOfTheStripIsATenth() async {
         await w.openScreen()
         let control = control()
@@ -167,6 +261,8 @@ struct StripEventTests {
         let view = StripEventView()
         var inputs: [StripInput] = []
         view.handle = { inputs.append($0) }
+        var presses = 0
+        view.pressed = { presses += 1 }
         func click() throws {
             for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                 let event = try #require(NSEvent.mouseEvent(
@@ -181,5 +277,7 @@ struct StripEventTests {
         view.takesClicks = true
         try click()
         #expect(inputs == [.go(x: 40)])
+        // Each press gives the strip the keys.
+        #expect(presses == 2)
     }
 }

@@ -38,6 +38,20 @@ struct StripScaleTests {
         let labels = scale.labels(calendar: calendar)
         #expect(labels.count >= 2)
         #expect(labels.allSatisfy { scale.fromMs <= $0 && $0 <= scale.toMs })
-        for (a, b) in zip(labels, labels.dropFirst()) { #expect(scale.x(of: b) - scale.x(of: a) >= 65) }
+        for (a, b) in zip(labels, labels.dropFirst()) { #expect(scale.x(of: b) - scale.x(of: a) >= 90) }
+    }
+
+    /// Noon on the days the clocks go forward and back in New York.
+    @Test(arguments: ["2026-03-08T16:00:00Z", "2026-11-01T17:00:00Z"])
+    func labelsStayOnRoundHoursWhenTheClocksChange(noon: String) throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/New_York"))
+        let center = Int64(try Date(noon, strategy: .iso8601).timeIntervalSince1970 * 1000)
+        let labels = StripScale(centerMs: center, spanMs: StripScale.longest, width: 800).labels(calendar: calendar)
+        let hours = labels.map { calendar.component(.hour, from: Date(timeIntervalSince1970: Double($0) / 1000)) }
+        #expect(hours.allSatisfy { $0 % 3 == 0 })
+        #expect(hours.contains(0))
+        #expect(hours.contains(12))
+        #expect(labels == Array(Set(labels)).sorted())
     }
 }
