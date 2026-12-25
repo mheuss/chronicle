@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import ChronicleUI
 
-/// Answers look-back requests from closures that see what was asked. A test can
-/// hold any request by its number.
+/// Answers timeline and frame requests from closures that see what was asked. A
+/// test can hold any of them by its number.
 @MainActor
 final class FakeLookbackSource: LookbackSource {
     struct TimelineAsk: Equatable { let from: Int64; let to: Int64; var opening = false }

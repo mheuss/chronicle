@@ -16,7 +16,7 @@ final class FrameList {
 
     /// The least urgent first.
     private enum Kind: Int {
-        /// Asks for the last frame again, though it is held.
+        /// Asks from `edgeMs`, though that time can be held.
         case edge
         case ahead
         /// A range the player has to show now.
@@ -71,9 +71,9 @@ final class FrameList {
 
     // MARK: Loading
 
-    /// Loads the part of the range that is not held and not after the present, at
-    /// most 24 h of it. Returns with less, and no error, after a cancel, or when a
-    /// newer range or a reset replaced this one.
+    /// Loads the range up to the present, at most 24 h of it. Leaves out what is
+    /// already loaded at either end. Returns with less, and no error, when a newer
+    /// range or a reset replaced this one, or after a cancel while it waited.
     func load(fromMs: Int64, toMs: Int64, stepMs: Int64) async throws {
         try await send(Wanted(fromMs: fromMs, toMs: toMs, stepMs: stepMs, kind: .asked))
     }
@@ -88,7 +88,7 @@ final class FrameList {
         try await send(Wanted(fromMs: from, toMs: end + Self.aheadMs, stepMs: 0, kind: .ahead))
     }
 
-    /// Asks again from the start of the last frame, after recording has grown.
+    /// Asks again from `edgeMs`, after recording has grown.
     /// Does nothing when no load has reached the present, or when a range is
     /// waiting.
     func refreshEdge() async throws {
