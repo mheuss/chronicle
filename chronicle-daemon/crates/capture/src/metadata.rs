@@ -124,7 +124,10 @@ fn metadata_for_pid(pid: i32) -> AppMetadata {
 fn warn_once(logged: &AtomicBool, error: &str) -> bool {
     let first = !logged.swap(true, Ordering::Relaxed);
     if first {
-        log::warn!("Can't tell which app is in front, so screenshots get no app name: {error}");
+        log::warn!(
+            "Can't tell which app is in front: {error}. This screenshot gets no app name, \
+             and later failures aren't logged."
+        );
     }
     first
 }
@@ -217,7 +220,8 @@ mod tests {
         }
     }
 
-    unsafe extern "C" fn front_ok(_: *mut ProcessSerialNumber) -> i16 {
+    unsafe extern "C" fn front_ok(psn: *mut ProcessSerialNumber) -> i16 {
+        unsafe { *psn = ProcessSerialNumber { high: 1, low: 2 } };
         0
     }
 
@@ -225,7 +229,12 @@ mod tests {
         -600
     }
 
-    unsafe extern "C" fn pid_is_42(_: *const ProcessSerialNumber, pid: *mut i32) -> i32 {
+    /// Knows only the process that `front_ok` names.
+    unsafe extern "C" fn pid_is_42(psn: *const ProcessSerialNumber, pid: *mut i32) -> i32 {
+        let psn = unsafe { &*psn };
+        if (psn.high, psn.low) != (1, 2) {
+            return -600;
+        }
         unsafe { *pid = 42 };
         0
     }
