@@ -151,8 +151,8 @@ final class LookbackModel {
 
     @ObservationIgnored private var clock = LookbackClock(positionMs: 0)
     /// The display last opened, clicked, focused, stepped through, or kept when side
-    /// by side was turned off. Side by side, another can be in view while this one has
-    /// nothing recorded nearby.
+    /// by side was turned off. Side by side, another can be in view from when this one
+    /// has nothing recorded nearby until it is recorded again.
     @ObservationIgnored private var chosen: String?
     /// The display of the last opening. It keeps its pane until the next move.
     @ObservationIgnored private var opened: String?
@@ -913,7 +913,11 @@ final class LookbackModel {
         for id in [chosen, displayId].compactMap({ $0 }) + current + all
         where wanted.contains(id) && shown.count < Self.maxPanes { shown.insert(id) }
         let ids = all.filter(shown.contains)
-        let inView = [chosen, displayId].compactMap { $0 }.first(where: shown.contains) ?? ids[0]
+        // While the display in view has a pane, the chosen one replaces it only where it
+        // was recorded. Else the next step would go to its next picture, hours on.
+        let isRecorded = chosen.map { timeline.isRecorded(displayId: $0, at: positionMs) } ?? false
+        let order = isRecorded ? [chosen, displayId] : [displayId, chosen]
+        let inView = order.compactMap { $0 }.first(where: shown.contains) ?? ids[0]
         if inView != displayId { displayId = inView }
         setPanes(ids)
     }

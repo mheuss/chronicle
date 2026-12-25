@@ -2115,22 +2115,73 @@ struct LookbackPanesTests {
         #expect(w.model.displayId == "2")
     }
 
-    /// Display 2 comes back within 12 h during the steps. It has no picture there.
+    /// The steps cross the start of display 2's recording.
     @Test func stepsStayOnTheirDisplayWhenTheChosenOneComesBack() async {
         recordTwoOnlyLate()
         await openBoth()
         w.model.choose("2")
-        w.model.move(to: B - 12 * hour - 6_000, scrubbing: false)
+        w.model.move(to: B - 13 * hour, scrubbing: false)
         await w.settle()
         #expect(ids == ["1"])
+        w.model.move(to: B - 6_000, scrubbing: false)
+        await w.settle()
         let start = w.at
-        for step in 1...6 {
+        for step in 1...5 {
             w.model.step(by: 1)
             #expect(await waitUntil { w.at == start + Int64(step) * 2_000 })
             await w.settle()
         }
         #expect(ids == ["1", "2"])
         #expect(w.model.displayId == "1")
+    }
+
+    /// Display 2 is within 12 h again, but has no picture there.
+    @Test func theChosenDisplayStaysOutOfViewUntilItIsRecorded() async {
+        recordTwoOnlyLate()
+        await openBoth()
+        w.model.choose("2")
+        w.model.move(to: B - 13 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1"])
+        w.model.move(to: B - 6 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2"])
+        #expect(w.model.displayId == "1")
+        w.model.move(to: B, scrubbing: false)
+        await w.settle()
+        #expect(w.model.displayId == "2")
+        w.model.move(to: B - 13 * hour, scrubbing: false)
+        await w.settle()
+        w.model.move(to: B - 6 * hour, scrubbing: false)
+        await w.settle()
+        let at = w.at
+        w.model.step(by: 1)
+        #expect(await waitUntil { w.at == at + 2_000 })
+    }
+
+    @Test func aBreakOnTheDisplayInViewKeepsItInView() async {
+        w.displays["2"] = [range(-600_000, 1_000), range(9_000, 600_000)]
+        await openBoth()
+        w.model.choose("2")
+        w.model.move(to: B + 5_000, scrubbing: false)
+        await w.settle()
+        #expect(w.isNotRecorded)
+        #expect(w.model.displayId == "2")
+        w.model.move(to: B + 10_000, scrubbing: false)
+        await w.settle()
+        #expect(w.model.displayId == "2")
+    }
+
+    @Test func aClickChoosesADisplayThatWasNotRecordedThere() async {
+        w.displays["2"] = [range(-600_000, 1_000), range(9_000, 600_000)]
+        await openBoth(4_000)
+        #expect(w.model.displayId == "1")
+        w.model.choose("2")
+        #expect(w.model.displayId == "2")
+        w.model.move(to: B + 6_000, scrubbing: false)
+        await w.settle()
+        #expect(w.model.displayId == "2")
+        #expect(w.isNotRecorded)
     }
 
     @Test func aScrubKeepsThePanesUntilItEnds() async {
