@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Utc};
@@ -137,21 +137,35 @@ impl MediaTotal {
         Some(total)
     }
 
-    /// For a walk that ended without reaching `finish_walk`.
-    pub(crate) fn walk_failed(&self, error: &str) {
-        Self::record_failure(&mut self.state(), error, Instant::now());
+    /// For a walk that ended without reaching `finish_walk`. With no total to
+    /// keep, counting starts at 0. Returns whether it logged the failure.
+    pub(crate) fn walk_failed(&self, error: &str) -> bool {
+        let mut state = self.state();
+        state.bytes.get_or_insert(0);
+        Self::record_failure(&mut state, error, Instant::now())
     }
 
-    fn record_failure(state: &mut TotalState, error: &str, now: Instant) {
+    /// Returns whether it logged the failure.
+    fn record_failure(state: &mut TotalState, error: &str, now: Instant) -> bool {
         state.stale = true;
         state.retry_at = Some(now + FAILED_WALK_RETRY);
-        if !state.failure_logged {
-            state.failure_logged = true;
+        let first = !std::mem::replace(&mut state.failure_logged, true);
+        if first {
             log::warn!(
                 "Can't measure the stored media: {error}. Disk use keeps its last total, \
                  and later failures aren't logged until a walk works."
             );
         }
+        first
+    }
+}
+
+/// Marks the total stale when dropped, so every way out of a cleanup does it.
+pub(crate) struct StaleOnDrop(pub(crate) Arc<MediaTotal>);
+
+impl Drop for StaleOnDrop {
+    fn drop(&mut self) {
+        self.0.mark_stale();
     }
 }
 
@@ -711,14 +725,22 @@ mod tests {
     }
 
     #[test]
+    fn inserts_still_count_after_the_first_walk_crashed() {
+        let total = MediaTotal::default();
+        assert!(total.begin_walk(Instant::now()));
+        total.walk_failed("panicked");
+        total.add(50);
+        assert_eq!(total.bytes(), Some(50));
+    }
+
+    #[test]
     fn a_failure_is_logged_once_until_a_walk_works() {
         let total = MediaTotal::default();
         let now = Instant::now();
-        assert!(!total.state().failure_logged);
-        total.finish_walk(failed(0), now);
-        assert!(total.state().failure_logged);
+        assert!(total.walk_failed("no access"));
+        assert!(!total.walk_failed("no access"));
         total.finish_walk(read(1), now);
-        assert!(!total.state().failure_logged);
+        assert!(total.walk_failed("no access"));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 
-use crate::media::{MediaManager, MediaTotal};
+use crate::media::{MediaManager, MediaTotal, StaleOnDrop};
 
 pub(crate) mod audio;
 pub(crate) mod capture_spans;
@@ -690,7 +690,10 @@ impl Storage {
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
         let cache = Arc::clone(&self.playback);
-        let run = tokio::task::spawn_blocking(move || {
+        // On every outcome, because a run that failed may have deleted files.
+        let stale = StaleOnDrop(Arc::clone(&self.media_total));
+        tokio::task::spawn_blocking(move || {
+            let _stale = stale;
             // The block drops `conn` before the reconcile, which takes the
             // cache lock and then a pooled connection.
             let (result, cutoff) = {
@@ -748,10 +751,7 @@ impl Storage {
             }
             result
         })
-        .await;
-        // On every outcome, because a run that failed may have deleted files.
-        self.media_total.mark_stale();
-        run?
+        .await?
     }
 
     /// Remove media files on disk that have no matching database record.
@@ -810,7 +810,7 @@ impl Storage {
         let started = std::time::Instant::now();
         self.refresh_media_total().await;
         log::info!(
-            "No disk use was saved, so every media file was measured first: {:.1} s",
+            "No disk use was saved, so the media folders were walked first: {:.1} s",
             started.elapsed().as_secs_f64()
         );
         Ok(self.media_total.bytes().unwrap_or(0))
@@ -2378,6 +2378,43 @@ mod tests {
         storage.run_cleanup().await.unwrap();
         storage.refresh_media_total().await;
         assert_eq!(media_bytes(&storage).await, 57);
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_whose_caller_gave_up_leads_to_a_new_walk() {
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(open_in(&dir).await);
+        assert_eq!(media_bytes(&storage).await, 0);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (finish, finish_rx) = std::sync::mpsc::channel::<()>();
+        let finish_rx = Mutex::new(finish_rx);
+        let stop: StopSignal = Arc::new(move || {
+            started_tx.send(()).ok();
+            finish_rx.lock().unwrap().recv().ok();
+            true
+        });
+        let run = tokio::spawn({
+            let storage = Arc::clone(&storage);
+            async move { storage.run_cleanup_interruptible(stop).await }
+        });
+        tokio::task::spawn_blocking(move || started.recv().unwrap())
+            .await
+            .unwrap();
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        // Uses up a mark made when the caller gave up, which is too early.
+        storage.refresh_media_total().await;
+        write_picture(&storage, 1_000, 50).await;
+        drop(finish);
+
+        for _ in 0..500 {
+            storage.refresh_media_total().await;
+            if media_bytes(&storage).await == 50 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the total was never marked stale");
     }
 
     #[tokio::test]

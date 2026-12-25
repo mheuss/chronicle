@@ -82,6 +82,19 @@ async fn retention_for_snapshot(
     }
 }
 
+/// Correct the disk use if it is stale, then publish a fresh snapshot.
+async fn refresh_storage_status(
+    storage: &Storage,
+    snapshot: &ArcSwap<ipc_handler::StorageStatusSnapshot>,
+    retention_lock: &tokio::sync::Mutex<()>,
+) {
+    storage.refresh_media_total().await;
+    match storage.status().await {
+        Ok(s) => publish_storage_status(storage, snapshot, retention_lock, s).await,
+        Err(e) => log::warn!("storage status refresh failed: {e}"),
+    }
+}
+
 /// Publish a refreshed storage snapshot.
 ///
 /// `retention_lock` is held while the setting is read and published, so this
@@ -1155,19 +1168,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
             tokio::select! {
                 _ = storage_refresher_cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    storage_refresher_storage.refresh_media_total().await;
-                    match storage_refresher_storage.status().await {
-                        Ok(s) => {
-                            publish_storage_status(
-                                &storage_refresher_storage,
-                                &storage_refresher_snapshot,
-                                &storage_refresher_lock,
-                                s,
-                            )
-                            .await;
-                        }
-                        Err(e) => log::warn!("storage status refresh failed: {e}"),
-                    }
+                    refresh_storage_status(
+                        &storage_refresher_storage,
+                        &storage_refresher_snapshot,
+                        &storage_refresher_lock,
+                    )
+                    .await;
                 }
             }
         }
@@ -2102,6 +2108,34 @@ mod tests {
         wait_for("the worker outlived stop_ocr", gone).await;
         assert!(!live.is_idle(), "the jobs it cut off still count");
         drop(sink);
+    }
+
+    #[tokio::test]
+    async fn a_status_refresh_corrects_the_disk_use_after_a_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = super::Storage::open(config).await.unwrap();
+        let snapshot =
+            super::ArcSwap::from_pointee(super::ipc_handler::StorageStatusSnapshot::default());
+        let lock = tokio::sync::Mutex::new(());
+        let media_bytes = || {
+            let s = snapshot.load();
+            s.total_disk_usage_bytes - s.db_size_bytes
+        };
+
+        super::refresh_storage_status(&storage, &snapshot, &lock).await;
+        assert_eq!(media_bytes(), 0);
+        let path = storage.allocate_screenshot_path(1_000, "1").await.unwrap();
+        std::fs::write(path, [0u8; 50]).unwrap();
+        super::refresh_storage_status(&storage, &snapshot, &lock).await;
+        assert_eq!(media_bytes(), 0, "nothing was stale");
+
+        storage.run_cleanup().await.unwrap();
+        super::refresh_storage_status(&storage, &snapshot, &lock).await;
+        assert_eq!(media_bytes(), 50);
     }
 
     /// Reading the setting before taking the lock would publish the old period
