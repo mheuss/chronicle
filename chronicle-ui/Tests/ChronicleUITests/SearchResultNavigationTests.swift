@@ -66,6 +66,15 @@ struct SearchResultNavigationTests {
         #expect(SearchPopoverView.target(for: hit(.unknown, id: 3)) == nil)
     }
 
+    @MainActor @Test func openingThePlayerClosesThePopover() {
+        let requests = LookbackRequests()
+        var steps: [String] = []
+        SearchPopoverView.show(.audio(ms: 5), in: requests, closePopover: { steps.append("close") }) {
+            steps.append(requests.pending == .audio(ms: 5) ? "open" : "open with no request")
+        }
+        #expect(steps == ["close", "open"])
+    }
+
     @Test("the first key is nil for no results")
     func firstKeyEmpty() {
         #expect(SearchPanel.firstKey([]) == nil)

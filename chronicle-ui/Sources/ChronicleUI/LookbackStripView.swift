@@ -153,11 +153,19 @@ struct LookbackStripView: View {
             let x = scale.x(of: ms)
             context.fill(Path(CGRect(x: x, y: Self.barHeight, width: 1, height: 4)), with: .color(.primary))
             let time = Date(timeIntervalSince1970: Double(ms) / 1000).formatted(date: .omitted, time: .shortened)
-            context.draw(Text(time).font(.caption), at: CGPoint(x: x, y: Self.barHeight + 14))
+            let text = context.resolve(Text(time).font(.caption))
+            if Self.labelFits(at: x, labelWidth: text.measure(in: size).width, stripWidth: size.width) {
+                context.draw(text, at: CGPoint(x: x, y: Self.barHeight + 14))
+            }
         }
         let middle = CGRect(x: size.width / 2 - 1, y: 0, width: 2, height: Self.barHeight + 4)
         context.fill(Path(middle.insetBy(dx: -1, dy: 0)), with: .color(Color(nsColor: .windowBackgroundColor)))
         context.fill(Path(middle), with: .color(.primary))
+    }
+
+    /// False for a label that would be cut at an end of the strip.
+    static func labelFits(at x: Double, labelWidth: Double, stripWidth: Double) -> Bool {
+        x - labelWidth / 2 >= 0 && x + labelWidth / 2 <= stripWidth
     }
 
     private func drawStripes(in bar: CGRect, _ context: inout GraphicsContext) {

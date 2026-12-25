@@ -225,10 +225,24 @@ struct SearchPopoverView: View {
     }
 
     private func open(_ hit: SearchHit) {
-        guard let target = Self.target(for: hit) else { return }
-        lookback.request(target)
-        NSApp.activate(ignoringOtherApps: true)
-        openWindow(id: LookbackWindow.id)
+        if let target = Self.target(for: hit) { show(target) }
+    }
+
+    private func show(_ target: LookbackModel.Target) {
+        Self.show(target, in: lookback, closePopover: { dismiss() }) {
+            NSApp.activate(ignoringOtherApps: true)
+            openWindow(id: LookbackWindow.id)
+        }
+    }
+
+    /// The popover stays on top of a window it opens, so it has to be closed.
+    static func show(
+        _ target: LookbackModel.Target, in requests: LookbackRequests,
+        closePopover: () -> Void, openPlayer: () -> Void
+    ) {
+        closePopover()
+        requests.request(target)
+        openPlayer()
     }
 }
 
