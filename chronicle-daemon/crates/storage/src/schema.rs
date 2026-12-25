@@ -808,8 +808,8 @@ mod tests {
         // Asserting the index exists in sqlite_master proves nothing about
         // whether the planner uses it, and "the planner uses it" is the entire
         // point of migration 002. Without this, dropping the index or changing
-        // the sweep's query shape puts the daemon back to a multi-minute
-        // startup stall with every test still green. See CHR-54.
+        // the sweep's query shape can slow the sweep down with every test still
+        // green. See CHR-54.
         for (sql, index) in [
             (
                 "SELECT image_path FROM screenshots",

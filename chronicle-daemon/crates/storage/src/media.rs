@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -29,8 +30,9 @@ const FAILED_WALK_RETRY: Duration = Duration::from_secs(10 * 60);
 
 /// The size of the media folders, kept so that reading it needs no walk.
 ///
-/// Each insert adds its file. Deletes are not subtracted. A cleanup marks the
-/// total stale instead, and the next walk replaces it.
+/// Each insert adds its file. Deletes are not subtracted. A cleanup, or an orphan
+/// sweep that deleted something, marks the total stale instead, and the next walk
+/// replaces it.
 #[derive(Default)]
 pub(crate) struct MediaTotal {
     state: Mutex<TotalState>,
@@ -193,6 +195,9 @@ impl DirSize {
 pub struct MediaManager {
     base_dir: PathBuf,
     canonical_base: PathBuf,
+    /// Every folder `allocate_path` has returned a path in, resolved. Clones
+    /// share it. It grows by one folder per media type and day.
+    write_folders: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl MediaManager {
@@ -207,6 +212,7 @@ impl MediaManager {
         Ok(Self {
             base_dir,
             canonical_base,
+            write_folders: Arc::default(),
         })
     }
 
@@ -341,6 +347,37 @@ impl MediaManager {
         }
     }
 
+    /// Delete a file that no database row names, unless this process may be
+    /// writing in its folder. Returns the bytes freed, or `None` if it kept the
+    /// file.
+    ///
+    /// Every media file is written to a path from [`MediaManager::allocate_path`],
+    /// which records the folder first. In any other folder the file is from an
+    /// earlier process. The daemon's instance lock means that process has ended,
+    /// so no row for the file can still arrive. The folder counts and not the
+    /// file name, because ImageIO writes a hidden file with another name and
+    /// then renames it.
+    pub(crate) fn delete_orphan(&self, path: &Path) -> Result<Option<u64>> {
+        // Held over the delete, so `allocate_path` can't return a path here
+        // between the check and the delete.
+        let write_folders = self.write_folders();
+        if in_write_folder(&write_folders, path) {
+            return Ok(None);
+        }
+        self.delete_file(path).map(Some)
+    }
+
+    /// Whether [`MediaManager::delete_orphan`] would keep `path` now.
+    pub(crate) fn may_be_writing(&self, path: &Path) -> bool {
+        in_write_folder(&self.write_folders(), path)
+    }
+
+    fn write_folders(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
+        self.write_folders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Set owner-only permissions (0o600) on an existing file.
     /// Use after external writes (e.g. encode_heif) that bypass MediaManager.
     ///
@@ -371,34 +408,26 @@ impl MediaManager {
         Ok(())
     }
 
-    /// Recursively collect all file paths under base_dir/subdir.
-    /// Returns an empty vec if the directory doesn't exist or is unreadable.
-    /// Skips symlinks to avoid following links outside the data directory.
-    /// Logs and skips unreadable entries (best-effort walk).
-    pub fn walk_files(&self, subdir: &str) -> Vec<PathBuf> {
-        if Self::validate_subdir(subdir).is_err() {
-            return Vec::new();
-        }
+    /// Every file under base_dir/subdir. A missing folder is empty.
+    ///
+    /// For the orphan sweep, so it is an error if the list could be incomplete.
+    /// A folder that can't be read is one, and so is a symlink, because a row
+    /// may name a file through it.
+    pub(crate) fn walk_files(&self, subdir: &str) -> Result<Vec<PathBuf>> {
+        Self::validate_subdir(subdir)?;
         let dir = self.base_dir.join(subdir);
-        if !dir.exists() {
-            return Vec::new();
-        }
-        if dir
-            .symlink_metadata()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            log::warn!("refusing to walk symlinked directory: {}", dir.display());
-            return Vec::new();
-        }
         let mut files = Vec::new();
-        walk_files_recursive(&dir, &mut files);
-        files
+        match dir.symlink_metadata() {
+            Ok(meta) => walk_files_recursive(&dir, meta.file_type(), &mut files)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(cannot_list(&dir, &e)),
+        }
+        Ok(files)
     }
 
     /// Sum the size (in bytes) of all files under base_dir/subdir. A missing
     /// folder is empty.
-    /// Refuses to follow a symlinked root directory (mirrors walk_files).
+    /// Refuses to follow a symlinked root directory.
     pub(crate) fn dir_size(&self, subdir: &str) -> DirSize {
         let mut size = DirSize::default();
         if let Err(e) = Self::validate_subdir(subdir) {
@@ -417,7 +446,8 @@ impl MediaManager {
     }
 
     /// Allocate a canonical file path under base_dir/subdir/YYYY/MM/DD/.
-    /// Creates parent directories with mode 0o700.
+    /// Creates parent directories with mode 0o700. From here on, the orphan
+    /// sweep deletes nothing in that folder.
     pub fn allocate_path(
         &self,
         subdir: &str,
@@ -444,40 +474,43 @@ impl MediaManager {
                 "path escaped storage root".into(),
             ));
         }
-        Ok(canonical_parent.join(format!("{}_{}.{}", timestamp, id, ext)))
+        let path = canonical_parent.join(format!("{}_{}.{}", timestamp, id, ext));
+        self.write_folders().insert(canonical_parent);
+        Ok(path)
     }
 }
 
-fn walk_files_recursive(dir: &Path, files: &mut Vec<PathBuf>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) => {
-            log::warn!("skipping unreadable directory {}: {}", dir.display(), e);
-            return;
-        }
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                log::warn!("skipping unreadable entry in {}: {}", dir.display(), e);
-                continue;
-            }
-        };
-        let ft = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if ft.is_dir() {
-            walk_files_recursive(&path, files);
-        } else if ft.is_file() {
-            files.push(path);
+/// True too when the folder can't be resolved, so that the file is kept.
+fn in_write_folder(write_folders: &HashSet<PathBuf>, path: &Path) -> bool {
+    match path.parent().map(std::fs::canonicalize) {
+        Some(Ok(folder)) => write_folders.contains(&folder),
+        _ => true,
+    }
+}
+
+fn cannot_list(path: &Path, why: &dyn std::fmt::Display) -> crate::error::StorageError {
+    crate::error::StorageError::Other(format!("can't list {}: {why}", path.display()))
+}
+
+fn walk_files_recursive(
+    path: &Path,
+    kind: std::fs::FileType,
+    files: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if kind.is_symlink() {
+        return Err(cannot_list(path, &"it is a symlink"));
+    }
+    if kind.is_file() {
+        files.push(path.to_path_buf());
+    }
+    if kind.is_dir() {
+        for entry in std::fs::read_dir(path).map_err(|e| cannot_list(path, &e))? {
+            let entry = entry.map_err(|e| cannot_list(path, &e))?;
+            let kind = entry.file_type().map_err(|e| cannot_list(path, &e))?;
+            walk_files_recursive(&entry.path(), kind, files)?;
         }
     }
+    Ok(())
 }
 
 fn dir_size_recursive(dir: &Path, size: &mut DirSize) {
@@ -510,6 +543,34 @@ fn dir_size_recursive(dir: &Path, size: &mut DirSize) {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_path_request_waits_for_an_orphan_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let deleting = mgr.write_folders();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request = std::thread::spawn({
+            let mgr = mgr.clone();
+            move || tx.send(mgr.allocate_path("audio", 1_000, "mic", "opus").unwrap())
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(deleting);
+
+        let path = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        request.join().unwrap().unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        assert_eq!(mgr.delete_orphan(&path).unwrap(), None);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn an_orphan_is_kept_when_its_folder_cannot_be_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let path = dir.path().join("audio/gone/a.opus");
+        assert_eq!(mgr.delete_orphan(&path).unwrap(), None);
+    }
 
     #[test]
     fn write_file_sets_owner_only_permissions() {
@@ -631,7 +692,7 @@ mod tests {
         std::fs::write(sub.join("a.heif"), b"x").unwrap();
         std::fs::write(sub.join("b.heif"), b"y").unwrap();
 
-        let files = mgr.walk_files("screenshots");
+        let files = mgr.walk_files("screenshots").unwrap();
         assert_eq!(files.len(), 2);
     }
 
@@ -639,8 +700,26 @@ mod tests {
     fn walk_files_returns_empty_for_missing_subdir() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
-        let files = mgr.walk_files("nonexistent");
+        let files = mgr.walk_files("nonexistent").unwrap();
         assert!(files.is_empty());
+    }
+
+    #[test]
+    fn walk_files_fails_when_the_list_could_be_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let locked = dir.path().join("audio/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = mgr.walk_files("audio");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(unreadable.is_err());
+        assert!(mgr.walk_files("audio").unwrap().is_empty());
+
+        std::os::unix::fs::symlink(&locked, dir.path().join("audio/link")).unwrap();
+        assert!(mgr.walk_files("audio").is_err());
+        std::os::unix::fs::symlink(&locked, dir.path().join("screenshots")).unwrap();
+        assert!(mgr.walk_files("screenshots").is_err());
     }
 
     fn read(bytes: u64) -> DirSize {

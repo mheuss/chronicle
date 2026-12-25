@@ -82,6 +82,45 @@ async fn retention_for_snapshot(
     }
 }
 
+/// Run the startup orphan sweep, then refresh the storage status every 30 s
+/// until `cancel`.
+///
+/// The sweep goes first, so the first walk in this task already sees what it
+/// deleted and the two never read the disk at once.
+async fn sweep_then_refresh_status(
+    storage: Arc<Storage>,
+    snapshot: Arc<ArcSwap<ipc_handler::StorageStatusSnapshot>>,
+    retention_lock: Arc<tokio::sync::Mutex<()>>,
+    cancel: CancellationToken,
+) {
+    let started = std::time::Instant::now();
+    match storage
+        .sweep_orphans(cancellation_stop_signal(&cancel))
+        .await
+    {
+        Ok(stats) if cancel.is_cancelled() => log::info!(
+            "Shutdown came during the startup orphan sweep. It freed {} bytes",
+            stats.bytes_freed
+        ),
+        Ok(stats) => log::info!(
+            "Startup orphan sweep took {:.1} s and freed {} bytes",
+            started.elapsed().as_secs_f64(),
+            stats.bytes_freed
+        ),
+        Err(e) => log::error!("Startup orphan sweep failed: {e}"),
+    }
+
+    let mut ticker = tokio::time::interval(Duration::from_secs(30));
+    loop {
+        tokio::select! {
+            // So a shutdown during the sweep doesn't start a walk.
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = ticker.tick() => refresh_storage_status(&storage, &snapshot, &retention_lock).await,
+        }
+    }
+}
+
 /// Correct the disk use if it is stale, then publish a fresh snapshot.
 async fn refresh_storage_status(
     storage: &Storage,
@@ -234,9 +273,9 @@ fn exit_watchdog_code(loop_poisoned: bool, loop_exit: Option<u8>) -> Option<u8> 
 ///
 /// Reads the daemon's own token rather than a second flag, so `cancel.cancel()`
 /// stays the only shutdown signal and there is no store-before-cancel ordering
-/// to get right. Called once per batch boundary from a `spawn_blocking` worker;
-/// `is_cancelled()` takes a mutex, which is both cheap at that rate and a
-/// happens-before edge against `cancel()`.
+/// to get right. Cleanup calls it at batch boundaries. The orphan sweep calls it
+/// for every row, file and delete. `is_cancelled()` takes a mutex, which is cheap
+/// at that rate and a happens-before edge against `cancel()`.
 fn cancellation_stop_signal(
     cancel: &chronicle_ipc::CancellationToken,
 ) -> chronicle_storage::StopSignal {
@@ -756,18 +795,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     )));
 
     // --- Storage ---
+    let opening = std::time::Instant::now();
     let storage = Arc::new(Storage::open(storage_config).await?);
+    log::info!("Storage opened in {:.1} s", opening.elapsed().as_secs_f64());
 
-    // --- Startup orphan sweep ---
-    match storage.sweep_orphans().await {
-        Ok(stats) if stats.bytes_freed > 0 => {
-            log::info!("Startup orphan sweep freed {} bytes", stats.bytes_freed);
-        }
-        Ok(_) => {}
-        Err(e) => {
-            log::error!("Startup orphan sweep failed: {e}");
-        }
-    }
     if let Err(e) = storage.wipe_playback_cache().await {
         log::error!("Startup playback cache wipe failed: {e}");
     }
@@ -1156,28 +1187,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         audio_counters,
     ));
 
-    let storage_refresher_storage = Arc::clone(&storage);
-    let storage_refresher_snapshot = Arc::clone(&storage_status_snapshot);
-    let storage_refresher_lock = Arc::clone(&retention_lock);
-    let storage_refresher_cancel = cancel.clone();
-    tokio::spawn(async move {
-        // The first tick fires at once, so the saved disk use is corrected soon
-        // after a start.
-        let mut ticker = tokio::time::interval(Duration::from_secs(30));
-        loop {
-            tokio::select! {
-                _ = storage_refresher_cancel.cancelled() => break,
-                _ = ticker.tick() => {
-                    refresh_storage_status(
-                        &storage_refresher_storage,
-                        &storage_refresher_snapshot,
-                        &storage_refresher_lock,
-                    )
-                    .await;
-                }
-            }
-        }
-    });
+    tokio::spawn(sweep_then_refresh_status(
+        Arc::clone(&storage),
+        Arc::clone(&storage_status_snapshot),
+        Arc::clone(&retention_lock),
+        cancel.clone(),
+    ));
 
     // Retention cleanup. Spawned, never awaited on the startup path: CHR-54
     // was a 249-second startup stall and that shape must not come back.
@@ -2108,6 +2123,54 @@ mod tests {
         wait_for("the worker outlived stop_ocr", gone).await;
         assert!(!live.is_idle(), "the jobs it cut off still count");
         drop(sink);
+    }
+
+    /// A refresh publishes under the retention lock. With the lock held, only a
+    /// sweep that runs before the first refresh can delete the file.
+    #[tokio::test]
+    async fn the_startup_sweep_runs_before_the_first_status_refresh() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("audio/2020/01/01");
+        std::fs::create_dir_all(&folder).unwrap();
+        let orphan = folder.join("1_mic.opus");
+        std::fs::write(&orphan, [0u8; 50]).unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = Arc::new(super::Storage::open(config).await.unwrap());
+        let snapshot = Arc::new(super::ArcSwap::from_pointee(
+            super::ipc_handler::StorageStatusSnapshot::default(),
+        ));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let held = lock.lock().await;
+        let task = tokio::spawn(super::sweep_then_refresh_status(
+            storage,
+            Arc::clone(&snapshot),
+            Arc::clone(&lock),
+            cancel.clone(),
+        ));
+        let wait = std::time::Duration::from_millis(5);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while orphan.exists() {
+                tokio::time::sleep(wait).await;
+            }
+        })
+        .await
+        .expect("the sweep must not wait for a refresh");
+
+        drop(held);
+        while snapshot.load().db_size_bytes == 0 {
+            assert!(!task.is_finished());
+            tokio::time::sleep(wait).await;
+        }
+        let status = snapshot.load();
+        assert_eq!(status.total_disk_usage_bytes, status.db_size_bytes);
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test]
