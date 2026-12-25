@@ -218,67 +218,23 @@ struct DaemonConnectionMethodsTests {
         #expect(changed != String(describing: status(.days(30))), "the text shows the period")
     }
 
-    @Test("getScreenshot returns a hit when daemon finds the id")
-    func getScreenshotFound() async throws {
+    @Test("getAudioSegment throws daemonError on an error reply")
+    func getAudioSegmentErrorReplyThrows() async throws {
         let pair = try SocketPairHelper.make()
         let conn = DaemonConnection(testingSocketFD: pair.clientFD)
         let serverFD = pair.serverFD
 
-        let reply = """
-        {"type":"get_screenshot","ok":true,"hit":{"id":42,"source":"screen","timestamp_ms":1700000001000,"app_name":"Safari","app_bundle_id":"com.apple.Safari","window_title":"Home","image_path":"/42.heif","snippet":"the quick brown fox","rank":0.0}}
-        """
-        let daemonTask = blockingServer {
-            let reqBytes = readLineSync(from: serverFD)
-            let req = reqBytes.flatMap { String(bytes: $0, encoding: .utf8) } ?? ""
-            #expect(req.contains("\"type\":\"get_screenshot\""))
-            #expect(req.contains("\"id\":42"))
-            writeAll(reply + "\n", to: serverFD)
-            Darwin.close(serverFD)
-        }
-
-        let hit = try await conn.getScreenshot(id: 42)
-        _ = await daemonTask.value
-
-        let unwrapped = try #require(hit)
-        #expect(unwrapped.id == 42)
-        #expect(unwrapped.appName == "Safari")
-    }
-
-    @Test("getScreenshot returns nil when daemon reports no hit")
-    func getScreenshotNotFound() async throws {
-        let pair = try SocketPairHelper.make()
-        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
-        let serverFD = pair.serverFD
-
-        let reply = #"{"type":"get_screenshot","ok":true,"hit":null}"#
-        let daemonTask = blockingServer {
-            respondToOneRequest(on: serverFD, with: reply)
-            Darwin.close(serverFD)
-        }
-
-        let hit = try await conn.getScreenshot(id: 999)
-        _ = await daemonTask.value
-
-        #expect(hit == nil)
-    }
-
-    @Test("getScreenshot throws daemonError on an error reply")
-    func getScreenshotErrorReplyThrows() async throws {
-        let pair = try SocketPairHelper.make()
-        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
-        let serverFD = pair.serverFD
-
-        let reply = #"{"type":"error","ok":false,"code":"invalid_request","message":"get_screenshot failed: disk I/O error"}"#
+        let reply = #"{"type":"error","ok":false,"code":"invalid_request","message":"get_audio_segment failed: disk I/O error"}"#
         let daemonTask = blockingServer {
             respondToOneRequest(on: serverFD, with: reply)
             Darwin.close(serverFD)
         }
 
         do {
-            let hit = try await conn.getScreenshot(id: 5)
-            Issue.record("Expected daemonError, got \(String(describing: hit))")
+            let segment = try await conn.getAudioSegment(id: 5)
+            Issue.record("Expected daemonError, got \(String(describing: segment))")
         } catch IPCError.daemonError(let message, let code) {
-            #expect(message == "get_screenshot failed: disk I/O error")
+            #expect(message == "get_audio_segment failed: disk I/O error")
             #expect(code == .invalidRequest)
         } catch {
             Issue.record("Expected IPCError.daemonError, got \(error)")
@@ -286,8 +242,8 @@ struct DaemonConnectionMethodsTests {
         _ = await daemonTask.value
     }
 
-    @Test("getScreenshot throws malformedResponse on an error reply with no message")
-    func getScreenshotMalformedErrorReplyThrows() async throws {
+    @Test("getAudioSegment throws malformedResponse on an error reply with no message")
+    func getAudioSegmentMalformedErrorReplyThrows() async throws {
         let pair = try SocketPairHelper.make()
         let conn = DaemonConnection(testingSocketFD: pair.clientFD)
         let serverFD = pair.serverFD
@@ -299,8 +255,8 @@ struct DaemonConnectionMethodsTests {
         }
 
         do {
-            let hit = try await conn.getScreenshot(id: 5)
-            Issue.record("Expected malformedResponse, got \(String(describing: hit))")
+            let segment = try await conn.getAudioSegment(id: 5)
+            Issue.record("Expected malformedResponse, got \(String(describing: segment))")
         } catch IPCError.malformedResponse {
         } catch {
             Issue.record("Expected IPCError.malformedResponse, got \(error)")

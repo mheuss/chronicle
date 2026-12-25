@@ -50,6 +50,7 @@
 - chronicle-ui/Sources/ChronicleUI/LookbackStrip.swift
 - chronicle-ui/Sources/ChronicleUI/LookbackStripView.swift
 - chronicle-ui/Sources/ChronicleUI/LookbackView.swift
+- chronicle-ui/Sources/ChronicleUI/LookbackWindow.swift
 - chronicle-ui/Sources/ChronicleUI/MenuBarIcon.swift
 - chronicle-ui/Sources/ChronicleUI/MicController.swift
 - chronicle-ui/Sources/ChronicleUI/MicRowState.swift
@@ -70,7 +71,6 @@
 - chronicle-ui/Sources/ChronicleUI/ScreenRecordingPermission.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenRecordingPrompt.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenTimeline.swift
-- chronicle-ui/Sources/ChronicleUI/ScreenshotDetailView.swift
 - chronicle-ui/Sources/ChronicleUI/SearchFilterState.swift
 - chronicle-ui/Sources/ChronicleUI/SearchPaging.swift
 - chronicle-ui/Sources/ChronicleUI/SearchPanel.swift

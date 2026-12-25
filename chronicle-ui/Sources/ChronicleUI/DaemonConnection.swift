@@ -423,21 +423,6 @@ final class DaemonConnection {
         return response.hits
     }
 
-    /// Fetch a single screenshot's metadata by id. Returns `nil` when the id
-    /// is unknown (e.g. retention cleanup removed the row). Throws
-    /// `daemonError` when the daemon reports a failure.
-    func getScreenshot(id: Int64) async throws -> SearchHit? {
-        struct Req: Codable, Sendable {
-            let type: String
-            let id: Int64
-        }
-        let response = try await sendRequest(
-            Req(type: "get_screenshot", id: id),
-            expecting: GetScreenshotResponse.self
-        )
-        return response.hit
-    }
-
     /// Transcript fetches that timed out, across every window, since a first
     /// fetch last got a reply.
     private(set) var segmentFetchTimeouts = 0
@@ -1294,12 +1279,6 @@ struct SearchResponse: Codable, Sendable {
     let type: String
     let ok: Bool
     let hits: [SearchHit]
-}
-
-struct GetScreenshotResponse: Codable, Sendable {
-    let type: String
-    let ok: Bool
-    let hit: SearchHit?
 }
 
 struct AudioSegmentDetail: Codable, Sendable, Hashable {

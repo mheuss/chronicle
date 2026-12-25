@@ -78,7 +78,6 @@ final class PlaybackController {
         let range: PlaybackRange
     }
 
-    private let ref: TranscriptRef
     private let prepare: @MainActor (Int64) async throws -> PlaybackRangeReply
     private let makePlayer: @MainActor () -> any AudioPlaying
     /// The clock that sound joins when it starts. Nil starts each range at its
@@ -110,45 +109,16 @@ final class PlaybackController {
     /// once more before it applies.
     private var heldStop: (itemId: Int, stop: PlaybackStop)?
 
-    private let autoplay: AutoplayRequests?
-    /// Cleared by teardown, so a closed window's controller that a prepare
-    /// still holds stops consuming requests meant for a new window.
-    private var watching = true
-
     init(
-        ref: TranscriptRef,
-        autoplay: AutoplayRequests? = nil,
+        startMs: Int64,
         prepare: @escaping @MainActor (Int64) async throws -> PlaybackRangeReply,
         makePlayer: @escaping @MainActor () -> any AudioPlaying,
         joinAt: (@MainActor () -> Int64)? = nil
     ) {
-        self.ref = ref
-        self.autoplay = autoplay
         self.prepare = prepare
         self.makePlayer = makePlayer
         self.joinAt = joinAt
-        positionMs = ref.startTimestampMs
-        watchRequests()
-    }
-
-    /// Plays at once when a search-result click opened this window.
-    func start(autoplay wanted: Bool) {
-        if wanted { play() }
-    }
-
-    /// Consumes a request a click makes while this window is open, and leaves
-    /// playback alone. Re-arms after each change.
-    private func watchRequests() {
-        guard let autoplay else { return }
-        withObservationTracking {
-            _ = autoplay.pending
-        } onChange: { [weak self] in
-            Task { @MainActor in
-                guard let self, self.watching else { return }
-                _ = self.autoplay?.shouldAutoplay(self.ref, windowIsNew: false)
-                self.watchRequests()
-            }
-        }
+        positionMs = startMs
     }
 
     func play() {
@@ -184,9 +154,8 @@ final class PlaybackController {
     }
 
     /// For a closing window. In-flight replies and events are dropped. A later
-    /// `play()` prepares from the play head, but autoplay requests are ignored.
+    /// `play()` prepares from the play head.
     func teardown() {
-        watching = false
         generation += 1
         wantsPlaying = false
         releasePlayer()

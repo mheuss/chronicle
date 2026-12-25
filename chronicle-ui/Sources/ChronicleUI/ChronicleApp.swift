@@ -8,7 +8,8 @@ struct ChronicleApp: App {
     @State private var startupAlert = StartupAlertState()
     @State private var transcriptionAlert = TranscriptionAlertState()
     @State private var searchFilter = SearchFilterState()
-    @State private var autoplay = AutoplayRequests()
+    @State private var lookback = LookbackRequests()
+    @State private var lookbackMemory = LookbackMemory()
     @State private var background: BackgroundService
     @State private var onboarding: OnboardingWindowController
 
@@ -30,7 +31,7 @@ struct ChronicleApp: App {
         MenuBarExtra {
             SearchPopoverView()
                 .environment(connection)
-                .environment(autoplay)
+                .environment(lookback)
                 .environment(startupAlert)
                 .environment(transcriptionAlert)
                 .environment(searchFilter)
@@ -66,20 +67,19 @@ struct ChronicleApp: App {
                 .frame(minWidth: 480, minHeight: 320)
         }
 
-        WindowGroup(id: "screenshot", for: Int64.self) { $id in
-            if let id {
-                ScreenshotDetailView(id: id)
-                    .environment(connection)
-                    .frame(minWidth: 640, minHeight: 480)
-            }
+        Window("Look Back", id: LookbackWindow.id) {
+            LookbackWindow(connection: connection, memory: lookbackMemory)
+                .environment(lookback)
+                .frame(minWidth: 640, minHeight: 480)
         }
         .windowResizability(.contentMinSize)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
 
         WindowGroup("Transcript", id: "transcript", for: TranscriptRef.self) { $ref in
             if let ref {
                 TranscriptDetailView(ref: ref)
                     .environment(connection)
-                    .environment(autoplay)
                     .frame(minWidth: 480, minHeight: 320)
             }
         }

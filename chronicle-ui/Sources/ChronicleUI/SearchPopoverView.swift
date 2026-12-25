@@ -5,7 +5,7 @@ struct SearchPopoverView: View {
     @Environment(DaemonConnection.self) private var connection
     @Environment(StartupAlertState.self) private var startupAlert
     @Environment(TranscriptionAlertState.self) private var transcriptionAlert
-    @Environment(AutoplayRequests.self) private var autoplay
+    @Environment(LookbackRequests.self) private var lookback
     @Environment(BackgroundService.self) private var background
     @Environment(OnboardingWindowController.self) private var onboarding
     @Environment(\.openWindow) private var openWindow
@@ -20,16 +20,11 @@ struct SearchPopoverView: View {
     @FocusState private var focus: SearchPanel.SearchFocus?
     @State private var selection: RowKey?
 
-    /// Where a result row opens.
-    enum OpenTarget: Equatable {
-        case screenshot(Int64)
-        case transcript(TranscriptRef)
-    }
-
-    nonisolated static func openTarget(for hit: SearchHit) -> OpenTarget? {
+    /// Where a result opens in the player.
+    nonisolated static func target(for hit: SearchHit) -> LookbackModel.Target? {
         switch hit.source {
-        case .screen: .screenshot(hit.id)
-        case .audio: .transcript(TranscriptRef(id: hit.id, startTimestampMs: hit.timestampMs))
+        case .screen: .screen(rowId: hit.id, displayId: hit.displayId, ms: hit.timestampMs)
+        case .audio: .audio(ms: hit.timestampMs)
         case .unknown: nil
         }
     }
@@ -230,15 +225,10 @@ struct SearchPopoverView: View {
     }
 
     private func open(_ hit: SearchHit) {
-        guard let target = Self.openTarget(for: hit) else { return }
+        guard let target = Self.target(for: hit) else { return }
+        lookback.request(target)
         NSApp.activate(ignoringOtherApps: true)
-        switch target {
-        case .screenshot(let id):
-            openWindow(id: "screenshot", value: id)
-        case .transcript(let ref):
-            autoplay.request(ref)
-            openWindow(id: "transcript", value: ref)
-        }
+        openWindow(id: LookbackWindow.id)
     }
 }
 

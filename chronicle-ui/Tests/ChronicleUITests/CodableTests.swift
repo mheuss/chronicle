@@ -451,17 +451,6 @@ struct CodableTests {
         #expect(resp.hits[0].rowKey != resp.hits[1].rowKey)
     }
 
-    @Test("GetScreenshotResponse with null hit decodes")
-    func getScreenshotNullHit() throws {
-        let json = """
-        {"type":"get_screenshot","ok":true,"hit":null}
-        """
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let resp = try decoder.decode(GetScreenshotResponse.self, from: Data(json.utf8))
-        #expect(resp.hit == nil)
-    }
-
     @Test("GetAudioSegmentResponse decodes a segment, a null segment, and any source")
     func getAudioSegmentResponseDecodes() throws {
         let decoder = JSONDecoder()

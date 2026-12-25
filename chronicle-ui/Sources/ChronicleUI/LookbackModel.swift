@@ -224,7 +224,7 @@ final class LookbackModel {
         }
         phase = .paused
         sound = PlaybackController(
-            ref: TranscriptRef(id: 0, startTimestampMs: ms),
+            startMs: ms,
             prepare: { [source, soundRequests] ms in
                 try await soundRequests.run { try await source.preparePlaybackRange(fromMs: ms) }
             },
