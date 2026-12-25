@@ -1818,8 +1818,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // audio_pipeline.stop() (which needs &mut self) can run next.
     let poisoned = supervisor.shutdown().await;
 
-    // The shutdown above sent the last spans before its first wait, and dropped
-    // the recorder, so the writer is on its last write or done.
+    // The shutdown above sent the last spans and dropped the recorder. The writer
+    // stores what is still queued and ends.
     if join_span_writer(span_writer, SPAN_GRACE).await {
         shutdown_failed = true;
     }
