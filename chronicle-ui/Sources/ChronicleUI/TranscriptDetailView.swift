@@ -67,7 +67,7 @@ struct TranscriptDetailView: View {
 
     @ViewBuilder
     private func playerArea(_ playback: PlaybackController) -> some View {
-        if playback.state.showsPlayerBar {
+        if !playback.foundNoAudio {
             PlayerBar(controller: playback)
         } else {
             notice("Audio removed", systemImage: "trash")
