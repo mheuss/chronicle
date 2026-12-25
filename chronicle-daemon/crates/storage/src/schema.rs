@@ -7,6 +7,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/002_path_indexes.sql"),
     include_str!("migrations/003_null_marker_transcripts.sql"),
     include_str!("migrations/004_transcribe_attempts.sql"),
+    include_str!("migrations/006_capture_spans.sql"),
 ];
 
 /// Configure connection-level PRAGMAs. Call on every new connection.
@@ -618,6 +619,86 @@ mod tests {
         assert!(
             conn.execute_batch(MIGRATIONS[3]).is_err(),
             "004 fails on replay, so only migrate's transaction protects it"
+        );
+    }
+
+    /// The migration that adds `capture_spans`, wherever it sits in the list.
+    fn capture_spans_index() -> usize {
+        MIGRATIONS
+            .iter()
+            .position(|m| m.contains("CREATE TABLE capture_spans"))
+            .expect("the capture_spans migration is in the list")
+    }
+
+    #[test]
+    fn capture_spans_upgrades_a_filled_store() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        let index = capture_spans_index();
+        for migration in &MIGRATIONS[..index] {
+            conn.execute_batch(migration).unwrap();
+        }
+        // The columns CHR-214 adds, when the list does not have them yet.
+        if conn
+            .prepare("SELECT ocr_completed_at FROM screenshots")
+            .is_err()
+        {
+            conn.execute_batch(
+                "ALTER TABLE screenshots ADD COLUMN ocr_completed_at INTEGER;
+                 ALTER TABLE screenshots ADD COLUMN ocr_attempts INTEGER NOT NULL DEFAULT 0;",
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", index as u32)
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO screenshots (id, timestamp, display_id, image_path, ocr_attempts)
+             VALUES (1, 1, 'd', '/a.heif', 2)",
+        )
+        .unwrap();
+
+        let before = chrono::Utc::now().timestamp_millis();
+        migrate(&conn).unwrap();
+        let after = chrono::Utc::now().timestamp_millis();
+
+        let attempts: i64 = conn
+            .query_row("SELECT ocr_attempts FROM screenshots", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(attempts, 2);
+        let spans: i64 = conn
+            .query_row("SELECT count(*) FROM capture_spans", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(spans, 0);
+        let since: String = conn
+            .query_row(
+                "SELECT value FROM config WHERE key = 'spans_since'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let since: i64 = since.parse().expect("a whole number of milliseconds");
+        assert!(
+            (before..=after).contains(&since),
+            "{before} {since} {after}"
+        );
+    }
+
+    #[test]
+    fn a_displays_pictures_are_read_from_the_index_alone() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id, timestamp FROM screenshots
+                 WHERE display_id = 'd' AND timestamp >= 1 AND timestamp < 2",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("COVERING INDEX idx_screenshots_display_time"),
+            "{plan}"
         );
     }
 
