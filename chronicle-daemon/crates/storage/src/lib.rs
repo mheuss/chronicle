@@ -270,8 +270,8 @@ impl Storage {
         let open = Arc::clone(&self.open_spans);
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            // A span stored between this copy and the read looks like one that a
-            // crash left, for this one reply.
+            // A span that opens around this copy can look like one that a crash
+            // left, for this one reply.
             let open = open.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let now = screen_rows::Now {
                 at: chrono::Utc::now().timestamp_millis(),

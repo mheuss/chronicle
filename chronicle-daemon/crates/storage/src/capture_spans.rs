@@ -86,6 +86,18 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_batch_ends_only_the_spans_it_would_have_closed() {
+        let mut open = HashSet::from([1, 2]);
+        let batch = [
+            span(Some(1), 9_000, None),
+            span(Some(2), 9_000, Some(EndReason::Paused)),
+            span(None, 9_000, Some(EndReason::Paused)),
+        ];
+        note_failed(&mut open, &batch);
+        assert_eq!(open, HashSet::from([1]));
+    }
+
+    #[test]
     fn a_span_is_inserted_once_and_then_updated() {
         let conn = Connection::open_in_memory().unwrap();
         crate::schema::setup_connection(&conn).unwrap();
