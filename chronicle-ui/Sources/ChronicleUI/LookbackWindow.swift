@@ -27,6 +27,8 @@ struct LookbackWindow: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var model: LookbackModel
+    /// A request was taken since the window last closed.
+    @State private var tookRequest = false
 
     init(connection: DaemonConnection, memory: LookbackMemory) {
         self.connection = connection
@@ -40,14 +42,15 @@ struct LookbackWindow: View {
 
     var body: some View {
         LookbackView(
-            model: model,
+            model: model, isConnected: connection.isConnected,
             retry: { Task { await model.tryAgain() } },
             openTranscript: { segment in
                 model.pause()
                 openWindow(id: "transcript", value: TranscriptRef(id: segment.id, startTimestampMs: segment.startMs))
             })
             .onAppear {
-                if requests.pending == nil { dismissWindow(id: Self.id) } else { openPending() }
+                // `onChange` can have taken the request first.
+                if requests.pending == nil, !tookRequest { dismissWindow(id: Self.id) } else { openPending() }
             }
             .onChange(of: requests.pending) { openPending() }
             .onChange(of: connection.isConnected) { _, connected in
@@ -65,11 +68,15 @@ struct LookbackWindow: View {
                     if !Task.isCancelled, Self.isVisible { await model.refreshLive() }
                 }
             }
-            .onDisappear { model.close() }
+            .onDisappear {
+                tookRequest = false
+                model.close()
+            }
     }
 
     private func openPending() {
         guard let target = requests.take() else { return }
+        tookRequest = true
         Task { await model.open(target) }
     }
 

@@ -39,6 +39,8 @@ enum LookbackKey: Equatable {
 /// The look-back player: the picture, what it shows, the strip and the controls.
 struct LookbackView: View {
     let model: LookbackModel
+    /// Nothing can load or play without the daemon.
+    let isConnected: Bool
     let retry: @MainActor () -> Void
     let openTranscript: @MainActor (PlaybackSegment) -> Void
     @State private var strip: StripControl
@@ -47,10 +49,11 @@ struct LookbackView: View {
     @Environment(\.displayScale) private var displayScale
 
     init(
-        model: LookbackModel, retry: @escaping @MainActor () -> Void,
+        model: LookbackModel, isConnected: Bool, retry: @escaping @MainActor () -> Void,
         openTranscript: @escaping @MainActor (PlaybackSegment) -> Void
     ) {
         self.model = model
+        self.isConnected = isConnected
         self.retry = retry
         self.openTranscript = openTranscript
         _strip = State(initialValue: StripControl(model: model))
@@ -128,7 +131,7 @@ struct LookbackView: View {
                     .accessibilityLabel(pictureLabel)
             }
         } else {
-            ProgressView("Loading…")
+            ProgressView(LookbackCopy.loading(isConnected: isConnected))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -184,7 +187,8 @@ struct LookbackView: View {
                     .labelStyle(.titleOnly)
             }
             Spacer()
-            if let notice = LookbackCopy.notice(for: model.phase, sound: model.soundNotice) {
+            if let notice = LookbackCopy.notice(
+                for: model.phase, sound: model.soundNotice, isConnected: isConnected) {
                 Text(notice).font(.callout)
             }
             transcriptButton

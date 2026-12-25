@@ -76,9 +76,14 @@ enum LookbackCopy {
     }
 
     /// The short text beside the controls.
-    static func notice(for phase: LookbackModel.Phase, sound: String?) -> String? {
-        phase == .atEnd ? "End of recording" : sound
+    static func notice(for phase: LookbackModel.Phase, sound: String?, isConnected: Bool) -> String? {
+        if !isConnected { return waiting }
+        return phase == .atEnd ? "End of recording" : sound
     }
+
+    static func loading(isConnected: Bool) -> String { isConnected ? "Loading…" : waiting }
+
+    private static let waiting = "Waiting for Chronicle…"
 
     static func skipTitle(
         toMs: Int64, fromMs: Int64, timeZone: TimeZone = .current, locale: Locale = .current

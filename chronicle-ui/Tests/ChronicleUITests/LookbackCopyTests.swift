@@ -96,9 +96,12 @@ struct LookbackCopyTests {
         for phase: LookbackModel.Phase in [.opening, .paused, .playing, .atEnd, .atBreak(continueAtMs: 1)] {
             #expect(LookbackCopy.message(for: phase) == nil)
         }
-        #expect(LookbackCopy.notice(for: .atEnd, sound: nil) == "End of recording")
-        #expect(LookbackCopy.notice(for: .playing, sound: "No sound") == "No sound")
-        #expect(LookbackCopy.notice(for: .playing, sound: nil) == nil)
+        #expect(LookbackCopy.notice(for: .atEnd, sound: nil, isConnected: true) == "End of recording")
+        #expect(LookbackCopy.notice(for: .playing, sound: "No sound", isConnected: true) == "No sound")
+        #expect(LookbackCopy.notice(for: .playing, sound: nil, isConnected: true) == nil)
+        #expect(LookbackCopy.notice(for: .paused, sound: "No sound", isConnected: false) == "Waiting for Chronicle…")
+        #expect(LookbackCopy.loading(isConnected: true) == "Loading…")
+        #expect(LookbackCopy.loading(isConnected: false) == "Waiting for Chronicle…")
     }
 
     @Test func theSkipAndContinueButtonsNameTheirTime() throws {

@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import Testing
 @testable import ChronicleUI
 
@@ -17,5 +19,26 @@ struct LookbackRequestsTests {
         requests.request(.audio(ms: 1))
         #expect(requests.take() == .audio(ms: 1))
         #expect(requests.take() == nil)
+    }
+}
+
+/// The window is never put on screen, and nothing connects to a daemon.
+@Suite("Look Back window", .watchdog)
+@MainActor
+struct LookbackWindowTests {
+    @Test func theWindowTakesTheFirstRequestAndTheNext() async {
+        let requests = LookbackRequests()
+        requests.request(.audio(ms: 1))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(
+            rootView: LookbackWindow(connection: DaemonConnection(), memory: LookbackMemory()).environment(requests))
+        window.contentView?.layoutSubtreeIfNeeded()
+        #expect(await waitUntil { requests.pending == nil })
+        requests.request(.audio(ms: 2))
+        #expect(await waitUntil { requests.pending == nil })
+        #expect(!window.isVisible)
+        window.contentView = nil
     }
 }
