@@ -16,9 +16,9 @@ final class LookbackRequests {
     }
 }
 
-/// Puts the window back where it was, also after a quit. SwiftUI does so only for
-/// windows it may restore at launch, and the player is not one.
-struct RememberedFrame: NSViewRepresentable {
+/// Keeps the size the user gave the window, also after a quit. SwiftUI does so only
+/// for windows it may restore at launch, and still picks this one's place.
+struct RememberedSize: NSViewRepresentable {
     let name: String
 
     final class FrameView: NSView {

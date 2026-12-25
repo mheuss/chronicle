@@ -71,7 +71,7 @@ struct ChronicleApp: App {
             LookbackWindow(connection: connection, memory: lookbackMemory)
                 .environment(lookback)
                 .frame(minWidth: 640, minHeight: 480)
-                .background(RememberedFrame(name: LookbackWindow.id))
+                .background(RememberedSize(name: LookbackWindow.id))
         }
         .windowResizability(.contentMinSize)
         .defaultWindowPlacement { _, context in
