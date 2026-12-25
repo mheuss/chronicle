@@ -67,6 +67,8 @@ struct LookbackCopyTests {
             == "Dec 24, 2026 at 2:10:00 PM, recorded")
         #expect(try utc { LookbackCopy.stripValue(atMs: Self.start, isRecorded: false, timeZone: $0, locale: $1) }
             == "Dec 24, 2026 at 2:10:00 PM, not recorded")
+        #expect(try utc { LookbackCopy.stripValue(atMs: Self.start, isRecorded: nil, timeZone: $0, locale: $1) }
+            == "Dec 24, 2026 at 2:10:00 PM")
     }
 
     @Test func eachPictureStateHasItsMessage() throws {

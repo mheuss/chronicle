@@ -94,7 +94,9 @@ struct LookbackStripView: View {
         .accessibilityElement()
         .accessibilityLabel("Timeline")
         .accessibilityValue(LookbackCopy.stripValue(
-            atMs: model.positionMs, isRecorded: model.timeline.run(at: model.positionMs) != nil))
+            atMs: model.positionMs,
+            isRecorded: model.timeline.isKnown(at: model.positionMs)
+                ? model.timeline.run(at: model.positionMs) != nil : nil))
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: control.move(tenths: 1)
@@ -138,7 +140,6 @@ struct LookbackStripView: View {
         context.drawLayer { layer in
             layer.clip(to: Path(bar))
             var lines = Path()
-            // On a fixed grid, so the stripes of a long break need no huge path.
             for x in stride(from: bar.minX - bar.height, to: bar.maxX, by: 7) {
                 lines.move(to: CGPoint(x: x, y: bar.maxY))
                 lines.addLine(to: CGPoint(x: x + bar.height, y: bar.minY))

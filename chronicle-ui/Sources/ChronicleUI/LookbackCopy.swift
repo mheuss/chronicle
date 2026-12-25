@@ -47,14 +47,14 @@ enum LookbackCopy {
         let detail: String?
     }
 
-    /// What stands in place of the picture, or nil when there is one.
+    /// What stands in place of the picture. Nil when one is shown or still loading.
     static func message(
         for picture: LookbackModel.Picture, atMs: Int64, timeZone: TimeZone = .current, locale: Locale = .current
     ) -> Message? {
         switch picture {
         case .loading, .shown: nil
         case .fileMissing:
-            Message(title: "Image file missing", detail: "The screenshot is listed, but its file was not found.")
+            Message(title: "Image file missing", detail: "The screenshot is listed, but its file could not be opened.")
         case .removed:
             Message(title: "Screenshot removed", detail: "It is no longer stored.")
         case .notSaved:
@@ -97,10 +97,12 @@ enum LookbackCopy {
         return "Screenshot from \([frame.appName, frame.windowTitle, time].compactMap { $0 }.joined(separator: " — "))"
     }
 
+    /// `isRecorded` is nil while that isn't known yet.
     static func stripValue(
-        atMs: Int64, isRecorded: Bool, timeZone: TimeZone = .current, locale: Locale = .current
+        atMs: Int64, isRecorded: Bool?, timeZone: TimeZone = .current, locale: Locale = .current
     ) -> String {
-        "\(dateText(atMs, timeZone: timeZone, locale: locale)), \(isRecorded ? "recorded" : "not recorded")"
+        let date = dateText(atMs, timeZone: timeZone, locale: locale)
+        return isRecorded.map { "\(date), \($0 ? "recorded" : "not recorded")" } ?? date
     }
 
     /// "Dec 24, 2026 at 2:10:05 PM"
