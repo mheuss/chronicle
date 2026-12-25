@@ -48,7 +48,7 @@ pub use retention::MAX_RETENTION_DAYS;
 pub use screen_rows::{DisplayTimeline, Frame, Frames, ScreenTimeline};
 pub use screenshots::MAX_OCR_ATTEMPTS;
 
-/// A predicate the cleanup batch loop calls to ask whether it should stop.
+/// A predicate that cleanup and the orphan sweep call to ask whether to stop.
 ///
 /// `Arc<dyn Fn>` rather than a borrow because the value crosses the
 /// `spawn_blocking` boundary and needs `'static + Send + Sync`.

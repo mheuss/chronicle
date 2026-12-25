@@ -426,7 +426,7 @@ const MAX_ORPHANS: usize = 20;
 ///
 /// Deletes nothing if a folder can't be listed in full, a file with no row can't
 /// be read, or a row can't be read or matched with a file. Nor does it if `stop`
-/// turns true before the first delete. Only the listing doesn't check `stop`.
+/// turns true before the first delete. A listing that has begun runs to the end.
 ///
 /// Safe beside a cleanup too. A cleanup only removes files and rows, and no
 /// row is ever added for an old file, so an old file with no row never gets one.
@@ -435,6 +435,9 @@ pub(crate) fn sweep_orphans(
     media_mgr: &MediaManager,
     stop: &StopSignal,
 ) -> Result<u64> {
+    if stop() {
+        return Ok(0);
+    }
     let sweep_start = std::time::SystemTime::now();
 
     // Walk before reading the rows. A file goes on disk before its row, so rows
@@ -1262,8 +1265,9 @@ mod tests {
     /// would delete files.
     #[test]
     fn a_sweep_stops_on_the_signal() {
-        // One check for each of the 3 rows and the 5 files, then one per delete.
-        let checks_before_deletes = 3 + 5;
+        // One check at the start, one for each of the 3 rows and the 5 files,
+        // then one per delete.
+        let checks_before_deletes = 1 + 3 + 5;
         for at in 0..=checks_before_deletes + 1 {
             let (conn, _dir, media_mgr, folder) = store_with_rows(2);
             add_orphans(&folder, 3);

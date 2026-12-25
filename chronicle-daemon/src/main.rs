@@ -273,9 +273,9 @@ fn exit_watchdog_code(loop_poisoned: bool, loop_exit: Option<u8>) -> Option<u8> 
 ///
 /// Reads the daemon's own token rather than a second flag, so `cancel.cancel()`
 /// stays the only shutdown signal and there is no store-before-cancel ordering
-/// to get right. Called once per batch boundary from a `spawn_blocking` worker;
-/// `is_cancelled()` takes a mutex, which is both cheap at that rate and a
-/// happens-before edge against `cancel()`.
+/// to get right. Cleanup calls it at batch boundaries. The orphan sweep calls it
+/// for every row, file and delete. `is_cancelled()` takes a mutex, which is cheap
+/// at that rate and a happens-before edge against `cancel()`.
 fn cancellation_stop_signal(
     cancel: &chronicle_ipc::CancellationToken,
 ) -> chronicle_storage::StopSignal {
