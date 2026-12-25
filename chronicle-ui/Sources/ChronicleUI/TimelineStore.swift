@@ -64,11 +64,13 @@ final class TimelineStore {
     }
 
     /// Asks again for the block that holds the present, and for each held block
-    /// that was not over when its reply came. A failure keeps the old blocks.
+    /// that was not over when its reply came. Skips a present that is too far
+    /// away to be kept. A failure keeps the old blocks.
     func refreshLive() async {
         let live = Self.block(nowMs)
         let unfinished = blocks.filter { $0.value.timeline.completeToMs < Self.start($0.key + 1) }.keys
-        for n in Set(unfinished).union([live]).sorted() {
+        let nearest = Set(blocks.keys).union([live]).sorted(by: isNearer).prefix(Self.maxBlocks)
+        for n in Set(unfinished).union([live]).intersection(nearest).sorted() {
             try? await fetch(n, opening: false)
         }
     }

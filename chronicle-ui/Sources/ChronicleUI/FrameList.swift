@@ -9,10 +9,10 @@ final class FrameList {
     static let aheadLeadMs: Int64 = 20_000
     /// The longest range the daemon takes.
     static let maxRangeMs: Int64 = 86_400_000
-    /// A picture can be stored a moment after it was taken, so time this close to
-    /// the present is not counted as whole.
+    /// A picture can be stored a moment after it was taken. So a range that ends
+    /// this close to the present counts as loaded only up to its last frame's start.
     static let storeLagMs: Int64 = 10_000
-    private static let retryAheadMs: Int64 = 5_000
+    private static let askAheadAgainMs: Int64 = 5_000
 
     private struct Wanted {
         let fromMs: Int64
@@ -33,8 +33,8 @@ final class FrameList {
     /// Where to ask again when the exact frames end at the present: the start of
     /// the last one, since it grows and a later picture can still land in it.
     private var edgeMs: Int64?
-    /// Positions that do not ask ahead again.
-    private var quiet: ClockRange?
+    /// The positions after an ask ahead that send no other.
+    private var askedAhead: ClockRange?
     /// Raised by a reset, so a reply to an older request is dropped.
     private var generation = 0
     private var isBusy = false
@@ -62,28 +62,20 @@ final class FrameList {
 
     // MARK: Loading
 
-    /// Loads the part of the range that is not held and not after the present.
-    /// Returns without loading when a newer range replaced this one.
+    /// Loads the part of the range that is not held and not after the present, at
+    /// most 24 h of it. Returns with less, and no error, when a newer range or a
+    /// reset replaced this one.
     func load(fromMs: Int64, toMs: Int64, stepMs: Int64) async throws {
         try await send(Wanted(fromMs: fromMs, toMs: toMs, stepMs: stepMs))
     }
 
-    /// Asks for the next 60 s once, when 20 s or less remain after `ms`.
+    /// Asks for the next 60 s when 20 s or less remain after `ms`. Asks at most
+    /// once in 5 s of play, and never takes the place of a waiting range.
     func loadAhead(of ms: Int64) async throws {
         let end = exact.end(from: ms)
-        guard end - ms <= Self.aheadLeadMs, quiet?.holds(ms) != true else { return }
-        let generation = generation
-        quiet = ClockRange(fromMs: ms, toMs: end + Self.aheadMs - Self.aheadLeadMs)
-        let retrySoon = ClockRange(fromMs: ms, toMs: ms + Self.retryAheadMs)
-        do {
-            try await load(fromMs: endsAtPresent(end) ? edgeMs ?? end : end, toMs: end + Self.aheadMs, stepMs: 0)
-        } catch {
-            if generation == self.generation { quiet = retrySoon }
-            throw error
-        }
-        // Nothing was loaded, such as when a newer range took its place.
-        let reached = exact.end(from: ms)
-        if generation == self.generation, reached == end, !endsAtPresent(end) { quiet = retrySoon }
+        guard waiting == nil, end - ms <= Self.aheadLeadMs, askedAhead?.holds(ms) != true else { return }
+        askedAhead = ClockRange(fromMs: ms, toMs: ms + Self.askAheadAgainMs)
+        try await load(fromMs: endsAtPresent(end) ? edgeMs ?? end : end, toMs: end + Self.aheadMs, stepMs: 0)
     }
 
     /// Asks again from the start of the last frame, after recording has grown.
@@ -91,7 +83,7 @@ final class FrameList {
     /// waiting.
     func refreshEdge() async throws {
         guard let edgeMs, waiting == nil else { return }
-        try await send(Wanted(fromMs: edgeMs, toMs: edgeMs + Self.maxRangeMs, stepMs: 0, isEdge: true))
+        try await send(Wanted(fromMs: edgeMs, toMs: .max, stepMs: 0, isEdge: true))
     }
 
     /// Drops the frames, the waiting range and any late reply.
@@ -100,7 +92,7 @@ final class FrameList {
         exact = FrameLayer()
         stepped = FrameLayer()
         edgeMs = nil
-        quiet = nil
+        askedAhead = nil
         waiting?.turn.resume(returning: false)
         waiting = nil
     }
@@ -112,6 +104,7 @@ final class FrameList {
     // MARK: One request at a time
 
     private func send(_ wanted: Wanted) async throws {
+        let generation = generation
         if isBusy {
             waiting?.turn.resume(returning: false)
             guard await withCheckedContinuation({ waiting = (wanted, $0) }) else { return }
@@ -126,22 +119,24 @@ final class FrameList {
                 isBusy = false
             }
         }
+        guard generation == self.generation, !Task.isCancelled else { return }
         try await fetch(wanted)
     }
 
     private func fetch(_ wanted: Wanted) async throws {
-        let toMs = min(wanted.toMs, nowMs)
+        let end = min(wanted.toMs, nowMs)
         guard let range = wanted.isEdge
-            ? ClockRange(fromMs: wanted.fromMs, toMs: toMs)
-            : missing(from: wanted.fromMs, to: toMs, stepMs: wanted.stepMs),
+            ? ClockRange(fromMs: wanted.fromMs, toMs: end)
+            : missing(from: wanted.fromMs, to: end, stepMs: wanted.stepMs),
             range.fromMs < range.toMs
         else { return }
+        let toMs = min(range.toMs, range.fromMs + Self.maxRangeMs)
         let generation = generation
         var from = range.fromMs
         while true {
-            let page = try await source.getFrames(displayId: displayId, fromMs: from, toMs: range.toMs, stepMs: wanted.stepMs)
+            let page = try await source.getFrames(displayId: displayId, fromMs: from, toMs: toMs, stepMs: wanted.stepMs)
             guard generation == self.generation else { return }
-            keep(page, from: from, to: range.toMs, stepMs: wanted.stepMs)
+            keep(page, from: from, to: toMs, for: wanted)
             guard page.more else { return }
             guard page.completeToMs > from else { throw LookbackError.noProgress }
             if let waiting, !waiting.wanted.isEdge { return }
@@ -159,25 +154,31 @@ final class FrameList {
         return start < end ? ClockRange(fromMs: start, toMs: end) : nil
     }
 
-    private func keep(_ page: FramePage, from: Int64, to: Int64, stepMs: Int64) {
+    private func keep(_ page: FramePage, from: Int64, to: Int64, for wanted: Wanted) {
         let isAtPresent = !page.more && (page.completeToMs < to || to > nowMs - Self.storeLagMs)
+        let completeTo = max(from, page.completeToMs)
         let edge = max(from, page.frames.last?.shownFromMs ?? from)
-        let wholeTo = isAtPresent ? edge : page.completeToMs
-        if stepMs == 0 {
-            exact.insert(page.frames, fromMs: from, toMs: page.completeToMs, wholeTo: wholeTo)
-            for range in exact.held { stepped.cut(range) }
+        let wholeTo = isAtPresent ? edge : completeTo
+        let changed: ClockRange
+        if wanted.stepMs == 0 {
+            changed = exact.insert(page.frames, fromMs: from, toMs: completeTo, wholeTo: wholeTo)
             if isAtPresent {
                 edgeMs = edge
+            } else if wanted.isEdge {
+                // The next refresh goes on from here if this one stops.
+                edgeMs = wholeTo
             } else if let old = edgeMs, from <= old, old < wholeTo {
                 edgeMs = nil
             }
         } else {
-            if stepMs != steppedBy {
-                steppedBy = stepMs
+            if wanted.stepMs != steppedBy {
+                steppedBy = wanted.stepMs
                 stepped.loaded = []
             }
-            stepped.insert(page.frames, fromMs: from, toMs: page.completeToMs, wholeTo: wholeTo)
-            for range in exact.held { stepped.cut(range) }
+            changed = stepped.insert(page.frames, fromMs: from, toMs: completeTo, wholeTo: wholeTo)
+        }
+        for range in exact.held where range.fromMs < changed.toMs && changed.fromMs < range.toMs {
+            stepped.cut(range)
         }
     }
 
@@ -208,14 +209,16 @@ private struct FrameLayer {
 
     /// Puts `new` in place of what was held between `fromMs` and `toMs`. Only the
     /// time up to `wholeTo` counts as loaded. A frame that reaches outside the
-    /// range replaces what was there too.
-    mutating func insert(_ new: [ScreenFrame], fromMs: Int64, toMs: Int64, wholeTo: Int64) {
-        cut(ClockRange(
-            fromMs: min(fromMs, new.first?.shownFromMs ?? fromMs), toMs: max(toMs, new.last?.shownToMs ?? toMs)))
+    /// range replaces what was there too. Returns the time that changed.
+    mutating func insert(_ new: [ScreenFrame], fromMs: Int64, toMs: Int64, wholeTo: Int64) -> ClockRange {
+        let changed = ClockRange(
+            fromMs: min(fromMs, new.first?.shownFromMs ?? fromMs), toMs: max(toMs, new.last?.shownToMs ?? toMs))
+        cut(changed)
         frames.insert(contentsOf: new, at: firstIndex(after: fromMs))
         if fromMs < wholeTo { loaded.add(ClockRange(fromMs: fromMs, toMs: wholeTo)) }
         for range in loaded { held.add(range) }
         for frame in new { held.add(ClockRange(fromMs: frame.shownFromMs, toMs: frame.shownToMs)) }
+        return changed
     }
 
     /// Drops the frames in `range`, and shortens those that reach into it.

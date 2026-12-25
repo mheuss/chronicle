@@ -82,6 +82,23 @@ struct TimelineStoreTests {
         #expect(source.timelineAsks.count == 7)
     }
 
+    @Test func theEarlierOfTwoEquallyFarBlocksIsDropped() async throws {
+        let store = store()
+        func load(_ n: Int64) async throws { try await store.load(around: Self.base + n * Self.day, opening: false) }
+        for n: Int64 in [-3, -1, 1, 2, 3, 0] { try await load(n) }
+        try await load(3)
+        #expect(source.timelineAsks.count == 6)
+        try await load(-3)
+        #expect(source.timelineAsks.count == 7)
+    }
+
+    @Test func theLiveBlockIsNotAskedForWhenItWouldBeDropped() async throws {
+        let store = store(nowMs: Self.base + 50 * Self.day + 5)
+        for n in 0..<5 { try await store.load(around: Self.base + Int64(n) * Self.day, opening: false) }
+        await store.refreshLive()
+        #expect(source.timelineAsks.count == 5)
+    }
+
     @Test func aCutReplyIsAskedForAgain() async throws {
         let cut = Self.base + 1_000
         source.timeline = { ask in
@@ -99,6 +116,27 @@ struct TimelineStoreTests {
         #expect(store.isRecorded(displayId: "7", at: cut))
         #expect(store.nextRunStart(after: cut) == Self.base + Self.day + 9)
         #expect(store.nearestRecorded(to: Self.base) == Self.base + 100)
+    }
+
+    @Test func aCutReplyJoinsEachDisplaysBreaks() async throws {
+        let cut = Self.base + 1_000
+        func part(_ from: Int64, _ to: Int64) -> ScreenTimeline.BreakPart { .init(fromMs: from, toMs: to, reason: "paused") }
+        source.timeline = { ask in
+            if ask.from == Self.base {
+                return .recorded(to: cut, more: true, breaks: [.init(startMs: cut - 10, endMs: cut + 10, reasons: [part(cut - 10, cut)])])
+            }
+            let later = ScreenTimeline.recorded(
+                to: ask.to, breaks: [.init(startMs: cut - 10, endMs: cut + 10, reasons: [part(cut, cut + 10)])])
+            let other = ScreenTimeline.Display(
+                displayId: "8", recorded: [ClockRange(fromMs: cut, toMs: cut + 5)], breaks: [], newestPictureMs: nil)
+            return ScreenTimeline(
+                completeToMs: later.completeToMs, more: false, displays: later.displays + [other], runs: later.runs,
+                previousRunEndMs: nil, nextRunStartMs: nil, oldestMs: nil, newestMs: nil)
+        }
+        let store = store()
+        try await store.load(around: Self.base, opening: false)
+        #expect(store.gap(displayId: "7", at: cut)?.reasons == [part(cut - 10, cut), part(cut, cut + 10)])
+        #expect(store.isRecorded(displayId: "8", at: cut))
     }
 
     @Test func aCutReplyThatMakesNoProgressThrows() async {
