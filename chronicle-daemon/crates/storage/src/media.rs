@@ -427,7 +427,7 @@ impl MediaManager {
 
     /// Sum the size (in bytes) of all files under base_dir/subdir. A missing
     /// folder is empty.
-    /// Refuses to follow a symlinked root directory (mirrors walk_files).
+    /// Refuses to follow a symlinked root directory.
     pub(crate) fn dir_size(&self, subdir: &str) -> DirSize {
         let mut size = DirSize::default();
         if let Err(e) = Self::validate_subdir(subdir) {

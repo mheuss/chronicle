@@ -461,9 +461,10 @@ columns (migration 002) keep the queries off the tables themselves. All of that
 comes before the first delete. The sweep fails with an error in the log, and
 deletes nothing, in these cases:
 
-- A folder can't be listed.
+- A folder can't be listed, or a file with no row can't be read.
 - There is a symlink in a media folder. A row may name a file through it.
-- A row can't be read, or its path has no plain ASCII file name.
+- A row can't be read, its path has no plain ASCII file name, or its path can't
+  be looked up. A path with no file is fine.
 
 A file is deleted only if all of these hold:
 
@@ -471,6 +472,9 @@ A file is deleted only if all of these hold:
   so a row whose path is written another way still protects its file. ASCII case
   is ignored. A name that isn't plain ASCII is kept, because the daemon never
   writes one. So is `.DS_Store`.
+- **No row reaches it under another name.** A row whose name matches no listed
+  file is looked up on disk, and the file it opens is kept. This covers a row that
+  goes through a link outside the media folders.
 - **This process has not captured into its folder.** `MediaManager::allocate_path`
   records the day folder before it returns a path, and every media file is
   written to such a path. `delete_orphan` holds the same lock while it checks
@@ -487,8 +491,8 @@ can stay until a start on a later day.
 
 **A sweep that finds more than 20 such files deletes none.** It logs an error
 with the count and one path instead, at every start. A crash leaves a few files.
-More than that is a cleanup that couldn't delete its files, or rows that are
-wrong, such as after a restored database. The sweep can't tell which, so someone
+More than that is a power cut that lost rows, a cleanup that couldn't delete its
+files, or rows that are wrong, such as after a restored database. The sweep can't tell which, so someone
 has to look and remove the files by hand. The limit is a fixed number. A share of
 the store would let new captures dilute the count, and the old files would go at
 a later start.

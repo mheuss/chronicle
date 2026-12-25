@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -413,17 +414,18 @@ fn cleanup_spans(
 }
 
 /// The most files that one sweep deletes. A crash leaves at most a file or two
-/// per display and audio source. More than this is a cleanup that couldn't
-/// delete its files, or rows that are wrong, as after a restored database. The
-/// sweep can't tell which. A fixed number and not a share of the store, which
-/// new captures would dilute until the old files went after all.
+/// per display and audio source. More than this is a power cut that lost rows, a
+/// cleanup that couldn't delete its files, or rows that are wrong, as after a
+/// restored database. The sweep can't tell which. A fixed number and not a share
+/// of the store, which new captures would dilute until the old files went after
+/// all.
 const MAX_ORPHANS: usize = 20;
 
 /// Walk media directories and delete files not tracked in the database. Safe
 /// beside capture, because of [`MediaManager::delete_orphan`].
 ///
-/// Deletes nothing if a folder can't be listed in full, or if a row can't be
-/// read or matched with a file.
+/// Deletes nothing if a folder can't be listed in full, a file with no row can't
+/// be read, or a row can't be read or matched with a file.
 ///
 /// Safe beside a cleanup too. A cleanup only removes files and rows, and no
 /// row is ever added for an old file, so an old file with no row never gets one.
@@ -442,31 +444,44 @@ pub(crate) fn sweep_orphans(
         return Ok(0);
     }
 
-    // One set for both tables, so a row protects its file in either folder.
-    let mut named_by_rows = HashSet::new();
-    read_row_names(conn, &SCREENSHOT_TABLE, &mut named_by_rows)?;
-    read_row_names(conn, &AUDIO_TABLE, &mut named_by_rows)?;
+    // Both tables together, so a row protects its file in either folder.
+    let mut tracked = TrackedFiles::default();
+    let walked: HashSet<String> = files.iter().filter_map(|file| match_name(file)).collect();
+    tracked.add_rows(conn, &SCREENSHOT_TABLE, &walked)?;
+    tracked.add_rows(conn, &AUDIO_TABLE, &walked)?;
 
-    // Only files that would be deleted count toward the limit. The age check
-    // is a second guard, for a file that some other process is writing. It also
-    // drops a file that a cleanup deleted after the walk.
-    files.retain(|file| {
-        is_orphan_name(file, &named_by_rows)
-            && !modified_since(file, sweep_start)
-            && !media_mgr.may_be_writing(file)
-    });
-    if files.len() > MAX_ORPHANS {
+    // Only files that would be deleted count toward the limit.
+    let mut orphans = Vec::new();
+    for file in files {
+        if tracked.has_name(&file) {
+            continue;
+        }
+        let Some(meta) = metadata_if_exists(&file)? else {
+            // A cleanup deleted it after the walk.
+            continue;
+        };
+        // The age check is a second guard, for a file that some other process
+        // is writing.
+        if tracked.ids.contains(&file_id(&meta))
+            || modified_since(&meta, sweep_start).map_err(|e| cannot_read(&file, &e))?
+            || media_mgr.may_be_writing(&file)
+        {
+            continue;
+        }
+        orphans.push(file);
+    }
+    if orphans.len() > MAX_ORPHANS {
         log::error!(
             "orphan sweep: {} media files have no database row. That is too many to be leftovers \
              from a crash, so none were deleted. The first is {}",
-            files.len(),
-            files[0].display()
+            orphans.len(),
+            orphans[0].display()
         );
         return Ok(0);
     }
 
     let mut bytes_freed: u64 = 0;
-    for path in &files {
+    for path in &orphans {
         if stop() {
             break;
         }
@@ -478,30 +493,71 @@ pub(crate) fn sweep_orphans(
     Ok(bytes_freed)
 }
 
-/// Add the file name of every row in `media` to `names`.
-///
-/// Names are compared and not paths. A row whose path is written another way,
-/// or a data folder that moved, would otherwise turn good files into orphans.
-/// The name holds the time in ms and the display or audio source.
-fn read_row_names(
-    conn: &Connection,
-    media: &MediaTable,
-    names: &mut HashSet<String>,
-) -> Result<()> {
-    let select_sql = format!("SELECT {} FROM {}", media.path_col, media.table);
-    let mut stmt = conn.prepare(&select_sql)?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let path: String = row.get(0)?;
-        let name = match_name(Path::new(&path)).ok_or_else(|| {
-            StorageError::Other(format!(
-                "a path in {} can't be matched with a file: {path:?}",
-                media.table
-            ))
-        })?;
-        names.insert(name);
+/// The files that rows name.
+#[derive(Default)]
+struct TrackedFiles {
+    names: HashSet<String>,
+    /// Device and inode of files that rows reach under another name.
+    ids: HashSet<(u64, u64)>,
+}
+
+impl TrackedFiles {
+    /// Names are compared first, and not paths. A row whose path is written
+    /// another way, or a data folder that moved, would otherwise turn good files
+    /// into orphans. The name holds the time in ms and the display or audio
+    /// source.
+    ///
+    /// A row with a name that is not in `walked` may still open a stored file,
+    /// such as through a link, so its file is looked up.
+    fn add_rows(
+        &mut self,
+        conn: &Connection,
+        media: &MediaTable,
+        walked: &HashSet<String>,
+    ) -> Result<()> {
+        let select_sql = format!("SELECT {} FROM {}", media.path_col, media.table);
+        let mut stmt = conn.prepare(&select_sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let name = match_name(Path::new(&path)).ok_or_else(|| {
+                StorageError::Other(format!(
+                    "a path in {} can't be matched with a file: {path:?}",
+                    media.table
+                ))
+            })?;
+            if !walked.contains(&name)
+                && let Some(meta) = metadata_if_exists(Path::new(&path))?
+            {
+                self.ids.insert(file_id(&meta));
+            }
+            self.names.insert(name);
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// True too for a name the daemon never writes. Finder writes .DS_Store files.
+    fn has_name(&self, file: &Path) -> bool {
+        match_name(file).is_none_or(|name| name == ".ds_store" || self.names.contains(&name))
+    }
+}
+
+fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+fn cannot_read(path: &Path, e: &std::io::Error) -> StorageError {
+    StorageError::Other(format!("can't read {path:?}: {e}"))
+}
+
+/// `None` only if there is no such file. Any other failure is an error, because
+/// the file may be there.
+fn metadata_if_exists(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(cannot_read(path, &e)),
+    }
 }
 
 /// The file name of `path` in lower case, for matching a file with its row.
@@ -512,22 +568,12 @@ fn match_name(path: &Path) -> Option<String> {
     name.is_ascii().then(|| name.to_ascii_lowercase())
 }
 
-fn is_orphan_name(file: &Path, named_by_rows: &HashSet<String>) -> bool {
-    // Finder writes .DS_Store files.
-    match_name(file).is_some_and(|name| name != ".ds_store" && !named_by_rows.contains(&name))
-}
-
-/// Was `path` modified at or after `cutoff`?
-///
-/// Fails CLOSED: if the metadata or the timestamp is unreadable, report `true`
-/// so the caller keeps the file. The cost of a wrong `true` is one retained
-/// orphan until the next sweep; the cost of a wrong `false` is a deleted
-/// capture.
-fn modified_since(path: &Path, cutoff: std::time::SystemTime) -> bool {
-    match std::fs::metadata(path).and_then(|m| m.modified()) {
-        Ok(modified) => modified >= cutoff,
-        Err(_) => true,
-    }
+/// True on a tie, since the file may have been written just after `cutoff`.
+fn modified_since(
+    meta: &std::fs::Metadata,
+    cutoff: std::time::SystemTime,
+) -> std::io::Result<bool> {
+    Ok(meta.modified()? >= cutoff)
 }
 
 #[cfg(test)]
@@ -537,6 +583,7 @@ mod tests {
     use crate::schema;
     use crate::{audio, screenshots};
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::{Arc, Mutex};
@@ -607,10 +654,8 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
         {
-            // One-shot: `take()` clears the target so only the FIRST statement
-            // creates the file. Firing on every statement would let the second
-            // media table's SELECT re-create a file the first table's sweep had
-            // correctly deleted, which silently defeats the assertion below.
+            // One-shot: `take()` clears the target so only the first statement
+            // creates the file.
             let _ = std::fs::write(&path, b"late capture");
             // Backdate past the age guard. A file created here is newer than
             // `sweep_start` either way, so without this the guard spares it
@@ -631,8 +676,7 @@ mod tests {
     /// Takes `&HookGuard` rather than locking: the caller already holds
     /// `HOOK_LOCK`, and re-taking a non-reentrant mutex would hang.
     ///
-    /// The counts must not both be 0. An empty store returns before the first
-    /// `SELECT`.
+    /// Both counts must be above 0, so that both folders have files to match.
     fn sweep_query_count(_hooks: &HookGuard, shots: usize, audio_files: usize) -> usize {
         assert!(
             shots > 0 && audio_files > 0,
@@ -1076,10 +1120,10 @@ mod tests {
     }
 
     /// U+212A is another spelling of K to the file system. `..` and an empty path
-    /// have no file name.
+    /// have no file name. No path can hold a NUL.
     #[test]
     fn a_row_that_cannot_be_matched_stops_the_sweep() {
-        for row in ["/x/1_\u{212a}.heif", "/x/..", ""] {
+        for row in ["/x/1_\u{212a}.heif", "/x/..", "", "/x/1_K.heif\0"] {
             let (conn, _dir, media_mgr, folder) = store_with_rows(0);
             std::fs::write(folder.join("1_K.heif"), b"kept").unwrap();
             add_row(&conn, row);
@@ -1142,9 +1186,55 @@ mod tests {
         let today = today.parent().unwrap();
         add_orphans(today, MAX_ORPHANS);
         add_orphans(&folder, 1);
+        let new = folder.parent().unwrap().join("02");
+        std::fs::create_dir(&new).unwrap();
+        for i in 0..MAX_ORPHANS {
+            let file = std::fs::File::create(new.join(format!("new{i}_1.heif"))).unwrap();
+            file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+                .unwrap();
+        }
         sweep_orphans(&conn, &media_mgr, &never()).unwrap();
         assert_eq!(file_count(today), MAX_ORPHANS);
+        assert_eq!(file_count(&new), MAX_ORPHANS);
         assert_eq!(file_count(&folder), 0);
+    }
+
+    /// The files in a folder with mode 600 can be listed but not read. They must
+    /// not drop out of the count and let the rest be deleted.
+    #[test]
+    fn a_sweep_deletes_nothing_when_a_file_cannot_be_read() {
+        let (conn, _dir, media_mgr, folder) = store_with_rows(0);
+        add_orphans(&folder, 1);
+        let locked = folder.parent().unwrap().join("02");
+        std::fs::create_dir(&locked).unwrap();
+        add_orphans(&locked, MAX_ORPHANS);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let swept = sweep_orphans(&conn, &media_mgr, &never());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(swept.is_err());
+        assert_eq!(file_count(&folder), 1);
+    }
+
+    #[test]
+    fn a_row_protects_a_file_that_it_reaches_under_another_name() {
+        let (conn, dir, media_mgr, folder) = store_with_rows(0);
+        let [linked, hard, inode] = ["1_1.heif", "2_1.heif", "3_1.heif"].map(|n| folder.join(n));
+        for file in [&linked, &hard, &inode] {
+            std::fs::write(file, b"kept").unwrap();
+        }
+        let alias = dir.path().join("alias.heif");
+        std::os::unix::fs::symlink(&linked, &alias).unwrap();
+        let hard_alias = dir.path().join("hard.heif");
+        std::fs::hard_link(&hard, &hard_alias).unwrap();
+        let (dev, ino) = file_id(&std::fs::metadata(&inode).unwrap());
+        add_row(&conn, &alias.display().to_string());
+        add_row(&conn, &hard_alias.display().to_string());
+        add_row(&conn, &format!("/.vol/{dev}/{ino}"));
+        add_orphans(&folder, 1);
+
+        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        assert!(linked.exists() && hard.exists() && inode.exists());
+        assert_eq!(file_count(&folder), 3, "only the orphan goes");
     }
 
     #[test]
@@ -1243,8 +1333,7 @@ mod tests {
         assert_eq!(
             LATE_WRITE_FIRES.load(AtomicOrdering::Relaxed),
             1,
-            "the hook must create the file exactly once; a second firing would \
-             re-create a file an earlier table's sweep had correctly deleted"
+            "the hook must create the file exactly once"
         );
         assert_eq!(
             std::fs::metadata(&late_file).unwrap().modified().unwrap(),
@@ -1264,35 +1353,14 @@ mod tests {
 
     #[test]
     fn modified_since_reports_age_against_the_cutoff() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("f");
-        std::fs::write(&file, b"x").unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let meta = file.as_file().metadata().unwrap();
+        let written = meta.modified().unwrap();
+        let tick = std::time::Duration::from_secs(1);
 
-        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
-        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
-
-        assert!(
-            !modified_since(&file, future),
-            "a file written before the cutoff is older than it"
-        );
-        assert!(
-            modified_since(&file, past),
-            "a file written after the cutoff is newer than it"
-        );
-        assert!(
-            modified_since(&dir.path().join("does_not_exist"), past),
-            "unreadable metadata must fail CLOSED (report newer, so the caller keeps the file)"
-        );
-
-        // Equality must count as "newer", or a filesystem whose mtime resolution
-        // lands a just-written file exactly on the cutoff would let the sweep
-        // delete it. This is the whole reason the comparison is `>=`, and a `>`
-        // mutant passes every other test in the suite.
-        let own_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
-        assert!(
-            modified_since(&file, own_mtime),
-            "a file whose mtime equals the cutoff must be treated as newer"
-        );
+        assert!(!modified_since(&meta, written + tick).unwrap());
+        assert!(modified_since(&meta, written - tick).unwrap());
+        assert!(modified_since(&meta, written).unwrap());
     }
 
     /// The age check spares a file with no row that is newer than the sweep. It
