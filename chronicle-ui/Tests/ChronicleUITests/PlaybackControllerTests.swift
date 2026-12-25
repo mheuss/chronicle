@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import ChronicleUI
@@ -122,6 +123,9 @@ final class Harness {
         self.autoplay = autoplay
     }
 
+    /// The look-back clock's time, when a test sets one.
+    var clockMs: Int64?
+
     lazy var controller = PlaybackController(
         ref: ref,
         autoplay: autoplay,
@@ -133,8 +137,14 @@ final class Harness {
             let player = FakePlayer()
             self?.players.append(player)
             return player
-        }
+        },
+        joinAt: joinAt
     )
+
+    private var joinAt: (@MainActor () -> Int64)? {
+        if clockMs == nil { return nil }
+        return { [weak self] in self?.clockMs ?? 0 }
+    }
 
     func reply(from fromMs: Int64) async throws -> PlaybackRangeReply {
         requests.append(fromMs)
@@ -1193,6 +1203,88 @@ struct PlaybackControllerTests {
         #expect(h.controller.state == .failed(PlaybackController.couldNotPlay))
     }
 
+    // MARK: Following a clock
+
+    @Test func aLoadStaysPausedUntilPlay() async throws {
+        let h = Harness()
+        let target = Harness.start + 900_000
+        h.replies = [Harness.reply(Harness.range(target, target + 60_000))]
+        h.controller.load(at: target)
+        await h.waitUntil { h.controller.state == .ready }
+        let player = try #require(h.players.last)
+        #expect(h.requests == [target])
+        #expect(player.plays == 0)
+        h.controller.play()
+        #expect(player.plays == 1)
+        #expect(h.prepareCalls == 1)
+    }
+
+    @Test func aLoadReplacesOneStillPreparing() async throws {
+        let h = Harness()
+        let hold = HeldRead()
+        h.heldByFrom = [Harness.start: hold]
+        h.repliesByFrom = [
+            Harness.start: Harness.reply(Harness.first), Harness.second.fromMs: Harness.reply(Harness.second),
+        ]
+        h.controller.play()
+        await h.waitUntil { h.prepareCalls == 1 }
+        h.controller.load(at: Harness.second.fromMs)
+        await h.waitUntil { h.controller.state == .ready }
+        await hold.release()
+        await h.waitUntil { h.repliesByFrom.isEmpty }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.players.count == 1)
+        #expect(h.players.last?.loadedURL == URL(fileURLWithPath: Harness.second.path))
+        #expect(!h.controller.isPlaying)
+    }
+
+    @Test func soundThatLoadsLateJoinsTheClock() async throws {
+        let h = Harness()
+        h.clockMs = Harness.start + 8_000
+        let player = try await h.playToReady()
+        #expect(player.seeks == [8])
+        #expect(player.plays == 1)
+        #expect(h.controller.positionMs == Harness.start + 8_000)
+    }
+
+    @Test func aRangeThatLandsAfterTheQueueEmptiedJoinsTheClock() async throws {
+        let h = Harness()
+        h.clockMs = Harness.start
+        let player = try await h.playToReady()
+        let held = HeldRead()
+        h.held = held
+        h.replies = [Harness.reply(Harness.second)]
+        player.send(.progressed(41))
+        await h.waitUntil { h.prepareCalls == 2 }
+        player.send(.ended)
+        h.clockMs = Harness.second.fromMs + 5_000
+        await held.release()
+        await h.waitUntil { player.plays == 2 }
+        #expect(player.seeks == [5])
+        #expect(h.controller.positionMs == Harness.second.fromMs + 5_000)
+    }
+
+    @Test func aRangeTheClockHasPassedIsAskedForAgainAtTheClock() async throws {
+        let h = Harness()
+        let target = Harness.start + 70_000
+        h.clockMs = target
+        h.replies = [
+            Harness.reply(Harness.first, stop: Self.gapStop),
+            Harness.reply(Harness.range(target, target + 60_000)),
+        ]
+        h.controller.play()
+        await h.waitUntil { h.controller.isPlaying }
+        #expect(h.requests == [Harness.start, target])
+        #expect(h.players.first?.plays == 0)
+        #expect(h.controller.positionMs == target)
+    }
+
+    @Test func aTranscriptWindowStartsARangeAtItsBeginning() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        #expect(player.seeks.isEmpty)
+    }
+
     // MARK: Teardown
 
     /// Releases `held`, waits until its prepare has taken the queued reply,
@@ -1341,5 +1433,37 @@ struct PlaybackControllerTests {
         h.controller.start(autoplay: true)
         await h.waitUntil { h.prepareCalls == 1 && h.controller.state != .preparing }
         #expect(h.controller.state == .idle)
+    }
+}
+
+@Suite("Queue player seeks", .watchdog)
+@MainActor
+struct AVQueuePlaybackTests {
+    @MainActor
+    final class Reports { var times: [Double] = []; var ready = false }
+
+    /// The player stays paused, so the test makes no sound.
+    @Test func aSeekReportsOnlyTheExactTimeItLandsOn() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("seek-\(UUID()).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480_000))
+        buffer.frameLength = 480_000
+        try AVAudioFile(forWriting: url, settings: format.settings).write(from: buffer)
+
+        let player = AVQueuePlayback()
+        let reports = Reports()
+        player.enqueue(id: 1, url: url) { _, event in
+            if case .progressed(let time) = event { reports.times.append(time) }
+            if event == .ready { reports.ready = true }
+        }
+        #expect(await waitUntil { reports.ready })
+        reports.times = []
+        player.seek(id: 1, to: 7.5)
+        player.seek(id: 1, to: 3.217)
+        _ = await waitUntil(ticks: 100) { !reports.times.isEmpty }
+        #expect(reports.times.allSatisfy { abs($0 - 3.217) < 0.001 })
+        #expect(!reports.times.isEmpty)
+        player.stop()
     }
 }

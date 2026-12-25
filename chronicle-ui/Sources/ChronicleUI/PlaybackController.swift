@@ -72,6 +72,9 @@ final class PlaybackController {
     private let ref: TranscriptRef
     private let prepare: @MainActor (Int64) async throws -> PlaybackRangeReply
     private let makePlayer: @MainActor () -> any AudioPlaying
+    /// The time sound must match when it starts. Nil starts each range at its
+    /// beginning, as a Transcript window does.
+    private let joinAt: (@MainActor () -> Int64)?
     private var player: (any AudioPlaying)?
     /// The current item first.
     private var items: [Item] = []
@@ -107,12 +110,14 @@ final class PlaybackController {
         ref: TranscriptRef,
         autoplay: AutoplayRequests? = nil,
         prepare: @escaping @MainActor (Int64) async throws -> PlaybackRangeReply,
-        makePlayer: @escaping @MainActor () -> any AudioPlaying
+        makePlayer: @escaping @MainActor () -> any AudioPlaying,
+        joinAt: (@MainActor () -> Int64)? = nil
     ) {
         self.ref = ref
         self.autoplay = autoplay
         self.prepare = prepare
         self.makePlayer = makePlayer
+        self.joinAt = joinAt
         positionMs = ref.startTimestampMs
         watchRequests()
     }
@@ -143,8 +148,7 @@ final class PlaybackController {
         case .preparing:
             return
         case .ready where player != nil && !items.isEmpty:
-            player?.play()
-            isPlaying = true
+            startCurrentItem()
         case .ready where player != nil && items.isEmpty && prefetchPending:
             isPlaying = true
         case .idle, .ready, .stopped, .failed:
@@ -156,6 +160,12 @@ final class PlaybackController {
     func continuePlaying() {
         if case .stopped(let stop) = state, let resumeAt = stop.resumeAtMs { positionMs = resumeAt }
         play()
+    }
+
+    /// Loads the sound at `ms` and leaves it paused. Any sound that plays stops.
+    func load(at ms: Int64) {
+        wantsPlaying = false
+        freshStart(from: ms)
     }
 
     func pause() {
@@ -235,8 +245,7 @@ final class PlaybackController {
         case .success(let reply):
             if let run = reply.run { self.run = run }
             if let range = reply.range {
-                load(range)
-                if let stop = reply.stop { heldStop = (items[items.count - 1].id, stop) }
+                load(range, stop: reply.stop)
             } else if let stop = reply.stop {
                 applyStop(stop)
             } else {
@@ -250,16 +259,29 @@ final class PlaybackController {
         }
     }
 
-    private func load(_ range: PlaybackRange) {
-        let next = makePlayer()
-        player = next
+    private func load(_ range: PlaybackRange, stop: PlaybackStop?) {
+        player = makePlayer()
         state = .ready
         positionMs = range.fromMs
         enqueue(range)
-        if wantsPlaying {
-            next.play()
-            isPlaying = true
+        if let stop { heldStop = (items[items.count - 1].id, stop) }
+        if wantsPlaying { startCurrentItem() }
+    }
+
+    /// Plays the current item from `joinAt`. One that ended before that time is
+    /// asked for again there.
+    private func startCurrentItem() {
+        guard let current = items.first else { return }
+        if let target = joinAt?(), target > current.range.fromMs {
+            guard current.range.covers(target) else {
+                startPrepare(from: target)
+                return
+            }
+            player?.seek(id: current.id, to: Self.seconds(target - current.range.fromMs))
+            positionMs = target
         }
+        player?.play()
+        isPlaying = true
     }
 
     private func enqueue(_ range: PlaybackRange) {
@@ -349,10 +371,7 @@ final class PlaybackController {
             if let stop = reply.stop { heldStop = (items[items.count - 1].id, stop) }
             if waiting {
                 positionMs = range.fromMs
-                if wantsPlaying {
-                    player?.play()
-                    isPlaying = true
-                }
+                if wantsPlaying { startCurrentItem() }
             }
         } else if let stop = reply.stop {
             if waiting && stop.kind == .end && !reask {
@@ -448,6 +467,8 @@ final class AVQueuePlayback: AudioPlaying {
     private let player = AVQueuePlayer()
     private var entries: [ObjectIdentifier: Entry] = [:]
     private var timeObserver: Any?
+    /// Seeks that have not landed. Until they do, the player's time is old.
+    private var seeksInFlight = 0
 
     init() {
         timeObserver = player.addPeriodicTimeObserver(
@@ -460,7 +481,7 @@ final class AVQueuePlayback: AudioPlaying {
     /// Reads the current item and its own time in one main-thread turn, so a
     /// tick right after an advance is not credited to the wrong item.
     private func reportProgress() {
-        guard let item = player.currentItem, let entry = entries[ObjectIdentifier(item)] else { return }
+        guard seeksInFlight == 0, let item = player.currentItem, let entry = entries[ObjectIdentifier(item)] else { return }
         entry.events(entry.id, .progressed(item.currentTime().seconds))
     }
 
@@ -496,7 +517,17 @@ final class AVQueuePlayback: AudioPlaying {
     func pause() { player.pause() }
 
     private func seek(to seconds: Double) {
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 1000))
+        seeksInFlight += 1
+        player.seek(
+            to: CMTime(seconds: seconds, preferredTimescale: 1000),
+            toleranceBefore: .zero, toleranceAfter: .zero
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.seeksInFlight -= 1
+                self.reportProgress()
+            }
+        }
     }
 
     func seek(id: Int, to seconds: Double) {
