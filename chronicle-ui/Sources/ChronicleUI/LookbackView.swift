@@ -19,11 +19,11 @@ enum LookbackKey: Equatable {
     }
 
     /// A held Space must not flip between play and pause. A focused button needs
-    /// Space for itself, and a text box needs every key.
+    /// Space for itself.
     static func response(
-        to key: KeyEquivalent, modifiers: EventModifiers, isRepeat: Bool, stripHasFocus: Bool, isTyping: Bool
+        to key: KeyEquivalent, modifiers: EventModifiers, isRepeat: Bool, stripHasFocus: Bool
     ) -> Response {
-        guard !isTyping, let action = action(for: key, modifiers: modifiers) else { return .ignore }
+        guard let action = action(for: key, modifiers: modifiers) else { return .ignore }
         guard action == .playOrPause else { return .perform(action) }
         if !stripHasFocus { return .ignore }
         return isRepeat ? .swallow : .perform(action)
@@ -96,30 +96,8 @@ struct LookbackView: View {
             } else {
                 player
             }
-            // Outside the player, which is disabled while it opens. A picked result
-            // must not take the focus from the list.
             Divider()
-            TimeEntryBox(
-                dayInView: dayInView, notice: model.timeNotice, noticeCount: model.timeNoticeCount,
-                hasFocus: $timeBoxHasFocus,
-                go: { model.goTo(Int64($0.timeIntervalSince1970 * 1000)) }, leave: focusStrip)
-                .padding(8)
-            Divider()
-            SearchPanel(focus: $searchFocus, selection: $selection, open: open, resultsAbove: true, leave: focusStrip)
-        }
-        .onKeyPress(phases: [.down, .repeat]) { press in
-            // Someone is typing, so a slow opening must not take the focus away.
-            if isInABox { wantedFocus = nil }
-            guard model.isAtATime else { return .ignored }
-            switch LookbackKey.response(
-                to: press.key, modifiers: press.modifiers, isRepeat: press.phase == .repeat, stripHasFocus: stripHasFocus,
-                isTyping: isInABox) {
-            case .ignore: return .ignored
-            case .swallow: return .handled
-            case .perform(let key):
-                perform(key)
-                return .handled
-            }
+            boxes
         }
         // The player is disabled while it opens, and can't take the focus then.
         .onChange(of: model.isAtATime, initial: true) {
@@ -153,8 +131,38 @@ struct LookbackView: View {
             controls
                 .padding(8)
         }
+        // Only here, so the boxes under the player keep every key.
+        .onKeyPress(phases: [.down, .repeat]) { press in
+            switch LookbackKey.response(
+                to: press.key, modifiers: press.modifiers, isRepeat: press.phase == .repeat, stripHasFocus: stripHasFocus) {
+            case .ignore: return .ignored
+            case .swallow: return .handled
+            case .perform(let key):
+                perform(key)
+                return .handled
+            }
+        }
         .disabled(!model.isAtATime)
         .defaultFocus($stripHasFocus, true)
+    }
+
+    /// Outside the player, which is disabled while it opens. A picked result must
+    /// not take the focus from the list.
+    private var boxes: some View {
+        VStack(spacing: 0) {
+            TimeEntryBox(
+                dayInView: dayInView, notice: model.timeNotice, noticeCount: model.timeNoticeCount,
+                hasFocus: $timeBoxHasFocus,
+                go: { model.goTo(Int64($0.timeIntervalSince1970 * 1000)) }, leave: focusStrip)
+                .padding(8)
+            Divider()
+            SearchPanel(focus: $searchFocus, selection: $selection, open: open, resultsAbove: true, leave: focusStrip)
+        }
+        .onKeyPress(phases: [.down, .repeat]) { _ in
+            // A slow opening must not take the focus away.
+            wantedFocus = nil
+            return .ignored
+        }
     }
 
     /// Changes once a day, so the box does not read its text again on each tick.
@@ -162,7 +170,6 @@ struct LookbackView: View {
         Calendar.current.startOfDay(for: Date(timeIntervalSince1970: Double(model.positionMs) / 1000))
     }
 
-    /// A text box or the result list has the focus, and needs the keys.
     private var isInABox: Bool { timeBoxHasFocus || searchFocus != nil }
 
     private func placeFocus() {

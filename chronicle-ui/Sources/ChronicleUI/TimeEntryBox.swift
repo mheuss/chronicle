@@ -39,7 +39,14 @@ struct TimeEntryBox: View {
                     .focused($hasFocus)
                     .accessibilityLabel("Go to")
                     .accessibilityHint(line ?? "")
-                    .onSubmit { if let time { go(time) } }
+                    .onSubmit {
+                        if let time {
+                            go(time)
+                        } else if let line {
+                            // The focus stays in the box, so VoiceOver would not read the new line.
+                            AccessibilityNotification.Announcement(line).post()
+                        }
+                    }
                     .onKeyPress(.escape, phases: .down) { _ in
                         leave()
                         return .handled

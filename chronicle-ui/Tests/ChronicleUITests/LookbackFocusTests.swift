@@ -73,6 +73,22 @@ struct LookbackFocusTests {
         window.contentView = nil
     }
 
+    @Test(arguments: [(" ", 49), ("+", 24), ("-", 27)] as [(String, UInt16)])
+    func aBoxUnderThePlayerKeepsItsKeys(characters: String, code: UInt16) async throws {
+        await show()
+        state.wanted = .strip
+        await w.openScreen()
+        await settle()
+        let span = w.model.stripSpanMs
+        try await press("l", code: 37, .command)
+        #expect(await waitUntil { isTyping })
+        try await press(characters, code: code)
+        #expect((window.firstResponder as? NSTextView)?.string == characters)
+        #expect(w.model.stripSpanMs == span)
+        #expect(w.model.phase == .paused)
+        window.contentView = nil
+    }
+
     @Test func aResultFromOutsideTakesTheFocusFromTheTimeBox() async throws {
         w.newestPictures = ["1": LookbackWorld.base]
         await show()
