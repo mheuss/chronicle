@@ -18,6 +18,7 @@
 - inside: the error vocabulary every caller matches on — `chronicle-daemon/crates/storage/src/error.rs` — `StorageError`
 - inside: absorbed from the `search` candidate on 2026-09-17 — FTS5 queries over both index tables, user-input sanitization and snippet extraction — `chronicle-daemon/crates/storage/src/search.rs` — `sanitize_fts5_query`
 - inside: the rules for what was on each display when: recorded time, the picture for a moment, breaks and runs — `chronicle-daemon/crates/storage/src/screen_timeline.rs` — `coverage`
+- inside: writing when each display was being captured — `chronicle-daemon/crates/storage/src/capture_spans.rs` — `SpanWrite`
 - outside: rendering results and turning FTS5's snippet markup into styled text — `chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift` — `snippetAttributedString`
 - outside: deciding when cleanup runs and whether it is due after a restart — `chronicle-daemon/src/retention_task.rs` — `run_cleanup_loop`
 - outside: what a configured retention value means — `chronicle-daemon/crates/ipc/src/retention.rs` — `Retention`
@@ -29,6 +30,7 @@
 ## Owned Files
 
 - chronicle-daemon/crates/storage/src/audio.rs
+- chronicle-daemon/crates/storage/src/capture_spans.rs
 - chronicle-daemon/crates/storage/src/error.rs
 - chronicle-daemon/crates/storage/src/files.rs
 - chronicle-daemon/crates/storage/src/lib.rs

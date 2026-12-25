@@ -3,8 +3,9 @@
 //! SQLite database with FTS5 full-text search indexes for OCR text and
 //! audio transcripts. Manages on-disk media files (screenshots, audio).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
@@ -12,6 +13,7 @@ use r2d2_sqlite::SqliteConnectionManager;
 use crate::media::MediaManager;
 
 pub(crate) mod audio;
+pub(crate) mod capture_spans;
 /// Error types for storage operations.
 pub mod error;
 pub(crate) mod files;
@@ -26,6 +28,7 @@ pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
 
+pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
 pub use models::{
     APP_GROUP_ID, AudioSegment, AudioSegmentMetadata, CleanupOutcome, CleanupStats, DataRootError,
@@ -54,6 +57,9 @@ pub struct Storage {
     pub(crate) base_dir: PathBuf,
     media_mgr: MediaManager,
     playback: Arc<playback_cache::PlaybackCache>,
+    /// Rows of `capture_spans` this process has open. A row a crash left open
+    /// is not one of them.
+    open_spans: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl Storage {
@@ -108,6 +114,7 @@ impl Storage {
             base_dir,
             media_mgr,
             playback,
+            open_spans: Arc::default(),
         })
     }
 
@@ -194,6 +201,23 @@ impl Storage {
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
             screenshots::update_ocr_text(&conn, id, &ocr_text)
+        })
+        .await?
+    }
+
+    // --- Screen timeline operations ---
+
+    /// Store capture spans in one transaction and return their row ids, in
+    /// order. A span with no reason counts as open until it gets one.
+    pub async fn write_capture_spans(&self, spans: Vec<SpanWrite>) -> Result<Vec<i64>> {
+        let pool = self.pool.clone();
+        let open = Arc::clone(&self.open_spans);
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            let ids = capture_spans::write(&conn, &spans)?;
+            let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
+            capture_spans::note_open(&mut open, &spans, &ids);
+            Ok(ids)
         })
         .await?
     }
