@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chronicle_storage::screen_timeline::EndReason;
-use chronicle_storage::{SpanWrite, Storage};
+use chronicle_storage::{SpanWrite, Storage, StorageError};
 use tokio::sync::mpsc;
 
 /// Extensions come every 30 s. The stall check runs every 5 s, so a second of
@@ -232,8 +232,22 @@ impl SpanRecorder {
     }
 }
 
+/// What went wrong, for the log. The full text of an error can hold the path of
+/// the database.
+fn failure(e: &StorageError) -> String {
+    match e {
+        StorageError::Database(e) => match e.sqlite_error_code() {
+            Some(code) => format!("{code:?}"),
+            None => "database error".into(),
+        },
+        StorageError::Pool(_) => "no connection".into(),
+        _ => "task failed".into(),
+    }
+}
+
 /// Writes span updates in order until the recorder is dropped. A failed write
-/// stays pending, and goes out with the next update or after `RETRY_AFTER`.
+/// stays pending, and goes out with the next update or after `RETRY_AFTER`. Only
+/// the first failure in a row is logged.
 pub async fn write_spans(
     storage: Arc<Storage>,
     mut updates: mpsc::UnboundedReceiver<Vec<SpanUpdate>>,
@@ -241,6 +255,7 @@ pub async fn write_spans(
     let mut pending: BTreeMap<u64, SpanUpdate> = BTreeMap::new();
     let mut ids: HashMap<u64, i64> = HashMap::new();
     let mut open = true;
+    let mut failing = false;
     while open {
         let next = if pending.is_empty() {
             updates.recv().await
@@ -270,6 +285,9 @@ pub async fn write_spans(
             .collect();
         match storage.write_capture_spans(writes).await {
             Ok(rows) => {
+                if std::mem::take(&mut failing) {
+                    log::info!("capture spans are stored again");
+                }
                 for ((key, update), id) in std::mem::take(&mut pending).into_iter().zip(rows) {
                     if update.reason.is_none() {
                         ids.insert(key, id);
@@ -278,7 +296,11 @@ pub async fn write_spans(
                     }
                 }
             }
-            Err(e) => log::warn!("capture spans not stored: {e}"),
+            Err(e) => {
+                if !std::mem::replace(&mut failing, true) {
+                    log::warn!("capture spans not stored ({}); trying again", failure(&e));
+                }
+            }
         }
     }
 }
@@ -626,9 +648,13 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let writer = tokio::spawn(write_spans(storage, rx));
         tx.send(vec![update(1, WALL, None)]).unwrap();
-        while stored(dir.path()).is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stored(dir.path()).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first write");
         tx.send(vec![update(1, WALL + 30_000, None)]).unwrap();
         tx.send(vec![update(1, WALL + 31_000, Some(EndReason::Locked))])
             .unwrap();
@@ -644,7 +670,23 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[test]
+    fn a_logged_failure_never_holds_a_path() {
+        let path = "/Users/someone/chronicle.db";
+        let full = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL);
+        let errors = [
+            StorageError::Database(rusqlite::Error::SqliteFailure(full, Some(path.into()))),
+            StorageError::Database(rusqlite::Error::InvalidPath(path.into())),
+            StorageError::Io(std::io::Error::other(path)),
+            StorageError::Other(path.into()),
+        ];
+        for e in &errors {
+            assert!(!failure(e).contains('/'), "{}", failure(e));
+        }
+        assert_eq!(failure(&errors[0]), "DiskFull");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_failed_write_goes_out_again() {
         let dir = tempfile::tempdir().unwrap();
         let storage = open_storage(dir.path()).await;
@@ -689,7 +731,7 @@ mod tests {
         writer.await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_write_is_tried_once_more_at_the_end() {
         let dir = tempfile::tempdir().unwrap();
         let storage = open_storage(dir.path()).await;
