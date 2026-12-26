@@ -1696,6 +1696,7 @@ mod tests {
         let serving = h.spawn_serve(id, stub);
         gate.entered().await;
         h.clock.set_utc_offset_secs(9 * 3600);
+        // The insert would fail too, so this pins the outcome, not which call failed.
         h.hide_read_log();
         gate.release();
         let reply = serving.await.unwrap();

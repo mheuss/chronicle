@@ -95,8 +95,8 @@ impl AssistProtocol {
         };
         let clock = self.registry.clock();
         let now_ms = clock.now_ms();
-        // After a time-zone change this counts no use until a read sums the
-        // day again. The read itself still meets the exact cap.
+        // After a time-zone change this can count too little use until a read
+        // updates the count. Reads still meet the exact cap.
         let left = entry.tokens_left(clock.day_start_ms(now_ms));
         let limits = Limits::of(&entry.row);
         let lock_allows = limits.allow_locked || (self.lock)() == LockReading::Unlocked;
