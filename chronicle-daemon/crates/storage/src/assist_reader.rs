@@ -1117,7 +1117,7 @@ mod tests {
 
     #[test]
     fn asking_for_a_word_many_times_is_as_fast_as_once() {
-        let s = Store::new();
+        let s = Store::new().with_limit(Duration::from_secs(60));
         for i in 0..5 {
             s.shot("1", T0 + i, &format!("w{i}"), Some(&"0 ".repeat(1_800)));
         }
