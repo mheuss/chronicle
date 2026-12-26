@@ -42,11 +42,11 @@
 | `docs/use-cases/background-work.md:96-110` | "Recurring Background Work That Survives Restarts", located at `retention_task.rs:run_cleanup_loop` | accurate, and the closest existing statement of this boundary |
 | `docs/use-cases/background-work.md:20, 43` | Files two other solutions under the same name, located in `main.rs` + `capture_supervisor.rs` and in `pipeline.rs:transcribe_loop` | stale as a boundary claim — those files belong to `capture` and to row 11. The patterns are real; the grouping is by shape, not by ownership |
 | `docs/use-cases/INDEX.md:8` | Code Location `chronicle-daemon/src/retention_task.rs`, `chronicle-daemon/src/pipeline.rs`, `chronicle-daemon/src/pipeline/backfill.rs`, `chronicle-daemon/src/pipeline/ocr_backfill.rs` | partly right — the first path is this domain. The other three are row 11's. The column is superseded regardless; see CHR-151 |
-| `docs/guides/storage-engine.md:110, 126` | Lists `retention.rs` as an inner module of the storage crate, beside `screenshots`, `audio` and `search` | accurate — and it is why `crates/storage/src/retention.rs` is outside this domain |
-| `docs/guides/storage-engine.md:278-279` | "Retention cleanup and orphan sweeping are two independent operations in `retention.rs`, with different callers. They are not two phases of one pass." | accurate — both callers are outside this domain |
+| `docs/guides/storage-engine.md:110, 128` | Lists `retention.rs` as an inner module of the storage crate, beside `screenshots`, `audio` and `search` | accurate — and it is why `crates/storage/src/retention.rs` is outside this domain |
+| `docs/guides/storage-engine.md:280-281` | "Retention cleanup and orphan sweeping are two independent operations in `retention.rs`, with different callers. They are not two phases of one pass." | accurate — both callers are outside this domain |
 | `docs/use-cases/storage.md:89-99` | Files "Batched Cleanup for SQLite Variable Limits" under `storage` | accurate |
 | `docs/decisions/015-shared-value-types-live-in-the-ipc-crate.md` | `Retention` lives in `chronicle-ipc` and `chronicle-storage` depends on it; the backwards layering is deliberate | accurate — and it is why the type is outside this domain rather than owned with the schedule |
-| `docs/guides/storage-engine.md:283-285` | The schedule resumes from `last_cleanup_ms` in the `config` table | accurate — recorded here as `SEAM-cleanup-schedule-key` |
+| `docs/guides/storage-engine.md:285-287` | The schedule resumes from `last_cleanup_ms` in the `config` table | accurate — recorded here as `SEAM-cleanup-schedule-key` |
 
 The design's §3.1 manifest and `docs/use-cases/INDEX.md:8` disagree about
 `src/pipeline.rs` and the two backfill files beside it. The index gives them to

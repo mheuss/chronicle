@@ -12,6 +12,7 @@ use r2d2_sqlite::SqliteConnectionManager;
 
 use crate::media::{MediaManager, MediaTotal, StaleOnDrop};
 
+pub mod assistants;
 pub(crate) mod audio;
 pub(crate) mod capture_spans;
 /// Error types for storage operations.
@@ -29,6 +30,9 @@ pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
 
+pub use assistants::{
+    AssistPruneStats, AssistantRow, CommitOutcome, NewReadLogEntry, ReadLogEntry,
+};
 pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
 pub use models::{
@@ -599,6 +603,128 @@ impl Storage {
         tokio::task::spawn_blocking(move || cache.wipe()).await?
     }
 
+    // --- Assistant operations ---
+
+    /// Store a new assistant and return its id. A token hash that is already
+    /// stored is refused.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_assistant(
+        &self,
+        name: &str,
+        token_hash: [u8; 32],
+        added_at_ms: i64,
+        max_age_days: Option<u32>,
+        screen: bool,
+        audio: bool,
+        allow_locked: bool,
+    ) -> Result<i64> {
+        let pool = self.pool.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::insert(
+                &conn,
+                &name,
+                &token_hash,
+                added_at_ms,
+                max_age_days,
+                screen,
+                audio,
+                allow_locked,
+            )
+        })
+        .await?
+    }
+
+    /// Store new limits for an assistant. False when no assistant on the list
+    /// has this id.
+    pub async fn set_assistant_limits(
+        &self,
+        id: i64,
+        max_age_days: Option<u32>,
+        screen: bool,
+        audio: bool,
+        allow_locked: bool,
+    ) -> Result<bool> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::set_limits(&conn, id, max_age_days, screen, audio, allow_locked)
+        })
+        .await?
+    }
+
+    /// Store `at_ms` as an assistant's renewal time. False when no assistant on
+    /// the list has this id.
+    pub async fn renew_assistant(&self, id: i64, at_ms: i64) -> Result<bool> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::renew(&conn, id, at_ms)
+        })
+        .await?
+    }
+
+    /// Mark an assistant removed at `at_ms`. False when no assistant on the
+    /// list has this id.
+    pub async fn remove_assistant(&self, id: i64, at_ms: i64) -> Result<bool> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::remove(&conn, id, at_ms)
+        })
+        .await?
+    }
+
+    /// Every stored assistant, removed ones included, in id order.
+    pub async fn load_assistants(&self) -> Result<Vec<AssistantRow>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::load(&conn)
+        })
+        .await?
+    }
+
+    /// Log a read and store its time as the assistant's last use, in one
+    /// transaction. [`CommitOutcome::Gone`] when no assistant on the list has
+    /// the entry's id, and then nothing is written.
+    pub async fn commit_read(&self, entry: NewReadLogEntry) -> Result<CommitOutcome> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::commit_read(&conn, &entry)
+        })
+        .await?
+    }
+
+    /// The tokens of an assistant's logged reads at or after `since_ms`.
+    pub async fn read_tokens_since(&self, assistant_id: i64, since_ms: i64) -> Result<u64> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::read_tokens_since(&conn, assistant_id, since_ms)
+        })
+        .await?
+    }
+
+    /// Up to `limit` read-log entries, newest first, and never more than 200.
+    /// `assistant_id` keeps one assistant's entries. `before` is the
+    /// `(at_ms, id)` of the last entry on the previous page.
+    pub async fn read_log_page(
+        &self,
+        assistant_id: Option<i64>,
+        before: Option<(i64, i64)>,
+        limit: u32,
+    ) -> Result<Vec<ReadLogEntry>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::read_log_page(&conn, assistant_id, before, limit)
+        })
+        .await?
+    }
+
     // --- Retention operations ---
 
     /// The configured retention, parsed. `Storage::run_cleanup_interruptible`
@@ -746,6 +872,19 @@ impl Storage {
                 bytes_freed,
                 ..CleanupStats::default()
             })
+        })
+        .await?
+    }
+
+    /// Prune read-log entries older than the retention cutoff, but none at or
+    /// after `day_start_ms`. Then delete the removed assistants that have no
+    /// entries left, and return their ids. Keeping everything, or an invalid
+    /// setting, prunes nothing.
+    pub async fn prune_assist(&self, now_ms: i64, day_start_ms: i64) -> Result<AssistPruneStats> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            retention::prune_assist(&conn, now_ms, day_start_ms)
         })
         .await?
     }
