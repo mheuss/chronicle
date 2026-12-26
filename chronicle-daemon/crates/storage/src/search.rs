@@ -115,7 +115,7 @@ pub(crate) fn search_range(
     if !query.chars().any(char::is_alphanumeric) {
         return Ok(Vec::new());
     }
-    let match_query = all_words(&sanitize_fts5_query(query));
+    let match_query = all_words(&without_implied(sanitize_fts5_query(query)));
     let want = offset + limit;
     hits_in(
         conn,
@@ -538,6 +538,50 @@ fn push_phrase(terms: &mut Vec<Term>, phrase: &str, prefix: bool) {
 fn all_words(terms: &[Term]) -> String {
     let quoted: Vec<String> = terms.iter().map(Term::quoted).collect();
     quoted.join(" ")
+}
+
+/// The terms without those that another term implies, such as "al" next to
+/// "alpha". The same rows match. FTS5's `snippet` compares all matches of a row
+/// with each other, so terms that match the same words would make it very slow.
+fn without_implied(terms: Vec<Term>) -> Vec<Term> {
+    let mut kept: Vec<(Term, Vec<String>)> = Vec::new();
+    for term in terms {
+        let words = ascii_words(&term.text);
+        if kept.iter().any(|(t, w)| implies(t, w, &term, &words)) {
+            continue;
+        }
+        kept.retain(|(t, w)| !implies(&term, &words, t, w));
+        kept.push((term, words));
+    }
+    kept.into_iter().map(|(term, _)| term).collect()
+}
+
+/// The words between the ASCII characters that FTS5 splits at. It splits at some
+/// others too, and those stay inside a word here.
+fn ascii_words(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// Whether every row with `long` also has `short`. `false` when that isn't sure.
+fn implies(long: &Term, long_words: &[String], short: &Term, short_words: &[String]) -> bool {
+    let Some((last, before)) = short_words.split_last() else {
+        return false;
+    };
+    long_words
+        .windows(short_words.len())
+        .enumerate()
+        .any(|(i, part)| {
+            let whole = !long.prefix || i + part.len() < long_words.len();
+            part[..before.len()] == *before
+                && if short.prefix {
+                    part[before.len()].starts_with(last.as_str())
+                } else {
+                    whole && part[before.len()] == *last
+                }
+        })
 }
 
 /// Every counted term next to the one before it, in typed order. Only the last
@@ -1504,5 +1548,70 @@ mod tests {
                 "SEARCH a USING INTEGER PRIMARY KEY (rowid=?)",
             ]
         );
+    }
+
+    #[test]
+    fn implied_terms_are_left_out() {
+        for (query, kept) in [
+            ("0 0 0", "\"0\"*"),
+            ("al alpha ALP beta", "\"alpha\"* \"beta\"*"),
+            ("alpha al", "\"alpha\"*"),
+            ("a, a. (a)", "\"a,\"*"),
+            ("foo.bar foo ba", "\"foo.bar\"*"),
+            ("bar foo.bar baz", "\"foo.bar\"* \"baz\"*"),
+            ("\"red kettle\" red ket \"kettle\"", "\"red kettle\""),
+            // A word that may be partly typed says nothing about a whole one.
+            ("\"al\" alpha", "\"al\" \"alpha\"*"),
+            ("\"red\" red.kettle", "\"red.kettle\"*"),
+            ("al \"al\"", "\"al\""),
+            (
+                "\"red kettle\" \"kettle red\"",
+                "\"red kettle\" \"kettle red\"",
+            ),
+            ("e é", "\"e\"* \"é\"*"),
+        ] {
+            let terms = without_implied(sanitize_fts5_query(query));
+            assert_eq!(all_words(&terms), kept, "{query}");
+        }
+    }
+
+    #[test]
+    fn the_same_rows_match_without_implied_terms() {
+        let mut state = 7_u64;
+        let mut below = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let words = [
+            "a", "al", "alp", "b", "be", "A", "é", "a.b", "al-be", "be—a", "一", "一a",
+        ];
+        let conn = setup_db();
+        for i in 0..400 {
+            let text: Vec<_> = (0..1 + below(5)).map(|_| words[below(12)]).collect();
+            screen_at(&conn, T0 + i, "w", &text.join(" "));
+        }
+        let mut stmt = conn
+            .prepare("SELECT rowid FROM screenshots_fts WHERE screenshots_fts MATCH ?1")
+            .unwrap();
+        let mut rows = |terms: &[Term]| -> Vec<i64> {
+            let found = stmt.query_map([all_words(terms)], |r| r.get(0)).unwrap();
+            found.map(|row| row.unwrap()).collect()
+        };
+        let mut shorter = 0;
+        for _ in 0..3_000 {
+            let mut query = String::new();
+            for _ in 0..1 + below(4) {
+                let text: Vec<_> = (0..1 + below(2)).map(|_| words[below(12)]).collect();
+                let quote = ["", "\""][below(2)];
+                query.push_str(&format!("{quote}{}{quote} ", text.join(" ")));
+            }
+            let all = sanitize_fts5_query(&query);
+            let kept = without_implied(sanitize_fts5_query(&query));
+            shorter += usize::from(kept.len() < all.len());
+            assert_eq!(rows(&kept), rows(&all), "{query}");
+        }
+        assert!(shorter > 500, "{shorter}");
     }
 }

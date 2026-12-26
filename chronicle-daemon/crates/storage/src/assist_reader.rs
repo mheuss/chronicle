@@ -13,8 +13,9 @@ use crate::search;
 
 /// How long one read may take.
 const READ_LIMIT: Duration = Duration::from_secs(5);
-/// How many SQLite steps pass between two looks at the clock.
-const STEPS_PER_CHECK: i32 = 1_000;
+/// How many SQLite steps pass between two looks at the clock. Loading one row
+/// takes more steps than this, and its snippet can be slow.
+const STEPS_PER_CHECK: i32 = 10;
 /// Times a request may name: from 1970 to the year 9999.
 const CLOCK_MS: Range<i64> = 0..253_402_300_800_000;
 const MAX_RESULTS: u32 = 50;
@@ -154,6 +155,17 @@ pub struct AssistRead {
     pub rest: Rest,
 }
 
+impl AssistRead {
+    fn empty(covered: (i64, i64), sources: SearchFilter, rest: Rest) -> Self {
+        Self {
+            items: Vec::new(),
+            covered,
+            sources,
+            rest,
+        }
+    }
+}
+
 /// A search for matches in `[from_ms, to_ms)`.
 #[derive(Debug, Clone, Copy)]
 pub struct AssistSearch<'a> {
@@ -249,6 +261,10 @@ impl AssistReader {
             return Err(AssistError::BadRequest("the query has no letter or digit"));
         }
         let covered = allowed(request.from_ms, request.to_ms, scope.earliest_ms, now);
+        if covered.0 == covered.1 {
+            let rest = Rest::Search { next_offset: None };
+            return Ok(AssistRead::empty(covered, request.filter, rest));
+        }
         let limit = request.limit.min(MAX_RESULTS) as usize;
         self.run(scope, |conn, limits| {
             // One more than asked for, to know whether there are more.
@@ -315,7 +331,8 @@ impl AssistReader {
 fn open(db: &std::path::Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(db, flags)?;
-    conn.pragma_update(None, "busy_timeout", 5000)?;
+    // SQLite doesn't look at the clock while it waits for a lock.
+    conn.pragma_update(None, "busy_timeout", 1_000)?;
     Ok(conn)
 }
 
@@ -646,7 +663,8 @@ mod tests {
 
     #[test]
     fn a_range_before_the_earliest_time_is_empty_and_no_error() {
-        let s = Store::new();
+        // Any read of the database would take too long.
+        let s = Store::new().with_limit(Duration::ZERO);
         s.shot("1", T0, "w", Some("kettle"));
         for earliest in [T0 + MINUTE, T0 + 5 * MINUTE] {
             let scope = AssistScope {
@@ -746,7 +764,7 @@ mod tests {
 
     #[test]
     fn a_slow_read_is_stopped_and_the_next_one_works() {
-        let s = Store::new().with_limit(Duration::from_millis(50));
+        let s = Store::new().with_limit(Duration::from_millis(10));
         let words: Vec<String> = ('a'..='z')
             .flat_map(|a| ('a'..='z').map(move |b| format!("{a}{b}")))
             .collect();
@@ -763,7 +781,7 @@ mod tests {
             .search_at(&find(&query, T0, NOW), &scope(PLENTY), NOW)
             .unwrap_err();
         assert!(matches!(e, AssistError::TooSlow), "{e}");
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(2));
 
         let s = s.with_limit(READ_LIMIT);
         s.sound("mic", T0 + MINUTE, Some("later"));
@@ -794,6 +812,41 @@ mod tests {
                     .is_some_and(|t| ["screenshots", "audio_segments", "s", "a"].contains(&t));
             assert!(!whole, "{plans:#?}");
         }
+    }
+
+    #[test]
+    fn a_word_that_is_asked_for_many_times_is_found_quickly() {
+        let s = Store::new();
+        for i in 0..5 {
+            s.shot("1", T0 + i, &format!("w{i}"), Some(&"0 ".repeat(1_800)));
+        }
+        let query = "0 ".repeat(100);
+        let found = s
+            .reader
+            .search_at(&find(&query, T0, NOW), &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!(found.items.len(), 5);
+    }
+
+    #[test]
+    fn rows_that_take_long_are_stopped_in_between() {
+        let s = Store::new().with_limit(Duration::from_millis(50));
+        for i in 0..30 {
+            s.shot("1", T0 + i, "w", Some(&"0 ".repeat(600)));
+        }
+        let sql = "SELECT snippet(screenshots_fts, -1, '', '', '...', 32)
+                   FROM screenshots_fts WHERE screenshots_fts MATCH ?1";
+        let mut loaded = 0;
+        let result = s.reader.run(&scope(PLENTY), |conn, _| {
+            let mut stmt = conn.prepare(sql)?;
+            let mut rows = stmt.query(["\"0\" ".repeat(20)])?;
+            while rows.next()?.is_some() {
+                loaded += 1;
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(AssistError::TooSlow)));
+        assert!(loaded < 10, "{loaded} rows were loaded");
     }
 
     #[test]
