@@ -1988,8 +1988,8 @@ mod tests {
         .unwrap();
         assert_eq!(stats.files_not_deleted, 2);
 
-        // A full screenshot batch, then a stop at the next batch, so the run
-        // returns from the screenshot table with the audio table untouched.
+        // A full screenshot batch, then a stop at its post-commit check, so the
+        // run returns from the screenshot table with the audio table untouched.
         let conn = setup_db();
         let (_dir, mgr) = temp_media_mgr();
         fill(&conn, &mgr);

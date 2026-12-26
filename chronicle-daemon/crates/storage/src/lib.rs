@@ -97,7 +97,7 @@ fn note_metadata(
         None => {
             let was = logged.swap(false, Ordering::Relaxed);
             if was {
-                log::info!("database file metadata reads again");
+                log::info!("database, WAL and SHM metadata reads again");
             }
             was
         }
