@@ -420,7 +420,7 @@ mod tests {
 
     use super::*;
     use crate::assist_reader::testing::*;
-    use crate::assist_reader::{AssistScope, AssistText, NotReady};
+    use crate::assist_reader::{AssistScope, AssistSearch, AssistText, NotReady};
 
     const HOUR: i64 = 60 * MINUTE;
     const PLENTY: usize = 1_000_000;
@@ -1028,5 +1028,150 @@ mod tests {
             .read_text_at(&request, &scope(PLENTY), NOW)
             .unwrap();
         assert_eq!((read.items.len(), read.not_ready.pictures), (2, 0));
+    }
+
+    /// A small random number generator, so a failure repeats.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 33) % n
+        }
+
+        fn text(&mut self) -> String {
+            const PARTS: [&str; 10] = [
+                "word ",
+                "\"",
+                "\\",
+                "\u{1}",
+                "🚀",
+                "会議",
+                "\n",
+                "é",
+                "42 ",
+                "a longer part ",
+            ];
+            let count = 1 + self.below(30);
+            (0..count).map(|_| PARTS[self.below(10) as usize]).collect()
+        }
+    }
+
+    fn json(item: &AssistItem) -> serde_json::Value {
+        serde_json::json!({
+            "source": format!("{:?}", item.source).to_lowercase(),
+            "at_ms": item.at_ms,
+            "captured_ms": item.captured_ms,
+            "text": item.text,
+            "app": item.app,
+            "window_title": item.window_title,
+            "text_cut": item.text_cut,
+        })
+    }
+
+    /// A whole reply as JSON, to compare its size with the budget.
+    fn encode(read: &AssistRead) -> String {
+        let items: Vec<_> = read.items.iter().map(json).collect();
+        let (next, before, after) = match read.rest {
+            Rest::Search { next_offset } => (next_offset, None, None),
+            Rest::Text { before, after } => (None, Some(before), Some(after)),
+        };
+        serde_json::json!({
+            "covered": [read.covered.0, read.covered.1],
+            "sources": read.sources,
+            "next_offset": next,
+            "before": before,
+            "after": after,
+            "not_ready": [read.not_ready.pictures, read.not_ready.sound],
+            "items": items,
+        })
+        .to_string()
+    }
+
+    /// The most that everything outside `items` takes in [`encode`].
+    const ALLOWANCE: usize = 300;
+
+    fn json_size(item: &AssistItem) -> usize {
+        json(item).to_string().len() + 1
+    }
+
+    #[test]
+    fn no_reply_is_over_its_budget() {
+        let mut random = Random(7);
+        for round in 0..40 {
+            let s = Store::new();
+            for i in 0..30 {
+                let at = T0 + random.below(600) as i64 * SECOND;
+                let text = random.text();
+                let title = format!("w{}", random.below(3));
+                match random.below(3) {
+                    0 => s.sound("mic", at, Some(&text)),
+                    1 => s.shot("1", at, &title, Some(&text)),
+                    _ => s.shot("1", at, &text, Some(&format!("{text}\nline {i}"))),
+                };
+            }
+            for _ in 0..10 {
+                let budget = 200 + random.below(8_000) as usize;
+                let scope = AssistScope {
+                    item_size: &json_size,
+                    ..scope(budget)
+                };
+                let request = around(0, 10 * MINUTE, random.below(601) as i64 * SECOND);
+                let search = AssistSearch {
+                    query: "word",
+                    from_ms: T0,
+                    to_ms: T0 + HOUR,
+                    filter: SearchFilter::All,
+                    limit: 50,
+                    offset: 0,
+                };
+                for read in [
+                    s.reader.read_text_at(&request, &scope, NOW),
+                    s.reader.search_at(&search, &scope, NOW),
+                ] {
+                    let read = match read {
+                        Ok(read) => read,
+                        Err(AssistError::BudgetTooSmall) => continue,
+                        Err(e) => panic!("round {round}: {e}"),
+                    };
+                    let items: usize = read.items.iter().map(json_size).sum();
+                    assert!(items <= budget, "round {round}: {items} > {budget}");
+                    let size = encode(&read).len();
+                    assert!(
+                        size <= budget + ALLOWANCE,
+                        "round {round}: {size} > {budget}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_still_screen_with_a_clock_costs_at_most_2500_tokens() {
+        let s = Store::new();
+        let page: Vec<String> = (0..60)
+            .map(|i| format!("line {i} of a page that is about sixty letters long, ok"))
+            .collect();
+        let page = page.join("\n");
+        for i in 0..450 {
+            let at = i * 2 * SECOND;
+            let text = format!("File Edit View Fri 25 Dec 10:{:02}\n{page}", at / MINUTE);
+            assert!((3_300..4_000).contains(&text.len()), "{}", text.len());
+            s.shot("1", T0 + at, "w", Some(&text));
+        }
+        let scope = AssistScope {
+            item_size: &json_size,
+            ..scope(80_000)
+        };
+        let request = around(0, 15 * MINUTE, 7 * MINUTE + 30 * SECOND);
+        let read = s.reader.read_text_at(&request, &scope, NOW).unwrap();
+        let clocks = read.items.iter().filter(|i| i.text.contains("Dec 10:"));
+        assert_eq!(clocks.count(), 15, "each minute of the clock is given");
+        let tokens = encode(&read).len().div_ceil(4);
+        println!("{tokens} tokens");
+        assert!(tokens <= 2_500, "{tokens} tokens");
     }
 }
