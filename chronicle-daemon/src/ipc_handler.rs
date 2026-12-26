@@ -1137,8 +1137,8 @@ impl RequestHandler for DaemonHandler {
 ///
 /// Call only from inside a `block_in_place` closure — this does blocking
 /// filesystem I/O, and `handler.handle` runs synchronously on a tokio worker
-/// (see `crates/ipc/src/server.rs:223`), so a stat placed after a closure
-/// returns would block the runtime thread.
+/// (see `AppProtocol::reply` in `crates/ipc/src/server.rs`), so a stat placed
+/// after a closure returns would block the runtime thread.
 ///
 /// \[Security\] Counts only. The path is never logged: it embeds capture
 /// timestamps and app identifiers, the same reason the search handler logs

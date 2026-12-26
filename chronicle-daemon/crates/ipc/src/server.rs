@@ -224,7 +224,7 @@ where
     let HelloVerdict::Accept { ack, .. } = app_hello(authenticator, &line) else {
         return HandshakeOutcome::Rejected;
     };
-    if send(writer, ack, None).await {
+    if send(writer, ack, None).await == Sent::Done {
         HandshakeOutcome::Authenticated
     } else {
         HandshakeOutcome::Rejected
@@ -377,26 +377,37 @@ fn response_line(response: &Response) -> Vec<u8> {
     })
 }
 
+/// How sending one line ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Sent {
+    Done,
+    /// The line was empty, or the write failed.
+    Failed,
+    /// The peer didn't take the line within the timeout.
+    TimedOut,
+}
+
 /// Write `line` and its newline, within `timeout` when one is set. An empty
-/// line writes nothing and returns false.
+/// line writes nothing.
 async fn send<W: AsyncWrite + Unpin>(
     writer: &mut W,
     mut line: Vec<u8>,
     timeout: Option<Duration>,
-) -> bool {
+) -> Sent {
     if line.is_empty() {
-        return false;
+        return Sent::Failed;
     }
     line.push(b'\n');
-    let Some(limit) = timeout else {
-        return writer.write_all(&line).await.is_ok();
+    let written = match timeout {
+        None => writer.write_all(&line).await,
+        Some(limit) => match tokio::time::timeout(limit, writer.write_all(&line)).await {
+            Ok(result) => result,
+            Err(_) => return Sent::TimedOut,
+        },
     };
-    match tokio::time::timeout(limit, writer.write_all(&line)).await {
-        Ok(result) => result.is_ok(),
-        Err(_) => {
-            log::warn!("IPC reply not taken within {limit:?}; closing the connection");
-            false
-        }
+    match written {
+        Ok(()) => Sent::Done,
+        Err(_) => Sent::Failed,
     }
 }
 
@@ -510,6 +521,9 @@ struct Shared<P: LineProtocol> {
     pending: tokio::sync::Semaphore,
     open: OpenConns<P::Peer>,
     reject_log: RejectLog,
+    /// Kept apart from `reject_log`, so a peer that keeps timing out can't
+    /// hide the reject lines.
+    closed_log: LogLimiter,
 }
 
 impl<P: LineProtocol> Shared<P> {
@@ -520,6 +534,7 @@ impl<P: LineProtocol> Shared<P> {
             pending: tokio::sync::Semaphore::new(limits.pending),
             open: OpenConns::new(limits.open_total, limits.open_per_peer),
             reject_log: RejectLog::new(),
+            closed_log: LogLimiter::new(),
         }
     }
 
@@ -528,6 +543,26 @@ impl<P: LineProtocol> Shared<P> {
     fn log_reject(&self, reason: &str) {
         if self.reject_log.allow_now() {
             log::warn!("{} connection rejected: {reason}", P::SOCKET);
+        }
+    }
+
+    /// Log a connection the server closed for a limit, at most once per
+    /// second, with the socket's name.
+    fn log_closed(&self, level: log::Level, reason: &str) {
+        if self.closed_log.allow_now() {
+            log::log!(level, "{} connection closed: {reason}", P::SOCKET);
+        }
+    }
+
+    /// Send `line` within the send timeout, and say whether it went out.
+    async fn send<W: AsyncWrite + Unpin>(&self, writer: &mut W, line: Vec<u8>) -> bool {
+        match send(writer, line, self.limits.send_timeout).await {
+            Sent::Done => true,
+            Sent::Failed => false,
+            Sent::TimedOut => {
+                self.log_closed(log::Level::Warn, "reply not taken in time");
+                false
+            }
         }
     }
 }
@@ -560,22 +595,33 @@ where
         shared.log_reject("handshake failed");
         return;
     };
+    // Until the ack is out, a shutdown ends a send that waits on the peer.
     let (peer, ack) = match shared.protocol.hello(&line) {
         HelloVerdict::Accept { peer, ack } => (peer, ack),
         HelloVerdict::Reject { reply, reason } => {
             if let Some(reply) = reply {
-                send(&mut writer, reply, limits.send_timeout).await;
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = shared.send(&mut writer, reply) => {}
+                }
             }
             shared.log_reject(reason);
             return;
         }
     };
     let Some(_slot) = shared.open.try_open(&peer) else {
-        send(&mut writer, shared.protocol.too_many(), limits.send_timeout).await;
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            _ = shared.send(&mut writer, shared.protocol.too_many()) => {}
+        }
         shared.log_reject("too many open connections");
         return;
     };
-    if !send(&mut writer, ack, limits.send_timeout).await {
+    let acked = tokio::select! {
+        _ = cancel.cancelled() => return,
+        acked = shared.send(&mut writer, ack) => acked,
+    };
+    if !acked {
         shared.log_reject("handshake failed");
         return;
     }
@@ -585,8 +631,8 @@ where
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        // read_until is cancellation-safe (unlike read_line): partial
-        // reads are appended to `buf` and resumed correctly.
+        // A cancel or an idle cut ends the read and closes the connection,
+        // so a partial line in `buf` is dropped, never resumed.
         let read = tokio::select! {
             _ = cancel.cancelled() => break,
             read = next_line(&mut buf_reader, &mut buf, limits.idle) => read,
@@ -595,7 +641,7 @@ where
             LineRead::Line => {}
             LineRead::Eof => break, // client disconnected
             LineRead::Idle => {
-                log::info!("IPC connection idle; closing it");
+                shared.log_closed(log::Level::Info, "idle");
                 break;
             }
             LineRead::Failed(e) => {
@@ -609,19 +655,14 @@ where
         let len = buf.len() as u64;
         if len > limits.max_line || (len == limits.max_line && !buf.ends_with(b"\n")) {
             log::warn!("IPC request exceeded max line length");
-            send(
-                &mut writer,
-                shared.protocol.too_large(),
-                limits.send_timeout,
-            )
-            .await;
+            shared.send(&mut writer, shared.protocol.too_large()).await;
             break; // close connection — framing is desynced
         }
         if buf.ends_with(b"\n") {
             buf.pop();
         }
         let reply = shared.protocol.handle_line(&peer, &buf).await;
-        if !send(&mut writer, reply, limits.send_timeout).await {
+        if !shared.send(&mut writer, reply).await {
             break;
         }
         // Reset the take limit for the next request
@@ -1789,7 +1830,8 @@ mod tests {
 
     /// A line protocol for the core's tests. `hello <name>` makes the connection
     /// `name`, `hold` waits for `release`, `big` gets `BIG_REPLY` bytes, and any
-    /// other line is echoed.
+    /// other line is echoed. The hello `refuse big` is refused with
+    /// `BIG_REPLY` bytes, and any other hello with `no`.
     #[derive(Default)]
     struct TestProtocol {
         release: tokio::sync::Notify,
@@ -1805,6 +1847,10 @@ mod tests {
                 Some(name) => HelloVerdict::Accept {
                     peer: String::from_utf8_lossy(name).into_owned(),
                     ack: b"ack".to_vec(),
+                },
+                None if line == b"refuse big" => HelloVerdict::Reject {
+                    reply: Some(vec![b'n'; BIG_REPLY]),
+                    reason: "test refusal",
                 },
                 None => HelloVerdict::Reject {
                     reply: Some(b"no".to_vec()),
@@ -2160,5 +2206,85 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
         writer.write_all(b"ping\n").await.unwrap();
         assert_eq!(line_of(&mut reader).await, "ping\n");
+    }
+
+    /// Serve one in-memory connection whose client sends `hello` and then
+    /// never reads. Returns the server's task and the client, kept open.
+    async fn serve_unread(
+        shared: &Arc<Shared<TestProtocol>>,
+        cancel: &CancellationToken,
+        hello: &[u8],
+    ) -> (JoinHandle<()>, tokio::io::DuplexStream) {
+        let (mut client, server) = tokio::io::duplex(256);
+        client.write_all(hello).await.unwrap();
+        let task = tokio::spawn(serve_connection(server, Arc::clone(shared), cancel.clone()));
+        (task, client)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_send_timeout_ends_a_refusal_the_client_never_reads() {
+        let limits = ServerLimits {
+            send_timeout: ServerLimits::ASSIST.send_timeout,
+            ..TEST_LIMITS
+        };
+        let wait = limits.send_timeout.unwrap();
+        let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), limits));
+        let cancel = CancellationToken::new();
+        let (task, _client) = serve_unread(&shared, &cancel, b"refuse big\n").await;
+
+        tokio::time::sleep(wait - Duration::from_secs(1)).await;
+        assert!(
+            !task.is_finished(),
+            "still sending a second before the timeout"
+        );
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the refusal's send timed out and the connection closed")
+            .unwrap();
+        assert_eq!(shared.pending.available_permits(), limits.pending);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_ends_a_refusal_the_client_never_reads() {
+        let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), TEST_LIMITS));
+        let cancel = CancellationToken::new();
+        let (task, _client) = serve_unread(&shared, &cancel, b"refuse big\n").await;
+
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(
+            !task.is_finished(),
+            "with no send timeout, the refusal waits"
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the shutdown ended the waiting send")
+            .unwrap();
+        assert_eq!(shared.pending.available_permits(), TEST_LIMITS.pending);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_ack_gives_back_its_open_slot() {
+        let limits = ServerLimits {
+            open_total: Some(1),
+            open_per_peer: Some(1),
+            ..TEST_LIMITS
+        };
+        let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), limits));
+        let cancel = CancellationToken::new();
+        let (mut client, server) = tokio::io::duplex(256);
+        client.write_all(b"hello a\n").await.unwrap();
+        drop(client);
+        tokio::spawn(serve_connection(
+            server,
+            Arc::clone(&shared),
+            cancel.clone(),
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(shared.open.total(), 0, "the failed ack gave its slot back");
+        assert_eq!(shared.pending.available_permits(), limits.pending);
+        let _again = hello_duplex(&shared, &cancel, "a").await;
     }
 }
