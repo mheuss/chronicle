@@ -247,8 +247,8 @@ impl Pictures {
         gone <= GONE_MS
     }
 
-    /// Whether each line is new. `known` holds the matches with one of the
-    /// pictures.
+    /// Whether each line is new. `known` holds the matches with the nearest
+    /// picture of the display, which may not be one of these.
     fn new_lines(
         &self,
         lines: &Lines,
@@ -294,8 +294,8 @@ impl Pictures {
                     }
                 }
             }
-            // Two runs of different pictures never stood on screen together, so
-            // the first line of the second one is given.
+            // The line after a run is given, because the two parts were not found
+            // together in one picture.
             if after_run || end == start {
                 after_run = false;
                 start += 1;
