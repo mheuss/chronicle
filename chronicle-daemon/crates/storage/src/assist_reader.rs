@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 
 use crate::error::StorageError;
 use crate::models::{SearchFilter, SearchResult, SearchSource};
 use crate::read_text::{self, Around};
 use crate::screen_rows::Now;
+use crate::screenshots::MAX_OCR_ATTEMPTS;
 use crate::search;
 
 /// How long one read may take.
@@ -160,6 +161,13 @@ pub enum Rest {
     Text { before: bool, after: bool },
 }
 
+/// Rows that still wait for their text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NotReady {
+    pub pictures: u32,
+    pub sound: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssistRead {
     pub items: Vec<AssistItem>,
@@ -168,6 +176,7 @@ pub struct AssistRead {
     pub covered: (i64, i64),
     pub sources: SearchFilter,
     pub rest: Rest,
+    pub not_ready: NotReady,
 }
 
 impl AssistRead {
@@ -177,6 +186,7 @@ impl AssistRead {
             covered,
             sources,
             rest,
+            not_ready: NotReady::default(),
         }
     }
 }
@@ -209,6 +219,8 @@ pub struct AssistScope<'a> {
     /// The most that `item_size` of all items may add up to.
     pub budget: usize,
     pub item_size: &'a dyn Fn(&AssistItem) -> usize,
+    /// Attempts after which a sound segment without text is given up.
+    pub max_transcribe_attempts: u32,
     /// The time between two pictures at present.
     pub capture_interval_ms: i64,
 }
@@ -217,6 +229,7 @@ pub struct AssistScope<'a> {
 pub(crate) struct Limits<'a> {
     pub budget: usize,
     pub item_size: &'a dyn Fn(&AssistItem) -> usize,
+    max_transcribe_attempts: u32,
     deadline: Instant,
     walk_deadline: Instant,
 }
@@ -233,6 +246,36 @@ impl Limits<'_> {
     pub(crate) fn walk_is_over(&self) -> bool {
         Instant::now() >= self.walk_deadline
     }
+}
+
+/// How many rows captured in `range` still wait for text.
+pub(crate) fn not_ready(
+    conn: &Connection,
+    range: (i64, i64),
+    filter: &SearchFilter,
+    limits: &Limits<'_>,
+) -> Result<NotReady, AssistError> {
+    let count = |sql: &str, attempts: u32| {
+        conn.query_row(sql, params![range.0, range.1, attempts], |r| r.get(0))
+    };
+    let mut out = NotReady::default();
+    if *filter != SearchFilter::AudioOnly {
+        out.pictures = count(
+            "SELECT COUNT(*) FROM screenshots
+             WHERE timestamp >= ?1 AND timestamp < ?2 AND ocr_completed_at IS NULL
+               AND ocr_text IS NULL AND ocr_attempts < ?3",
+            MAX_OCR_ATTEMPTS,
+        )?;
+    }
+    if *filter != SearchFilter::ScreenOnly {
+        out.sound = count(
+            "SELECT COUNT(*) FROM audio_segments
+             WHERE start_timestamp >= ?1 AND start_timestamp < ?2 AND whisper_model IS NULL
+               AND transcript IS NULL AND transcribe_attempts < ?3",
+            limits.max_transcribe_attempts,
+        )?;
+    }
+    Ok(out)
 }
 
 fn check_range(from: i64, to: i64) -> Result<(), AssistError> {
@@ -334,6 +377,7 @@ impl AssistReader {
                 rest: Rest::Search {
                     next_offset: (given < all).then(|| request.offset.saturating_add(given as u32)),
                 },
+                not_ready: not_ready(conn, covered, &request.filter, limits)?,
                 items,
             })
         })
@@ -409,6 +453,7 @@ impl AssistReader {
         let limits = Limits {
             budget: scope.budget,
             item_size: scope.item_size,
+            max_transcribe_attempts: scope.max_transcribe_attempts,
             deadline,
             walk_deadline: started + self.walk_limit,
         };
@@ -458,6 +503,7 @@ pub(crate) mod testing {
             earliest_ms: None,
             budget,
             item_size: &text_size,
+            max_transcribe_attempts: 3,
             capture_interval_ms: 2_000,
         }
     }
@@ -538,6 +584,37 @@ pub(crate) mod testing {
                 )
                 .unwrap();
             self.db.last_insert_rowid()
+        }
+
+        /// One row in each state from `T0`, 1 s apart, for screen and sound.
+        /// Only the first of each still waits.
+        pub fn one_row_in_each_state(&self) {
+            for (i, set) in [
+                "ocr_attempts = 2",
+                "ocr_attempts = 3",
+                "ocr_completed_at = 1",
+                "ocr_text = 'words', ocr_completed_at = 1",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let id = self.shot("1", T0 + i as i64 * SECOND, "w", None);
+                let sql = format!("UPDATE screenshots SET {set} WHERE id = {id}");
+                self.db.execute(&sql, []).unwrap();
+            }
+            for (i, set) in [
+                "transcribe_attempts = 2",
+                "transcribe_attempts = 3",
+                "whisper_model = 'base'",
+                "whisper_model = 'base', transcript = 'words'",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let id = self.sound("mic", T0 + i as i64 * SECOND, None);
+                let sql = format!("UPDATE audio_segments SET {set} WHERE id = {id}");
+                self.db.execute(&sql, []).unwrap();
+            }
         }
     }
 }
@@ -788,6 +865,7 @@ mod tests {
         // Any read of the database would take too long.
         let s = Store::new().with_limit(Duration::ZERO);
         s.shot("1", T0, "w", Some("kettle"));
+        s.sound("mic", T0 + 1, None);
         for earliest in [T0 + MINUTE, T0 + 5 * MINUTE] {
             let scope = AssistScope {
                 earliest_ms: Some(earliest),
@@ -799,6 +877,7 @@ mod tests {
             for r in [found.unwrap(), text.unwrap()] {
                 assert_eq!(r.items, []);
                 assert_eq!(r.covered, (earliest, earliest));
+                assert_eq!(r.not_ready, NotReady::default());
             }
         }
     }
@@ -822,6 +901,36 @@ mod tests {
         let text = s.reader.read_text_at(&read(later, to, to), &scope, now);
         for r in [found.unwrap(), text.unwrap()] {
             assert_eq!((r.items.len(), r.covered), (0, (later, later)));
+        }
+    }
+
+    #[test]
+    fn only_rows_that_still_wait_are_counted() {
+        let s = Store::new();
+        s.one_row_in_each_state();
+        // Out of the range.
+        s.shot("1", T0 + MINUTE, "w", None);
+        s.sound("mic", T0 + MINUTE, None);
+        for (filter, pictures, sound) in [
+            (SearchFilter::All, 1, 1),
+            (SearchFilter::ScreenOnly, 1, 0),
+            (SearchFilter::AudioOnly, 0, 1),
+        ] {
+            let to = T0 + MINUTE;
+            let search = AssistSearch {
+                filter,
+                ..find("words", T0, to)
+            };
+            let text = AssistText {
+                filter,
+                ..read(T0, to, T0)
+            };
+            let found = s.reader.search_at(&search, &scope(PLENTY), NOW).unwrap();
+            let text = s.reader.read_text_at(&text, &scope(PLENTY), NOW).unwrap();
+            for r in [found, text] {
+                assert_eq!(r.not_ready, NotReady { pictures, sound }, "{filter:?}");
+                assert_eq!(r.sources, filter);
+            }
         }
     }
 
@@ -1026,6 +1135,16 @@ mod tests {
         });
         assert!(matches!(result, Err(AssistError::TooSlow)));
         assert!(stopped.get(), "the statement ran to its end");
+    }
+
+    #[test]
+    fn a_read_that_ends_late_without_a_query_is_not_given() {
+        let s = Store::new().with_limit(Duration::from_millis(50));
+        let result = s.reader.run(&scope(PLENTY), |_, _| {
+            std::thread::sleep(Duration::from_millis(60));
+            Ok(())
+        });
+        assert!(matches!(result, Err(AssistError::TooSlow)));
     }
 
     #[test]

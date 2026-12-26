@@ -34,7 +34,7 @@ pub(crate) mod search;
 
 pub use assist_reader::{
     AssistError, AssistItem, AssistRead, AssistReader, AssistScope, AssistSearch, AssistSource,
-    AssistText, Rest,
+    AssistText, NotReady, Rest,
 };
 pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};

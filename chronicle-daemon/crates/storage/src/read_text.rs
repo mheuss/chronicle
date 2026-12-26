@@ -3,11 +3,14 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, Rows, params};
 
-use crate::assist_reader::{AssistError, AssistItem, AssistRead, AssistSource, Limits, Rest};
+use crate::assist_reader::{
+    AssistError, AssistItem, AssistRead, AssistSource, Limits, Rest, not_ready,
+};
 use crate::error::Result;
 use crate::line_repeats::{LineRepeats, PictureText, Side};
 use crate::models::SearchFilter;
 use crate::screen_rows::{Now, standing_at};
+use crate::screenshots::MAX_OCR_ATTEMPTS;
 
 /// The range is not empty, and `at` is in it.
 pub(crate) struct Around {
@@ -26,6 +29,7 @@ struct Picture {
     app: Option<String>,
     title: Option<String>,
     text: Option<String>,
+    waiting: bool,
 }
 
 struct Sound {
@@ -39,7 +43,8 @@ enum Entry {
     Sound(Sound),
 }
 
-const PICTURE_COLUMNS: &str = "id, timestamp, display_id, app_name, window_title, ocr_text";
+const PICTURE_COLUMNS: &str = "id, timestamp, display_id, app_name, window_title, ocr_text,
+    ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts < ";
 
 fn picture(row: &Row<'_>) -> rusqlite::Result<Picture> {
     Ok(Picture {
@@ -49,6 +54,7 @@ fn picture(row: &Row<'_>) -> rusqlite::Result<Picture> {
         app: row.get(3)?,
         title: row.get(4)?,
         text: row.get(5)?,
+        waiting: row.get(6)?,
     })
 }
 
@@ -142,7 +148,7 @@ impl Moments<'_> {
 /// after it or before `earliest`.
 fn standing(conn: &Connection, t: i64, earliest: i64, now: &Now<'_>) -> Result<Vec<Picture>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {PICTURE_COLUMNS} FROM screenshots WHERE id = ?1"
+        "SELECT {PICTURE_COLUMNS}{MAX_OCR_ATTEMPTS} FROM screenshots WHERE id = ?1"
     ))?;
     let mut out = Vec::new();
     for id in standing_at(conn, t, now)? {
@@ -176,7 +182,7 @@ pub(crate) fn read(
 
     let pictures = |range: &str, order: &str| {
         conn.prepare(&format!(
-            "SELECT {PICTURE_COLUMNS} FROM screenshots
+            "SELECT {PICTURE_COLUMNS}{MAX_OCR_ATTEMPTS} FROM screenshots
              WHERE {range} AND ocr_text IS NOT NULL ORDER BY timestamp {order}, id {order}"
         ))
     };
@@ -220,6 +226,16 @@ pub(crate) fn read(
         let rows = sounds_after.query(params![at, to])?;
         after.streams.push(Stream::new(rows, sound_entry)?);
     }
+    let waiting_on_screen: Vec<(i64, i64, i64)> = [&before.standing, &after.standing]
+        .into_iter()
+        .flatten()
+        .flat_map(|(t, ps)| {
+            ps.iter()
+                .filter(|p| p.waiting)
+                .map(|p| (*t, p.id, p.captured))
+        })
+        .collect();
+
     let mut lines = LineRepeats::new();
     let mut taken: Vec<Taken> = Vec::new();
     // Where each picture of `lines` is in `taken`.
@@ -334,6 +350,16 @@ pub(crate) fn read(
             }
         }
     }
+    let mut count = not_ready(conn, covered, &around.filter, limits)?;
+    let mut waiting: Vec<i64> = waiting_on_screen
+        .into_iter()
+        .filter(|(t, _, captured)| covered.0 <= *t && *t < covered.1 && *captured < covered.0)
+        .map(|(_, id, _)| id)
+        .collect();
+    waiting.sort_unstable();
+    waiting.dedup();
+    count.pictures += waiting.len() as u32;
+
     taken.sort_by_key(|t| (t.time, t.place));
     let items = taken.into_iter().map(|t| t.item);
     Ok(AssistRead {
@@ -344,6 +370,7 @@ pub(crate) fn read(
             before: left_before.is_some(),
             after: left_after.is_some(),
         },
+        not_ready: count,
     })
 }
 
@@ -393,7 +420,7 @@ mod tests {
 
     use super::*;
     use crate::assist_reader::testing::*;
-    use crate::assist_reader::{AssistScope, AssistText};
+    use crate::assist_reader::{AssistScope, AssistText, NotReady};
 
     const HOUR: i64 = 60 * MINUTE;
     const PLENTY: usize = 1_000_000;
@@ -929,5 +956,77 @@ mod tests {
         s.sound("mic", T0, Some("語"));
         let read = s.reader.read_text_at(&around(0, MINUTE, 0), &scope(3), NOW);
         assert!(matches!(read, Err(AssistError::BudgetTooSmall)));
+    }
+
+    #[test]
+    fn a_waiting_picture_that_stood_on_screen_is_counted_once() {
+        let s = Store::new();
+        s.shot("1", T0, "w", None);
+        let request = around(10 * MINUTE, 20 * MINUTE, 15 * MINUTE);
+        let read = s
+            .reader
+            .read_text_at(&request, &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!((read.not_ready.pictures, read.items.len()), (1, 0));
+        let request = around(0, 20 * MINUTE, 15 * MINUTE);
+        let read = s
+            .reader
+            .read_text_at(&request, &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!(read.not_ready.pictures, 1);
+    }
+
+    #[test]
+    fn a_waiting_picture_found_outside_covered_is_not_counted() {
+        let s = Store::new();
+        s.shot("1", T0, "w", None);
+        s.sound("mic", T0 + 11 * MINUTE, Some("too long for the budget"));
+        s.shot("1", T0 + 12 * MINUTE, "w", Some("a page"));
+        let request = around(10 * MINUTE, 20 * MINUTE, 18 * MINUTE);
+        let read = s.reader.read_text_at(&request, &scope(10), NOW).unwrap();
+        assert_eq!(read.covered.0, T0 + 11 * MINUTE + 1);
+        assert_eq!(read.not_ready.pictures, 0);
+        // The start of the range is in `covered` here.
+        let read = s
+            .reader
+            .read_text_at(&request, &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!(read.not_ready.pictures, 1);
+    }
+
+    #[test]
+    fn text_that_arrives_during_a_read_is_still_counted() {
+        let s = Store::new();
+        s.sound("mic", T0, Some("first"));
+        let waiting = s.shot("1", T0 + SECOND, "w", None);
+        let written = Cell::new(false);
+        let size = |item: &AssistItem| {
+            if !written.replace(true) {
+                let sql = "UPDATE screenshots SET ocr_text = 'late', ocr_completed_at = 1
+                           WHERE id = ?1";
+                assert_eq!(s.db.execute(sql, [waiting]).unwrap(), 1);
+            }
+            item.text.len()
+        };
+        let during = AssistScope {
+            item_size: &size,
+            ..scope(PLENTY)
+        };
+        let request = around(0, MINUTE, 0);
+        let read = s.reader.read_text_at(&request, &during, NOW).unwrap();
+        assert!(written.get());
+        assert_eq!(items(&read), [(0, None, "first")]);
+        assert_eq!(
+            read.not_ready,
+            NotReady {
+                pictures: 1,
+                sound: 0
+            }
+        );
+        let read = s
+            .reader
+            .read_text_at(&request, &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!((read.items.len(), read.not_ready.pictures), (2, 0));
     }
 }
