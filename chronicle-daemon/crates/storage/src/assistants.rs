@@ -5,8 +5,9 @@ use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
 
 use crate::error::Result;
 
-/// One row of `assistants`. No `Debug`, because it holds the name. Storage
-/// does not check the limits.
+/// One row of `assistants`. No `Debug`, because it holds the name. The table
+/// refuses a `max_age_days` below 1 and sets no upper bound, so the caller
+/// checks that.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AssistantRow {
     pub id: i64,
