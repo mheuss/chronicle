@@ -85,8 +85,8 @@ flowchart TD
    starts once a helper read says the grant is there (CHR-96).
 7. `Storage::open()` — opens/migrates SQLite database, and logs how long that
    took. After it, `Registry::open()` loads the assistant list. A failed
-   load logs a warning and leaves the list empty, so the daemon runs on without
-   assistants.
+   load logs a warning and leaves the list empty. The daemon then runs on
+   without assistants.
 8. `storage.status()` — primes the storage status snapshot so the first
    `Status` request doesn't see zeros. If the read fails, the snapshot keeps
    zero counters until a refresh succeeds. The disk use is the total an earlier
@@ -101,7 +101,7 @@ flowchart TD
    `run()`, before it. So does `AssistSocket::startup()`, right after the
    cancellation token is made. It opens `assist.sock` beside `ipc.sock` while
    the list holds an assistant. With an empty list, it removes a stale
-   `assist.sock` file instead. A failed open logs a warning, and the daemon
+   `assist.sock` file instead. A failed open logs a warning. The daemon then
    runs on without that socket.
 10. `AudioPipeline::create()` — prepares the audio handler, dispatch queue, and
    encoding thread used by ScreenCaptureKit audio callbacks. The microphone tap

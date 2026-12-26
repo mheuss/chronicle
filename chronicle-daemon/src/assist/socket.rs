@@ -601,11 +601,8 @@ mod tests {
         .await
         .unwrap();
 
-        // Take every open slot, and see both caps refuse, before any client is
-        // stuck: a stuck client's send timeout could free a slot during a slow
-        // check.
-        // `first` is refused while the total has room, so only its own cap can
-        // refuse it. `third` is refused once the total is full.
+        // Check both caps before any client is stuck, since a send timeout could
+        // free a slot. Only its own cap can refuse `first`: the total has room.
         let per_assistant = limits.open_per_peer.unwrap();
         let mut accepted = Vec::new();
         for (token, refused, cap) in [

@@ -295,7 +295,6 @@ struct AppProtocol<H> {
     bad_request_log: LogLimiter,
 }
 
-/// The app's socket file name.
 const APP_SOCKET: &str = "ipc.sock";
 
 /// The log line for a request that didn't parse. It holds only the kind of
@@ -595,7 +594,6 @@ where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let limits = shared.limits;
-    // Hold a pre-hello slot; over the cap, close at once.
     let Ok(permit) = shared.pending.try_acquire() else {
         shared.log_reject("too many connections awaiting a hello");
         return;
@@ -684,7 +682,6 @@ where
         if !shared.send(&mut writer, reply).await {
             break;
         }
-        // Reset the take limit for the next request
         buf_reader.get_mut().set_limit(limits.max_line);
     }
 }

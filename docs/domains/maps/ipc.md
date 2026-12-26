@@ -13,7 +13,7 @@
 - inside: grouping the assistant socket's daemon modules — `chronicle-daemon/src/assist/mod.rs` — `token`
 - inside: hashing a presented assistant token with SHA-256, in a type whose debug output hides the bytes — `chronicle-daemon/src/assist/token.rs` — `TokenHash`
 - inside: the wall clock the assistant list reads for expiry and for the start of the local day — `chronicle-daemon/src/assist/clock.rs` — `Clock`
-- inside: holding the assistant list in memory by token hash and owning the lock for every change to assistants and the read log — `chronicle-daemon/src/assist/registry.rs` — `Registry`
+- inside: holding the assistant list in memory by token hash. It also owns the lock for every change to assistants and the read log — `chronicle-daemon/src/assist/registry.rs` — `Registry`
 - inside: judging the token hello on the assistant socket and answering its requests — `chronicle-daemon/src/assist/protocol.rs` — `AssistProtocol`
 - inside: opening the assistant socket while the list holds an assistant and closing it when the list empties — `chronicle-daemon/src/assist/socket.rs` — `AssistSocket`
 - inside: the trait a daemon-side handler implements to answer a request — `chronicle-daemon/crates/ipc/src/lib.rs` — `RequestHandler`
