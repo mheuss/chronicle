@@ -620,8 +620,26 @@ mod tests {
         );
 
         let mine = storage.read_log_page(Some(id), None, 10).await.unwrap();
-        assert_eq!(mine.len(), 4);
         assert!(mine.iter().all(|e| e.assistant_id == id));
+        let mine_all = page(&storage, Some(id), None, 10).await;
+        let expected: Vec<(i64, i64)> = all
+            .iter()
+            .copied()
+            .filter(|&(_, entry)| mine.iter().any(|e| e.id == entry))
+            .collect();
+        assert_eq!(mine_all.len(), 4);
+        assert_eq!(
+            mine_all, expected,
+            "one assistant's page is newest first too"
+        );
+
+        let mine_first = page(&storage, Some(id), None, 2).await;
+        let mine_rest = page(&storage, Some(id), Some(mine_first[1]), 10).await;
+        assert_eq!(
+            [mine_first, mine_rest].concat(),
+            mine_all,
+            "the cursor neither skips nor repeats one assistant's entry"
+        );
     }
 
     #[tokio::test]
