@@ -4,7 +4,7 @@
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "a streak's first unavailable reads go through a limiter; one line per gate close by a streak, or per held resume reply"
+    reason = "unavailable reads go through a limiter, except one line per gate close by a streak; or one line per held resume reply"
 )]
 
 use std::future::Future;
@@ -128,13 +128,13 @@ impl Default for SrGate {
 }
 
 impl SrGate {
-    /// Returns `Some(new_denied)` when `set_sr_denied` must run.
     fn answered(&mut self) {
         self.unavailable_streak = 0;
         self.unavailable
             .recovered(format_args!("screen recording reads answer again"));
     }
 
+    /// Returns `Some(new_denied)` when `set_sr_denied` must run.
     pub(crate) fn decide(
         &mut self,
         denied_now: bool,
@@ -153,15 +153,20 @@ impl SrGate {
             PermissionRead::Unavailable => {
                 self.unavailable_streak = self.unavailable_streak.saturating_add(1);
                 let streak = self.unavailable_streak;
-                if streak < UNAVAILABLE_LIMIT {
+                if streak == UNAVAILABLE_LIMIT && !denied_now {
+                    // This read closes the gate, so it logs even inside the
+                    // limiter's period.
+                    self.unavailable.count();
+                    log::warn!("screen recording read unavailable ({streak}/{UNAVAILABLE_LIMIT})");
+                } else if streak <= UNAVAILABLE_LIMIT {
                     self.unavailable.failed(
                         log::Level::Warn,
                         format_args!(
                             "screen recording read unavailable ({streak}/{UNAVAILABLE_LIMIT})"
                         ),
                     );
-                } else if streak == UNAVAILABLE_LIMIT {
-                    log::warn!("screen recording read unavailable ({streak}/{UNAVAILABLE_LIMIT})");
+                } else {
+                    self.unavailable.count();
                 }
                 (self.unavailable_streak >= UNAVAILABLE_LIMIT && !denied_now).then_some(true)
             }
@@ -560,6 +565,60 @@ mod tests {
         let warns = crate::test_log::matching(&close, log::Level::Warn, "screen recording");
         let texts: Vec<_> = warns.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["screen recording read unavailable (3/3)"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_sr_outage_recovers_with_its_whole_count() {
+        let mut g = SrGate::default();
+        let lines = crate::test_log::start();
+        for _ in 0..10 {
+            g.decide(false, false, Unavailable);
+            tokio::time::advance(Duration::from_secs(2)).await;
+        }
+        assert_eq!(g.decide(true, false, Authorized), Some(false));
+        let lines = lines.take();
+        let stored: Vec<_> = lines
+            .iter()
+            .filter(|l| l.level <= log::Level::Info && l.text.starts_with("screen recording"))
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                "screen recording read unavailable (1/3)",
+                "screen recording read unavailable (3/3)",
+                "screen recording reads answer again after 10 failures",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_streaks_under_a_closed_gate_stay_limited() {
+        let mut g = SrGate::default();
+        let lines = crate::test_log::start();
+        // Five minutes of Denied then three Unavailable, every 2 s.
+        for _ in 0..38 {
+            assert_eq!(g.decide(true, false, Denied), None);
+            tokio::time::advance(Duration::from_secs(2)).await;
+            for _ in 0..3 {
+                assert_eq!(g.decide(true, false, Unavailable), None);
+                tokio::time::advance(Duration::from_secs(2)).await;
+            }
+        }
+        let lines = lines.take();
+        let stored: Vec<_> = lines
+            .iter()
+            .filter(|l| l.level <= log::Level::Info && l.text.starts_with("screen recording"))
+            .map(|l| l.text.as_str())
+            .collect();
+        assert!(stored.len() <= 12, "{stored:#?}");
+        assert_eq!(
+            stored[..2],
+            [
+                "screen recording read unavailable (1/3)",
+                "screen recording reads answer again after 3 failures",
+            ]
+        );
     }
 
     #[test]

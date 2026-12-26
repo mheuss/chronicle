@@ -181,8 +181,7 @@ impl ReadLog {
         }
     }
 
-    /// Returns true when the read differs from the last one.
-    fn note(&mut self, read: PermissionRead) -> bool {
+    fn note(&mut self, read: PermissionRead) {
         let name = self.name;
         log::debug!("permission read: {name:?} -> {read:?}");
         let changed = self.last != Some(read);
@@ -195,7 +194,7 @@ impl ReadLog {
                     format_args!("permission read: {name:?} -> {read:?}"),
                 );
             }
-            return changed;
+            return;
         }
         self.last_known = Some(read);
         if back {
@@ -204,7 +203,6 @@ impl ReadLog {
         } else if changed {
             log::info!("permission read: {name:?} -> {read:?}");
         }
-        changed
     }
 }
 

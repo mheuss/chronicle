@@ -80,6 +80,12 @@ impl LimitedLog {
         }
     }
 
+    /// Counts a failure toward the next recovery line without logging it, for
+    /// a failure the caller logs on its own.
+    pub(crate) fn count(&self) {
+        self.state().run += 1;
+    }
+
     /// Logs `line` at info after a logged failure, or as a summary when
     /// failures went unlogged and `PERIOD` has passed since the last failure or
     /// summary line.
@@ -122,6 +128,21 @@ mod tests {
     use log::Level;
 
     const TARGET: &str = "chronicle_daemon::probe";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_counted_failure_joins_the_recovery_count() {
+        let limit = LimitedLog::new(TARGET);
+        let log = start();
+        limit.failed(Level::Warn, format_args!("x failed"));
+        limit.count();
+        limit.count();
+        limit.recovered(format_args!("x works"));
+        let lines = log.take();
+        let infos = matching(&lines, Level::Info, "x works");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(infos[0].text, "x works after 3 failures");
+        assert_eq!(matching(&lines, Level::Warn, "x").len(), 1, "{lines:#?}");
+    }
 
     fn fail(limit: &LimitedLog, i: u64) {
         limit.failed(Level::Warn, format_args!("probe failed {i}"));

@@ -100,7 +100,7 @@ fn db_file_sizes(
             failure.get_or_insert(("WAL", e));
             0
         }
-        Err(_) => 0, // WAL file not existing is normal
+        Err(_) => 0,
     };
     let shm_size = match std::fs::metadata(db_path.with_extension("db-shm")) {
         Ok(m) => m.len(),
@@ -1158,6 +1158,14 @@ mod tests {
     use super::*;
     use crate::screen_timeline::EndReason;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_missing_database_file_names_the_database() {
+        let dir = tempdir().unwrap();
+        let (db_size, _, _, failure) = db_file_sizes(&dir.path().join("chronicle.db"));
+        assert_eq!(db_size, 0);
+        assert_eq!(failure.map(|(file, _)| file), Some("database"));
+    }
 
     #[test]
     fn a_failed_sidecar_read_names_its_file() {

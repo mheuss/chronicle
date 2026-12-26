@@ -2932,7 +2932,6 @@ done"#,
         );
     }
 
-    /// A run that ends on a skipped segment still logs its recovery.
     #[tokio::test(start_paused = true)]
     async fn a_check_failure_recovers_on_a_skip_and_on_cancel() {
         for cancelled in [false, true] {

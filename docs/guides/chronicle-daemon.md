@@ -395,6 +395,10 @@ It reports the input device you selected — its name and CoreAudio UID — then
 channel count, sample rate, whether samples are interleaved, and the sample
 format.
 
+A later install that prints the same line logs at `debug`, so a normal run
+shows the first install since the daemon started and each install whose line
+changed.
+
 **The two halves can describe different CoreAudio objects.** The device fields
 name the input device you selected in System Settings. The format numbers come
 from whatever `AVAudioEngine` bound, which is usually a private aggregate
