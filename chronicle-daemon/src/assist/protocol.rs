@@ -1,7 +1,8 @@
 #![cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 //! `assist.sock`'s line protocol: the token hello and the requests.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use chronicle_ipc::assist::{AssistErrorCode, AssistHello, AssistReply, AssistRequest, WhoamiData};
@@ -21,6 +22,9 @@ pub struct AssistProtocol {
     lock: LockProbe,
     /// Holds the bad-request warning to one line a second, across connections.
     warn_log: LogLimiter,
+    /// Holds each assistant's accepted-hello line to one a second, so one
+    /// assistant's hellos never hide another's.
+    hello_log: std::sync::Mutex<HashMap<i64, LogLimiter>>,
 }
 
 impl AssistProtocol {
@@ -29,7 +33,19 @@ impl AssistProtocol {
             registry,
             lock,
             warn_log: LogLimiter::new(),
+            hello_log: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Whether assistant `id`'s accepted hello may be logged, at `elapsed` on
+    /// its limiter's clock, or now.
+    fn hello_log_allows(&self, id: i64, elapsed: Option<Duration>) -> bool {
+        let mut logs = self
+            .hello_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let limit = logs.entry(id).or_default();
+        limit.allow(elapsed.unwrap_or_else(|| limit.elapsed()))
     }
 
     fn reply(&self, id: i64, line: &[u8]) -> Vec<u8> {
@@ -84,8 +100,8 @@ impl LineProtocol for AssistProtocol {
     const SOCKET: &'static str = "assist.sock";
 
     /// One SHA-256 and one map lookup. An expired assistant passes. An accepted
-    /// hello logs only the assistant's id, at most once a second across all
-    /// connections.
+    /// hello logs only the assistant's id, at most once a second for each
+    /// assistant.
     fn hello(&self, line: &[u8]) -> HelloVerdict<i64> {
         let hello = match parse_hello(line) {
             Ok(hello) => hello,
@@ -95,9 +111,7 @@ impl LineProtocol for AssistProtocol {
             None => refuse(AssistErrorCode::Unauthorized, "unknown_token"),
             Some(entry) if !entry.on_list() => refuse(AssistErrorCode::Removed, "removed"),
             Some(entry) => {
-                static HELLO_LOG: std::sync::LazyLock<LogLimiter> =
-                    std::sync::LazyLock::new(LogLimiter::new);
-                if HELLO_LOG.allow_now() {
+                if self.hello_log_allows(entry.row.id, None) {
                     log::info!("assist.sock: hello accepted for assistant {}", entry.row.id);
                 }
                 HelloVerdict::Accept {
@@ -517,6 +531,23 @@ mod tests {
         let (protocol, _) = f.protocol(LockReading::Unlocked).await;
         assert_eq!(json(&protocol.too_many())["code"], "too_many_connections");
         assert_eq!(json(&protocol.too_large())["code"], "request_too_large");
+    }
+
+    #[tokio::test]
+    async fn each_assistants_accepted_hello_logs_at_most_once_a_second() {
+        let f = fixture(ALL).await;
+        let (protocol, _) = f.protocol(LockReading::Unlocked).await;
+        let at = |ms| Some(Duration::from_millis(ms));
+        assert!(protocol.hello_log_allows(1, at(5_000)));
+        assert!(
+            !protocol.hello_log_allows(1, at(5_400)),
+            "the same assistant 0.4 s later"
+        );
+        assert!(
+            protocol.hello_log_allows(2, at(5_400)),
+            "another assistant in the same second"
+        );
+        assert!(protocol.hello_log_allows(1, at(6_000)), "1 s later");
     }
 
     #[test]
