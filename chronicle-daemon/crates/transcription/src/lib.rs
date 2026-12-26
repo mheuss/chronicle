@@ -305,10 +305,8 @@ pub fn decode_opus_mono(path: &Path, rate: u32) -> Result<Vec<f32>, Transcriptio
         pcm.drain(..skip);
     }
 
-    // Clamp to the granule-reported length. Since CHR-229 the encoder ends the
-    // final granule at the pre-skip plus the real sample count. This trims
-    // its zero padding. Older files count whole frames and are not trimmed. At
-    // 16 kHz a 1- or 2-sample segment rounds to 0 here and keeps its padding.
+    // Clamp to the granule-reported length to trim the encoder's zero padding.
+    // Pre-CHR-229 files keep theirs, as do 1- and 2-sample segments at 16 kHz.
     // Divide, never multiply: `last_granule` is a raw u64 off the Ogg page and
     // a page on which no packet completes carries `u64::MAX`, so multiplying
     // first would overflow.
@@ -472,9 +470,8 @@ impl Transcriber for TranscriptionEngine {
         // rejection is an `Err`, which discards a state that never ran, and the
         // next segment would pay a full backend rebuild for nothing.
         //
-        // A segment the daemon writes can land in that band. The decoder trims
-        // a segment of 3 or more samples to its real length, so a stop-flush of
-        // 3 to 122 samples at 48 kHz decodes to 1 to 40 samples here.
+        // A stop-flush of 3 to 122 samples at 48 kHz lands in that band, since
+        // the decoder trims it to its real length.
         if let Some(empty) = short_pcm_transcript(pcm_16k_mono.len()) {
             return Ok(empty);
         }
@@ -932,7 +929,6 @@ mod tests {
 
         let pcm = decode_opus_mono(&path, 48_000).unwrap();
         // Exact lengths: the encoder flushes its tail and trims the padding.
-        // The decode is the 48 000 samples encoded (16 000 at 16 kHz).
         assert_eq!(pcm.len(), 48_000);
         let pcm16 = decode_opus_16k_mono(&path).unwrap();
         assert_eq!(pcm16.len(), 16_000);
@@ -1295,12 +1291,9 @@ mod tests {
             .encode_to_file(&samples, &path)
             .unwrap();
         let pcm = decode_opus_16k_mono(&path).unwrap();
-        // The end trim leaves 24137 / 3 = 8045 samples at 16 kHz, rounded down.
         assert_eq!(pcm.len(), 24_137 / 3);
     }
 
-    /// A 440 Hz tone at 0.2 over sample indices `range`, with a 1 rad phase
-    /// offset.
     fn tone_440(range: std::ops::Range<usize>) -> Vec<f32> {
         range
             .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0 + 1.0).sin() * 0.2)
@@ -1332,9 +1325,8 @@ mod tests {
         ]))
     }
 
-    /// Writes `src`'s packets to `dst` with whole-frame granule positions:
-    /// pre-skip plus 960 per packet, the last one included. Returns the number
-    /// of audio packets.
+    /// Rewrites `src` to `dst` with pre-CHR-229 granules, which count the last
+    /// frame whole. Returns the number of audio packets.
     fn remux_with_whole_frame_granules(src: &Path, dst: &Path) -> usize {
         use ogg::writing::{PacketWriteEndInfo, PacketWriter};
         let packets = read_packets(src);
@@ -1443,9 +1435,8 @@ mod tests {
         }
     }
 
-    /// N = 254 * 960 + 649 and + 959 give 256 frames. The 255-segment page
-    /// limit then ends the first audio page right before the last packet.
-    /// Only these two lengths have a page before the last. Keep them.
+    /// Keep N = 254 * 960 + 649 and + 959. Of these lengths only they give 256
+    /// frames, which puts a full 255-packet page before the last packet.
     #[test]
     fn new_files_number_pages_by_decoded_samples() {
         let dir = tempdir().unwrap();

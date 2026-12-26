@@ -81,8 +81,8 @@ impl OggOpusEncoder {
             return Ok(());
         }
 
-        // Encode audio frames. The input ends with at least one lookahead of
-        // zeros. This lets the encoder's delayed tail come out.
+        // The input ends with at least one lookahead of zeros. This lets the
+        // encoder's delayed tail come out.
         let total_samples = samples.len();
         let pre_skip = usize::from(pre_skip);
         let total_frames = (total_samples + pre_skip).div_ceil(FRAME_SIZE);
@@ -104,9 +104,8 @@ impl OggOpusEncoder {
                 .encode_float(&frame, &mut encoded_buf)
                 .map_err(|e| AudioError::Encoding(format!("encode frame {frame_idx}: {e}")))?;
 
-            // RFC 7845 section 4: a granule position counts every decoded
-            // sample, the pre-skip included. The last one counts only the
-            // pre-skip and the real samples. That trims the padding.
+            // RFC 7845 section 4: granules count decoded samples, pre-skip
+            // included. The last counts only pre-skip and real samples, trimming the padding.
             let granule_pos = if is_last {
                 (pre_skip + total_samples) as u64
             } else {
