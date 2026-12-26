@@ -473,8 +473,8 @@ impl Transcriber for TranscriptionEngine {
         // next segment would pay a full backend rebuild for nothing.
         //
         // A segment the daemon writes can land in that band. The decoder trims
-        // each segment to its real length, so a stop-flush of 3 to 122 samples
-        // at 48 kHz decodes to 1 to 40 samples here.
+        // a segment of 3 or more samples to its real length, so a stop-flush of
+        // 3 to 122 samples at 48 kHz decodes to 1 to 40 samples here.
         if let Some(empty) = short_pcm_transcript(pcm_16k_mono.len()) {
             return Ok(empty);
         }
