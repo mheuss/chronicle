@@ -63,16 +63,16 @@ use crate::stall_watch::StallCheck;
 async fn retention_for_snapshot(
     storage: &Storage,
     previous: Option<chronicle_ipc::Retention>,
-    log: &crate::limited_log::LimitedLog,
+    limit: &crate::limited_log::LimitedLog,
 ) -> Option<chronicle_ipc::Retention> {
     match storage.retention().await {
         Ok(r) => {
-            log.recovered(format_args!("status: retention_days reads again"));
+            limit.recovered(format_args!("status: retention_days reads again"));
             Some(r)
         }
         Err(e) => match previous {
             Some(known) => {
-                log.failed(
+                limit.failed(
                     log::Level::Warn,
                     format_args!(
                         "status: reading retention_days failed, keeping the last \
@@ -83,7 +83,7 @@ async fn retention_for_snapshot(
                 Some(known)
             }
             None => {
-                log.failed(
+                limit.failed(
                     log::Level::Warn,
                     format_args!(
                         "status: reading retention_days failed with no previous \
@@ -867,6 +867,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // use is the total saved by an earlier run, and the refresher corrects it.
     // With none saved, or a saved 0, this walks the media folders once.
     {
+        let retention_log = crate::limited_log::LimitedLog::new(module_path!());
         let snapshot = match storage.status().await {
             Ok(s) => crate::ipc_handler::StorageStatusSnapshot {
                 db_size_bytes: s.db_size_bytes,
@@ -874,12 +875,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 screenshot_count: s.screenshot_count,
                 audio_segment_count: s.audio_segment_count,
                 oldest_entry_ms: s.oldest_entry,
-                retention: retention_for_snapshot(
-                    &storage,
-                    None,
-                    &crate::limited_log::LimitedLog::new(module_path!()),
-                )
-                .await,
+                retention: retention_for_snapshot(&storage, None, &retention_log).await,
             },
             Err(e) => {
                 // `status()` failing says nothing about the retention setting,
@@ -889,12 +885,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 // otherwise be served that claim for up to one refresh period.
                 log::warn!("initial storage status read failed: {e}");
                 crate::ipc_handler::StorageStatusSnapshot {
-                    retention: retention_for_snapshot(
-                        &storage,
-                        None,
-                        &crate::limited_log::LimitedLog::new(module_path!()),
-                    )
-                    .await,
+                    retention: retention_for_snapshot(&storage, None, &retention_log).await,
                     ..Default::default()
                 }
             }
@@ -2258,6 +2249,48 @@ mod tests {
             "storage status refreshes again after 200 failures"
         );
         crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_retention_read_failure_keeps_the_known_value_and_logs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = super::Storage::open(config).await.unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE config RENAME TO hidden_config")
+            .unwrap();
+        let known = chronicle_ipc::Retention::Days { value: 90 };
+        let limit = crate::limited_log::LimitedLog::new(module_path!());
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            let read = super::retention_for_snapshot(&storage, Some(known), &limit).await;
+            assert_eq!(read, Some(known));
+        }
+        db.execute_batch("ALTER TABLE hidden_config RENAME TO config")
+            .unwrap();
+        super::retention_for_snapshot(&storage, Some(known), &limit).await;
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "reading retention_days failed");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            "status: reading retention_days failed, keeping the last known value \
+             (Days { value: 90 }): Unknown"
+        );
+        let infos = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "status: retention_days reads again",
+        );
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "status: retention_days reads again after 200 failures"
+        );
     }
 
     #[tokio::test(start_paused = true)]
