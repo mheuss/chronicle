@@ -30,27 +30,49 @@ fn day_start_in<Tz: TimeZone>(tz: &Tz, now_ms: i64) -> i64 {
     let Some(now) = tz.timestamp_millis_opt(now_ms).single() else {
         return now_ms;
     };
-    let local = now.naive_local();
-    let midnight = local.date().and_time(NaiveTime::MIN);
-    pick_day_start(
-        tz.from_local_datetime(&midnight)
-            .map(|start| start.timestamp_millis()),
-        now_ms,
-        (local - midnight).num_milliseconds(),
-    )
+    let today = now.naive_local().date();
+    let on_today = |ms: i64| {
+        tz.timestamp_millis_opt(ms)
+            .single()
+            .is_some_and(|t| t.naive_local().date() == today)
+    };
+    let midnight = tz
+        .from_local_datetime(&today.and_time(NaiveTime::MIN))
+        .map(|start| start.timestamp_millis());
+    pick_day_start(midnight, now_ms, on_today)
 }
 
-/// The day's start from the instants that local midnight maps to. A repeated
-/// midnight gives the earlier instant, whatever order the time zone lists
-/// them in. A midnight with no instant counts back `since_midnight_ms` from
-/// `now_ms`. The result is never after `now_ms`.
-fn pick_day_start(midnight: LocalResult<i64>, now_ms: i64, since_midnight_ms: i64) -> i64 {
-    let start = match midnight {
-        LocalResult::Single(start) => start,
-        LocalResult::Ambiguous(a, b) => a.min(b),
-        LocalResult::None => now_ms - since_midnight_ms,
+/// How far back from now the search for the day's first instant looks. It
+/// covers a day that a daylight saving change makes longer.
+const SEARCH_BACK_MS: i64 = 26 * 60 * 60 * 1000;
+
+/// The day's first instant: the earliest of the instants that local midnight
+/// maps to that is on today's date and not after `now_ms`. When none is, as
+/// when clocks jump from before midnight to after it, it is the first instant
+/// on today's date, found by halving. `on_today(now_ms)` must hold.
+fn pick_day_start(midnight: LocalResult<i64>, now_ms: i64, on_today: impl Fn(i64) -> bool) -> i64 {
+    let candidates = match midnight {
+        LocalResult::Single(start) => [Some(start), None],
+        LocalResult::Ambiguous(a, b) => [Some(a), Some(b)],
+        LocalResult::None => [None, None],
     };
-    start.min(now_ms)
+    let first = candidates
+        .into_iter()
+        .flatten()
+        .filter(|&start| start <= now_ms && on_today(start))
+        .min();
+    first.unwrap_or_else(|| {
+        let (mut before, mut on) = (now_ms - SEARCH_BACK_MS, now_ms);
+        while on - before > 1 {
+            let mid = before + (on - before) / 2;
+            if on_today(mid) {
+                on = mid;
+            } else {
+                before = mid;
+            }
+        }
+        on
+    })
 }
 
 /// A clock a test sets, on a fixed offset from UTC.
@@ -141,38 +163,63 @@ mod tests {
         assert_eq!(local(start).date_naive(), local(now).date_naive());
     }
 
+    /// A day that starts at `start_ms`, as `pick_day_start`'s date test.
+    fn from(start_ms: i64) -> impl Fn(i64) -> bool {
+        move |ms| ms >= start_ms
+    }
+
     #[test]
-    fn a_repeated_midnight_starts_the_day_at_the_earlier_instant() {
+    fn a_midnight_repeated_within_the_day_starts_it_at_the_earlier_instant() {
         let (first, second) = (MIDNIGHT_MS, MIDNIGHT_MS + HOUR_MS);
         let now = MIDNIGHT_MS + 2 * HOUR_MS;
+        let ambiguous = |a, b| LocalResult::Ambiguous(a, b);
         assert_eq!(
-            pick_day_start(LocalResult::Ambiguous(first, second), now, 0),
+            pick_day_start(ambiguous(first, second), now, from(first)),
             first
         );
         assert_eq!(
-            pick_day_start(LocalResult::Ambiguous(second, first), now, 0),
+            pick_day_start(ambiguous(second, first), now, from(first)),
             first,
             "a time zone may list the later instant first"
         );
     }
 
     #[test]
-    fn a_skipped_midnight_counts_back_from_now() {
+    fn a_midnight_repeated_across_the_days_edge_starts_it_at_the_instant_on_its_date() {
+        // Clocks go back from 24:00 to 23:00: the earlier midnight is the
+        // previous day's 24:00, so the day starts at the later one.
+        let (previous, own) = (MIDNIGHT_MS - HOUR_MS, MIDNIGHT_MS);
         assert_eq!(
-            pick_day_start(LocalResult::None, NOON_MS, 11 * HOUR_MS),
-            NOON_MS - 11 * HOUR_MS
+            pick_day_start(LocalResult::Ambiguous(own, previous), NOON_MS, from(own)),
+            own
+        );
+    }
+
+    #[test]
+    fn a_skipped_midnight_starts_the_day_where_its_date_begins() {
+        // Clocks go forward from 23:30 to 00:30: the day's first instant is
+        // the end of the gap, half an hour after midnight's slot.
+        let begins = MIDNIGHT_MS + HOUR_MS / 2;
+        assert_eq!(
+            pick_day_start(LocalResult::None, NOON_MS, from(begins)),
+            begins
         );
     }
 
     #[test]
     fn the_day_never_starts_after_now() {
+        let start = MIDNIGHT_MS;
         assert_eq!(
-            pick_day_start(LocalResult::Single(NOON_MS + 1), NOON_MS, 0),
-            NOON_MS
+            pick_day_start(LocalResult::Single(NOON_MS + 1), NOON_MS, from(start)),
+            start
         );
         assert_eq!(
-            pick_day_start(LocalResult::Ambiguous(NOON_MS + 1, NOON_MS + 2), NOON_MS, 0),
-            NOON_MS
+            pick_day_start(
+                LocalResult::Ambiguous(NOON_MS + 1, NOON_MS + 2),
+                NOON_MS,
+                from(start)
+            ),
+            start
         );
     }
 }
