@@ -71,6 +71,32 @@ pub struct Storage {
     /// Rows of `capture_spans` this process has open. A row a crash left open
     /// is not one of them.
     open_spans: Arc<Mutex<HashSet<i64>>>,
+    /// A db, WAL or SHM metadata failure was logged, and no read has worked since.
+    metadata_failure_logged: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Logs a metadata failure unless one is logged already, and the recovery once
+/// every read works. Returns whether it logged.
+fn note_metadata(logged: &std::sync::atomic::AtomicBool, failure: Option<&std::io::Error>) -> bool {
+    use std::sync::atomic::Ordering;
+    match failure {
+        Some(e) => {
+            let first = !logged.swap(true, Ordering::Relaxed);
+            if first {
+                log::warn!(
+                    "failed to read database file metadata: {e}; later failures aren't logged until a read works"
+                );
+            }
+            first
+        }
+        None => {
+            let was = logged.swap(false, Ordering::Relaxed);
+            if was {
+                log::info!("database file metadata reads again");
+            }
+            was
+        }
+    }
 }
 
 impl Storage {
@@ -127,6 +153,7 @@ impl Storage {
             media_total: Arc::default(),
             playback,
             open_spans: Arc::default(),
+            metadata_failure_logged: Arc::default(),
         })
     }
 
@@ -945,6 +972,7 @@ impl Storage {
         let media_bytes = self.media_bytes().await?;
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
+        let metadata_failure_logged = Arc::clone(&self.metadata_failure_logged);
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
 
@@ -979,17 +1007,18 @@ impl Storage {
 
             // DB file size (include WAL and SHM sidecars)
             let db_path = media_mgr.base_dir().join("chronicle.db");
+            let mut failure: Option<std::io::Error> = None;
             let db_size_bytes = match std::fs::metadata(&db_path) {
                 Ok(m) => m.len(),
                 Err(e) => {
-                    log::warn!("failed to read db metadata at {}: {}", db_path.display(), e);
+                    failure.get_or_insert(e);
                     0
                 }
             };
             let wal_size = match std::fs::metadata(db_path.with_extension("db-wal")) {
                 Ok(m) => m.len(),
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    log::warn!("failed to read WAL metadata: {}", e);
+                    failure.get_or_insert(e);
                     0
                 }
                 Err(_) => 0, // WAL file not existing is normal
@@ -997,11 +1026,12 @@ impl Storage {
             let shm_size = match std::fs::metadata(db_path.with_extension("db-shm")) {
                 Ok(m) => m.len(),
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    log::warn!("failed to read SHM metadata: {}", e);
+                    failure.get_or_insert(e);
                     0
                 }
                 Err(_) => 0,
             };
+            note_metadata(&metadata_failure_logged, failure.as_ref());
             let db_size_bytes = db_size_bytes + wal_size + shm_size;
 
             let total_disk_usage_bytes = db_size_bytes.saturating_add(media_bytes);
@@ -1106,6 +1136,17 @@ mod tests {
     use super::*;
     use crate::screen_timeline::EndReason;
     use tempfile::tempdir;
+
+    #[test]
+    fn metadata_failures_log_once_until_a_read_works() {
+        let logged = std::sync::atomic::AtomicBool::new(false);
+        let e = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(note_metadata(&logged, Some(&e())));
+        assert!(!note_metadata(&logged, Some(&e())));
+        assert!(note_metadata(&logged, None));
+        assert!(!note_metadata(&logged, None));
+        assert!(note_metadata(&logged, Some(&e())));
+    }
 
     fn span_write(id: Option<i64>, end: i64, reason: Option<EndReason>) -> SpanWrite {
         SpanWrite {

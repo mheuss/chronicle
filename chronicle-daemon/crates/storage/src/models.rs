@@ -280,6 +280,8 @@ pub struct CleanupStats {
     pub capture_spans_deleted: usize,
     /// Total bytes freed from disk.
     pub bytes_freed: u64,
+    /// Expired files that could not be deleted. Their rows are deleted anyway.
+    pub files_not_deleted: usize,
     /// How the run ended.
     pub outcome: CleanupOutcome,
 }
