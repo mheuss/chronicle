@@ -1,7 +1,7 @@
 //! Rows of `assistants` and `assist_reads` (migration 007). Times are clock
 //! milliseconds.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
 
 use crate::error::Result;
 
@@ -117,6 +117,138 @@ pub(crate) fn load(conn: &Connection) -> Result<Vec<AssistantRow>> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+/// The most entries that one page of the read log holds.
+const READ_LOG_PAGE_MAX: u32 = 200;
+
+/// One read to log. No `Debug`, because it holds the query.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewReadLogEntry {
+    pub assistant_id: i64,
+    pub at_ms: i64,
+    pub tool: String,
+    pub query: Option<String>,
+    pub result_count: u32,
+    /// The range the results cover.
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    pub tokens: u32,
+}
+
+/// One row of `assist_reads`. No `Debug`, because it holds the query.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReadLogEntry {
+    pub id: i64,
+    pub assistant_id: i64,
+    pub at_ms: i64,
+    pub tool: String,
+    pub query: Option<String>,
+    pub result_count: u32,
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    pub tokens: u32,
+}
+
+/// What [`Storage::commit_read`](crate::Storage::commit_read) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// The entry is stored, and its time is the assistant's last use.
+    Committed,
+    /// No assistant on the list has the entry's id. Nothing was written.
+    Gone,
+}
+
+pub(crate) fn commit_read(conn: &Connection, entry: &NewReadLogEntry) -> Result<CommitOutcome> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let live = tx
+        .prepare_cached(
+            "UPDATE assistants SET last_used_at = ?2 WHERE id = ?1 AND removed_at IS NULL",
+        )?
+        .execute(params![entry.assistant_id, entry.at_ms])?;
+    if live == 0 {
+        tx.rollback()?;
+        return Ok(CommitOutcome::Gone);
+    }
+    tx.prepare_cached(
+        "INSERT INTO assist_reads \
+         (assistant_id, at, tool, query, result_count, from_ms, to_ms, tokens) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?
+    .execute(params![
+        entry.assistant_id,
+        entry.at_ms,
+        entry.tool,
+        entry.query,
+        entry.result_count,
+        entry.from_ms,
+        entry.to_ms,
+        entry.tokens,
+    ])?;
+    tx.commit()?;
+    Ok(CommitOutcome::Committed)
+}
+
+pub(crate) fn read_tokens_since(
+    conn: &Connection,
+    assistant_id: i64,
+    since_ms: i64,
+) -> Result<u64> {
+    let sum: i64 = conn
+        .prepare_cached(
+            "SELECT COALESCE(SUM(tokens), 0) FROM assist_reads \
+             WHERE assistant_id = ?1 AND at >= ?2",
+        )?
+        .query_row(params![assistant_id, since_ms], |r| r.get(0))?;
+    Ok(sum.max(0).unsigned_abs())
+}
+
+/// Newest first by `(at, id)`. `before` is the `(at, id)` of the last entry on
+/// the previous page.
+pub(crate) fn read_log_page(
+    conn: &Connection,
+    assistant_id: Option<i64>,
+    before: Option<(i64, i64)>,
+    limit: u32,
+) -> Result<Vec<ReadLogEntry>> {
+    let (before_at, before_id) = before.unwrap_or((i64::MAX, i64::MAX));
+    let limit = limit.min(READ_LOG_PAGE_MAX);
+    let page = match assistant_id {
+        Some(assistant_id) => conn
+            .prepare_cached(
+                "SELECT id, assistant_id, at, tool, query, result_count, from_ms, to_ms, tokens \
+                 FROM assist_reads WHERE assistant_id = ?1 AND (at, id) < (?2, ?3) \
+                 ORDER BY at DESC, id DESC LIMIT ?4",
+            )?
+            .query_map(
+                params![assistant_id, before_at, before_id, limit],
+                log_entry,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        None => conn
+            .prepare_cached(
+                "SELECT id, assistant_id, at, tool, query, result_count, from_ms, to_ms, tokens \
+                 FROM assist_reads WHERE (at, id) < (?1, ?2) \
+                 ORDER BY at DESC, id DESC LIMIT ?3",
+            )?
+            .query_map(params![before_at, before_id, limit], log_entry)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    };
+    Ok(page)
+}
+
+fn log_entry(r: &Row<'_>) -> rusqlite::Result<ReadLogEntry> {
+    Ok(ReadLogEntry {
+        id: r.get(0)?,
+        assistant_id: r.get(1)?,
+        at_ms: r.get(2)?,
+        tool: r.get(3)?,
+        query: r.get(4)?,
+        result_count: r.get(5)?,
+        from_ms: r.get(6)?,
+        to_ms: r.get(7)?,
+        tokens: r.get(8)?,
+    })
 }
 
 #[cfg(test)]
@@ -345,5 +477,173 @@ mod tests {
         assert_eq!(rows[0].removed_at_ms, None);
         assert_eq!(rows[1].removed_at_ms, Some(NOW));
         assert_eq!(rows[1].token_hash, [2; 32]);
+    }
+
+    const HOUR: i64 = 60 * 60 * 1000;
+
+    fn entry(assistant_id: i64, at_ms: i64, tokens: u32) -> NewReadLogEntry {
+        NewReadLogEntry {
+            assistant_id,
+            at_ms,
+            tool: "search".into(),
+            query: Some("quarterly plan".into()),
+            result_count: 3,
+            from_ms: Some(at_ms - HOUR),
+            to_ms: Some(at_ms),
+            tokens,
+        }
+    }
+
+    async fn log_read(storage: &Storage, assistant_id: i64, at_ms: i64, tokens: u32) {
+        let outcome = storage
+            .commit_read(entry(assistant_id, at_ms, tokens))
+            .await
+            .unwrap();
+        assert_eq!(outcome, CommitOutcome::Committed);
+    }
+
+    /// `(at_ms, id)` of each entry on one page.
+    async fn page(
+        storage: &Storage,
+        assistant_id: Option<i64>,
+        before: Option<(i64, i64)>,
+        limit: u32,
+    ) -> Vec<(i64, i64)> {
+        storage
+            .read_log_page(assistant_id, before, limit)
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| (e.at_ms, e.id))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_committed_read_is_logged_and_sets_the_last_use() {
+        let (_dir, storage) = open().await;
+        let id = add(&storage, 1).await;
+        let outcome = storage.commit_read(entry(id, NOW, 120)).await.unwrap();
+        assert_eq!(outcome, CommitOutcome::Committed);
+        let logged = storage.read_log_page(None, None, 10).await.unwrap();
+        assert_eq!(logged.len(), 1);
+        let stored = ReadLogEntry {
+            id: logged[0].id,
+            assistant_id: id,
+            at_ms: NOW,
+            tool: "search".into(),
+            query: Some("quarterly plan".into()),
+            result_count: 3,
+            from_ms: Some(NOW - HOUR),
+            to_ms: Some(NOW),
+            tokens: 120,
+        };
+        assert!(logged[0] == stored, "the entry differs from the read");
+        assert_eq!(row(&storage, id).await.last_used_at_ms, Some(NOW));
+    }
+
+    #[tokio::test]
+    async fn a_read_for_a_removed_or_missing_assistant_is_gone_and_leaves_nothing() {
+        let (_dir, storage) = open().await;
+        let id = add(&storage, 1).await;
+        assert!(storage.remove_assistant(id, NOW).await.unwrap());
+        for assistant_id in [id, 999] {
+            let outcome = storage
+                .commit_read(entry(assistant_id, NOW + 1, 50))
+                .await
+                .unwrap();
+            assert_eq!(outcome, CommitOutcome::Gone, "{assistant_id}");
+        }
+        assert!(page(&storage, None, None, 200).await.is_empty());
+        assert_eq!(row(&storage, id).await.last_used_at_ms, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_log_insert_leaves_the_last_use_unset() {
+        let (_dir, storage) = open().await;
+        let id = add(&storage, 1).await;
+        storage
+            .pool
+            .get()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail BEFORE INSERT ON assist_reads
+                 BEGIN SELECT RAISE(ABORT, 'forced'); END;",
+            )
+            .unwrap();
+        assert!(storage.commit_read(entry(id, NOW, 50)).await.is_err());
+        assert_eq!(row(&storage, id).await.last_used_at_ms, None);
+    }
+
+    #[tokio::test]
+    async fn tokens_since_count_one_assistant_from_that_time_on() {
+        let (_dir, storage) = open().await;
+        let id = add(&storage, 1).await;
+        let other = add(&storage, 2).await;
+        let day_start = NOW - 5 * HOUR;
+        log_read(&storage, id, day_start - 1, 1_000).await;
+        log_read(&storage, id, day_start, 200).await;
+        log_read(&storage, id, NOW, 30).await;
+        log_read(&storage, other, NOW, 4_000).await;
+        assert_eq!(storage.read_tokens_since(id, day_start).await.unwrap(), 230);
+        assert_eq!(storage.read_tokens_since(id, NOW + 1).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_log_pages_newest_first_and_a_cursor_splits_a_tie() {
+        let (_dir, storage) = open().await;
+        let id = add(&storage, 1).await;
+        let other = add(&storage, 2).await;
+        for (assistant_id, at) in [
+            (id, NOW - 2),
+            (id, NOW),
+            (other, NOW),
+            (id, NOW),
+            (id, NOW - 1),
+        ] {
+            log_read(&storage, assistant_id, at, 1).await;
+        }
+
+        let all = page(&storage, None, None, 10).await;
+        let times: Vec<i64> = all.iter().map(|&(at, _)| at).collect();
+        assert_eq!(times, [NOW, NOW, NOW, NOW - 1, NOW - 2]);
+        assert!(
+            all[0].1 > all[1].1 && all[1].1 > all[2].1,
+            "a tie on the time goes newest id first: {all:?}"
+        );
+
+        let first = page(&storage, None, None, 2).await;
+        let rest = page(&storage, None, Some(first[1]), 10).await;
+        assert_eq!(
+            [first, rest].concat(),
+            all,
+            "the cursor neither skips nor repeats an entry"
+        );
+
+        let mine = storage.read_log_page(Some(id), None, 10).await.unwrap();
+        assert_eq!(mine.len(), 4);
+        assert!(mine.iter().all(|e| e.assistant_id == id));
+    }
+
+    #[tokio::test]
+    async fn a_page_holds_at_most_200_entries() {
+        let (_dir, storage) = open().await;
+        let id = add(&storage, 1).await;
+        storage
+            .pool
+            .get()
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 201)
+                 INSERT INTO assist_reads (assistant_id, at, tool, result_count, tokens)
+                 SELECT ?1, i, 'search', 0, 1 FROM n",
+                [id],
+            )
+            .unwrap();
+        let all = storage.read_log_page(None, None, u32::MAX).await.unwrap();
+        assert_eq!(all.len(), 200);
+        let mine = storage.read_log_page(Some(id), None, 1_000).await.unwrap();
+        assert_eq!(mine.len(), 200);
+        let few = storage.read_log_page(None, None, 5).await.unwrap();
+        assert_eq!(few.len(), 5);
     }
 }

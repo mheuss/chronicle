@@ -31,7 +31,7 @@ pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
 
-pub use assistants::AssistantRow;
+pub use assistants::{AssistantRow, CommitOutcome, NewReadLogEntry, ReadLogEntry};
 pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
 pub use models::{
@@ -681,6 +681,45 @@ impl Storage {
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
             assistants::load(&conn)
+        })
+        .await?
+    }
+
+    /// Log a read and store its time as the assistant's last use, in one
+    /// transaction. [`CommitOutcome::Gone`] when no assistant on the list has
+    /// the entry's id, and then nothing is written.
+    pub async fn commit_read(&self, entry: NewReadLogEntry) -> Result<CommitOutcome> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::commit_read(&conn, &entry)
+        })
+        .await?
+    }
+
+    /// The tokens of an assistant's logged reads at or after `since_ms`.
+    pub async fn read_tokens_since(&self, assistant_id: i64, since_ms: i64) -> Result<u64> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::read_tokens_since(&conn, assistant_id, since_ms)
+        })
+        .await?
+    }
+
+    /// Up to `limit` read-log entries, newest first, and never more than 200.
+    /// `assistant_id` keeps one assistant's entries. `before` is the
+    /// `(at_ms, id)` of the last entry on the previous page.
+    pub async fn read_log_page(
+        &self,
+        assistant_id: Option<i64>,
+        before: Option<(i64, i64)>,
+        limit: u32,
+    ) -> Result<Vec<ReadLogEntry>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::read_log_page(&conn, assistant_id, before, limit)
         })
         .await?
     }
