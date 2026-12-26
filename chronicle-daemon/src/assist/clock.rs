@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 //! Wall-clock time for the assistant list: expiry and the start of the local day.
 
 use chrono::{LocalResult, NaiveTime, TimeZone};

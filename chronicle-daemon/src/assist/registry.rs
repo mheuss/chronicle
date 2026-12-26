@@ -1,7 +1,7 @@
-#![cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 //! The assistant list in memory.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use chronicle_storage::assistants::AssistantRow;
@@ -93,6 +93,8 @@ pub struct Registry {
     write: tokio::sync::Mutex<()>,
     storage: Arc<Storage>,
     clock: Arc<dyn Clock>,
+    /// False while the list couldn't be loaded from the database.
+    loaded: AtomicBool,
 }
 
 impl Registry {
@@ -123,7 +125,32 @@ impl Registry {
             write: tokio::sync::Mutex::new(()),
             storage,
             clock,
+            loaded: AtomicBool::new(true),
         }))
+    }
+
+    /// Load the list as `load` does. If that fails, log it and return an empty
+    /// list that isn't loaded, so the daemon runs on without assistants.
+    pub async fn open(storage: Arc<Storage>, clock: Arc<dyn Clock>) -> Arc<Self> {
+        match Self::load(Arc::clone(&storage), Arc::clone(&clock)).await {
+            Ok(registry) => registry,
+            Err(e) => {
+                let why = e.for_log();
+                log::warn!("the assistant list did not load, so assist.sock stays closed: {why}");
+                Arc::new(Self {
+                    map: RwLock::new(HashMap::new()),
+                    write: tokio::sync::Mutex::new(()),
+                    storage,
+                    clock,
+                    loaded: AtomicBool::new(false),
+                })
+            }
+        }
+    }
+
+    /// False after a failed load at startup.
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::SeqCst)
     }
 
     pub fn lookup(&self, hash: &TokenHash) -> Option<Entry> {
@@ -283,6 +310,31 @@ mod tests {
             (loaded.day_start_ms, loaded.tokens_today),
             (MIDNIGHT_MS, 200)
         );
+    }
+
+    /// Renaming the table makes every read of it fail, as a damaged database
+    /// would.
+    #[tokio::test]
+    async fn open_runs_on_with_an_empty_list_when_the_load_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let (_, token) = testing::add(&storage, "A", NOON_MS, ALL).await;
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE assistants RENAME TO assistants_hidden")
+            .unwrap();
+
+        let clock = Arc::new(TestClock::new(NOON_MS, 0));
+        let registry = Registry::open(Arc::clone(&storage), clock.clone()).await;
+
+        assert!(!registry.is_loaded());
+        assert_eq!(registry.list_len(), 0);
+        assert!(registry.lookup(&token.hash()).is_none());
+
+        db.execute_batch("ALTER TABLE assistants_hidden RENAME TO assistants")
+            .unwrap();
+        let registry = Registry::open(storage, clock).await;
+        assert!(registry.is_loaded());
+        assert_eq!(registry.list_len(), 1);
     }
 
     #[tokio::test]

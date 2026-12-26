@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 //! SHA-256 hashes of assistant tokens.
 
 use std::fmt;

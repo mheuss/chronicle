@@ -112,7 +112,6 @@ impl StorageCleanupOps {
     }
 
     /// Prune the assistants' read log after each completed run.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
     pub(crate) fn with_assist(mut self, registry: Arc<Registry>) -> Self {
         self.assist = Some(registry);
         self
@@ -146,6 +145,10 @@ impl CleanupOps for StorageCleanupOps {
             return Ok(AssistPruneStats::default());
         };
         let guard = registry.write().await;
+        if !registry.is_loaded() {
+            log::warn!("the assistant list is not loaded, so no read log or assistant is pruned");
+            return Ok(AssistPruneStats::default());
+        }
         let now_ms = registry.clock().now_ms();
         let day_start_ms = registry.clock().day_start_ms(now_ms);
         let stats = registry
@@ -1347,6 +1350,46 @@ mod loop_tests {
         assert!(
             registry.lookup(&memory_only.hash()).is_some(),
             "the map drops only the ids the prune returned"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_production_prune_skips_when_the_load_fails() {
+        use crate::assist::clock::TestClock;
+        use crate::assist::registry::Registry;
+        use crate::assist::testing::{self, ALL, DAY_MS, NOON_MS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        storage.set_config("retention_days", "1").await.unwrap();
+        let (gone, _) = testing::add(&storage, "Gone", NOON_MS - 10 * DAY_MS, ALL).await;
+        testing::log_read(&storage, gone, NOON_MS - 3 * DAY_MS, 10).await;
+        assert!(
+            storage
+                .remove_assistant(gone, NOON_MS - 2 * DAY_MS)
+                .await
+                .unwrap()
+        );
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE assistants RENAME TO assistants_hidden")
+            .unwrap();
+        let registry =
+            Registry::open(Arc::clone(&storage), Arc::new(TestClock::new(NOON_MS, 0))).await;
+        assert!(!registry.is_loaded());
+        db.execute_batch("ALTER TABLE assistants_hidden RENAME TO assistants")
+            .unwrap();
+        let ops =
+            StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false)).with_assist(registry);
+
+        let stats = ops.prune_assist().await.unwrap();
+
+        assert_eq!(stats, AssistPruneStats::default());
+        let entries = storage.read_log_page(Some(gone), None, 200).await.unwrap();
+        assert_eq!(entries.len(), 1, "the old entry stays");
+        assert_eq!(
+            storage.load_assistants().await.unwrap().len(),
+            1,
+            "the removed row stays"
         );
     }
 }

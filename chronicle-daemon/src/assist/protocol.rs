@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 //! `assist.sock`'s line protocol: the token hello and the requests.
 
 use std::collections::HashMap;
