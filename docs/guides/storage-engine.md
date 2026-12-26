@@ -136,7 +136,7 @@ I/O. The daemon reads the types of the first two when it converts a result to a
 wire reply.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs
-`setup_connection()` on every new connection to set PRAGMAs: `journal_mode=WAL`,
+`setup_connection()` on every new pool connection to set PRAGMAs: `journal_mode=WAL`,
 `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`.
 
 ## How the screen timeline works
@@ -265,9 +265,10 @@ also checks it between moments and inside them. After 4 seconds it takes no more
 and returns what it has.
 
 **What the caller passes:** the earliest time that may be read, a budget, and a function
-that gives the size of one item. The sizes of all items never add up to more than the
-budget. A bad request is refused before the earliest time is applied. No read goes past
-the present.
+that gives the size of one item. It also passes the number of attempts after which sound
+without a transcript is given up, and the time between two pictures. The sizes of all
+items never add up to more than the budget. A bad request is refused before the earliest
+time is applied. No read goes past the present.
 
 **`search`:** one list, newest first, with plain snippets. A sound's time is its start.
 It finds the same words as the app's search, with the same 10-minute blocks and the same
@@ -294,14 +295,17 @@ does it. A run of lines is left out when it matches one of those pictures withou
 was gone from that place for at most a minute. When one run starts right after another, its
 first line is given.
 
-If at least half of the lines match the nearest picture of the display, all pictures of
-that display count. Otherwise only the ones with the same app and title do. So a title that
-changes by itself gives nothing again, and neither does a window that comes back unchanged.
-A window that was not taken before is compared with all pictures of the display.
+If at least half of the lines of the larger one match the nearest picture of the display,
+all pictures of that display count. Otherwise only the ones with the same app and title
+do. So a title that changes by itself gives nothing again, and neither does a window that
+comes back unchanged. A window that was not taken before is compared with all pictures of
+the display.
 
 Each run of new lines comes with the line above it, even when that one is a repeat. "…"
 marks lines that are left out after a run. A half-typed line of 10 or more letters and
-digits is replaced by its longer version. It can still show as the line above a new one.
+digits is replaced by its longer version, unless that one is a repeat itself. A number
+that got longer is a new value, so both lines are given. A half-typed line can still show
+as the line above a new one.
 
 **Asking for the rest:** `covered` is the stretch that was read. When `before` or `after` is
 true, ask again from that edge of `covered`.
@@ -319,17 +323,18 @@ names its index. Without it, SQLite reads every picture of the range.
 - Near the present, the newest sound is missing, and nothing in the reply shows it. A sound
   segment gets its row only when it ends, after up to 30 seconds
   (`AudioConfig::segment_duration_secs`). To get it, ask again later from about 30 seconds
-  before the end of `covered`. Items can then come twice. After sleep, the row of an open
-  segment can come much later, and this doesn't catch it.
-- A first moment with a text of about 20,000 lines that is over the budget always ends as
-  `TooSlow`, because cutting it takes over 5 seconds.
+  before the end of `covered`. Items can then come twice. After sleep, or when the
+  microphone stops by itself, the row can come much later, and this doesn't catch it.
+- A first moment with a text of about 20,000 lines that is far over the budget ends as
+  `TooSlow`, because cutting it line by line takes over 5 seconds.
 - A capture span that opened at the moment of the read can look like one that a crash left,
   for that one reply.
 - A value that changes and is back within a minute may not be given again. When lines only
   disappear at the top or the bottom of a screen, the reply does not show it. When a value
   keeps flipping, the last state given may not be the last one on screen. A read with
-  `at_ms` at the moment in question gives the whole screen. Only a line that was still being
-  typed can be missing there. Its longer version is then in a later item.
+  `at_ms` at the moment in question gives the whole screen, unless the item is marked as cut.
+  A line that was still being typed can be missing there too. Its longer version is then in
+  a later item.
 - A window that comes back right after a different screen gives nothing if it looks as it did
   when it was last in front, even if the pictures in between showed another state.
 - When text recognition reads the parts of a screen in another order, the moved lines are
@@ -338,6 +343,8 @@ names its index. Without it, SQLite reads every picture of the range.
   before the range is not found.
 - A screen captured before the earliest time is left out, even if it was still on
   display.
+- After the clock was set back, the list of a search can be out of time order. A block may
+  then not give its newest match.
 - Text that arrives late can shift the list between two pages of a search. A match can
   then come twice or be skipped. After the clock was set back, a cleanup can shift it
   too.
