@@ -260,8 +260,10 @@ pub(crate) fn not_ready(
     };
     let mut out = NotReady::default();
     if *filter != SearchFilter::AudioOnly {
+        // SQLite would choose the index on the time, and then read every picture
+        // of the range.
         out.pictures = count(
-            "SELECT COUNT(*) FROM screenshots
+            "SELECT COUNT(*) FROM screenshots INDEXED BY idx_screenshots_ocr_pending
              WHERE timestamp >= ?1 AND timestamp < ?2 AND ocr_completed_at IS NULL
                AND ocr_text IS NULL AND ocr_attempts < ?3",
             MAX_OCR_ATTEMPTS,
@@ -624,6 +626,7 @@ mod tests {
     use super::testing::*;
     use super::*;
     use crate::models::StorageConfig;
+    use crate::{audio, screenshots};
 
     fn find(query: &str, from_ms: i64, to_ms: i64) -> AssistSearch<'_> {
         AssistSearch {
@@ -902,6 +905,35 @@ mod tests {
         for r in [found.unwrap(), text.unwrap()] {
             assert_eq!((r.items.len(), r.covered), (0, (later, later)));
         }
+    }
+
+    #[test]
+    fn what_waits_is_what_the_workers_would_take() {
+        let s = Store::new();
+        s.one_row_in_each_state();
+        let request = find("words", T0, T0 + MINUTE);
+        let found = s.reader.search_at(&request, &scope(PLENTY), NOW).unwrap();
+        let pictures = (0..MAX_OCR_ATTEMPTS)
+            .map(|n| {
+                screenshots::pending_ocr(&s.db, n, i64::MAX, 100)
+                    .unwrap()
+                    .len()
+            })
+            .sum::<usize>();
+        let sound = audio::pending_transcriptions(&s.db, 0, 3, 100).unwrap();
+        let counted = (found.not_ready.pictures, found.not_ready.sound);
+        assert_eq!(counted, (pictures as u32, sound.len() as u32));
+    }
+
+    #[test]
+    fn the_waiting_pictures_are_counted_from_their_own_index() {
+        let s = Store::new();
+        let plans = s.plans_of(|r| {
+            r.search_at(&find("words", T0, T0 + MINUTE), &scope(PLENTY), NOW)
+                .unwrap();
+        });
+        let own = "SEARCH screenshots USING INDEX idx_screenshots_ocr_pending (ocr_attempts<?)";
+        assert!(plans.iter().any(|p| p == own), "{plans:#?}");
     }
 
     #[test]
