@@ -2514,6 +2514,9 @@ mod tests {
             .map(|w| (w[1] - w[0]).abs())
             .fold(0.0f32, f32::max);
         assert!(max_step < 0.05, "step {max_step} at the boundary");
+        for block in x[edge - 480..edge + 480].chunks(48) {
+            assert!(rms(block) > 0.07, "a quiet 1 ms block at the join");
+        }
         assert!(rms(&x[edge - 4_800..edge - 480]) > 0.1, "the tone plays");
     }
 
