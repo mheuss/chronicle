@@ -18,7 +18,7 @@ use crate::pipeline::sinks::LiveOcr;
 
 const HEIF_QUALITY: f64 = 0.65;
 
-/// Limiters for the capture path's per-frame lines (ADR-029).
+/// Limiters for the capture path's per-frame and per-segment lines (ADR-029).
 pub struct PipelineLogs {
     frame: LimitedLog,
     staged_delete: LimitedLog,
@@ -931,12 +931,6 @@ mod tests {
     use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
-    /// A transcription sink that reports `Disabled` for every job, which is
-    /// what these tests want: they exercise the audio-store path, not
-    /// transcription. Replaces the old `NoopTranscriptionSink` — a gated
-    /// `TokioTranscriptionSink` over an empty `EngineHandle` has the same
-    /// behavior, because the gate short-circuits before the channel is
-    /// touched. The receiver is dropped immediately for the same reason.
     #[tokio::test(start_paused = true)]
     async fn a_lasting_audio_store_failure_logs_once_without_a_path() {
         use crate::pipeline::counters::PipelineCounters;
@@ -1041,6 +1035,12 @@ mod tests {
         crate::test_log::assert_no_path(&lines);
     }
 
+    /// A transcription sink that reports `Disabled` for every job, which is
+    /// what these tests want: they exercise the audio-store path, not
+    /// transcription. Replaces the old `NoopTranscriptionSink` — a gated
+    /// `TokioTranscriptionSink` over an empty `EngineHandle` has the same
+    /// behavior, because the gate short-circuits before the channel is
+    /// touched. The receiver is dropped immediately for the same reason.
     fn disabled_sink() -> Arc<dyn sinks::TranscriptionSink> {
         let (tx, _rx) = mpsc::channel(1);
         Arc::new(sinks::TokioTranscriptionSink {
