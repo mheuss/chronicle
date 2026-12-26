@@ -622,7 +622,7 @@ mod tests {
                 refusal_code(&assist_path, refused.as_str()),
             )
             .await
-            .unwrap_or_else(|_| panic!("the {cap} refused nothing within 10 s"));
+            .unwrap_or_else(|_| panic!("the {cap} gave no refusal and close within 10 s"));
             assert_eq!(code, "too_many_connections", "{cap}");
         }
 

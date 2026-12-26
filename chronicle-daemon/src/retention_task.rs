@@ -239,11 +239,10 @@ where
         // period out, with only result handling, the checkpoint write and the
         // read-log prune between the two clock reads — and the one test that
         // steps the clock there steps it backwards, which only inflates the
-        // wait. Delete the
-        // guard and a negative i64 becomes a ~u64::MAX millisecond sleep, which
-        // the clamp below then truncates to one period, so the already-due run
-        // is delayed by one full period rather than the scheduler being wedged
-        // until restart. It stays for two reasons: running now is the right
+        // wait. Delete the guard and a negative i64 becomes a ~u64::MAX
+        // millisecond sleep, which the clamp below then truncates to one
+        // period, so the already-due run is delayed by one full period rather
+        // than the scheduler being wedged until restart. It stays for two reasons: running now is the right
         // response to a deadline already in the past, and that mildness is
         // borrowed from a clamp that exists for an unrelated hazard — remove
         // the clamp and the sign-cast is exposed again with nothing to catch
@@ -494,6 +493,8 @@ mod loop_tests {
         read_panics: bool,
         /// Fail the checkpoint write — logged, and the loop keeps going.
         write_fails: bool,
+        /// Every call to `write_last_cleanup`, failed ones included.
+        write_calls: AtomicUsize,
         /// Panic the checkpoint write — fatal, unlike `write_fails`.
         write_panics: bool,
         stored: Mutex<Option<String>>,
@@ -531,6 +532,7 @@ mod loop_tests {
                 read_fails: false,
                 read_panics: false,
                 write_fails: false,
+                write_calls: AtomicUsize::new(0),
                 write_panics: false,
                 stored: Mutex::new(None),
                 writes: Mutex::new(Vec::new()),
@@ -580,6 +582,7 @@ mod loop_tests {
             Ok(self.stored.lock().unwrap().clone())
         }
         async fn write_last_cleanup(&self, value_ms: i64) -> Result<(), StorageError> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
             if self.write_panics {
                 return Err(StorageError::Join(join_error_from_panic().await));
             }
@@ -1186,10 +1189,12 @@ mod loop_tests {
 
         tokio::time::sleep(Duration::from_secs(3 * 60 + 1)).await;
         assert_eq!(ops.run_count(), 1);
-        assert!(
-            ops.writes.lock().unwrap().is_empty(),
-            "the checkpoint write failed"
+        assert_eq!(
+            ops.write_calls.load(Ordering::SeqCst),
+            1,
+            "the checkpoint write ran"
         );
+        assert!(ops.writes.lock().unwrap().is_empty(), "and failed");
         assert_eq!(ops.prunes.load(Ordering::SeqCst), 1);
 
         cancel.cancel();

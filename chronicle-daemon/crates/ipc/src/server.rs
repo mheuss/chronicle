@@ -1765,11 +1765,11 @@ mod tests {
         let path = dir.path().join("sock");
         std::fs::write(&path, b"x").unwrap();
 
-        remove_socket_file(&path);
+        assert!(remove_socket_file(&path), "a removed file reports true");
         assert!(!path.exists(), "file should be removed");
 
         // Second call on a now-missing path must not panic.
-        remove_socket_file(&path);
+        assert!(!remove_socket_file(&path), "a missing file reports false");
     }
 
     #[tokio::test]
