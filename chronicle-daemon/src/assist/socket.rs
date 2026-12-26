@@ -63,9 +63,9 @@ impl AssistSocket {
         }
         if self.registry.list_len() == 0 {
             match std::fs::remove_file(&self.path) {
-                Ok(()) => log::info!("removed a stale {}", self.path.display()),
+                Ok(()) => log::info!("removed a stale {ASSIST_SOCKET_NAME}"),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => log::warn!("could not remove a stale {}: {e}", self.path.display()),
+                Err(e) => log::warn!("could not remove a stale {ASSIST_SOCKET_NAME}: {e}"),
             }
         }
         self.sync().await

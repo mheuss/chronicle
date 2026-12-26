@@ -875,7 +875,14 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         cancel.clone(),
     );
     if let Err(e) = assist_socket.startup().await {
-        log::warn!("assist.sock did not open at startup, and the daemon runs on without it: {e}");
+        // A bind or permissions error names the full path, so log only its
+        // cause.
+        let why = match &e {
+            chronicle_ipc::ServerError::Bind { source, .. }
+            | chronicle_ipc::ServerError::Permissions { source, .. }
+            | chronicle_ipc::ServerError::SecretInstall { source } => source,
+        };
+        log::warn!("assist.sock did not open at startup, and the daemon runs on without it: {why}");
     }
     // Control channel: the IPC handler forwards mic toggles to the event loop
     // below; the shared atom carries the latest result back for `Status`.

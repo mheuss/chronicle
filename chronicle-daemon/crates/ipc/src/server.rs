@@ -264,7 +264,8 @@ fn remove_socket_file(path: &Path) {
     if let Err(e) = std::fs::remove_file(path)
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("failed to remove socket file {}: {e}", path.display());
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        log::warn!("failed to remove socket file {name}: {e}");
     }
 }
 
@@ -746,7 +747,7 @@ impl IpcServer {
                 }
                 Err(_) => {
                     // Nobody home — remove the stale file
-                    log::info!("Removing stale socket file: {}", socket_path.display());
+                    log::info!("Removing a stale {}", P::SOCKET);
                     remove_socket_file(socket_path);
                 }
             }
@@ -764,7 +765,7 @@ impl IpcServer {
             return Err(ServerError::SecretInstall { source });
         }
 
-        log::info!("IPC server listening on {}", socket_path.display());
+        log::info!("{} listening", P::SOCKET);
 
         let shared = Arc::new(Shared::new(protocol, limits));
         let path = socket_path.to_path_buf();
@@ -775,7 +776,7 @@ impl IpcServer {
             Self::accept_loop(listener, shared, task_cancel).await;
             // Clean up socket file on shutdown
             remove_socket_file(&path);
-            log::info!("IPC server stopped");
+            log::info!("{} stopped", P::SOCKET);
         });
 
         Ok(Self {
