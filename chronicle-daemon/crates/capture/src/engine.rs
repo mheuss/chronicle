@@ -486,8 +486,9 @@ impl<'a> CaptureEngine<'a> {
     /// Points every running stream's filter at the ChronicleUI processes
     /// running now. Skips the update when they are the ones already excluded.
     /// Blocks for at most 1 s for the lookup plus 1 s per stream. Returns
-    /// `Ok(false)` when the engine isn't running, so nothing ran, and the
-    /// first failure for the caller to log.
+    /// `Ok(false)` when the engine isn't running, so nothing ran. Returns
+    /// `Ok(true)` when the lookup ran and every filter is current. Otherwise
+    /// returns the first failure, for the caller to log.
     pub fn refresh_ui_exclusion(&mut self) -> std::result::Result<bool, String> {
         if self.state() != EngineState::Running {
             return Ok(false);
