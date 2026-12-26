@@ -29,7 +29,7 @@ struct TranscriptDetailView: View {
                     header(segment)
                     Divider()
                     if let playback {
-                        playerArea(playback)
+                        playerArea(playback, segmentStartMs: segment.startTimestampMs)
                         Divider()
                     }
                     transcriptBody(segment)
@@ -59,9 +59,9 @@ struct TranscriptDetailView: View {
     }
 
     @ViewBuilder
-    private func playerArea(_ playback: PlaybackController) -> some View {
+    private func playerArea(_ playback: PlaybackController, segmentStartMs: Int64) -> some View {
         if !playback.foundNoAudio {
-            PlayerBar(controller: playback)
+            PlayerBar(controller: playback, segmentStartMs: segmentStartMs)
         } else {
             notice("Audio removed", systemImage: "trash")
         }
