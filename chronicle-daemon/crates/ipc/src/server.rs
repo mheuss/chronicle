@@ -157,15 +157,8 @@ pub trait LineProtocol: Send + Sync + 'static {
     fn too_large(&self) -> Vec<u8>;
 }
 
-/// How reading a connection's first line ended.
-enum HelloRead {
-    Line(Vec<u8>),
-    Failed,
-    TimedOut,
-}
-
 /// Read the first line, at most `max_hello_len` bytes within `deadline`, and
-/// return it without its newline. It reads from the buffered reader the request
+/// return it without its newline, or `None` when no whole line came in time. It reads from the buffered reader the request
 /// loop reuses, and it sets the `Take` limit to `max_line` before it returns, so
 /// a byte after the hello is not lost.
 async fn read_hello<R: AsyncRead + Unpin>(
@@ -173,24 +166,22 @@ async fn read_hello<R: AsyncRead + Unpin>(
     deadline: Duration,
     max_hello_len: u64,
     max_line: u64,
-) -> HelloRead {
+) -> Option<Vec<u8>> {
     reader.get_mut().set_limit(max_hello_len);
     let mut buf = Vec::new();
     let read = tokio::time::timeout(deadline, reader.read_until(b'\n', &mut buf)).await;
     reader.get_mut().set_limit(max_line);
 
-    match read {
-        Err(_) => return HelloRead::TimedOut,
-        Ok(Err(_)) | Ok(Ok(0)) => return HelloRead::Failed,
-        Ok(Ok(_)) => {}
+    if !matches!(read, Ok(Ok(n)) if n > 0) {
+        return None;
     }
     if buf.len() as u64 == max_hello_len && !buf.ends_with(b"\n") {
-        return HelloRead::Failed;
+        return None;
     }
     if buf.ends_with(b"\n") {
         buf.pop();
     }
-    HelloRead::Line(buf)
+    Some(buf)
 }
 
 /// Errors from the IPC server.
@@ -356,7 +347,7 @@ fn response_line(response: &Response) -> Vec<u8> {
 }
 
 /// How sending one line ended.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum Sent {
     Done,
     /// The line was empty, or the write failed.
@@ -570,7 +561,7 @@ where
         _ = cancel.cancelled() => return,
         hello = read_hello(&mut buf_reader, limits.hello_deadline, MAX_HELLO_LINE, limits.max_line) => hello,
     };
-    let HelloRead::Line(line) = hello else {
+    let Some(line) = hello else {
         shared.log_reject("handshake failed");
         return;
     };
@@ -2049,18 +2040,21 @@ mod tests {
         let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), TEST_LIMITS));
         let cancel = CancellationToken::new();
         let (mut reader, mut writer) = serve_duplex(&shared, &cancel);
+        // A hello the test protocol would accept, cut at the limit, must still
+        // be refused.
+        let mut line = b"hello ".to_vec();
+        line.extend(std::iter::repeat_n(b'a', MAX_HELLO_LINE as usize + 44));
+        line.push(b'\n');
         tokio::spawn(async move {
-            let _ = writer
-                .write_all(&[b'x'; MAX_HELLO_LINE as usize + 44])
-                .await;
+            let _ = writer.write_all(&line).await;
             writer
         });
         let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut rest))
+        tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut rest))
             .await
             .expect("an oversize hello closes the connection")
             .unwrap();
-        assert!(!String::from_utf8_lossy(&rest).contains("ack"), "no ack");
+        assert!(rest.is_empty(), "an oversize hello gets no ack");
     }
 
     #[tokio::test(start_paused = true)]
