@@ -549,6 +549,7 @@ mod tests {
     /// hello, hold their slots only until the send timeout or their own close.
     /// Every open and pending slot then comes back, and `ipc.sock` answers
     /// while the stuck clients wait.
+    // Real time: a paused clock jumps ahead while real socket reads wait.
     #[tokio::test]
     async fn every_slot_comes_back_after_a_flood_of_silent_and_unread_clients() {
         use chronicle_ipc::{IpcServer, Request, RequestHandler, Response, StatusData};

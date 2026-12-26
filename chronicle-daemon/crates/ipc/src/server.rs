@@ -193,44 +193,6 @@ async fn read_hello<R: AsyncRead + Unpin>(
     HelloRead::Line(buf)
 }
 
-/// The outcome of the app's hello handshake.
-#[cfg(test)]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum HandshakeOutcome {
-    Authenticated,
-    Rejected,
-    TimedOut,
-}
-
-/// The app's handshake as the server runs it: read the hello, check its
-/// secret, and send the ack.
-#[cfg(test)]
-pub(crate) async fn perform_handshake<R, W>(
-    reader: &mut BufReader<tokio::io::Take<R>>,
-    writer: &mut W,
-    authenticator: &dyn PeerAuthenticator,
-    deadline: Duration,
-    max_hello_len: u64,
-) -> HandshakeOutcome
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let line = match read_hello(reader, deadline, max_hello_len, MAX_REQUEST_LINE).await {
-        HelloRead::Line(line) => line,
-        HelloRead::Failed => return HandshakeOutcome::Rejected,
-        HelloRead::TimedOut => return HandshakeOutcome::TimedOut,
-    };
-    let HelloVerdict::Accept { ack, .. } = app_hello(authenticator, &line) else {
-        return HandshakeOutcome::Rejected;
-    };
-    if send(writer, ack, None).await == Sent::Done {
-        HandshakeOutcome::Authenticated
-    } else {
-        HandshakeOutcome::Rejected
-    }
-}
-
 /// Errors from the IPC server.
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
@@ -1393,81 +1355,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn perform_handshake_accepts_a_matching_secret() {
-        let (client, server) = tokio::io::duplex(1024);
-        let auth = FixedSecret("sekret".into());
-        let task = tokio::spawn(async move {
-            let (r, mut w) = tokio::io::split(server);
-            let mut br = BufReader::new(r.take(MAX_REQUEST_LINE));
-            perform_handshake(&mut br, &mut w, &auth, Duration::from_secs(5), 256).await
-        });
-        let (r, mut w) = tokio::io::split(client);
-        w.write_all(b"{\"type\":\"hello\",\"secret\":\"sekret\"}\n")
-            .await
-            .unwrap();
-        let mut br = BufReader::new(r);
-        let mut ack = String::new();
-        br.read_line(&mut ack).await.unwrap();
-        assert!(ack.contains("\"type\":\"hello\"") && ack.contains("\"ok\":true"));
-        assert_eq!(task.await.unwrap(), HandshakeOutcome::Authenticated);
-    }
-
-    #[tokio::test]
-    async fn perform_handshake_rejects_a_wrong_secret() {
-        let (client, server) = tokio::io::duplex(1024);
-        let auth = FixedSecret("right".into());
-        let task = tokio::spawn(async move {
-            let (r, mut w) = tokio::io::split(server);
-            let mut br = BufReader::new(r.take(MAX_REQUEST_LINE));
-            perform_handshake(&mut br, &mut w, &auth, Duration::from_secs(5), 256).await
-        });
-        let (_r, mut w) = tokio::io::split(client);
-        w.write_all(b"{\"type\":\"hello\",\"secret\":\"wrong\"}\n")
-            .await
-            .unwrap();
-        assert_eq!(task.await.unwrap(), HandshakeOutcome::Rejected);
-    }
-
-    #[tokio::test]
-    async fn perform_handshake_rejects_a_non_hello_first_line() {
-        let (client, server) = tokio::io::duplex(1024);
-        let auth = FixedSecret("s".into());
-        let task = tokio::spawn(async move {
-            let (r, mut w) = tokio::io::split(server);
-            let mut br = BufReader::new(r.take(MAX_REQUEST_LINE));
-            perform_handshake(&mut br, &mut w, &auth, Duration::from_secs(5), 256).await
-        });
-        let (_r, mut w) = tokio::io::split(client);
-        w.write_all(b"{\"type\":\"status\"}\n").await.unwrap();
-        assert_eq!(task.await.unwrap(), HandshakeOutcome::Rejected);
-    }
-
-    #[tokio::test]
-    async fn perform_handshake_rejects_an_oversize_hello() {
-        let (client, server) = tokio::io::duplex(8192);
-        let auth = FixedSecret("s".into());
-        let task = tokio::spawn(async move {
-            let (r, mut w) = tokio::io::split(server);
-            let mut br = BufReader::new(r.take(MAX_REQUEST_LINE));
-            perform_handshake(&mut br, &mut w, &auth, Duration::from_secs(5), 256).await
-        });
-        let (_r, mut w) = tokio::io::split(client);
-        w.write_all(&vec![b'x'; 300]).await.unwrap();
-        assert_eq!(task.await.unwrap(), HandshakeOutcome::Rejected);
-    }
-
-    #[tokio::test]
-    async fn perform_handshake_times_out_with_no_hello() {
-        let (_client, server) = tokio::io::duplex(1024);
-        let auth = FixedSecret("s".into());
-        let (r, mut w) = tokio::io::split(server);
-        let mut br = BufReader::new(r.take(MAX_REQUEST_LINE));
-        let outcome =
-            perform_handshake(&mut br, &mut w, &auth, Duration::from_millis(100), 256).await;
-        assert_eq!(outcome, HandshakeOutcome::TimedOut);
-    }
-
-    #[tokio::test]
     async fn server_serves_status_after_a_valid_hello() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("test.sock");
@@ -2155,6 +2042,48 @@ mod tests {
             "the closed connection gave its slot back"
         );
         let _again = hello_duplex(&shared, &cancel, "a").await;
+    }
+
+    #[tokio::test]
+    async fn a_hello_over_the_hello_limit_closes_the_connection() {
+        let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), TEST_LIMITS));
+        let cancel = CancellationToken::new();
+        let (mut reader, mut writer) = serve_duplex(&shared, &cancel);
+        tokio::spawn(async move {
+            let _ = writer
+                .write_all(&[b'x'; MAX_HELLO_LINE as usize + 44])
+                .await;
+            writer
+        });
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut rest))
+            .await
+            .expect("an oversize hello closes the connection")
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&rest).contains("ack"), "no ack");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_with_no_hello_closes_at_the_hello_deadline() {
+        let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), TEST_LIMITS));
+        let cancel = CancellationToken::new();
+        let (mut reader, _writer) = serve_duplex(&shared, &cancel);
+        let deadline = TEST_LIMITS.hello_deadline;
+        let mut rest = Vec::new();
+        assert!(
+            tokio::time::timeout(
+                deadline - Duration::from_secs(1),
+                reader.read_to_end(&mut rest)
+            )
+            .await
+            .is_err(),
+            "still open a second before the deadline"
+        );
+        tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut rest))
+            .await
+            .expect("closed once the deadline passed")
+            .unwrap();
+        assert!(rest.is_empty(), "no ack");
     }
 
     #[tokio::test(start_paused = true)]

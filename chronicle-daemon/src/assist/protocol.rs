@@ -96,7 +96,7 @@ impl AssistProtocol {
 impl LineProtocol for AssistProtocol {
     type Peer = i64;
 
-    const SOCKET: &'static str = "assist.sock";
+    const SOCKET: &'static str = super::socket::ASSIST_SOCKET_NAME;
 
     /// One SHA-256 and one map lookup. An expired assistant passes. An accepted
     /// hello logs only the assistant's id, at most once a second for each
