@@ -431,25 +431,29 @@ final class DaemonConnection {
     /// such as after retention cleanup. Throws `daemonError` when the daemon
     /// reports a failure or doesn't know the request. `isResend` marks a
     /// window's automatic reload, whose reply leaves `segmentFetchTimeouts`
-    /// alone.
-    func getAudioSegment(id: Int64, isResend: Bool = false) async throws -> AudioSegmentDetail? {
+    /// alone. `textFetch` marks a fetch for one block's text, which never
+    /// changes `segmentFetchTimeouts`.
+    func getAudioSegment(
+        id: Int64, isResend: Bool = false, textFetch: Bool = false
+    ) async throws -> AudioSegmentDetail? {
         struct Req: Codable, Sendable {
             let type: String
             let id: Int64
         }
+        let resetsCount = !isResend && !textFetch
         do {
             let response = try await sendRequest(
                 Req(type: "get_audio_segment", id: id),
                 expecting: GetAudioSegmentResponse.self
             )
-            if !isResend { segmentFetchTimeouts = 0 }
+            if resetsCount { segmentFetchTimeouts = 0 }
             return response.segment
         } catch let error as IPCError {
             switch error {
             case .replyTimedOut:
-                segmentFetchTimeouts += 1
+                if !textFetch { segmentFetchTimeouts += 1 }
             case .daemonError, .malformedResponse, .responseTooLarge, .invalidUTF8:
-                if !isResend { segmentFetchTimeouts = 0 }
+                if resetsCount { segmentFetchTimeouts = 0 }
             case .socketCreationFailed, .pathTooLong, .connectionFailed, .notConnected,
                  .writeFailed, .readFailed, .connectionClosed, .encodingFailed:
                 break

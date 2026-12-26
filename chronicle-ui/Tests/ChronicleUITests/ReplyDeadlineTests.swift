@@ -347,6 +347,44 @@ struct ReplyDeadlineTests {
         await log.awaitServers()
     }
 
+    @Test("a text fetch that times out leaves the count alone")
+    func aTextFetchTimeoutLeavesTheCountAlone() async throws {
+        let log = FactoryLog()
+        let conn = connection(log: log, replyTimeout: .seconds(3)) { request in
+            guard request.contains("get_audio_segment") else { return Self.statusReply }
+            return nil
+        }
+        defer { conn.disconnect() }
+        conn.connect()
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
+        #expect(await ipcError { _ = try await conn.getAudioSegment(id: 3, textFetch: true) } == .replyTimedOut)
+        #expect(conn.segmentFetchTimeouts == 0)
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
+    @Test("a text fetch's reply leaves the count alone",
+          arguments: [ReplyDeadlineTests.segmentReply(id: 3), ReplyDeadlineTests.errorReply])
+    func aTextFetchReplyLeavesTheCountAlone(reply: String) async throws {
+        let log = FactoryLog()
+        let answering = TestSwitch()
+        let conn = connection(log: log, replyTimeout: .seconds(3)) { request in
+            guard request.contains("get_audio_segment") else { return Self.statusReply }
+            return answering.isOn ? reply : nil
+        }
+        defer { conn.disconnect() }
+        conn.connect()
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
+        _ = try? await conn.getAudioSegment(id: 3)
+        #expect(conn.segmentFetchTimeouts == 1)
+        answering.turnOn()
+        try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
+        _ = try? await conn.getAudioSegment(id: 3, textFetch: true)
+        #expect(conn.segmentFetchTimeouts == 1)
+        conn.disconnect()
+        await log.awaitServers()
+    }
+
     @MainActor private final class Seen {
         weak var conn: DaemonConnection?
         var overdueAtRetry = false
