@@ -288,6 +288,7 @@ mod read_tests {
         assert_eq!(stub.seen().len(), 1);
         assert_eq!(h.log(id).await.len(), 1);
         let reader = h.layer.last_reader();
+        h.clock.set_now_ms(NOON_MS + 60_000);
         let whoami = protocol.handle_line(&id, br#"{"type":"whoami"}"#).await;
         assert_eq!(reply_type(&whoami), "whoami", "whoami still answers itself");
         assert_eq!(h.log(id).await.len(), 1, "whoami logs no read");
@@ -430,6 +431,77 @@ mod read_tests {
         let after = whoami_data(&protocol, id).await;
         assert_eq!(after["tokens_left_today"], 500, "the read summed the day");
         assert_eq!(after["reads_allowed_now"], false);
+    }
+
+    /// Sends the hello and returns the peer id the connection keeps.
+    fn hello_peer(protocol: &AssistProtocol, token: &TestToken) -> i64 {
+        let line = format!(r#"{{"type":"hello","token":"{}"}}"#, token.as_str());
+        match protocol.hello(line.as_bytes()) {
+            HelloVerdict::Accept { peer, .. } => peer,
+            HelloVerdict::Reject { reason, .. } => panic!("refused as {reason}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_assistants_read_gets_expired_and_no_content() {
+        use crate::assist::registry::EXPIRY_MS;
+
+        let setup = Setup::new().await;
+        let added_at = NOON_MS - EXPIRY_MS - 1;
+        let (id, token) = testing::add(&setup.storage, "Old", added_at, ALL).await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let items = vec![item(Source::Screen, NOON_MS, "SCREEN-WORDS")];
+        let stub = StubRead::new(SearchFilter::All, answer(items));
+        protocol.test_reads.lock().unwrap().insert(id, stub.clone());
+        let peer = hello_peer(&protocol, &token);
+        assert_eq!(peer, id, "an expired token passes the hello");
+
+        let reply = protocol.handle_line(&peer, TEST_READ_LINE).await;
+
+        assert_eq!(code(&reply).as_deref(), Some("expired"));
+        assert!(
+            !String::from_utf8_lossy(&reply).contains("WORDS"),
+            "no content"
+        );
+        assert!(stub.seen().is_empty(), "the read never runs");
+        assert!(h.log(id).await.is_empty(), "nothing is logged");
+    }
+
+    #[tokio::test]
+    async fn a_change_and_a_removal_take_effect_on_the_next_read() {
+        use crate::assist::registry::Limits;
+
+        let no_screen = Limits {
+            screen: false,
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let (id, token) = testing::add(&setup.storage, "Helper", NOON_MS, ALL).await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let screen_read = StubRead::new(SearchFilter::ScreenOnly, answer(vec![]));
+        protocol.test_reads.lock().unwrap().insert(id, screen_read);
+        let peer = hello_peer(&protocol, &token);
+
+        let reply = protocol.handle_line(&peer, TEST_READ_LINE).await;
+        assert_eq!(reply_type(&reply), "read");
+        h.set_limits(id, no_screen).await;
+        let reply = protocol.handle_line(&peer, TEST_READ_LINE).await;
+        assert_eq!(
+            code(&reply).as_deref(),
+            Some("source_off"),
+            "the change holds"
+        );
+        h.remove(id).await;
+        let reply = protocol.handle_line(&peer, TEST_READ_LINE).await;
+        assert_eq!(
+            code(&reply).as_deref(),
+            Some("removed"),
+            "the removal holds"
+        );
+        let whoami = protocol.handle_line(&peer, br#"{"type":"whoami"}"#).await;
+        assert_eq!(code(&whoami).as_deref(), Some("removed"));
     }
 }
 

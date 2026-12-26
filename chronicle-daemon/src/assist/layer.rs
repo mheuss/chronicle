@@ -1787,4 +1787,350 @@ mod tests {
             "the map matches the row"
         );
     }
+    #[tokio::test]
+    async fn limit_how_far_back() {
+        let week = Limits {
+            max_age_days: Some(7),
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let id = setup.add(week).await;
+        let h = setup.load().await;
+        let old = vec![item(Source::Screen, NOON_MS - 8 * DAY_MS, "eight days ago")];
+        let ignores_scope = StubRead::new(SearchFilter::All, answer(old));
+        let reply = h.layer.serve(id, ignores_scope.clone()).await;
+        let scope = ignores_scope.seen()[0].scope;
+        assert_eq!(scope.earliest_ms(), Some(NOON_MS - 7 * DAY_MS));
+        assert_eq!(code(&reply).as_deref(), Some("internal"));
+        assert!(!String::from_utf8_lossy(&reply).contains("eight days ago"));
+        assert_nothing_charged(&h, id).await;
+    }
+
+    #[tokio::test]
+    async fn limit_screen_text() {
+        let no_screen = Limits {
+            screen: false,
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let id = setup.add(no_screen).await;
+        let h = setup.load().await;
+        let on_screen = vec![item(Source::Screen, NOON_MS, "on screen")];
+        let stub = StubRead::new(SearchFilter::All, answer(on_screen));
+        let reply = h.layer.serve(id, stub.clone()).await;
+        assert_eq!(stub.seen()[0].scope.sources(), SearchFilter::AudioOnly);
+        assert_eq!(code(&reply).as_deref(), Some("internal"));
+        assert_nothing_charged(&h, id).await;
+    }
+
+    #[tokio::test]
+    async fn limit_transcripts() {
+        let no_audio = Limits {
+            audio: false,
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let id = setup.add(no_audio).await;
+        let h = setup.load().await;
+        for source in [Source::Mic, Source::System] {
+            let heard = vec![item(source, NOON_MS, "heard")];
+            let stub = StubRead::new(SearchFilter::All, answer(heard));
+            let reply = h.layer.serve(id, stub.clone()).await;
+            assert_eq!(stub.seen()[0].scope.sources(), SearchFilter::ScreenOnly);
+            assert_eq!(code(&reply).as_deref(), Some("internal"), "{source:?}");
+        }
+        assert_nothing_charged(&h, id).await;
+    }
+
+    #[tokio::test]
+    async fn limit_expiry() {
+        let setup = Setup::new().await;
+        let id = setup.add_at(ALL, NOON_MS - EXPIRY_MS - 1).await;
+        let h = setup.load().await;
+        let stub = StubRead::new(SearchFilter::All, answer(vec![]));
+        let reply = h.layer.serve(id, stub.clone()).await;
+        assert_eq!(code(&reply).as_deref(), Some("expired"));
+        assert!(
+            stub.seen().is_empty(),
+            "an expired assistant's read never runs"
+        );
+        assert_nothing_charged(&h, id).await;
+    }
+
+    #[tokio::test]
+    async fn limit_locked_screen() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let allowed = setup
+            .add(Limits {
+                allow_locked: true,
+                ..ALL
+            })
+            .await;
+        let h = setup.load().await;
+        for reading in [LockReading::Locked, LockReading::Unavailable] {
+            h.lock.set(reading);
+            let stub = StubRead::new(SearchFilter::All, answer(vec![]));
+            let reply = h.layer.serve(id, stub.clone()).await;
+            assert_eq!(code(&reply).as_deref(), Some("locked"), "{reading:?}");
+            assert!(stub.seen().is_empty(), "{reading:?}: the read never runs");
+            let reply = h
+                .layer
+                .serve(allowed, StubRead::new(SearchFilter::All, answer(vec![])))
+                .await;
+            assert_eq!(
+                reply_type(&reply),
+                "read",
+                "{reading:?}: allowed while locked"
+            );
+        }
+        assert_nothing_charged(&h, id).await;
+    }
+
+    #[tokio::test]
+    async fn limit_reply_size() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let over = StubRead::new(SearchFilter::All, |store| {
+            Ok(sized(store, REPLY_TOKENS + 1))
+        });
+        let reply = h.layer.serve(id, over.clone()).await;
+        let seen = over.seen()[0];
+        assert_eq!(seen.scope.reply_tokens(), REPLY_TOKENS);
+        assert_eq!(seen.item_budget_bytes, 80_000 - ENVELOPE_ALLOWANCE_BYTES);
+        assert_eq!(code(&reply).as_deref(), Some("internal"));
+        assert_nothing_charged(&h, id).await;
+        let fits = StubRead::new(SearchFilter::All, |store| Ok(sized(store, REPLY_TOKENS)));
+        let reply = h.layer.serve(id, fits).await;
+        assert_eq!(reply_type(&reply), "read");
+        assert_eq!(tokens(&reply), REPLY_TOKENS);
+    }
+
+    #[tokio::test]
+    async fn limit_daily_cap() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        testing::log_read(&setup.storage, id, NOON_MS - MINUTE_MS, 495_000).await;
+        let h = setup.load().await;
+        let over = StubRead::new(SearchFilter::All, |store| Ok(sized(store, 5_001)));
+        let reply = h.layer.serve(id, over.clone()).await;
+        assert_eq!(over.seen()[0].scope.reply_tokens(), 5_000);
+        assert_eq!(code(&reply).as_deref(), Some("internal"));
+        assert_eq!(h.used_today(id), 495_000);
+        let fits = StubRead::new(SearchFilter::All, |store| Ok(sized(store, 5_000)));
+        assert_eq!(reply_type(&h.layer.serve(id, fits).await), "read");
+        assert_eq!(h.used_today(id), DAILY_TOKENS);
+        let after = h
+            .layer
+            .serve(id, StubRead::new(SearchFilter::All, answer(vec![])))
+            .await;
+        assert_eq!(code(&after).as_deref(), Some("daily_cap_reached"));
+    }
+
+    /// The map counted yesterday, so only the check inside the slot can
+    /// refuse.
+    #[tokio::test]
+    async fn limit_1000_token_minimum() {
+        let setup = Setup::new().await;
+        let short = setup.add(ALL).await;
+        let edge = setup.add(ALL).await;
+        setup.clock.set_now_ms(NOON_MS - DAY_MS);
+        let h = setup.load().await;
+        testing::log_read(&h.storage, short, NOON_MS - MINUTE_MS, 499_001).await;
+        testing::log_read(&h.storage, edge, NOON_MS - MINUTE_MS, 499_000).await;
+        h.clock.set_now_ms(NOON_MS);
+        let stub = StubRead::new(SearchFilter::All, answer(vec![]));
+        let reply = h.layer.serve(short, stub.clone()).await;
+        assert_eq!(code(&reply).as_deref(), Some("daily_cap_reached"));
+        assert!(stub.seen().is_empty(), "the read never runs");
+        assert_eq!(h.log(short).await.len(), 1, "only the seeded entry");
+        let reply = h
+            .layer
+            .serve(edge, StubRead::new(SearchFilter::All, answer(vec![])))
+            .await;
+        assert_eq!(reply_type(&reply), "read", "exactly 1,000 left is enough");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_off_takes_no_slot_entry_or_charge() {
+        let setup = Setup::new().await;
+        let id = setup
+            .add(Limits {
+                screen: false,
+                ..ALL
+            })
+            .await;
+        let h = setup.load().await;
+        let held = Arc::clone(&h.layer.slot).try_acquire_owned().unwrap();
+        let stub = StubRead::new(SearchFilter::ScreenOnly, answer(vec![]));
+        let start = tokio::time::Instant::now();
+        let reply = h.layer.serve(id, stub.clone()).await;
+        assert_eq!(code(&reply).as_deref(), Some("source_off"));
+        assert_eq!(start.elapsed(), Duration::ZERO, "no wait for the slot");
+        assert!(stub.seen().is_empty());
+        drop(held);
+        assert_nothing_charged(&h, id).await;
+    }
+
+    #[tokio::test]
+    async fn a_read_with_one_source_off_returns_the_other_and_says_so() {
+        let setup = Setup::new().await;
+        let id = setup
+            .add(Limits {
+                screen: false,
+                ..ALL
+            })
+            .await;
+        let h = setup.load().await;
+        let heard = vec![item(Source::Mic, NOON_MS, "heard")];
+        let stub = StubRead::new(SearchFilter::All, answer(heard));
+        let reply = h.layer.serve(id, stub.clone()).await;
+        assert_eq!(stub.seen()[0].scope.sources(), SearchFilter::AudioOnly);
+        let value: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(value["data"]["sources"], "audio");
+        assert_eq!(value["data"]["items"][0]["source"], "mic");
+    }
+
+    #[tokio::test]
+    async fn a_capture_time_before_the_earliest_time_drops_the_whole_reply() {
+        let week = Limits {
+            max_age_days: Some(7),
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let id = setup.add(week).await;
+        let h = setup.load().await;
+        let earliest = NOON_MS - 7 * DAY_MS;
+        let mut still = item(Source::Screen, earliest + MINUTE_MS, "stood on screen");
+        still.captured_ms = Some(earliest - 1);
+        let items = vec![item(Source::Mic, NOON_MS, "fine words"), still];
+        let reply = h
+            .layer
+            .serve(id, StubRead::new(SearchFilter::All, answer(items)))
+            .await;
+        assert_eq!(code(&reply).as_deref(), Some("internal"));
+        assert!(!String::from_utf8_lossy(&reply).contains("fine words"));
+        assert_nothing_charged(&h, id).await;
+    }
+
+    /// The stub stands for storage. It raises the asked start to the scope's
+    /// earliest time.
+    #[tokio::test]
+    async fn a_range_from_before_the_earliest_time_returns_nothing_from_before_it() {
+        let week = Limits {
+            max_age_days: Some(7),
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let id = setup.add(week).await;
+        let h = setup.load().await;
+        let asked_from = NOON_MS - 10 * DAY_MS;
+        let stored = [
+            item(Source::Screen, NOON_MS - 10 * DAY_MS, "ten days"),
+            item(Source::Mic, NOON_MS - 8 * DAY_MS, "eight days"),
+            item(Source::Screen, NOON_MS - DAY_MS, "one day"),
+            item(Source::Mic, NOON_MS - MINUTE_MS, "a minute"),
+        ];
+        let stub = StubRead::new(SearchFilter::All, move |store| {
+            let from_ms = store
+                .earliest_ms()
+                .map_or(asked_from, |e| e.max(asked_from));
+            let items = stored
+                .iter()
+                .filter(|i| i.at_ms >= from_ms)
+                .cloned()
+                .collect();
+            let mut output = output_for(store, items);
+            output.covered.0 = from_ms;
+            Ok(output)
+        });
+        let reply = h.layer.serve(id, stub.clone()).await;
+        assert_eq!(
+            stub.seen()[0].scope.earliest_ms(),
+            Some(NOON_MS - 7 * DAY_MS)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        let texts: Vec<&str> = value["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, ["one day", "a minute"]);
+        assert_eq!(value["data"]["covered"]["from_ms"], NOON_MS - 7 * DAY_MS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_writes_no_entry_and_charges_nothing() {
+        let week = Limits {
+            max_age_days: Some(7),
+            ..ALL
+        };
+        let no_screen = Limits {
+            screen: false,
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let removed = setup.add(ALL).await;
+        let expired = setup.add_at(ALL, NOON_MS - EXPIRY_MS - 1).await;
+        let screen_off = setup.add(no_screen).await;
+        let open = setup.add(ALL).await;
+        let aged = setup.add(week).await;
+        let h = setup.load().await;
+        h.remove(removed).await;
+        let old = vec![item(Source::Screen, NOON_MS - 8 * DAY_MS, "old")];
+        let cases = [
+            (
+                removed,
+                StubRead::new(SearchFilter::All, answer(vec![])),
+                "removed",
+            ),
+            (
+                expired,
+                StubRead::new(SearchFilter::All, answer(vec![])),
+                "expired",
+            ),
+            (
+                screen_off,
+                StubRead::new(SearchFilter::ScreenOnly, answer(vec![])),
+                "source_off",
+            ),
+            (
+                open,
+                StubRead::new(SearchFilter::All, |_| Err(ReadError::BadRequest)),
+                "bad_request",
+            ),
+            (
+                open,
+                StubRead::new(SearchFilter::All, |_| Err(ReadError::TimedOut)),
+                "read_timed_out",
+            ),
+            (
+                aged,
+                StubRead::new(SearchFilter::All, answer(old)),
+                "internal",
+            ),
+        ];
+        for (id, read, expected) in cases {
+            let reply = h.layer.serve(id, read).await;
+            assert_eq!(code(&reply).as_deref(), Some(expected));
+        }
+        let held = Arc::clone(&h.layer.slot).try_acquire_owned().unwrap();
+        let reply = h
+            .layer
+            .serve(open, StubRead::new(SearchFilter::All, answer(vec![])))
+            .await;
+        assert_eq!(code(&reply).as_deref(), Some("busy"));
+        drop(held);
+        h.lock.set(LockReading::Locked);
+        let reply = h
+            .layer
+            .serve(open, StubRead::new(SearchFilter::All, answer(vec![])))
+            .await;
+        assert_eq!(code(&reply).as_deref(), Some("locked"));
+        for id in [removed, expired, screen_off, open, aged] {
+            assert_nothing_charged(&h, id).await;
+        }
+    }
 }
