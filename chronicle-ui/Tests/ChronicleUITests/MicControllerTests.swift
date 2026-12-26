@@ -86,6 +86,17 @@ private func eventually(_ condition: () -> Bool) async -> Bool {
     return condition()
 }
 
+/// Starts `body` in a main-actor task and returns once that task has begun.
+/// Every call it makes on the controller stays on the main actor, so by then
+/// the task has run up to its first real suspension, such as its enqueue.
+@MainActor
+private func started(_ body: @escaping @MainActor () async -> Void) async -> Task<Void, Never> {
+    var running = false
+    let task = Task { running = true; await body() }
+    #expect(await waitUntil { running })
+    return task
+}
+
 @Suite(.watchdog)
 @MainActor
 struct MicControllerTests {
@@ -445,10 +456,8 @@ struct MicControllerTests {
         // the user toggles again before the re-check runs.
         let first = Task { await mic.setEnabled(false) }
         #expect(await eventually { !daemon.log.isEmpty })
-        let check = Task { await mic.recheck() }
-        for _ in 0..<5 { await Task.yield() }
-        let second = Task { await mic.setEnabled(false) }
-        for _ in 0..<5 { await Task.yield() }
+        let check = await started { await mic.recheck() }
+        let second = await started { await mic.setEnabled(false) }
         daemon.release()
         await first.value; await check.value; await second.value
         // The re-check saw a newer user action, so it sent nothing of its own.
@@ -462,9 +471,8 @@ struct MicControllerTests {
         let mic = controller(daemon, pollLimit: 500)
         let toggle = Task { await mic.setEnabled(false) }
         #expect(await eventually { !daemon.log.isEmpty })
-        let a = Task { await mic.recheck() }
-        let b = Task { await mic.recheck() }
-        for _ in 0..<5 { await Task.yield() }
+        let a = await started { await mic.recheck() }
+        let b = await started { await mic.recheck() }
         daemon.release()
         await toggle.value; await a.value; await b.value
         // One status from the toggle, one from the single coalesced re-check.
@@ -572,8 +580,7 @@ struct MicControllerTests {
         let running = Task { await mic.recheck() }
         #expect(await eventually { daemon.log.contains("set(false)") })
         // The first re-check is past its start, so this one must not merge.
-        let next = Task { await mic.recheck() }
-        for _ in 0..<5 { await Task.yield() }
+        let next = await started { await mic.recheck() }
         daemon.release()
         await running.value; await next.value
         #expect(daemon.log.filter { $0 == "set(false)" }.count == 2)
@@ -1086,13 +1093,12 @@ struct MicControllerTests {
             },
             requestAccess: { true })
         let mic = MicController(daemon: daemon, permission: permission, inputDevice: { .present },
-                                pollInterval: .milliseconds(20), pollLimit: 50)
+                                pollInterval: .milliseconds(20), pollLimit: 500)
         Task { await mic.setEnabled(true) }
         #expect(await waitUntil { daemon.sets.count == 1 })
         var idle = false
-        Task { await mic.waitUntilIdle(); idle = true }
-        await Task.yield()
-        Task { await mic.recheck() }
+        _ = await started { await mic.waitUntilIdle(); idle = true }
+        _ = await started { await mic.recheck() }
         daemon.release()
         #expect(await waitUntil { reads.count == 2 })
         #expect(!idle, "returned when the toggle ended, before the recheck queued after it")
