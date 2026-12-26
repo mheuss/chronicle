@@ -845,6 +845,36 @@ mod tests {
         assert!(s.reader.search_at(&request, &scope(PLENTY), NOW).is_ok());
     }
 
+    #[test]
+    fn a_delete_during_a_search_changes_nothing() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("kettle"));
+        let search = || {
+            let request = find("kettle", T0, T0 + 1);
+            s.reader.search_at(&request, &scope(PLENTY), NOW).unwrap()
+        };
+        assert_eq!(search().items.len(), 1);
+        // Delete the match after its id is found and before its row is loaded.
+        let writer = Connection::open(s.dir.path().join("chronicle.db")).unwrap();
+        let hook = move |event: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(_, sql) = event
+                && sql.contains("snippet(")
+            {
+                writer.execute("DELETE FROM screenshots", []).unwrap();
+            }
+        };
+        let mut conn = s.reader.conn.lock().unwrap();
+        let traced = conn.as_mut().unwrap();
+        traced
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(hook))
+            .unwrap();
+        drop(conn);
+        assert_eq!(search().items.len(), 1);
+        assert!(search().items.is_empty(), "the delete must have run");
+    }
+
     #[tokio::test]
     async fn reads_use_no_pool_connection() {
         let dir = tempfile::tempdir().unwrap();
