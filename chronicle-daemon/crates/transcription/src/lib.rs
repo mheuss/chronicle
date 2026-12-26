@@ -1313,6 +1313,87 @@ mod tests {
         );
     }
 
+    /// A 440 Hz tone at 0.2 over sample indices `range`, with a 1 rad phase
+    /// offset.
+    fn tone_440(range: std::ops::Range<usize>) -> Vec<f32> {
+        range
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0 + 1.0).sin() * 0.2)
+            .collect()
+    }
+
+    fn encode_64k(samples: &[f32], app: opus::Application, path: &Path) {
+        chronicle_audio::OggOpusEncoder::new(64_000, app)
+            .encode_to_file(samples, path)
+            .unwrap();
+    }
+
+    /// Every packet of an Ogg/Opus file, headers included.
+    fn read_packets(path: &Path) -> Vec<ogg::Packet> {
+        let file = std::fs::File::open(path).unwrap();
+        let mut reader = PacketReader::new(std::io::BufReader::new(file));
+        let mut packets = Vec::new();
+        while let Some(p) = reader.read_packet().unwrap() {
+            packets.push(p);
+        }
+        packets
+    }
+
+    fn pre_skip_of(packets: &[ogg::Packet]) -> u64 {
+        u64::from(u16::from_le_bytes([
+            packets[0].data[10],
+            packets[0].data[11],
+        ]))
+    }
+
+    /// Writes `src`'s packets to `dst` with the granule positions the encoder
+    /// wrote before CHR-229: pre-skip plus 960 per packet, the last one included.
+    /// Returns the number of audio packets.
+    fn remux_with_whole_frame_granules(src: &Path, dst: &Path) -> usize {
+        use ogg::writing::{PacketWriteEndInfo, PacketWriter};
+        let packets = read_packets(src);
+        let pre_skip = pre_skip_of(&packets);
+        let file = std::fs::File::create(dst).unwrap();
+        let mut writer = PacketWriter::new(std::io::BufWriter::new(file));
+        for header in &packets[..2] {
+            writer
+                .write_packet(header.data.clone(), 1, PacketWriteEndInfo::EndPage, 0)
+                .unwrap();
+        }
+        let audio = &packets[2..];
+        for (k, p) in audio.iter().enumerate() {
+            let info = if k + 1 == audio.len() {
+                PacketWriteEndInfo::EndStream
+            } else {
+                PacketWriteEndInfo::NormalPacket
+            };
+            let granule = pre_skip + 960 * (k as u64 + 1);
+            writer
+                .write_packet(p.data.clone(), 1, info, granule)
+                .unwrap();
+        }
+        use std::io::Write;
+        writer.into_inner().flush().unwrap();
+        audio.len()
+    }
+
+    #[test]
+    fn an_old_layout_file_decodes_every_frame_less_pre_skip() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src.opus");
+        let old = dir.path().join("old.opus");
+        encode_64k(&tone_440(0..24_137), opus::Application::Voip, &src);
+        let frames = remux_with_whole_frame_granules(&src, &old);
+        let pre_skip = pre_skip_of(&read_packets(&old)) as usize;
+        assert_eq!(
+            decode_opus_mono(&old, 48_000).unwrap().len(),
+            frames * 960 - pre_skip
+        );
+        assert_eq!(
+            decode_opus_16k_mono(&old).unwrap().len(),
+            frames * 320 - pre_skip / 3
+        );
+    }
+
     #[test]
     fn manifest_covers_every_supported_variant() {
         for v in SUPPORTED_VARIANTS {
