@@ -90,7 +90,13 @@ fn apply_mic_intent(
             if read != PermissionRead::Unavailable {
                 settings::write_mic_setting(base_dir, false);
             }
-            log::info!("mic gate: refused start, permission={read:?}");
+            // An unavailable read repeats every tick while the helper fails,
+            // and the helper's own limited line covers it (ADR-029).
+            if read == PermissionRead::Unavailable {
+                log::debug!("mic gate: refused start, permission={read:?}");
+            } else {
+                log::info!("mic gate: refused start, permission={read:?}");
+            }
             GateOutcome {
                 reply: MicState::PermissionDenied,
                 status: MicState::Off,
@@ -177,6 +183,30 @@ pub(crate) async fn mic_off_then<T>(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn an_unavailable_read_does_not_log_a_refusal_at_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = FakeMic::new();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            apply_mic_intent(&audio, dir.path(), true, MicCause::SavedSetting, || {
+                PermissionRead::Unavailable
+            });
+        }
+        apply_mic_intent(&audio, dir.path(), true, MicCause::SavedSetting, || {
+            PermissionRead::Denied
+        });
+        let lines = log.take();
+        let infos = crate::test_log::matching(&lines, log::Level::Info, "mic gate: refused start");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(infos[0].text, "mic gate: refused start, permission=Denied");
+        assert_eq!(
+            crate::test_log::matching(&lines, log::Level::Debug, "mic gate: refused start").len(),
+            200
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
 
     /// Records each call. Answers an enable with `start`, and a stop or a
     /// drop with `stop`.

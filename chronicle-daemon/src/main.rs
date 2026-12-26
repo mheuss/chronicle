@@ -63,25 +63,52 @@ use crate::stall_watch::StallCheck;
 async fn retention_for_snapshot(
     storage: &Storage,
     previous: Option<chronicle_ipc::Retention>,
+    log: &crate::limited_log::LimitedLog,
 ) -> Option<chronicle_ipc::Retention> {
     match storage.retention().await {
-        Ok(r) => Some(r),
+        Ok(r) => {
+            log.recovered(format_args!("status: retention_days reads again"));
+            Some(r)
+        }
         Err(e) => match previous {
             Some(known) => {
-                log::warn!(
-                    "status: reading retention_days failed, keeping the last \
-                     known value ({known:?}): {e}"
+                log.failed(
+                    log::Level::Warn,
+                    format_args!(
+                        "status: reading retention_days failed, keeping the last \
+                         known value ({known:?}): {}",
+                        e.for_log()
+                    ),
                 );
                 Some(known)
             }
             None => {
-                log::warn!(
-                    "status: reading retention_days failed with no previous \
-                     value; reporting it as unknown: {e}"
+                log.failed(
+                    log::Level::Warn,
+                    format_args!(
+                        "status: reading retention_days failed with no previous \
+                         value; reporting it as unknown: {}",
+                        e.for_log()
+                    ),
                 );
                 None
             }
         },
+    }
+}
+
+/// Limiters for the 30 s status refresh (ADR-029).
+struct StatusLogs {
+    refresh: crate::limited_log::LimitedLog,
+    retention: crate::limited_log::LimitedLog,
+}
+
+impl Default for StatusLogs {
+    fn default() -> Self {
+        Self {
+            refresh: crate::limited_log::LimitedLog::new(module_path!()),
+            retention: crate::limited_log::LimitedLog::new(module_path!()),
+        }
     }
 }
 
@@ -113,13 +140,14 @@ async fn sweep_then_refresh_status(
         Err(e) => log::error!("Startup orphan sweep failed: {e}"),
     }
 
+    let logs = StatusLogs::default();
     let mut ticker = tokio::time::interval(Duration::from_secs(30));
     loop {
         tokio::select! {
             // So a shutdown during the sweep doesn't start a walk.
             biased;
             _ = cancel.cancelled() => break,
-            _ = ticker.tick() => refresh_storage_status(&storage, &snapshot, &retention_lock).await,
+            _ = ticker.tick() => refresh_storage_status(&storage, &snapshot, &retention_lock, &logs).await,
         }
     }
 }
@@ -129,11 +157,19 @@ async fn refresh_storage_status(
     storage: &Storage,
     snapshot: &ArcSwap<ipc_handler::StorageStatusSnapshot>,
     retention_lock: &tokio::sync::Mutex<()>,
+    logs: &StatusLogs,
 ) {
     storage.refresh_media_total().await;
     match storage.status().await {
-        Ok(s) => publish_storage_status(storage, snapshot, retention_lock, s).await,
-        Err(e) => log::warn!("storage status refresh failed: {e}"),
+        Ok(s) => {
+            logs.refresh
+                .recovered(format_args!("storage status refreshes again"));
+            publish_storage_status(storage, snapshot, retention_lock, s, &logs.retention).await
+        }
+        Err(e) => logs.refresh.failed(
+            log::Level::Warn,
+            format_args!("storage status refresh failed: {}", e.for_log()),
+        ),
     }
 }
 
@@ -147,13 +183,14 @@ async fn publish_storage_status(
     snapshot: &ArcSwap<ipc_handler::StorageStatusSnapshot>,
     retention_lock: &tokio::sync::Mutex<()>,
     s: chronicle_storage::StorageStatus,
+    retention_log: &crate::limited_log::LimitedLog,
 ) {
     let _held = retention_lock.lock().await;
     // Fall back to what is already published rather than to the default: a
     // transient read failure must not flip a configured 90 to 30 and back on
     // the next tick.
     let previous = snapshot.load().retention;
-    let retention = retention_for_snapshot(storage, previous).await;
+    let retention = retention_for_snapshot(storage, previous, retention_log).await;
     snapshot.store(Arc::new(ipc_handler::StorageStatusSnapshot {
         db_size_bytes: s.db_size_bytes,
         total_disk_usage_bytes: s.total_disk_usage_bytes,
@@ -837,7 +874,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 screenshot_count: s.screenshot_count,
                 audio_segment_count: s.audio_segment_count,
                 oldest_entry_ms: s.oldest_entry,
-                retention: retention_for_snapshot(&storage, None).await,
+                retention: retention_for_snapshot(
+                    &storage,
+                    None,
+                    &crate::limited_log::LimitedLog::new(module_path!()),
+                )
+                .await,
             },
             Err(e) => {
                 // `status()` failing says nothing about the retention setting,
@@ -847,7 +889,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 // otherwise be served that claim for up to one refresh period.
                 log::warn!("initial storage status read failed: {e}");
                 crate::ipc_handler::StorageStatusSnapshot {
-                    retention: retention_for_snapshot(&storage, None).await,
+                    retention: retention_for_snapshot(
+                        &storage,
+                        None,
+                        &crate::limited_log::LimitedLog::new(module_path!()),
+                    )
+                    .await,
                     ..Default::default()
                 }
             }
@@ -2176,6 +2223,84 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_status_failure_logs_once_then_its_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = super::Storage::open(config).await.unwrap();
+        let snapshot =
+            super::ArcSwap::from_pointee(super::ipc_handler::StorageStatusSnapshot::default());
+        let lock = tokio::sync::Mutex::new(());
+        let logs = StatusLogs::default();
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE screenshots RENAME TO hidden_shots")
+            .unwrap();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            super::refresh_storage_status(&storage, &snapshot, &lock, &logs).await;
+        }
+        db.execute_batch("ALTER TABLE hidden_shots RENAME TO screenshots")
+            .unwrap();
+        super::refresh_storage_status(&storage, &snapshot, &lock, &logs).await;
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "storage status refresh failed");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(warns[0].text, "storage status refresh failed: Unknown");
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "storage status refreshes again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "storage status refreshes again after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_retention_read_failure_logs_once_then_its_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = super::Storage::open(config).await.unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE config RENAME TO hidden_config")
+            .unwrap();
+        let limit = crate::limited_log::LimitedLog::new(module_path!());
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            super::retention_for_snapshot(&storage, None, &limit).await;
+        }
+        db.execute_batch("ALTER TABLE hidden_config RENAME TO config")
+            .unwrap();
+        super::retention_for_snapshot(&storage, None, &limit).await;
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "reading retention_days failed");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            "status: reading retention_days failed with no previous value; \
+             reporting it as unknown: Unknown"
+        );
+        let infos = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "status: retention_days reads again",
+        );
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "status: retention_days reads again after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
     #[tokio::test]
     async fn a_status_refresh_corrects_the_disk_use_after_a_cleanup() {
         let dir = tempfile::tempdir().unwrap();
@@ -2192,15 +2317,15 @@ mod tests {
             s.total_disk_usage_bytes - s.db_size_bytes
         };
 
-        super::refresh_storage_status(&storage, &snapshot, &lock).await;
+        super::refresh_storage_status(&storage, &snapshot, &lock, &StatusLogs::default()).await;
         assert_eq!(media_bytes(), 0);
         let path = storage.allocate_screenshot_path(1_000, "1").await.unwrap();
         std::fs::write(path, [0u8; 50]).unwrap();
-        super::refresh_storage_status(&storage, &snapshot, &lock).await;
+        super::refresh_storage_status(&storage, &snapshot, &lock, &StatusLogs::default()).await;
         assert_eq!(media_bytes(), 0, "nothing was stale");
 
         storage.run_cleanup().await.unwrap();
-        super::refresh_storage_status(&storage, &snapshot, &lock).await;
+        super::refresh_storage_status(&storage, &snapshot, &lock, &StatusLogs::default()).await;
         assert_eq!(media_bytes(), 50);
     }
 
@@ -2229,7 +2354,16 @@ mod tests {
                 Arc::clone(&snapshot),
                 Arc::clone(&lock),
             );
-            async move { super::publish_storage_status(&storage, &snapshot, &lock, status).await }
+            async move {
+                super::publish_storage_status(
+                    &storage,
+                    &snapshot,
+                    &lock,
+                    status,
+                    &crate::limited_log::LimitedLog::new(module_path!()),
+                )
+                .await
+            }
         });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!refresh.is_finished(), "the refresh must wait for the lock");
@@ -2272,7 +2406,16 @@ mod tests {
                 Arc::clone(&snapshot),
                 Arc::clone(&lock),
             );
-            async move { super::publish_storage_status(&storage, &snapshot, &lock, status).await }
+            async move {
+                super::publish_storage_status(
+                    &storage,
+                    &snapshot,
+                    &lock,
+                    status,
+                    &crate::limited_log::LimitedLog::new(module_path!()),
+                )
+                .await
+            }
         });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         snapshot.store(Arc::new(with(90)));
