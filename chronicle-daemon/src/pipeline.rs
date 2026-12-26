@@ -1247,6 +1247,10 @@ done"#,
             crate::test_log::matching(&lines, log::Level::Error, "Failed to store the OCR outcome");
         assert_eq!(errors.len(), 1, "{lines:#?}");
         assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        assert_eq!(
+            errors[0].text,
+            format!("Failed to store the OCR outcome for screenshot {row}: ConstraintViolation")
+        );
         let infos =
             crate::test_log::matching(&lines, log::Level::Info, "OCR outcomes are stored again");
         assert_eq!(infos.len(), 1, "{lines:#?}");
@@ -2042,6 +2046,10 @@ done"#,
             crate::test_log::matching(&lines, log::Level::Error, "Failed to process frame");
         assert_eq!(errors.len(), 1, "{lines:#?}");
         assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        assert_eq!(
+            errors[0].text,
+            "Failed to process frame (display=1, ts=0): PermissionDenied"
+        );
         assert_eq!(errors[0].target, "chronicle_daemon::pipeline");
         let infos = crate::test_log::matching(&lines, log::Level::Info, "frames are stored again");
         assert_eq!(infos.len(), 1, "{lines:#?}");
@@ -2078,6 +2086,10 @@ done"#,
         let warns = crate::test_log::matching(&lines, log::Level::Warn, "staged screenshot");
         assert_eq!(warns.len(), 1, "{lines:#?}");
         assert!(!warns[0].text.contains('/'), "{}", warns[0].text);
+        assert_eq!(
+            warns[0].text,
+            "failed to delete a staged screenshot: PermissionDenied"
+        );
         let infos = crate::test_log::matching(
             &lines,
             log::Level::Info,
@@ -2432,6 +2444,108 @@ done"#,
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_transcribe_loop_limits_lines_across_jobs() {
+        let (storage, good_row, good_path, dir) = persist_segment_with_opus().await;
+        let storage = Arc::new(storage);
+        let mut missing = Vec::new();
+        for i in 0..200 {
+            let path = dir.path().join(format!("missing-{i}.opus"));
+            missing.push((insert_pending_row(&storage, &path).await, path));
+        }
+        let handle = handle_with(base_engine("hi"));
+        let (tx, rx) = mpsc::channel(256);
+        let log = crate::test_log::start();
+        let loop_handle = tokio::spawn(transcribe_loop(
+            Arc::clone(&handle),
+            Arc::clone(&storage),
+            rx,
+            no_backfill(),
+            never_stop(),
+        ));
+        for (row_id, audio_path) in missing {
+            tx.send(crate::pipeline::sinks::TranscriptionJob { row_id, audio_path })
+                .await
+                .unwrap();
+        }
+        tx.send(crate::pipeline::sinks::TranscriptionJob {
+            row_id: good_row,
+            audio_path: good_path,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        loop_handle.await.unwrap();
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "transcription failed for segment");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        exact_info(
+            &lines,
+            "transcription works again",
+            "transcription works again after 200 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_live_check_logs_once_and_recovers_on_the_next_check() {
+        let (storage, row, path, dir) = persist_segment_with_opus().await;
+        let storage = Arc::new(storage);
+        let handle = handle_with(base_engine("hi"));
+        let db = raw_connection(&dir);
+        db.execute_batch("ALTER TABLE audio_segments RENAME TO hidden_segments")
+            .unwrap();
+        let (tx, rx) = mpsc::channel(256);
+        let log = crate::test_log::start();
+        let loop_handle = tokio::spawn(transcribe_loop(
+            Arc::clone(&handle),
+            Arc::clone(&storage),
+            rx,
+            no_backfill(),
+            never_stop(),
+        ));
+        for _ in 0..200 {
+            tx.send(crate::pipeline::sinks::TranscriptionJob {
+                row_id: row,
+                audio_path: path.clone(),
+            })
+            .await
+            .unwrap();
+        }
+        // Wait for the loop to drain the failing jobs before the table returns.
+        while tx.capacity() < tx.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let while_failing = log.take();
+        db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
+            .unwrap();
+        tx.send(crate::pipeline::sinks::TranscriptionJob {
+            row_id: row,
+            audio_path: path.clone(),
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        loop_handle.await.unwrap();
+        let mut lines = while_failing;
+        lines.extend(log.take());
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "before transcribing");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            format!("could not check segment {row} before transcribing: Unknown")
+        );
+        exact_info(
+            &lines,
+            "segments can be checked again",
+            "segments can be checked again after 200 failures",
+        );
+    }
+
     fn exact_info(lines: &[crate::test_log::Line], needle: &str, text: &str) {
         let infos = crate::test_log::matching(lines, log::Level::Info, needle);
         assert_eq!(infos.len(), 1, "{lines:#?}");
@@ -2499,15 +2613,21 @@ done"#,
         let engine: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(PanicsWithAPath);
         let logs = TranscribeLogs::default();
         let log = crate::test_log::start();
-        process_job(engine, &storage, &logs, row, path, None).await;
+        process_job(engine, &storage, &logs, row, path.clone(), None).await;
+        let good: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(base_engine("hi"));
+        process_job(good, &storage, &logs, row, path, None).await;
         let lines = log.take();
         let errors =
             crate::test_log::matching(&lines, log::Level::Error, "transcription task failed");
         assert_eq!(errors.len(), 1, "{lines:#?}");
-        assert!(
-            errors[0].text.ends_with("it panicked"),
-            "{}",
-            errors[0].text
+        assert_eq!(
+            errors[0].text,
+            format!("transcription task failed for segment {row}: it panicked")
+        );
+        exact_info(
+            &lines,
+            "transcription works again",
+            "transcription works again after 1 failures",
         );
         crate::test_log::assert_no_path(&lines);
     }
@@ -2557,6 +2677,12 @@ done"#,
         );
         assert_eq!(errors.len(), 1, "{lines:#?}");
         assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        assert_eq!(
+            errors[0].text,
+            format!(
+                "failed to record transcription attempt for segment {row}: ConstraintViolation"
+            )
+        );
         exact_info(
             &lines,
             "transcription attempts are recorded again",
@@ -2607,6 +2733,10 @@ done"#,
         );
         assert_eq!(errors.len(), 1, "{lines:#?}");
         assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        assert_eq!(
+            errors[0].text,
+            format!("failed to record transcription result for segment {row}: ConstraintViolation")
+        );
         exact_info(
             &lines,
             "transcription results are stored again",
@@ -2634,6 +2764,10 @@ done"#,
         let warns = crate::test_log::matching(&lines, log::Level::Warn, "could not check segment");
         assert_eq!(warns.len(), 1, "{lines:#?}");
         assert!(!warns[0].text.contains('/'), "{}", warns[0].text);
+        assert_eq!(
+            warns[0].text,
+            format!("backfill could not check segment {row}: Unknown")
+        );
         exact_info(
             &lines,
             "segments can be checked again",
