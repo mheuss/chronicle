@@ -587,7 +587,7 @@ struct TranscriptFollowFetchTests {
         f.connectionChanged(true)
         await inFlight.release()
         #expect(await waitUntil { asked.durations.count == 2 && !gate.busy })
-        #expect(asked.durations.contains(TranscriptFollow.lossRetryDelay))
+        #expect(asked.durations == [TranscriptFollow.loadingDelay, TranscriptFollow.lossRetryDelay])
         #expect(texts.calls == [2])
         await timers.release()
         #expect(await waitUntil { f.blocks.first { $0.ref == Made.ref(s) }?.answer == .text("made-up words") })

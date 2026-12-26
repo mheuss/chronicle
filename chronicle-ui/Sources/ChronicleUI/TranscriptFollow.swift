@@ -301,7 +301,7 @@ final class TranscriptFollow {
     }
 
     private func startFetch() {
-        guard !closed, isConnected(), let block = nextWaiting() else {
+        guard isConnected(), let block = nextWaiting() else {
             gate.release()
             return
         }
@@ -339,10 +339,10 @@ final class TranscriptFollow {
         askForSlot()
     }
 
-    /// Asks again after `lossRetryDelay`. A reconnect that lands while the
-    /// failed fetch is still in flight asks nothing, because `inFlight` is set,
-    /// so this timer asks then. It also spaces out asks while the session goes
-    /// down.
+    /// Asks again after `lossRetryDelay`. A reconnect that lands while a fetch
+    /// is in flight asks nothing, because `inFlight` is set. If that fetch then
+    /// fails with a lost connection, this timer asks. It also spaces out asks
+    /// while the session goes down.
     private func retryAfterLoss() {
         guard !lossRetryPending else { return }
         lossRetryPending = true
