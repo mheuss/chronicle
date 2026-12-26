@@ -104,18 +104,24 @@ pub fn same_line(a: &str, b: &str) -> bool {
     Key::new(a).key == Key::new(b).key
 }
 
+/// Whether a line is long enough to be left out as half-typed.
+fn can_be_half_typed(text: &str) -> bool {
+    text.chars().filter(|c| c.is_alphanumeric()).count() >= MIN_TYPED
+}
+
 /// Whether `short` is `long` before it was typed to its end.
-fn is_half_typed(short: &str, long: &str) -> bool {
-    if short.chars().filter(|c| c.is_alphanumeric()).count() < MIN_TYPED {
-        return false;
-    }
-    let (s, l) = (Key::new(short), Key::new(long));
+fn is_half_typed((short, s): &(&str, Key), (long, l): &(&str, Key)) -> bool {
     if s.key.len() >= l.key.len() || !l.key.starts_with(&s.key) {
         return false;
     }
-    let next = long[l.ends[s.ends.len() - 1]..].chars().next();
+    let mut rest = long[l.ends[s.ends.len() - 1]..].chars();
     let number_goes_on = short.trim_end().ends_with(char::is_numeric)
-        && next.is_some_and(|c| c.is_numeric() || c == ',' || c == '.');
+        && match rest.next() {
+            Some(' ' | '\u{a0}' | '\u{202f}' | '\'' | '’') => {
+                rest.next().is_some_and(char::is_numeric)
+            }
+            next => next.is_some_and(|c| c.is_numeric() || c == ',' || c == '.'),
+        };
     !number_goes_on
 }
 
@@ -466,7 +472,7 @@ impl LineRepeats {
             places.iter().flatten().count() * 2 >= nearest.ids.len().max(lines.ids.len())
         });
         let in_group = group.nearest(side).cloned();
-        let nearest = group.nearest_time(side);
+        let nearest_at = group.nearest_time(side);
 
         let number = self.taken.len();
         let pictures = if same_screen || group.times.is_empty() {
@@ -475,31 +481,49 @@ impl LineRepeats {
             &*group
         };
         let mut new = pictures.new_lines(&lines, picture.at, side, known);
+        if side == Side::After {
+            // A line that was taken back as half-typed is on screen again.
+            for (new, id) in new.iter_mut().zip(&lines.ids) {
+                *new |= display.given.get(id).is_none_or(VecDeque::is_empty);
+            }
+        }
         // Of two pictures of the same time, neither is the later one, so no line
         // was typed on.
-        let in_group = in_group.filter(|_| nearest != Some(picture.at));
+        let next = in_group.filter(|_| nearest_at != Some(picture.at));
+        let next = next.unwrap_or_default();
         let mut removed = Vec::new();
-        // The shorter lines this picture replaced. Each is replaced once.
-        let mut replaced = Vec::new();
-        for (i, &id) in lines.ids.iter().enumerate() {
-            let (true, Some(next)) = (new[i], &in_group) else {
-                continue;
-            };
-            match side {
-                Side::Before => {
-                    let longer = |l: &Rc<str>| is_half_typed(&lines.text[i], l);
-                    new[i] = next.has(id) || !next.text.iter().any(longer);
+        match side {
+            Side::Before => {
+                let shorts: Vec<usize> = (0..new.len())
+                    .filter(|&i| new[i] && !next.has(lines.ids[i]))
+                    .filter(|&i| can_be_half_typed(&lines.text[i]))
+                    .collect();
+                if !shorts.is_empty() {
+                    let longs: Vec<_> = next.text.iter().map(|t| (&**t, Key::new(t))).collect();
+                    for i in shorts {
+                        let short = (&*lines.text[i], Key::new(&lines.text[i]));
+                        new[i] = !longs.iter().any(|long| is_half_typed(&short, long));
+                    }
                 }
-                Side::After => {
-                    for (j, short) in next.text.iter().enumerate() {
-                        let id = next.ids[j];
-                        if lines.has(id)
-                            || replaced.contains(&id)
-                            || !is_half_typed(short, &lines.text[i])
-                        {
+            }
+            Side::After => {
+                let mut shorts: Vec<(u32, &Rc<str>)> = (next.ids.iter().copied())
+                    .zip(&next.text)
+                    .filter(|(id, text)| !lines.has(*id) && can_be_half_typed(text))
+                    .collect();
+                // Each is replaced once.
+                shorts.sort_by_key(|s| s.0);
+                shorts.dedup_by_key(|s| s.0);
+                if !shorts.is_empty() {
+                    let longs: Vec<_> = (lines.text.iter().zip(&new))
+                        .filter(|(_, new)| **new)
+                        .map(|(t, _)| (&**t, Key::new(t)))
+                        .collect();
+                    for (id, text) in shorts {
+                        let short = (&**text, Key::new(text));
+                        if !longs.iter().any(|long| is_half_typed(&short, long)) {
                             continue;
                         }
-                        replaced.push(id);
                         let Some(given) = display.given.get_mut(&id) else {
                             continue;
                         };
@@ -1135,7 +1159,10 @@ mod tests {
             ("Invoice total: 150", "Invoice total: 150.5"),
             ("Invoice total: 150", "Invoice total: 150,000"),
             ("Invoice total: １５０", "Invoice total: １５００"),
-            ("status ok", "status ok now"),
+            ("Invoice total: 150", "Invoice total: 150 000"),
+            ("Invoice total: 150", "Invoice total: 150'000"),
+            ("• Invoice  total: 150", "Invoice total: 1500"),
+            ("status is", "status is ok"),
         ] {
             let list = [(0, short), (2, long)];
             assert_eq!(texts(&forward(&shots(&list))), [short, long]);
@@ -1143,12 +1170,111 @@ mod tests {
         let list = [(0, "Invoice total: 150"), (2, "Invoice total: 150 paid")];
         let given = forward(&shots(&list));
         assert_eq!(texts(&given), ["", "Invoice total: 150 paid"]);
+        let list = [(0, "send the report"), (2, "send the report, please")];
+        assert_eq!(texts(&forward(&shots(&list)))[0], "");
     }
 
     #[test]
     fn a_half_typed_line_that_is_still_there_stays() {
         let list = shots(&[(0, "send the rep"), (2, "send the rep\nsend the report")]);
         assert_eq!(texts(&forward(&list))[0], "send the rep");
+    }
+
+    #[test]
+    fn a_line_of_ten_letters_can_be_half_typed() {
+        for (short, long, first) in [
+            ("abcdefghi", "abcdefghi jk", "abcdefghi"),
+            ("abcdefghij", "abcdefghij k", ""),
+        ] {
+            let list = [(0, short), (2, long)];
+            assert_eq!(texts(&forward(&shots(&list))), [first, long]);
+        }
+    }
+
+    #[test]
+    fn a_short_line_that_comes_back_is_given() {
+        let list = shots(&[
+            (0, "Deploy finished"),
+            (2, "Deploy finished with errors"),
+            (4, "Deploy finished"),
+            (600, "Deploy finished"),
+        ]);
+        let errors = "Deploy finished with errors";
+        assert_eq!(texts(&forward(&list)), ["", errors, "Deploy finished", ""]);
+        let mut lines = LineRepeats::new();
+        lines.take(list[1], Side::After);
+        lines.take(list[0], Side::Before);
+        lines.take(list[2], Side::After);
+        assert_eq!(lines.text(1), None);
+        assert_eq!(lines.text(2).as_deref(), Some("Deploy finished"));
+    }
+
+    #[test]
+    fn a_line_of_another_window_is_not_half_typed() {
+        let mut list = shots(&[(0, "send the rep"), (2, "send the report")]);
+        list[1].title = "Other";
+        for side in [Side::After, Side::Before] {
+            let given = give(&list, side);
+            assert_eq!(
+                texts(&given),
+                ["send the rep", "send the report"],
+                "{side:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_half_typed_line_that_stands_twice_is_replaced_twice() {
+        let list = shots(&[
+            (0, "send the rep\nx\nsend the rep"),
+            (2, "x\nsend the report"),
+        ]);
+        let mut lines = LineRepeats::new();
+        lines.take(list[0], Side::After);
+        let change = lines.take(list[1], Side::After);
+        assert_eq!(change.changed().collect::<Vec<_>>(), [0, 0]);
+        assert_eq!(lines.text(0).as_deref(), Some("send the rep\nx\n…"));
+    }
+
+    #[test]
+    fn a_line_that_is_still_there_is_not_half_typed() {
+        let list = shots(&[
+            (0, "Notes\nsend the rep"),
+            (2, "Notes\nx\nsend the rep\nsend the report"),
+        ]);
+        let given = give(&list, Side::Before);
+        assert_eq!(texts(&given)[0], "Notes\nsend the rep");
+    }
+
+    #[test]
+    fn a_half_typed_line_is_only_taken_back_from_the_latest_item() {
+        let list = shots(&[
+            (0, "send the rep"),
+            (2, "Mail"),
+            (100, "send the rep\nx\nsend the rep"),
+            (102, "x\nsend the report"),
+        ]);
+        assert_eq!(texts(&forward(&list))[0], "send the rep");
+    }
+
+    #[test]
+    fn undo_takes_back_the_last_pictures_first() {
+        let mut list = shots(&[
+            (0, "Notes\nzz\nsend the report"),
+            (2, "Notes\nsend the report"),
+            (2, "Notes\nzz\nsend the report now"),
+        ]);
+        list[1].title = "Other";
+        let mut lines = LineRepeats::new();
+        lines.take(list[0], Side::After);
+        let before = lines.text(0);
+        let changes = vec![
+            lines.take(list[1], Side::After),
+            lines.take(list[2], Side::After),
+        ];
+        let given = lines.undo(changes);
+        assert_eq!(given.text(0), before);
+        assert_eq!((given.text(1), given.text(2)), (None, None));
     }
 
     #[test]
@@ -1279,6 +1405,46 @@ mod tests {
             nothing > 1_000 && something > 1_000,
             "{nothing}, {something}"
         );
+    }
+
+    #[test]
+    fn a_typed_line_is_only_left_out_for_a_longer_one_after_it() {
+        let whole = "send the report to everyone";
+        let mut below = random();
+        for _ in 0..2_000 {
+            let screens: Vec<String> = (0..8)
+                .map(|_| {
+                    let typed = |n: u64| &whole[..12 + 5 * n as usize];
+                    let above = ["Notes", "Mail"][below(2) as usize];
+                    format!("{above}\n{}\n{}", typed(below(4)), typed(below(4)))
+                })
+                .collect();
+            let pairs: Vec<_> = (0..).step_by(2).zip(screens.iter().map(|s| &**s)).collect();
+            let list = shots(&pairs);
+            let mut lines = LineRepeats::new();
+            let (mut first, mut last) = (4, 4);
+            let mut numbers = [0; 8];
+            while first > 0 || last < 8 {
+                if first == 0 || (last < 8 && below(2) == 0) {
+                    numbers[last] = lines.take(list[last], Side::After).picture;
+                    last += 1;
+                } else {
+                    first -= 1;
+                    numbers[first] = lines.take(list[first], Side::Before).picture;
+                }
+            }
+            let given = numbers.map(|n| lines.text(n).unwrap_or_default());
+            for (i, screen) in screens.iter().enumerate() {
+                for line in screen.lines() {
+                    let same = given.iter().flat_map(|g| g.lines()).any(|g| g == line);
+                    let mut later = given[i + 1..].iter().flat_map(|g| g.lines());
+                    assert!(
+                        same || later.any(|g| g.starts_with(line)),
+                        "{line:?} of picture {i} in {screens:?} gave {given:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
