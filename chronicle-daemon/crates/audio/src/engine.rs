@@ -431,27 +431,26 @@ fn run_encoding_loop(
         segment_tx,
     );
 
+    let mut mic_failing = false;
+    let mut sys_failing = false;
     // Process messages until the channel disconnects.
     while let Ok(msg) = buffer_rx.recv() {
         match msg {
             AudioMessage::Buffer(buf) => {
-                let acc = match buf.source {
-                    AudioSource::Microphone => &mut mic_acc,
-                    AudioSource::System => &mut sys_acc,
+                let (acc, failing) = match buf.source {
+                    AudioSource::Microphone => (&mut mic_acc, &mut mic_failing),
+                    AudioSource::System => (&mut sys_acc, &mut sys_failing),
                 };
-                if let Err(e) = acc.push(&buf.samples, buf.timestamp_ms) {
-                    log::error!("encoding error for {}: {e}", buf.source.as_str());
-                }
+                let result = acc.push(&buf.samples, buf.timestamp_ms);
+                note_encoding(failing, buf.source, &result);
             }
             AudioMessage::FlushMic => {
-                if let Err(e) = mic_acc.flush() {
-                    log::error!("failed to flush mic accumulator on request: {e}");
-                }
+                let result = mic_acc.flush();
+                note_encoding(&mut mic_failing, AudioSource::Microphone, &result);
             }
             AudioMessage::FlushSystem => {
-                if let Err(e) = sys_acc.flush() {
-                    log::error!("failed to flush system accumulator on request: {e}");
-                }
+                let result = sys_acc.flush();
+                note_encoding(&mut sys_failing, AudioSource::System, &result);
             }
         }
     }
@@ -465,10 +464,43 @@ fn run_encoding_loop(
     }
 }
 
+/// Logs when a source's encoding starts or stops failing. Returns whether it
+/// logged.
+fn note_encoding(failing: &mut bool, source: AudioSource, result: &crate::Result<usize>) -> bool {
+    match result {
+        Err(e) if !*failing => {
+            *failing = true;
+            log::error!(
+                "encoding error for {}: {e}; later failures aren't logged until a segment encodes",
+                source.as_str()
+            );
+            true
+        }
+        Ok(sent) if *sent > 0 && *failing => {
+            *failing = false;
+            log::info!("encoding works again for {}", source.as_str());
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::handler::AudioBuffer;
+
+    #[test]
+    fn encoding_logs_when_a_run_starts_and_when_it_ends() {
+        let mut failing = false;
+        let err = || Err(crate::AudioError::Encoding("disk full".into()));
+        assert!(note_encoding(&mut failing, AudioSource::System, &err()));
+        assert!(!note_encoding(&mut failing, AudioSource::System, &err()));
+        assert!(!note_encoding(&mut failing, AudioSource::System, &Ok(0)));
+        assert!(note_encoding(&mut failing, AudioSource::System, &Ok(1)));
+        assert!(!note_encoding(&mut failing, AudioSource::System, &Ok(1)));
+        assert!(note_encoding(&mut failing, AudioSource::System, &err()));
+    }
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
