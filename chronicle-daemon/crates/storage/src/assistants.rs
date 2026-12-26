@@ -256,7 +256,7 @@ fn log_entry(r: &Row<'_>) -> rusqlite::Result<ReadLogEntry> {
 pub struct AssistPruneStats {
     /// Read-log entries.
     pub entries: u64,
-    /// The ids of the removed assistants that had no entries left, in order.
+    /// The ids of the removed assistants that had no entries left, in id order.
     pub assistant_ids: Vec<i64>,
 }
 
@@ -470,7 +470,7 @@ mod tests {
 
         assert!(
             storage
-                .set_assistant_limits(a, Some(2), false, true, false)
+                .set_assistant_limits(a, None, false, true, false)
                 .await
                 .unwrap()
         );
@@ -482,7 +482,7 @@ mod tests {
         );
         assert_eq!(
             limits(&row(&storage, a).await),
-            (Some(2), false, true, false),
+            (None, false, true, false),
             "a, changed"
         );
         assert_eq!(
@@ -662,8 +662,8 @@ mod tests {
             "one assistant's page is newest first too"
         );
 
-        let mine_first = page(&storage, Some(id), None, 2).await;
-        let mine_rest = page(&storage, Some(id), Some(mine_first[1]), 10).await;
+        let mine_first = page(&storage, Some(id), None, 1).await;
+        let mine_rest = page(&storage, Some(id), Some(mine_first[0]), 10).await;
         assert_eq!(
             [mine_first, mine_rest].concat(),
             mine_all,
@@ -877,5 +877,70 @@ mod tests {
             .map(|r| r.id)
             .collect();
         assert_eq!(ids, [used, listed]);
+    }
+
+    /// Writes one row straight into `assistants`, past the row functions.
+    fn insert_raw(
+        storage: &Storage,
+        max_age_days: Option<i64>,
+        screen: i64,
+        audio: i64,
+        allow_locked: i64,
+    ) -> rusqlite::Result<usize> {
+        storage.pool.get().unwrap().execute(
+            "INSERT INTO assistants
+             (name, token_hash, added_at, max_age_days, screen, audio, allow_locked)
+             VALUES ('raw', randomblob(32), 1, ?1, ?2, ?3, ?4)",
+            params![max_age_days, screen, audio, allow_locked],
+        )
+    }
+
+    fn refused_by(result: rusqlite::Result<usize>, extended_code: i32) -> bool {
+        matches!(result, Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.extended_code == extended_code)
+    }
+
+    #[tokio::test]
+    async fn the_table_refuses_a_screen_flag_other_than_0_or_1() {
+        let (_dir, storage) = open().await;
+        let result = insert_raw(&storage, None, 2, 1, 0);
+        assert!(refused_by(result, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK));
+    }
+
+    #[tokio::test]
+    async fn the_table_refuses_an_audio_flag_other_than_0_or_1() {
+        let (_dir, storage) = open().await;
+        let result = insert_raw(&storage, None, 1, -1, 0);
+        assert!(refused_by(result, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK));
+    }
+
+    #[tokio::test]
+    async fn the_table_refuses_an_allow_locked_flag_other_than_0_or_1() {
+        let (_dir, storage) = open().await;
+        let result = insert_raw(&storage, None, 1, 1, 7);
+        assert!(refused_by(result, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK));
+    }
+
+    #[tokio::test]
+    async fn the_table_refuses_a_max_age_below_1_and_sets_no_upper_bound() {
+        let (_dir, storage) = open().await;
+        let result = insert_raw(&storage, Some(0), 1, 1, 0);
+        assert!(refused_by(result, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK));
+        assert_eq!(insert_raw(&storage, Some(1), 1, 1, 0).unwrap(), 1);
+        assert_eq!(insert_raw(&storage, Some(100_000), 0, 0, 1).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_read_log_refuses_an_entry_for_an_unknown_assistant() {
+        let (_dir, storage) = open().await;
+        let result = storage.pool.get().unwrap().execute(
+            "INSERT INTO assist_reads (assistant_id, at, tool, result_count, tokens)
+             VALUES (999, 1, 'search', 0, 1)",
+            [],
+        );
+        assert!(refused_by(
+            result,
+            rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+        ));
     }
 }
