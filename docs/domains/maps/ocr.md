@@ -7,6 +7,7 @@
 ## Boundary
 
 - inside: splitting a wide picture into overlapping strips — `chronicle-daemon/crates/ocr/src/strips.rs` — `plan`
+- inside: joining the lines that overlapping strips read near a seam — `chronicle-daemon/crates/ocr/src/stitch.rs` — `Line`
 - inside: extracting text from image bytes — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text_from_bytes`
 - inside: the vocabulary for an extraction failure — `chronicle-daemon/crates/ocr/src/lib.rs` — `OcrError`
 - outside: deciding which images get extracted and when — `chronicle-daemon/src/pipeline.rs` — `ocr_loop`
@@ -21,6 +22,7 @@
 
 - chronicle-daemon/crates/ocr/src/lib.rs
 - chronicle-daemon/crates/ocr/src/strips.rs
+- chronicle-daemon/crates/ocr/src/stitch.rs
 
 ## Depends On
 
