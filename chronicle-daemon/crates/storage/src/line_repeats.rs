@@ -8,6 +8,8 @@ use std::rc::Rc;
 
 /// A line that was gone from its place for longer than this is given again.
 const GONE_MS: i64 = 60_000;
+/// The fewest letters and digits a half-typed line must have to be left out.
+const MIN_TYPED: usize = 10;
 /// Stands where lines of a picture are left out.
 const JUMP: &str = "…";
 
@@ -28,9 +30,11 @@ pub struct PictureText<'a> {
     pub text: &'a str,
 }
 
-/// A line as it is compared.
+/// A line as it is compared. `ends` holds, for each character of `key`, the byte
+/// where it ends in the line.
 struct Key {
     key: String,
+    ends: Vec<usize>,
 }
 
 fn is_dropped_mark(c: char) -> bool {
@@ -48,11 +52,12 @@ impl Key {
     fn new(text: &str) -> Self {
         let chars: Vec<(usize, char)> = text.char_indices().collect();
         let mut key = String::with_capacity(text.len());
+        let mut ends = Vec::with_capacity(chars.len());
         let digit = |c: Option<char>| c.is_some_and(char::is_numeric);
         // The last character so far that is no space, and the last one that is
         // no currency sign either.
         let (mut before, mut before_mark) = (None, None);
-        for (i, &(_, c)) in chars.iter().enumerate() {
+        for (i, &(at, c)) in chars.iter().enumerate() {
             let mut rest = chars[i + 1..].iter().map(|c| c.1);
             let kept = if c.is_whitespace() {
                 // The last space of a run stands for the run.
@@ -80,13 +85,15 @@ impl Key {
             };
             for low in folded.to_lowercase() {
                 key.push(low);
+                ends.push(at + c.len_utf8());
             }
         }
         if key.is_empty() {
             // The line is blank, or holds only dropped marks.
             key = text.trim().to_owned();
+            ends = vec![text.len(); key.chars().count()];
         }
-        Self { key }
+        Self { key, ends }
     }
 }
 
@@ -94,6 +101,21 @@ impl Key {
 /// aside.
 pub fn same_line(a: &str, b: &str) -> bool {
     Key::new(a).key == Key::new(b).key
+}
+
+/// Whether `short` is `long` before it was typed to its end.
+fn is_half_typed(short: &str, long: &str) -> bool {
+    if short.chars().filter(|c| c.is_alphanumeric()).count() < MIN_TYPED {
+        return false;
+    }
+    let (s, l) = (Key::new(short), Key::new(long));
+    if s.key.len() >= l.key.len() || !l.key.starts_with(&s.key) {
+        return false;
+    }
+    let next = long[l.ends[s.ends.len() - 1]..].chars().next();
+    let number_goes_on = short.trim_end().ends_with(char::is_numeric)
+        && next.is_some_and(|c| c.is_numeric() || c == ',' || c == '.');
+    !number_goes_on
 }
 
 /// The lines of one picture. Two equal lines have the same id.
@@ -362,12 +384,30 @@ struct Display {
     /// By app name and title.
     groups: HashMap<(String, String), Pictures>,
     all: Pictures,
+    /// Where each line was given, in time order.
+    given: HashMap<u32, VecDeque<(usize, usize)>>,
 }
 
 #[derive(Default)]
 struct Taken {
     lines: Rc<Lines>,
     new: Vec<bool>,
+}
+
+/// What one [`LineRepeats::take`] did.
+#[derive(Debug)]
+pub struct Change {
+    /// The number of the picture just taken, counted from 0.
+    pub picture: usize,
+    /// Half-typed lines that this picture replaced, as picture and line.
+    removed: Vec<(usize, usize)>,
+}
+
+impl Change {
+    /// The earlier pictures whose text changed.
+    pub fn changed(&self) -> impl Iterator<Item = usize> + '_ {
+        self.removed.iter().map(|r| r.0)
+    }
 }
 
 /// Finds the new lines of each picture, given the ones taken before it.
@@ -399,8 +439,8 @@ impl LineRepeats {
 
     /// Take the next picture on `side`. With `Before`, it must not be later than
     /// the earliest one taken of its display. With `After`, it must not be
-    /// earlier than the latest one. Returns its number, counted from 0.
-    pub fn take(&mut self, picture: PictureText<'_>, side: Side) -> usize {
+    /// earlier than the latest one.
+    pub fn take(&mut self, picture: PictureText<'_>, side: Side) -> Change {
         let (text, ids) = picture
             .text
             .lines()
@@ -423,6 +463,8 @@ impl LineRepeats {
         let same_screen = known.as_ref().is_none_or(|(nearest, places)| {
             places.iter().flatten().count() * 2 >= nearest.ids.len().max(lines.ids.len())
         });
+        let in_group = group.nearest(side).cloned();
+        let nearest = group.nearest_time(side);
 
         let number = self.taken.len();
         let pictures = if same_screen || group.times.is_empty() {
@@ -430,18 +472,93 @@ impl LineRepeats {
         } else {
             &*group
         };
-        let new = pictures.new_lines(&lines, picture.at, side, known);
+        let mut new = pictures.new_lines(&lines, picture.at, side, known);
+        // Of two pictures of the same time, neither is the later one, so no line
+        // was typed on.
+        let in_group = in_group.filter(|_| nearest != Some(picture.at));
+        let mut removed = Vec::new();
+        // The shorter lines this picture replaced. Each is replaced once.
+        let mut replaced = Vec::new();
+        for (i, &id) in lines.ids.iter().enumerate() {
+            let (true, Some(next)) = (new[i], &in_group) else {
+                continue;
+            };
+            match side {
+                Side::Before => {
+                    let longer = |l: &Rc<str>| is_half_typed(&lines.text[i], l);
+                    new[i] = next.has(id) || !next.text.iter().any(longer);
+                }
+                Side::After => {
+                    for (j, short) in next.text.iter().enumerate() {
+                        let id = next.ids[j];
+                        if lines.has(id)
+                            || replaced.contains(&id)
+                            || !is_half_typed(short, &lines.text[i])
+                        {
+                            continue;
+                        }
+                        replaced.push(id);
+                        let Some(given) = display.given.get_mut(&id) else {
+                            continue;
+                        };
+                        let latest = given.back().map(|place| place.0);
+                        while let Some(place) = given.pop_back_if(|p| Some(p.0) == latest) {
+                            removed.push(place);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (i, _) in new.iter().enumerate().filter(|(_, new)| **new) {
+            let given = display.given.entry(lines.ids[i]).or_default();
+            match side {
+                Side::Before => given.push_front((number, i)),
+                Side::After => given.push_back((number, i)),
+            }
+        }
         group.add(picture.at, side, &lines);
         display.all.add(picture.at, side, &lines);
+        for &(picture, line) in &removed {
+            self.taken[picture].new[line] = false;
+        }
         self.taken.push(if new.contains(&true) {
             Taken { lines, new }
         } else {
             // Nothing to give, so the text isn't kept for this picture.
             Taken::default()
         });
-        number
+        Change {
+            picture: number,
+            removed,
+        }
     }
 
+    /// Take back what `changes` did to the given text, for the last pictures
+    /// taken. No picture can be taken after this.
+    pub fn undo(mut self, changes: Vec<Change>) -> Given {
+        for change in changes.into_iter().rev() {
+            for (picture, line) in change.removed {
+                self.taken[picture].new[line] = true;
+            }
+            self.taken[change.picture].new.clear();
+        }
+        Given { taken: self.taken }
+    }
+
+    /// The new lines of a picture, each run with the line above it, and `JUMP`
+    /// where lines are left out after a run. `None` when it has no new line.
+    pub fn text(&self, picture: usize) -> Option<String> {
+        given_text(&self.taken[picture])
+    }
+}
+
+/// The text each picture gives, when no more pictures are taken.
+pub struct Given {
+    taken: Vec<Taken>,
+}
+
+impl Given {
     /// The new lines of a picture, each run with the line above it, and `JUMP`
     /// where lines are left out after a run. `None` when it has no new line.
     pub fn text(&self, picture: usize) -> Option<String> {
@@ -902,6 +1019,149 @@ mod tests {
         assert_eq!(texts(&forward(&list)), ["a", "x", "b", ""]);
     }
 
+    /// 30 pictures of a sentence being typed, with `below` under it.
+    fn typed(whole: &str, below: &str) -> Vec<String> {
+        (0..30)
+            .map(|i| {
+                let typed: String = whole.chars().take(12 + i * 41 / 29).collect();
+                format!("Notes\n{typed}{below}")
+            })
+            .collect()
+    }
+
+    const WHOLE: &str = "we should move the launch to the second week of March";
+
+    #[test]
+    fn a_typed_sentence_is_one_line() {
+        let steps = typed(WHOLE, "");
+        let list: Vec<_> = (0..)
+            .step_by(2)
+            .zip(steps.iter().map(String::as_str))
+            .collect();
+        let list = shots(&list);
+        for side in [Side::After, Side::Before] {
+            let given = give(&list, side);
+            let lines = given.iter().flatten().flat_map(|t| t.lines());
+            let typed: Vec<&str> = lines.filter(|l| l.starts_with("we")).collect();
+            assert_eq!(typed, [WHOLE], "{side:?}");
+        }
+        forward(&list);
+    }
+
+    #[test]
+    fn a_line_below_a_typed_sentence_is_given_once() {
+        let steps = typed(WHOLE, "\nFooter");
+        let list: Vec<_> = (0..)
+            .step_by(2)
+            .zip(steps.iter().map(String::as_str))
+            .collect();
+        let list = shots(&list);
+        for side in [Side::After, Side::Before] {
+            let given = give(&list, side);
+            let footers = given.iter().flatten().filter(|t| t.contains("Footer"));
+            assert_eq!(footers.count(), 1, "{side:?}");
+        }
+    }
+
+    #[test]
+    fn a_half_typed_line_that_stood_for_a_while_is_replaced_where_it_was_given() {
+        let list = shots(&[
+            (0, "x\nsend the rep"),
+            (2, "y\nsend the rep"),
+            (4, "y\nsend the report"),
+        ]);
+        assert_eq!(
+            texts(&forward(&list)),
+            ["x\n…", "y\n…", "y\nsend the report"]
+        );
+    }
+
+    #[test]
+    fn a_longer_line_replaces_the_latest_shorter_one() {
+        let list = shots(&[
+            (0, "send the rep"),
+            (62, "other"),
+            (123, "send the rep"),
+            (125, "send the report"),
+        ]);
+        let mut lines = LineRepeats::new();
+        lines.take(list[1], Side::After);
+        lines.take(list[2], Side::After);
+        lines.take(list[0], Side::Before);
+        lines.take(list[3], Side::After);
+        assert_eq!(lines.text(1), None);
+        assert_eq!(lines.text(2).as_deref(), Some("send the rep"));
+    }
+
+    #[test]
+    fn one_picture_replaces_a_shorter_line_in_one_item() {
+        let list = shots(&[
+            (0, "send the rep"),
+            (10, "other"),
+            (130, "send the rep"),
+            (132, "send the report\nsend the reports"),
+        ]);
+        let given = give(&list, Side::After);
+        assert_eq!(
+            texts(&given),
+            [
+                "send the rep",
+                "other",
+                "",
+                "send the report\nsend the reports"
+            ]
+        );
+    }
+
+    #[test]
+    fn pictures_of_one_time_do_not_replace_lines() {
+        let list = shots(&[(0, "send the rep"), (0, "send the report")]);
+        for side in [Side::After, Side::Before] {
+            let given = give(&list, side);
+            assert_eq!(
+                texts(&given),
+                ["send the rep", "send the report"],
+                "{side:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_line_or_a_changed_number_is_not_half_typed() {
+        for (short, long) in [
+            ("Invoice total: 150", "Invoice total: 1500"),
+            ("Invoice total: 150", "Invoice total: 150.5"),
+            ("Invoice total: 150", "Invoice total: 150,000"),
+            ("Invoice total: １５０", "Invoice total: １５００"),
+            ("status ok", "status ok now"),
+        ] {
+            let list = [(0, short), (2, long)];
+            assert_eq!(texts(&forward(&shots(&list))), [short, long]);
+        }
+        let list = [(0, "Invoice total: 150"), (2, "Invoice total: 150 paid")];
+        let given = forward(&shots(&list));
+        assert_eq!(texts(&given), ["", "Invoice total: 150 paid"]);
+    }
+
+    #[test]
+    fn a_half_typed_line_that_is_still_there_stays() {
+        let list = shots(&[(0, "send the rep"), (2, "send the rep\nsend the report")]);
+        assert_eq!(texts(&forward(&list))[0], "send the rep");
+    }
+
+    #[test]
+    fn undo_brings_back_a_line_that_was_replaced() {
+        let list = shots(&[(0, "send the rep"), (2, "other"), (4, "send the report")]);
+        let mut lines = LineRepeats::new();
+        lines.take(list[0], Side::After);
+        let change = lines.take(list[2], Side::After);
+        assert_eq!(change.changed().collect::<Vec<_>>(), [0]);
+        assert_eq!(lines.text(0), None);
+        let given = lines.undo(vec![change]);
+        assert_eq!(given.text(0).as_deref(), Some("send the rep"));
+        assert_eq!(given.text(1), None);
+    }
+
     #[test]
     fn a_picture_that_gives_nothing_keeps_no_text() {
         let list = shots(&[(0, "a"), (2, "a")]);
@@ -996,7 +1256,7 @@ mod tests {
                 } else {
                     (first - 1, Side::Before)
                 };
-                let number = lines.take(list[i], side);
+                let number = lines.take(list[i], side).picture;
                 let stood = |p: &PictureText<'_>| {
                     format!("{}\n", p.text).contains(&format!("{}\n", list[i].text))
                 };
