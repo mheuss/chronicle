@@ -239,22 +239,44 @@ pub(crate) enum OcrOutcome {
     Stop,
 }
 
+/// Limiters for `record_ocr`'s lines. Live OCR and the backfill each own one.
+pub(crate) struct OcrLogs {
+    failed: LimitedLog,
+    store: LimitedLog,
+}
+
+impl Default for OcrLogs {
+    fn default() -> Self {
+        Self {
+            failed: LimitedLog::new(module_path!()),
+            store: LimitedLog::new(module_path!()),
+        }
+    }
+}
+
 /// Turn one OCR result into a change to the row at `row_id`. An attempt is
 /// counted after it fails, so a job that shutdown cancels costs none.
 pub(crate) async fn record_ocr(
     storage: &Storage,
+    logs: &OcrLogs,
     row_id: i64,
     image_path: &Path,
     result: Result<Reply, OcrFailure>,
 ) -> OcrOutcome {
     let media = storage.media_manager();
+    let failed = |why: &dyn std::fmt::Display| {
+        logs.failed.failed(
+            log::Level::Warn,
+            format_args!("OCR failed for screenshot {row_id}: {why}"),
+        )
+    };
     let (written, outcome) = match result {
         Ok(Reply::Text(text)) => (
             storage.complete_ocr(row_id, image_path, text).await,
             OcrOutcome::Completed,
         ),
         Err(e @ OcrFailure::Launch(_)) => {
-            log::warn!("OCR failed for screenshot {row_id}: {e}");
+            failed(&e);
             return OcrOutcome::Stop;
         }
         _ if !media.is_screenshot_path(image_path) => {
@@ -263,7 +285,7 @@ pub(crate) async fn record_ocr(
         }
         Err(OcrFailure::ReadImage(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             if !media.screenshots_dir_exists() {
-                log::warn!("OCR failed for screenshot {row_id}: the screenshots folder is missing");
+                failed(&"the screenshots folder is missing");
                 return OcrOutcome::Stop;
             }
             log::debug!("screenshot {row_id} has no image file; giving up on its text");
@@ -278,7 +300,7 @@ pub(crate) async fn record_ocr(
                 Ok(Reply::Text(_)) => String::new(),
                 Err(e) => e.to_string(),
             };
-            log::warn!("OCR failed for screenshot {row_id}: {why}");
+            failed(&why);
             (
                 storage.record_failed_ocr(row_id, image_path).await,
                 OcrOutcome::Failed,
@@ -286,13 +308,25 @@ pub(crate) async fn record_ocr(
         }
     };
     match written {
-        Ok(true) => outcome,
-        Ok(false) => {
-            log::debug!("OCR outcome for screenshot {row_id} not stored: the row has changed");
+        Ok(stored) => {
+            logs.store
+                .recovered(format_args!("OCR outcomes are stored again"));
+            if outcome == OcrOutcome::Completed {
+                logs.failed.recovered(format_args!("OCR works again"));
+            }
+            if !stored {
+                log::debug!("OCR outcome for screenshot {row_id} not stored: the row has changed");
+            }
             outcome
         }
         Err(e) => {
-            log::error!("Failed to store the OCR outcome for screenshot {row_id}: {e}");
+            logs.store.failed(
+                log::Level::Error,
+                format_args!(
+                    "Failed to store the OCR outcome for screenshot {row_id}: {}",
+                    e.for_log()
+                ),
+            );
             OcrOutcome::Stop
         }
     }
@@ -308,6 +342,7 @@ pub async fn ocr_loop(
     mut ocr: OcrClient,
     live: Arc<LiveOcr>,
 ) {
+    let logs = OcrLogs::default();
     live.finish();
     loop {
         ocr.ready().await;
@@ -315,7 +350,7 @@ pub async fn ocr_loop(
             break;
         };
         let result = ocr.extract(&image_path).await;
-        record_ocr(&storage, row_id, &image_path, result).await;
+        record_ocr(&storage, &logs, row_id, &image_path, result).await;
         live.finish();
     }
     log::info!("OCR loop exiting (channel closed)");
@@ -1011,12 +1046,12 @@ done"#,
         let away = storage.base_dir().join("away");
 
         std::fs::rename(&screenshots, &away).unwrap();
-        let outcome = record_ocr(&storage, row, &path, not_found()).await;
+        let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, not_found()).await;
         assert_eq!(outcome, OcrOutcome::Stop);
         assert_eq!(ocr_state(&storage, row), (false, None, 0));
 
         std::fs::rename(&away, &screenshots).unwrap();
-        let outcome = record_ocr(&storage, row, &path, not_found()).await;
+        let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, not_found()).await;
         assert_eq!(outcome, OcrOutcome::GaveUp);
         assert_eq!(ocr_state(&storage, row), (false, None, 3));
     }
@@ -1026,7 +1061,7 @@ done"#,
         let (storage, _dir) = temp_storage().await;
         let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
         let result = Err(OcrFailure::ReadImage(std::io::ErrorKind::TimedOut.into()));
-        let outcome = record_ocr(&storage, row, &path, result).await;
+        let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, result).await;
         assert_eq!(outcome, OcrOutcome::Failed);
         assert_eq!(ocr_state(&storage, row), (false, None, 1));
     }
@@ -1038,17 +1073,97 @@ done"#,
         let path = Path::new("/elsewhere/a.heif");
         let row = insert_test_screenshot(&storage, "/elsewhere/a.heif", 1).await;
         for result in [not_found(), Ok(Reply::Error("no".into()))] {
-            let outcome = record_ocr(&storage, row, path, result).await;
+            let outcome = record_ocr(&storage, &OcrLogs::default(), row, path, result).await;
             assert_eq!(outcome, OcrOutcome::Skipped);
         }
         let launch = Err(OcrFailure::Launch(std::io::Error::other("gone")));
-        let outcome = record_ocr(&storage, row, path, launch).await;
+        let outcome = record_ocr(&storage, &OcrLogs::default(), row, path, launch).await;
         assert_eq!(outcome, OcrOutcome::Stop);
         assert_eq!(ocr_state(&storage, row), (false, None, 0));
 
-        let outcome = record_ocr(&storage, row, path, Ok(Reply::Text("t".into()))).await;
+        let outcome = record_ocr(
+            &storage,
+            &OcrLogs::default(),
+            row,
+            path,
+            Ok(Reply::Text("t".into())),
+        )
+        .await;
         assert_eq!(outcome, OcrOutcome::Completed);
         assert_eq!(ocr_state(&storage, row), (true, Some("t".into()), 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_ocr_failure_logs_once_then_its_recovery() {
+        let (storage, _dir) = temp_storage().await;
+        let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
+        let logs = OcrLogs::default();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            let result = Err(OcrFailure::ReadImage(std::io::ErrorKind::TimedOut.into()));
+            record_ocr(&storage, &logs, row, &path, result).await;
+        }
+        record_ocr(&storage, &logs, row, &path, Ok(Reply::Text("t".into()))).await;
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "OCR failed for screenshot");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert!(!warns[0].text.contains('/'), "{}", warns[0].text);
+        assert_eq!(
+            crate::test_log::matching(&lines, log::Level::Info, "OCR works again").len(),
+            1,
+            "{lines:#?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ocr_failure_lines_hold_no_path() {
+        let (storage, _dir) = temp_storage().await;
+        let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
+        let log = crate::test_log::start();
+        let results = [
+            Err(OcrFailure::Launch(std::io::Error::other("gone"))),
+            Err(OcrFailure::Pipe(std::io::ErrorKind::BrokenPipe.into())),
+            Err(OcrFailure::Exited),
+            Ok(Reply::Error("vision failed".into())),
+        ];
+        for result in results {
+            record_ocr(&storage, &OcrLogs::default(), row, &path, result).await;
+        }
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "OCR failed");
+        assert_eq!(warns.len(), 4, "{lines:#?}");
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_ocr_store_failure_logs_once_then_its_recovery() {
+        let (storage, dir) = temp_storage().await;
+        let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
+        let db = raw_connection(&dir);
+        db.execute_batch(
+            "CREATE TRIGGER no_writes BEFORE UPDATE ON screenshots
+             BEGIN SELECT RAISE(ABORT, 'no writes'); END",
+        )
+        .unwrap();
+        let logs = OcrLogs::default();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            record_ocr(&storage, &logs, row, &path, Ok(Reply::Text("t".into()))).await;
+        }
+        db.execute_batch("DROP TRIGGER no_writes").unwrap();
+        record_ocr(&storage, &logs, row, &path, Ok(Reply::Text("t".into()))).await;
+        let lines = log.take();
+        let errors =
+            crate::test_log::matching(&lines, log::Level::Error, "Failed to store the OCR outcome");
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        assert_eq!(
+            crate::test_log::matching(&lines, log::Level::Info, "OCR outcomes are stored again")
+                .len(),
+            1,
+            "{lines:#?}"
+        );
     }
 
     #[tokio::test]
@@ -1056,7 +1171,7 @@ done"#,
         let (storage, _dir) = temp_storage().await;
         let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
         let result = Err(OcrFailure::Launch(std::io::Error::other("gone")));
-        let outcome = record_ocr(&storage, row, &path, result).await;
+        let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, result).await;
         assert_eq!(outcome, OcrOutcome::Stop);
         assert_eq!(ocr_state(&storage, row), (false, None, 0));
     }
@@ -1069,13 +1184,20 @@ done"#,
             .execute("DELETE FROM screenshots", [])
             .unwrap();
         let text = || Ok(Reply::Text("stale".into()));
-        let outcome = record_ocr(&storage, row, &path, text()).await;
+        let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, text()).await;
         assert_eq!(outcome, OcrOutcome::Completed);
 
         let (reused, _) = store_image(&storage, 1_700_000_000_001, b"y").await;
         assert_eq!(reused, row, "SQLite reuses the id");
-        record_ocr(&storage, row, &path, text()).await;
-        record_ocr(&storage, row, &path, Ok(Reply::Error("no".into()))).await;
+        record_ocr(&storage, &OcrLogs::default(), row, &path, text()).await;
+        record_ocr(
+            &storage,
+            &OcrLogs::default(),
+            row,
+            &path,
+            Ok(Reply::Error("no".into())),
+        )
+        .await;
         assert_eq!(ocr_state(&storage, row), (false, None, 0));
     }
 
@@ -1090,7 +1212,7 @@ done"#,
             )
             .unwrap();
         for result in [Ok(Reply::Text("t".into())), Ok(Reply::Error("no".into()))] {
-            let outcome = record_ocr(&storage, row, &path, result).await;
+            let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, result).await;
             assert_eq!(outcome, OcrOutcome::Stop);
         }
         assert_eq!(ocr_state(&storage, row), (false, None, 0));

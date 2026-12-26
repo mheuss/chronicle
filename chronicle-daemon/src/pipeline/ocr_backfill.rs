@@ -14,7 +14,7 @@ use chronicle_storage::{MAX_OCR_ATTEMPTS, PendingOcr, Storage};
 
 use crate::ocr_worker::OcrClient;
 use crate::pipeline::sinks::LiveOcr;
-use crate::pipeline::{OcrOutcome, record_ocr};
+use crate::pipeline::{OcrLogs, OcrOutcome, record_ocr};
 
 /// Rows read per query.
 const BATCH: u32 = 32;
@@ -78,6 +78,7 @@ pub(crate) struct OcrBackfill {
     live: Arc<LiveOcr>,
     on_external_power: Box<dyn Fn() -> bool + Send>,
     power_recheck: Duration,
+    logs: OcrLogs,
 }
 
 /// What one pass did.
@@ -135,6 +136,7 @@ impl OcrBackfill {
             live,
             on_external_power: Box::new(crate::power::on_external_power),
             power_recheck: POWER_RECHECK,
+            logs: OcrLogs::default(),
         }
     }
 
@@ -278,7 +280,7 @@ impl OcrBackfill {
             return Some(OcrOutcome::Stop);
         }
         let result = self.ocr.extract(&row.image_path).await;
-        Some(record_ocr(&self.storage, row.id, &row.image_path, result).await)
+        Some(record_ocr(&self.storage, &self.logs, row.id, &row.image_path, result).await)
     }
 }
 
@@ -345,6 +347,7 @@ done"#;
             live: Arc::new(live),
             on_external_power: Box::new(|| true),
             power_recheck: POWER_RECHECK,
+            logs: OcrLogs::default(),
         }
     }
 
@@ -1070,6 +1073,7 @@ done"#;
                 source.load(Ordering::SeqCst)
             }),
             power_recheck: Duration::from_millis(50),
+            logs: OcrLogs::default(),
             ..backfill(&storage, &with_pids(&pids))
         };
         let pass = tokio::spawn(async move { backfill.pass().await });
@@ -1144,6 +1148,7 @@ done"#;
                 source.load(Ordering::SeqCst) || !ocr_state(&db, newest).0
             }),
             power_recheck: Duration::from_millis(50),
+            logs: OcrLogs::default(),
             ..backfill(&storage, &with_pids(&pids))
         };
         let pass = tokio::spawn(async move { backfill.pass().await });
@@ -1182,6 +1187,7 @@ done"#;
         let mut backfill = OcrBackfill {
             on_external_power: Box::new(move || source.load(Ordering::SeqCst)),
             power_recheck: Duration::from_millis(50),
+            logs: OcrLogs::default(),
             ..backfill(&storage, &script)
         };
         let pass = tokio::spawn(async move { backfill.pass().await });
@@ -1232,6 +1238,7 @@ done"#;
                 source.load(Ordering::SeqCst)
             }),
             power_recheck: Duration::from_millis(50),
+            logs: OcrLogs::default(),
             ..backfill(&storage, &with_pids(&pids))
         };
         let pass = tokio::spawn(async move { backfill.pass().await });
