@@ -424,7 +424,8 @@ final class DaemonConnection {
     }
 
     /// Transcript fetches that timed out, across every window, since a first
-    /// fetch last got a reply.
+    /// fetch last got a reply. Text fetches (`textFetch`) aren't counted and
+    /// don't reset it.
     private(set) var segmentFetchTimeouts = 0
 
     /// Fetch one audio segment by id. Returns `nil` when the id is unknown,
