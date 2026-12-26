@@ -1240,6 +1240,7 @@ mod tests {
         );
         assert_eq!(checked_reply(&all, &fine).ok(), Some(encode(&fine)));
     }
+
     /// Asserts that `id` has no read-log entry, no use today and no last use,
     /// and that the slot is free.
     async fn assert_nothing_charged(h: &Harness, id: i64) {
@@ -1396,6 +1397,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_age_limit_set_during_a_read_with_none_drops_its_reply() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(vec![]));
+        let serving = h.spawn_serve(id, stub);
+        gate.entered().await;
+        let week = Limits {
+            max_age_days: Some(7),
+            ..ALL
+        };
+        h.set_limits(id, week).await;
+        gate.release();
+        let reply = serving.await.unwrap();
+        assert_eq!(code(&reply).as_deref(), Some("limits_changed"));
+        assert_nothing_charged(&h, id).await;
+    }
+
+    #[tokio::test]
+    async fn a_source_outside_the_scope_switched_off_during_a_read_still_commits() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let items = vec![item(Source::Screen, NOON_MS, "on screen")];
+        let (stub, mut gate) = StubRead::held(SearchFilter::ScreenOnly, answer(items));
+        let serving = h.spawn_serve(id, stub);
+        gate.entered().await;
+        let no_audio = Limits {
+            audio: false,
+            ..ALL
+        };
+        h.set_limits(id, no_audio).await;
+        gate.release();
+        assert_eq!(reply_type(&serving.await.unwrap()), "read");
+        assert_eq!(h.log(id).await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_looser_limit_during_the_read_still_commits() {
         let week = Limits {
             max_age_days: Some(7),
@@ -1446,6 +1485,26 @@ mod tests {
             assert_eq!(code(&reply).as_deref(), Some("locked"), "{reading:?}");
             assert_nothing_charged(&h, id).await;
         }
+    }
+
+    #[tokio::test]
+    async fn turning_off_locked_reads_during_a_locked_read_drops_its_reply() {
+        let while_locked = Limits {
+            allow_locked: true,
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let id = setup.add(while_locked).await;
+        let h = setup.load().await;
+        h.lock.set(LockReading::Locked);
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(vec![]));
+        let serving = h.spawn_serve(id, stub);
+        gate.entered().await;
+        h.set_limits(id, ALL).await;
+        gate.release();
+        let reply = serving.await.unwrap();
+        assert_eq!(code(&reply).as_deref(), Some("locked"));
+        assert_nothing_charged(&h, id).await;
     }
 
     #[tokio::test]
