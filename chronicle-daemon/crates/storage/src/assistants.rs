@@ -6,8 +6,8 @@ use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
 use crate::error::Result;
 
 /// One row of `assistants`. No `Debug`, because it holds the name. The table
-/// refuses a `max_age_days` below 1 and sets no upper bound, so the caller
-/// checks that.
+/// keeps `max_age_days` between 1 and the `u32` maximum. The caller checks its
+/// own, lower limit.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AssistantRow {
     pub id: i64,
@@ -706,6 +706,7 @@ mod tests {
     #[tokio::test]
     async fn prune_uses_the_retention_cutoff() {
         let (_dir, storage) = open().await;
+        storage.set_config("retention_days", "30").await.unwrap();
         let id = add(&storage, 1).await;
         log_read(&storage, id, NOW - 31 * DAY, 10).await;
         log_read(&storage, id, NOW - 29 * DAY, 10).await;
@@ -758,7 +759,7 @@ mod tests {
                     .await
                     .unwrap()
             );
-            storage
+            let changed = storage
                 .pool
                 .get()
                 .unwrap()
@@ -767,6 +768,7 @@ mod tests {
                     params![value],
                 )
                 .unwrap();
+            assert_eq!(changed, 1, "{value}");
             let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
             assert_eq!(stats, AssistPruneStats::default(), "{value}");
             assert_eq!(times(&storage, used).await, [NOW - 400 * DAY], "{value}");
@@ -923,7 +925,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_table_refuses_a_max_age_below_1_and_sets_no_upper_bound() {
+    async fn the_table_refuses_a_max_age_below_1() {
         let (_dir, storage) = open().await;
         let result = insert_raw(&storage, Some(0), 1, 1, 0);
         assert!(refused_by(result, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK));
@@ -943,5 +945,58 @@ mod tests {
             result,
             rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
         ));
+    }
+
+    #[tokio::test]
+    async fn the_table_refuses_a_max_age_past_u32() {
+        let (_dir, storage) = open().await;
+        let result = insert_raw(&storage, Some(i64::from(u32::MAX) + 1), 1, 1, 0);
+        assert!(refused_by(result, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK));
+        assert_eq!(
+            insert_raw(&storage, Some(i64::from(u32::MAX)), 1, 1, 0).unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn the_table_refuses_a_token_hash_that_is_not_32_bytes() {
+        let (_dir, storage) = open().await;
+        let result = storage.pool.get().unwrap().execute(
+            "INSERT INTO assistants (name, token_hash, added_at, screen, audio, allow_locked)
+             VALUES ('raw', randomblob(31), 1, 1, 1, 0)",
+            [],
+        );
+        assert!(refused_by(result, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK));
+    }
+
+    /// Writes one entry straight into `assist_reads`, past `commit_read`.
+    fn insert_read_raw(
+        storage: &Storage,
+        assistant_id: i64,
+        result_count: i64,
+        tokens: i64,
+    ) -> rusqlite::Result<usize> {
+        storage.pool.get().unwrap().execute(
+            "INSERT INTO assist_reads (assistant_id, at, tool, result_count, tokens)
+             VALUES (?1, 1, 'search', ?2, ?3)",
+            params![assistant_id, result_count, tokens],
+        )
+    }
+
+    #[tokio::test]
+    async fn the_read_log_refuses_a_negative_result_count() {
+        let (_dir, storage) = open().await;
+        let id = add(&storage, 1).await;
+        let result = insert_read_raw(&storage, id, -1, 1);
+        assert!(refused_by(result, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK));
+        assert_eq!(insert_read_raw(&storage, id, 0, 0).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_read_log_refuses_negative_tokens() {
+        let (_dir, storage) = open().await;
+        let id = add(&storage, 1).await;
+        let result = insert_read_raw(&storage, id, 1, -1);
+        assert!(refused_by(result, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK));
     }
 }
