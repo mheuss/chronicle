@@ -102,7 +102,8 @@ pub(crate) fn search(
 
 /// The matches whose time is in `[from, to)`, in one list, newest first, with
 /// plain snippets. A block gives its newest match. A sound's time is its start.
-/// The caller holds the transaction.
+/// Pictures are ordered by row id, so both can be off after the clock was set
+/// back. The caller holds the transaction.
 pub(crate) fn search_range(
     conn: &Connection,
     query: &str,
