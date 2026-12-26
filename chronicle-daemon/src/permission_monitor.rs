@@ -3,7 +3,7 @@
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "logs a read when it changes, and once on going idle"
+    reason = "logs a real read change, and once on going idle; an unavailable flap goes through a limiter"
 )]
 
 use std::future::Future;
@@ -13,6 +13,7 @@ use std::sync::Arc;
 use chronicle_ipc::CancellationToken;
 use tokio::sync::{mpsc, watch};
 
+use crate::limited_log::LimitedLog;
 use crate::permission_gate::MonitorState;
 use crate::permissions::{self, PermissionRead};
 
@@ -164,20 +165,43 @@ pub(crate) async fn run(
 struct ReadLog {
     name: PermissionName,
     last: Option<PermissionRead>,
+    last_known: Option<PermissionRead>,
+    /// A move into `Unavailable` is the failure, and a return to the last
+    /// known read is the recovery, so a flapping helper can't flood the log.
+    unavailable: LimitedLog,
 }
 
 impl ReadLog {
     fn new(name: PermissionName) -> Self {
-        Self { name, last: None }
+        Self {
+            name,
+            last: None,
+            last_known: None,
+            unavailable: LimitedLog::new(module_path!()),
+        }
     }
 
-    /// Returns true when the read went to the info log.
+    /// Returns true when the read differs from the last one.
     fn note(&mut self, read: PermissionRead) -> bool {
         let name = self.name;
         log::debug!("permission read: {name:?} -> {read:?}");
         let changed = self.last != Some(read);
+        let back = self.last == Some(PermissionRead::Unavailable) && self.last_known == Some(read);
         self.last = Some(read);
-        if changed {
+        if read == PermissionRead::Unavailable {
+            if changed {
+                self.unavailable.failed(
+                    log::Level::Info,
+                    format_args!("permission read: {name:?} -> {read:?}"),
+                );
+            }
+            return changed;
+        }
+        self.last_known = Some(read);
+        if back {
+            self.unavailable
+                .recovered(format_args!("permission read: {name:?} -> {read:?}"));
+        } else if changed {
             log::info!("permission read: {name:?} -> {read:?}");
         }
         changed
@@ -198,17 +222,81 @@ mod tests {
     #[test]
     fn identical_reads_log_once_at_info() {
         let mut log = ReadLog::new(PermissionName::ScreenRecording);
-        let infos = [
+        let lines = crate::test_log::start();
+        for read in [
             PermissionRead::Denied,
             PermissionRead::Denied,
             PermissionRead::Denied,
             PermissionRead::Authorized,
             PermissionRead::Authorized,
-        ]
-        .into_iter()
-        .filter(|&read| log.note(read))
-        .count();
-        assert_eq!(infos, 2, "the first read and the one change");
+        ] {
+            log.note(read);
+        }
+        let lines = lines.take();
+        let infos = crate::test_log::matching(&lines, log::Level::Info, "permission read");
+        let texts: Vec<_> = infos.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "permission read: ScreenRecording -> Denied",
+                "permission read: ScreenRecording -> Authorized",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flapping_helper_stores_a_few_read_lines() {
+        let mut log = ReadLog::new(PermissionName::Microphone);
+        let lines = crate::test_log::start();
+        // Five minutes of reads every 5 s, alternating.
+        for i in 0..60 {
+            let read = if i % 2 == 0 {
+                PermissionRead::Authorized
+            } else {
+                PermissionRead::Unavailable
+            };
+            log.note(read);
+            tokio::time::advance(Duration::from_secs(5)).await;
+        }
+        let lines = lines.take();
+        let stored: Vec<_> = lines
+            .iter()
+            .filter(|l| l.level <= log::Level::Info && l.text.starts_with("permission read"))
+            .map(|l| l.text.as_str())
+            .collect();
+        assert!(stored.len() <= 12, "{stored:#?}");
+        assert_eq!(
+            stored[..3],
+            [
+                "permission read: Microphone -> Authorized",
+                "permission read: Microphone -> Unavailable",
+                "permission read: Microphone -> Authorized after 1 failures",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_real_change_after_an_unavailable_read_logs_its_own_line() {
+        let mut log = ReadLog::new(PermissionName::ScreenRecording);
+        let lines = crate::test_log::start();
+        for read in [
+            PermissionRead::Authorized,
+            PermissionRead::Unavailable,
+            PermissionRead::Denied,
+        ] {
+            log.note(read);
+        }
+        let lines = lines.take();
+        let infos = crate::test_log::matching(&lines, log::Level::Info, "permission read");
+        let texts: Vec<_> = infos.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "permission read: ScreenRecording -> Authorized",
+                "permission read: ScreenRecording -> Unavailable",
+                "permission read: ScreenRecording -> Denied",
+            ]
+        );
     }
 
     fn st(mode: MonitorMode) -> MonitorState {
