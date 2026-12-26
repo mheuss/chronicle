@@ -306,7 +306,8 @@ pub fn decode_opus_mono(path: &Path, rate: u32) -> Result<Vec<f32>, Transcriptio
     }
 
     // Clamp to the granule-reported length to trim the encoder's zero padding.
-    // Pre-CHR-229 files keep theirs, as do 1- and 2-sample segments at 16 kHz.
+    // Pre-CHR-229 files keep theirs, as do segments shorter than one output
+    // sample, such as 1 or 2 samples at 16 kHz.
     // Divide, never multiply: `last_granule` is a raw u64 off the Ogg page and
     // a page on which no packet completes carries `u64::MAX`, so multiplying
     // first would overflow.
@@ -993,12 +994,7 @@ mod tests {
             .unwrap();
 
         let pcm = decode_opus_16k_mono(&path).unwrap();
-        // ~16 000 samples (1 s @ 16 kHz), within one 20 ms frame of slack.
-        assert!(
-            (15_600..=16_400).contains(&pcm.len()),
-            "expected ~16000 samples, got {}",
-            pcm.len()
-        );
+        assert_eq!(pcm.len(), 16_000);
     }
 
     #[test]
