@@ -3,7 +3,7 @@
 //! Pictures are taken outward from a moment, so none lies between two pictures
 //! of its display that were taken before it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 /// A line that was gone from its place for longer than this is given again.
@@ -103,6 +103,12 @@ struct Lines {
     ids: Vec<u32>,
 }
 
+impl Lines {
+    fn has(&self, id: u32) -> bool {
+        self.ids.contains(&id)
+    }
+}
+
 /// Lines two pictures up in order, `a` being the earlier one. As many lines as
 /// possible match. Among equal choices, a line that changed in its place is
 /// preferred to one removed and one added. Gives each match as its place in `a`
@@ -154,14 +160,36 @@ fn line_up(a: &[u32], b: &[u32]) -> Vec<(usize, usize)> {
     out
 }
 
-/// The places in `lines` that match `other`, which was taken before it.
-/// `side` is where `lines` goes.
-fn matches(lines: &Lines, other: &Lines, side: Side) -> Vec<usize> {
-    let (a, b) = (&other.ids, &lines.ids);
+/// For each line of `lines`, the place of its match in `other`, which was taken
+/// before it. `side` is where `lines` goes.
+fn matches(lines: &Lines, other: &Lines, side: Side) -> Vec<Option<usize>> {
+    let mut places = vec![None; lines.ids.len()];
     match side {
-        Side::After => line_up(a, b).into_iter().map(|m| m.1).collect(),
-        Side::Before => line_up(b, a).into_iter().map(|m| m.0).collect(),
+        Side::After => {
+            for (theirs, ours) in line_up(&other.ids, &lines.ids) {
+                places[ours] = Some(theirs);
+            }
+        }
+        Side::Before => {
+            for (ours, theirs) in line_up(&lines.ids, &other.ids) {
+                places[ours] = Some(theirs);
+            }
+        }
     }
+    places
+}
+
+/// Where the run of matches from `start` on ends, when each line has to stand
+/// right below the one before it in the other picture too.
+fn run_end(places: &[Option<usize>], start: usize) -> usize {
+    let mut end = start;
+    while end < places.len()
+        && places[end].is_some()
+        && (end == start || places[end] == places[end - 1].map(|p| p + 1))
+    {
+        end += 1;
+    }
+    end
 }
 
 /// Pictures in time order. Places count up for later pictures and down for
@@ -219,43 +247,65 @@ impl Pictures {
         gone <= GONE_MS
     }
 
-    /// Clears `new` for each line that is repeated. `known` holds the matches
-    /// with one of the pictures.
-    fn find_repeats(
+    /// Whether each line is new. `known` holds the matches with one of the
+    /// pictures.
+    fn new_lines(
         &self,
         lines: &Lines,
         at: i64,
         side: Side,
-        known: Option<&(Rc<Lines>, Vec<usize>)>,
-        new: &mut [bool],
-    ) {
+        known: Option<(Rc<Lines>, Vec<Option<usize>>)>,
+    ) -> Vec<bool> {
         let seen = match side {
             Side::After => &self.last_seen,
             Side::Before => &self.first_seen,
         };
-        // The lines that some picture may still match.
-        let mut open: HashSet<u32> = (lines.ids.iter().copied())
-            .filter(|id| seen.get(id).is_some_and(|&p| self.counts(p, at, side)))
+        let mut pictures: Vec<_> = (self.near(side).iter())
+            .take_while(|(place, _)| self.counts(*place, at, side))
+            .map(|(_, other)| (other, None))
             .collect();
-        let mut last: Option<&Rc<Lines>> = None;
-        for (place, other) in self.near(side) {
-            if open.is_empty() || !self.counts(*place, at, side) {
-                return;
-            }
-            let compared = last.is_some_and(|l| l.ids == other.ids);
-            if !compared && other.ids.iter().any(|id| open.contains(id)) {
-                match known.filter(|k| Rc::ptr_eq(&k.0, other)) {
-                    Some((_, places)) => places.iter().for_each(|&i| new[i] = false),
-                    None => matches(lines, other, side)
-                        .into_iter()
-                        .for_each(|i| new[i] = false),
-                }
-                let left = (0..new.len()).filter(|&i| new[i]).map(|i| lines.ids[i]);
-                let left: HashSet<u32> = left.collect();
-                open.retain(|id| left.contains(id));
-            }
-            last = Some(other);
+        pictures.dedup_by(|a, b| a.0.ids == b.0.ids);
+        if let Some((nearest, places)) = known
+            && let Some(p) = pictures.iter_mut().find(|p| Rc::ptr_eq(p.0, &nearest))
+        {
+            p.1 = Some(places);
         }
+
+        let ids = &lines.ids;
+        let mut new = vec![true; ids.len()];
+        let mut start = 0;
+        let mut after_run = false;
+        while start < ids.len() {
+            let mut end = start;
+            if seen
+                .get(&ids[start])
+                .is_some_and(|&p| self.counts(p, at, side))
+            {
+                for (other, places) in &mut pictures {
+                    // A longer run has to go on past `end`.
+                    let longer = match end - start {
+                        0 => other.has(ids[start]),
+                        _ if end == ids.len() => break,
+                        _ => other.ids.windows(2).any(|w| w == &ids[end - 1..=end]),
+                    };
+                    if longer {
+                        let places = places.get_or_insert_with(|| matches(lines, other, side));
+                        end = end.max(run_end(places, start));
+                    }
+                }
+            }
+            // Two runs of different pictures never stood on screen together, so
+            // the first line of the second one is given.
+            if after_run || end == start {
+                after_run = false;
+                start += 1;
+            } else {
+                new[start..end].fill(false);
+                after_run = true;
+                start = end;
+            }
+        }
+        new
     }
 
     fn add(&mut self, at: i64, side: Side, lines: &Rc<Lines>) {
@@ -368,17 +418,16 @@ impl LineRepeats {
             (Rc::clone(nearest), places)
         });
         let same_screen = known.as_ref().is_none_or(|(nearest, places)| {
-            places.len() * 2 >= nearest.ids.len().max(lines.ids.len())
+            places.iter().flatten().count() * 2 >= nearest.ids.len().max(lines.ids.len())
         });
 
         let number = self.taken.len();
-        let mut new = vec![true; lines.ids.len()];
         let pictures = if same_screen || group.times.is_empty() {
             &display.all
         } else {
             &*group
         };
-        pictures.find_repeats(&lines, picture.at, side, known.as_ref(), &mut new);
+        let new = pictures.new_lines(&lines, picture.at, side, known);
         group.add(picture.at, side, &lines);
         display.all.add(picture.at, side, &lines);
         self.taken.push(if new.contains(&true) {
@@ -568,24 +617,29 @@ mod tests {
     }
 
     #[test]
+    fn a_still_screen_is_given_once() {
+        let list = shots(&[
+            (0, "a\nb"),
+            (30, "a\nb"),
+            (70, "a\nb"),
+            (100, "a\nb"),
+            (140, "a\nb"),
+        ]);
+        assert_eq!(texts(&forward(&list)), ["a\nb", "", "", "", ""]);
+        assert_eq!(texts(&give(&list, Side::Before)), ["", "", "", "", "a\nb"]);
+    }
+
+    #[test]
     fn a_minute_is_the_longest_a_line_can_be_gone() {
-        for (back, given) in [(70, ""), (71, "Job\nrunning")] {
-            let list = shots(&[
+        for (gone, given) in [(60_000, ""), (60_001, "Job\nrunning")] {
+            let mut list = shots(&[
                 (0, "Job\nrunning"),
-                (10, "Job\nfailed"),
-                (back, "Job\nrunning"),
-            ]);
-            assert_eq!(texts(&forward(&list))[2], given, "{back} s");
-        }
-        // Read backward, the line came back at 0 s and went at -60 or -61 s.
-        for (went, given) in [(-60, ""), (-61, "Job\nrunning")] {
-            let list = shots(&[
-                (went - 100, "Job\nrunning"),
-                (went, "Job\nfailed"),
+                (100, "Job\nfailed"),
                 (0, "Job\nrunning"),
             ]);
-            let back = give(&list, Side::Before);
-            assert_eq!(texts(&back)[0], given, "{went} s");
+            list[2].at = list[1].at + gone;
+            assert_eq!(texts(&forward(&list))[2], given, "{gone} ms");
+            assert_eq!(texts(&give(&list, Side::Before))[0], given, "{gone} ms");
         }
     }
 
@@ -717,12 +771,44 @@ mod tests {
 
     #[test]
     fn a_screen_is_the_same_when_half_of_its_lines_match() {
-        for (second, given) in [("a\nb\ny\nz", "a\nb\nc\nd"), ("a\nx\ny\nz", "")] {
-            let mut list = shots(&[(0, "a\nb\nc\nd"), (2, second), (300, "a\nb\nc\nd")]);
+        // Under half, only the first picture counts for the last one.
+        for (first, second, given) in [
+            ("a\nb\nc\nd", "a\nb\ny\nz", "b\nc\nd"),
+            ("a\nb\nc\nd", "a\nx\ny\nz", ""),
+            ("a\nb\nc", "a\nb\nx\ny\nz", ""),
+            ("a\nb\nx\ny\nz", "a\nb\nc", ""),
+        ] {
+            let mut list = shots(&[(0, first), (2, second), (300, first)]);
             list[1].title = "Other";
-            let last = give(&list, Side::After).pop().flatten().unwrap_or_default();
-            assert_eq!(last.is_empty(), given.is_empty(), "{second:?}");
+            assert_eq!(texts(&forward(&list))[2], given, "{second:?}");
         }
+    }
+
+    #[test]
+    fn lines_that_never_stood_together_are_given() {
+        for (first, second, third, given) in [
+            (
+                "Build 1\nrunning",
+                "Build 2\nfailed",
+                "Build 1\nfailed",
+                "Build 1\nfailed",
+            ),
+            (
+                "Build 1\nStatus\nrunning",
+                "Build 2\nStatus\nfailed",
+                "Build 1\nStatus\nfailed",
+                "Status\nfailed",
+            ),
+        ] {
+            let list = shots(&[(0, first), (2, second), (4, third)]);
+            assert_eq!(texts(&forward(&list))[2], given);
+        }
+    }
+
+    #[test]
+    fn a_value_is_given_when_the_lines_above_it_vanish() {
+        let list = shots(&[(0, "A\n1\nB\n2"), (100, "A\n2"), (300, "A\n1")]);
+        assert_eq!(texts(&forward(&list)), ["A\n1\nB\n2", "A\n2", "A\n1"]);
     }
 
     #[test]
@@ -753,9 +839,9 @@ mod tests {
     }
 
     #[test]
-    fn one_of_two_lines_that_swap_is_given() {
+    fn lines_that_swap_are_given() {
         let list = shots(&[(0, "a\nb\nc"), (2, "a\nc\nb")]);
-        assert_eq!(texts(&forward(&list)), ["a\nb\nc", "c\nb"]);
+        assert_eq!(texts(&forward(&list)), ["a\nb\nc", "a\nc\nb"]);
         let back = give(&list, Side::Before);
         assert_eq!(texts(&back), ["a\nb\n…", "a\nc\nb"]);
     }
@@ -850,54 +936,110 @@ mod tests {
         assert_eq!(most, 32);
     }
 
-    /// Screens of six lines from five words, over a minute apart.
-    #[test]
-    fn a_screen_that_changed_always_gives_something() {
+    /// Random numbers, the same in every run.
+    fn random() -> impl FnMut(u64) -> u64 {
         let mut state = 99_u64;
-        let mut below = |n: u64| {
+        move |n| {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
             (state >> 33) % n
-        };
-        let mut changed = 0;
-        for _ in 0..1_000 {
+        }
+    }
+
+    #[test]
+    fn a_picture_that_gives_nothing_already_stood_on_screen() {
+        let mut below = random();
+        let (mut nothing, mut something) = (0, 0);
+        for _ in 0..2_000 {
             let mut words: Vec<u64> = (0..6).map(|_| below(5)).collect();
             let mut screens = Vec::new();
-            for _ in 0..5 {
+            let mut at = 0;
+            for _ in 0..8 {
                 let lines: Vec<String> = words.iter().map(|w| format!("w{w}z")).collect();
-                screens.push((below(4) == 0, lines.join("\n")));
+                screens.push((at, below(4) == 0, lines.join("\n")));
+                at += 1 + below(40) as i64;
                 for _ in 0..below(3) {
-                    let (i, j) = (below(6) as usize, below(6) as usize);
-                    if below(2) == 0 {
-                        words[i] = below(5);
-                    } else {
-                        words.swap(i, j);
+                    let i = below(words.len() as u64) as usize;
+                    let j = below(words.len() as u64) as usize;
+                    match below(4) {
+                        0 => words[i] = below(5),
+                        1 => words.swap(i, j),
+                        2 => words.insert(i, below(5)),
+                        _ if words.len() > 2 => drop(words.remove(i)),
+                        _ => {}
                     }
                 }
             }
-            let mut list: Vec<_> = (0..)
-                .step_by(61)
-                .zip(screens.iter().map(|s| &*s.1))
-                .collect();
-            let mut list = shots(&std::mem::take(&mut list));
+            let pairs: Vec<_> = screens.iter().map(|s| (s.0, &*s.2)).collect();
+            let mut list = shots(&pairs);
             for (picture, screen) in list.iter_mut().zip(&screens) {
-                picture.title = if screen.0 { "Other" } else { "Window" };
+                picture.title = if screen.1 { "Other" } else { "Window" };
             }
-            for side in [Side::After, Side::Before] {
-                let given = give(&list, side);
-                for (i, picture) in list.iter().enumerate() {
-                    let taken = match side {
-                        Side::After => &list[..i],
-                        Side::Before => &list[i + 1..],
-                    };
-                    if taken.iter().all(|t| t.text != picture.text) {
-                        changed += 1;
-                        assert!(given[i].is_some(), "{side:?}, picture {i} of {screens:?}");
-                    }
+            // Outward from the middle, on a random side each time.
+            let mut lines = LineRepeats::new();
+            let (mut first, mut last) = (4, 4);
+            while first > 0 || last < list.len() {
+                let after = first == 0 || (last < list.len() && below(2) == 0);
+                let (i, side) = if after {
+                    (last, Side::After)
+                } else {
+                    (first - 1, Side::Before)
+                };
+                let number = lines.take(list[i], side);
+                let stood = |p: &PictureText<'_>| {
+                    format!("{}\n", p.text).contains(&format!("{}\n", list[i].text))
+                };
+                if lines.text(number).is_some() {
+                    something += 1;
+                } else {
+                    nothing += 1;
+                    assert!(list[first..last].iter().any(stood), "{i} of {screens:?}");
+                }
+                if after {
+                    last += 1;
+                } else {
+                    first -= 1;
                 }
             }
         }
-        assert!(changed > 5_000, "{changed}");
+        assert!(
+            nothing > 1_000 && something > 1_000,
+            "{nothing}, {something}"
+        );
+    }
+
+    #[test]
+    fn as_many_lines_as_possible_line_up() {
+        /// The best score there is: matches first, then few added or removed lines.
+        fn best(a: &[u32], b: &[u32]) -> (i32, i32) {
+            let ([x, a_rest @ ..], [y, b_rest @ ..]) = (a, b) else {
+                return (0, -((a.len() + b.len()) as i32));
+            };
+            let (matched, cost) = best(a_rest, b_rest);
+            let (removed, added) = (best(a_rest, b), best(a, b_rest));
+            (matched + i32::from(x == y), cost)
+                .max((removed.0, removed.1 - 1))
+                .max((added.0, added.1 - 1))
+        }
+        let mut below = random();
+        let some = |below: &mut dyn FnMut(u64) -> u64| -> Vec<u32> {
+            (0..below(6)).map(|_| below(3) as u32).collect()
+        };
+        for _ in 0..3_000 {
+            let (a, b) = (some(&mut below), some(&mut below));
+            let found = line_up(&a, &b);
+            assert!(found.iter().all(|&(i, j)| a[i] == b[j]));
+            // The lines between two matches change in place as far as they can.
+            let ends = found.iter().copied().chain([(a.len(), b.len())]);
+            let mut from = (0, 0);
+            let mut cost = 0;
+            for (i, j) in ends {
+                assert!(i >= from.0 && j >= from.1, "{a:?} {b:?} {found:?}");
+                cost -= (i - from.0).abs_diff(j - from.1) as i32;
+                from = (i + 1, j + 1);
+            }
+            assert_eq!((found.len() as i32, cost), best(&a, &b), "{a:?} {b:?}");
+        }
     }
 }
