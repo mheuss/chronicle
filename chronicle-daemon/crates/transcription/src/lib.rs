@@ -305,9 +305,9 @@ pub fn decode_opus_mono(path: &Path, rate: u32) -> Result<Vec<f32>, Transcriptio
         pcm.drain(..skip);
     }
 
-    // Clamp to the granule-reported length. Our encoder writes the padded
-    // final-frame length into the granule, so for our own segments this never
-    // fires; it guards a future producer that writes a true end-trimmed value.
+    // Clamp to the granule-reported length to trim the encoder's zero padding.
+    // Pre-CHR-229 files keep theirs, as do segments shorter than one output
+    // sample, such as 1 or 2 samples at 16 kHz.
     // Divide, never multiply: `last_granule` is a raw u64 off the Ogg page and
     // a page on which no packet completes carries `u64::MAX`, so multiplying
     // first would overflow.
@@ -471,9 +471,8 @@ impl Transcriber for TranscriptionEngine {
         // rejection is an `Err`, which discards a state that never ran, and the
         // next segment would pay a full backend rebuild for nothing.
         //
-        // Nothing the daemon writes lands in that band today: the Opus encoder
-        // pads to whole frames, so the shortest decodable segment is 216
-        // samples. That floor belongs to another crate and nothing pins it.
+        // A stop-flush of 3 to 122 samples at 48 kHz lands in that band, since
+        // the decoder trims it to its real length.
         if let Some(empty) = short_pcm_transcript(pcm_16k_mono.len()) {
             return Ok(empty);
         }
@@ -925,27 +924,15 @@ mod tests {
         let samples: Vec<f32> = (0..48_000)
             .map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.2)
             .collect();
-        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+        OggOpusEncoder::new(24_000, opus::Application::Voip)
             .encode_to_file(&samples, &path)
             .unwrap();
 
         let pcm = decode_opus_mono(&path, 48_000).unwrap();
-        // 1 s at 48 kHz, within one 20 ms frame of encoder padding.
-        assert!(
-            (47_040..=48_960).contains(&pcm.len()),
-            "expected ~48000 samples, got {}",
-            pcm.len()
-        );
-        // Exact lengths: 50 frames of 960 samples at 48 kHz (320 at 16 kHz),
-        // less the encoder's pre-skip scaled to each rate. The range above does
-        // not see a pre-skip that is dropped or scaled wrong.
-        let bytes = std::fs::read(&path).unwrap();
-        let head = bytes.windows(8).position(|w| w == b"OpusHead").unwrap();
-        let pre_skip = u16::from_le_bytes([bytes[head + 10], bytes[head + 11]]) as usize;
-        assert!(pre_skip > 0);
-        assert_eq!(pcm.len(), 50 * 960 - pre_skip);
+        // Exact lengths: the encoder flushes its tail and trims the padding.
+        assert_eq!(pcm.len(), 48_000);
         let pcm16 = decode_opus_16k_mono(&path).unwrap();
-        assert_eq!(pcm16.len(), 50 * 320 - pre_skip / 3);
+        assert_eq!(pcm16.len(), 16_000);
     }
 
     #[test]
@@ -973,7 +960,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("seg.opus");
         let samples = vec![0.1f32; 48_000];
-        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+        OggOpusEncoder::new(24_000, opus::Application::Voip)
             .encode_to_file(&samples, &path)
             .unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
@@ -1002,17 +989,12 @@ mod tests {
         let samples: Vec<f32> = (0..48_000)
             .map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.2)
             .collect();
-        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+        OggOpusEncoder::new(24_000, opus::Application::Voip)
             .encode_to_file(&samples, &path)
             .unwrap();
 
         let pcm = decode_opus_16k_mono(&path).unwrap();
-        // ~16 000 samples (1 s @ 16 kHz), within one 20 ms frame of slack.
-        assert!(
-            (15_600..=16_400).contains(&pcm.len()),
-            "expected ~16000 samples, got {}",
-            pcm.len()
-        );
+        assert_eq!(pcm.len(), 16_000);
     }
 
     #[test]
@@ -1032,7 +1014,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("empty.opus");
         // Zero samples → a headers-only stream (OpusHead + OpusTags, no audio).
-        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+        OggOpusEncoder::new(24_000, opus::Application::Voip)
             .encode_to_file(&[], &path)
             .unwrap();
         let pcm = decode_opus_16k_mono(&path).unwrap();
@@ -1099,7 +1081,7 @@ mod tests {
         // bitrate (AudioConfig::default().bitrate), then decode like the
         // pipeline does.
         let opus = dir.path().join("tts.opus");
-        OggOpusEncoder::new(1, 64_000, opus::Application::Voip)
+        OggOpusEncoder::new(64_000, opus::Application::Voip)
             .encode_to_file(&samples, &opus)
             .unwrap();
         let pcm = decode_opus_16k_mono(&opus).unwrap();
@@ -1301,16 +1283,215 @@ mod tests {
         let samples: Vec<f32> = (0..24_137)
             .map(|i| (i as f32 * 200.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.2)
             .collect();
-        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+        OggOpusEncoder::new(24_000, opus::Application::Voip)
             .encode_to_file(&samples, &path)
             .unwrap();
         let pcm = decode_opus_16k_mono(&path).unwrap();
-        // ~24137/3 ≈ 8046 samples @ 16 kHz, within one 20 ms frame (320) of slack.
-        assert!(
-            (7_700..=8_400).contains(&pcm.len()),
-            "expected ~8046 samples, got {}",
-            pcm.len()
+        assert_eq!(pcm.len(), 24_137 / 3);
+    }
+
+    fn tone_440(range: std::ops::Range<usize>) -> Vec<f32> {
+        range
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0 + 1.0).sin() * 0.2)
+            .collect()
+    }
+
+    fn encode_64k(samples: &[f32], app: opus::Application, path: &Path) {
+        chronicle_audio::OggOpusEncoder::new(64_000, app)
+            .encode_to_file(samples, path)
+            .unwrap();
+    }
+
+    /// Every packet of an Ogg/Opus file, headers included.
+    fn read_packets(path: &Path) -> Vec<ogg::Packet> {
+        let file = std::fs::File::open(path).unwrap();
+        let mut reader = PacketReader::new(std::io::BufReader::new(file));
+        let mut packets = Vec::new();
+        while let Some(p) = reader.read_packet().unwrap() {
+            packets.push(p);
+        }
+        packets
+    }
+
+    fn pre_skip_of(packets: &[ogg::Packet]) -> u64 {
+        assert!(packets[0].data.starts_with(b"OpusHead"), "not an OpusHead");
+        u64::from(u16::from_le_bytes([
+            packets[0].data[10],
+            packets[0].data[11],
+        ]))
+    }
+
+    /// Rewrites `src` to `dst` with pre-CHR-229 granules, which count the last
+    /// frame whole. Returns the number of audio packets.
+    fn remux_with_whole_frame_granules(src: &Path, dst: &Path) -> usize {
+        use ogg::writing::{PacketWriteEndInfo, PacketWriter};
+        let packets = read_packets(src);
+        let pre_skip = pre_skip_of(&packets);
+        let file = std::fs::File::create(dst).unwrap();
+        let mut writer = PacketWriter::new(std::io::BufWriter::new(file));
+        for header in &packets[..2] {
+            writer
+                .write_packet(header.data.clone(), 1, PacketWriteEndInfo::EndPage, 0)
+                .unwrap();
+        }
+        let audio = &packets[2..];
+        for (k, p) in audio.iter().enumerate() {
+            let info = if k + 1 == audio.len() {
+                PacketWriteEndInfo::EndStream
+            } else {
+                PacketWriteEndInfo::NormalPacket
+            };
+            let granule = pre_skip + 960 * (k as u64 + 1);
+            writer
+                .write_packet(p.data.clone(), 1, info, granule)
+                .unwrap();
+        }
+        use std::io::Write;
+        writer.into_inner().flush().unwrap();
+        audio.len()
+    }
+
+    #[test]
+    fn an_old_layout_file_decodes_every_frame_less_pre_skip() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src.opus");
+        let old = dir.path().join("old.opus");
+        encode_64k(&tone_440(0..24_137), opus::Application::Voip, &src);
+        let frames = remux_with_whole_frame_granules(&src, &old);
+        let pre_skip = pre_skip_of(&read_packets(&old)) as usize;
+        assert_eq!(
+            decode_opus_mono(&old, 48_000).unwrap().len(),
+            frames * 960 - pre_skip
         );
+        assert_eq!(
+            decode_opus_16k_mono(&old).unwrap().len(),
+            frames * 320 - pre_skip / 3
+        );
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn segments_decode_to_their_encoded_length() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("seg.opus");
+        for app in [opus::Application::Voip, opus::Application::Audio] {
+            encode_64k(&tone_440(0..48_000), app, &path);
+            assert_eq!(
+                decode_opus_mono(&path, 48_000).unwrap().len(),
+                48_000,
+                "{app:?}"
+            );
+            assert_eq!(
+                decode_opus_16k_mono(&path).unwrap().len(),
+                16_000,
+                "{app:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_segments_join_with_no_gap() {
+        const N: usize = 48_000;
+        let dir = tempdir().unwrap();
+        let tone = tone_440(0..2 * N);
+        // Measured 14.39 dB (Voip) and 33.82 dB (Audio) when CHR-229 was planned.
+        for (app, min_snr_db) in [
+            (opus::Application::Voip, 10.0),
+            (opus::Application::Audio, 25.0),
+        ] {
+            let (pa, pb) = (dir.path().join("a.opus"), dir.path().join("b.opus"));
+            encode_64k(&tone[..N], app, &pa);
+            encode_64k(&tone[N..], app, &pb);
+            // Placed by offset, as `place_track` does. Concatenating would hide a
+            // hole as a time shift.
+            let mut placed = vec![0.0f32; 2 * N];
+            for (offset, path) in [(0, &pa), (N, &pb)] {
+                let pcm = decode_opus_mono(path, 48_000).unwrap();
+                let n = pcm.len().min(N);
+                placed[offset..offset + n].copy_from_slice(&pcm[..n]);
+            }
+            let window = N - 480..N + 480;
+            let floor = 0.5 * rms(&tone[window.clone()]);
+            for block in placed[window.clone()].chunks(48) {
+                assert!(
+                    rms(block) >= floor,
+                    "{app:?}: a quiet 1 ms block at the join"
+                );
+            }
+            let signal: f32 = tone[window.clone()].iter().map(|x| x * x).sum();
+            let noise: f32 = window.clone().map(|i| (placed[i] - tone[i]).powi(2)).sum();
+            let snr_db = 10.0 * (signal / noise).log10();
+            assert!(
+                snr_db >= min_snr_db,
+                "{app:?}: SNR {snr_db:.2} dB at the join"
+            );
+        }
+    }
+
+    /// Keep N = 254 * 960 + 649 and + 959. Of these lengths only they give 256
+    /// frames, which puts a full 255-packet page before the last packet.
+    #[test]
+    fn new_files_number_pages_by_decoded_samples() {
+        let dir = tempdir().unwrap();
+        for base in [0, 960, 254 * 960] {
+            for r in [0, 1, 648, 649, 959] {
+                let n = base + r;
+                let path = dir.path().join(format!("{n}.opus"));
+                encode_64k(&vec![0.0; n], opus::Application::Voip, &path);
+                let packets = read_packets(&path);
+                assert_eq!(packets[0].data[9], 1, "N={n}: OpusHead channel count");
+                let audio = &packets[2..];
+                if n == 0 {
+                    assert!(audio.is_empty(), "N=0 writes headers only");
+                    continue;
+                }
+                assert!(
+                    audio.last().unwrap().last_in_stream(),
+                    "N={n}: end of stream"
+                );
+                let pre_skip = pre_skip_of(&packets);
+                // Silence keeps each packet in one lacing value. A page
+                // therefore holds 255 packets.
+                assert!(audio.iter().all(|p| p.data.len() < 255), "N={n}");
+                // Each audio page's granule position and its packet count.
+                let mut pages: Vec<(u64, u64)> = Vec::new();
+                let mut on_page = 0;
+                for p in audio {
+                    on_page += 1;
+                    if p.last_in_page() {
+                        pages.push((p.absgp_page(), on_page));
+                        on_page = 0;
+                    }
+                }
+                if n == 244_489 || n == 244_799 {
+                    let counts: Vec<u64> = pages.iter().map(|&(_, count)| count).collect();
+                    assert_eq!(counts, [255, 1], "N={n}: page boundary");
+                }
+                let (last, earlier) = pages.split_last().unwrap();
+                let mut completed = 0;
+                for &(granule, count) in earlier {
+                    completed += count;
+                    assert_eq!(granule, 960 * completed, "N={n}: a page before the last");
+                }
+                assert_eq!(last.0, pre_skip + n as u64, "N={n}: final granule");
+                if let Some(&(before, _)) = earlier.last() {
+                    assert!(last.0 > before, "N={n}: the final granule went backward");
+                    // RFC 7845 sections 4.4 and 4.5: a player takes the first
+                    // page's start offset and the pre-skip off the final granule.
+                    let (first, first_count) = pages[0];
+                    let start = first - 960 * first_count;
+                    assert_eq!(
+                        last.0 - start - pre_skip,
+                        n as u64,
+                        "N={n}: a player's count"
+                    );
+                }
+                assert_eq!(decode_opus_mono(&path, 48_000).unwrap().len(), n, "N={n}");
+            }
+        }
     }
 
     #[test]
