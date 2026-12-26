@@ -158,7 +158,7 @@ struct TranscriptDetailView: View {
             guard scroll.following, let first else { return }
             show(first)
         }
-        .overlay(alignment: .bottom) {
+        .safeAreaInset(edge: .bottom) {
             if !scroll.following {
                 Button("Back to playback") { resumeFollowing() }
                     .padding(8)
