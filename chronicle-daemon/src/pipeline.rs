@@ -2497,12 +2497,13 @@ done"#,
         db.execute_batch("ALTER TABLE audio_segments RENAME TO hidden_segments")
             .unwrap();
         let (tx, rx) = mpsc::channel(256);
+        let (backfill_tx, backfill_rx) = mpsc::channel(1);
         let log = crate::test_log::start();
         let loop_handle = tokio::spawn(transcribe_loop(
             Arc::clone(&handle),
             Arc::clone(&storage),
             rx,
-            no_backfill(),
+            backfill_rx,
             never_stop(),
         ));
         for _ in 0..200 {
@@ -2513,13 +2514,22 @@ done"#,
             .await
             .unwrap();
         }
-        // Wait for the loop to drain the failing jobs before the table returns.
-        while tx.capacity() < tx.max_capacity() {
-            tokio::task::yield_now().await;
-        }
-        for _ in 0..50 {
-            tokio::task::yield_now().await;
-        }
+        // The loop takes a backfill job only once no live job waits and the
+        // current one is done. This one is cancelled, so the loop drops it
+        // without a check, and its reply closes after the 200th live job.
+        let (reply, done) = tokio::sync::oneshot::channel();
+        let cancel = chronicle_ipc::CancellationToken::new();
+        cancel.cancel();
+        backfill_tx
+            .send(crate::pipeline::sinks::BackfillJob {
+                row_id: row,
+                audio_path: path.clone(),
+                reply,
+                cancel,
+            })
+            .await
+            .unwrap();
+        assert!(done.await.is_err());
         let while_failing = log.take();
         db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
             .unwrap();
