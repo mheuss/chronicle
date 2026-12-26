@@ -20,6 +20,7 @@
 - inside: the rules for what was on each display when: recorded time, the picture for a moment, breaks and runs — `chronicle-daemon/crates/storage/src/screen_timeline.rs` — `coverage`
 - inside: writing when each display was being captured — `chronicle-daemon/crates/storage/src/capture_spans.rs` — `SpanWrite`
 - inside: loading the rows the screen timeline's rules need — `chronicle-daemon/crates/storage/src/screen_rows.rs` — `frames_in`
+- inside: the rules for which screen lines repeat what was already given — `chronicle-daemon/crates/storage/src/line_repeats.rs` — `same_line`
 - outside: rendering results and turning FTS5's snippet markup into styled text — `chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift` — `snippetAttributedString`
 - outside: deciding when cleanup runs and whether it is due after a restart — `chronicle-daemon/src/retention_task.rs` — `run_cleanup_loop`
 - outside: what a configured retention value means — `chronicle-daemon/crates/ipc/src/retention.rs` — `Retention`
@@ -35,6 +36,7 @@
 - chronicle-daemon/crates/storage/src/error.rs
 - chronicle-daemon/crates/storage/src/files.rs
 - chronicle-daemon/crates/storage/src/lib.rs
+- chronicle-daemon/crates/storage/src/line_repeats.rs
 - chronicle-daemon/crates/storage/src/media.rs
 - chronicle-daemon/crates/storage/src/migrations/001_initial_schema.sql
 - chronicle-daemon/crates/storage/src/migrations/002_path_indexes.sql

@@ -26,6 +26,7 @@ chronicle-daemon/crates/storage/src/capture_spans.rs
 chronicle-daemon/crates/storage/src/error.rs
 chronicle-daemon/crates/storage/src/files.rs
 chronicle-daemon/crates/storage/src/lib.rs
+chronicle-daemon/crates/storage/src/line_repeats.rs
 chronicle-daemon/crates/storage/src/media.rs
 chronicle-daemon/crates/storage/src/migrations/001_initial_schema.sql
 chronicle-daemon/crates/storage/src/migrations/002_path_indexes.sql

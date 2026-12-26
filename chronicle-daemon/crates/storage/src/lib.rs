@@ -17,6 +17,7 @@ pub(crate) mod capture_spans;
 /// Error types for storage operations.
 pub mod error;
 pub(crate) mod files;
+pub mod line_repeats;
 pub mod media;
 /// Data models, configuration, and query types.
 pub mod models;
