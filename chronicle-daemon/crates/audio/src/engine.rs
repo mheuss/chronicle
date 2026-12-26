@@ -471,7 +471,7 @@ fn note_encoding(failing: &mut bool, source: AudioSource, result: &crate::Result
         Err(e) if !*failing => {
             *failing = true;
             log::error!(
-                "encoding error for {}: {e}; later failures aren't logged until a segment encodes",
+                "encoding error for {}: {e}; this line isn't logged again until a segment encodes",
                 source.as_str()
             );
             true
