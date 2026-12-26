@@ -22,6 +22,7 @@
 - inside: loading the rows the screen timeline's rules need — `chronicle-daemon/crates/storage/src/screen_rows.rs` — `frames_in`
 - inside: the rules for which screen lines repeat what was already given — `chronicle-daemon/crates/storage/src/line_repeats.rs` — `same_line`
 - inside: reads for assistants, on a read-only connection of their own — `chronicle-daemon/crates/storage/src/assist_reader.rs` — `AssistReader`
+- inside: the text around a time, nearest first, up to a size budget or time limit — `chronicle-daemon/crates/storage/src/read_text.rs` — `Around`
 - outside: rendering results and turning FTS5's snippet markup into styled text — `chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift` — `snippetAttributedString`
 - outside: deciding when cleanup runs and whether it is due after a restart — `chronicle-daemon/src/retention_task.rs` — `run_cleanup_loop`
 - outside: what a configured retention value means — `chronicle-daemon/crates/ipc/src/retention.rs` — `Retention`
@@ -49,6 +50,7 @@
 - chronicle-daemon/crates/storage/src/models.rs
 - chronicle-daemon/crates/storage/src/playback_cache.rs
 - chronicle-daemon/crates/storage/src/playback_timeline.rs
+- chronicle-daemon/crates/storage/src/read_text.rs
 - chronicle-daemon/crates/storage/src/retention.rs
 - chronicle-daemon/crates/storage/src/schema.rs
 - chronicle-daemon/crates/storage/src/screen_rows.rs

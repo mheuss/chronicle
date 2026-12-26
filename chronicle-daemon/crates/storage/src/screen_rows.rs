@@ -353,10 +353,6 @@ fn placed_around(
 /// The row id of the picture that stood on each display at `t`. It can be one
 /// captured shortly after `t`, as in the timeline. The caller holds the
 /// transaction.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no read asks what stood on screen")
-)]
 pub(crate) fn standing_at(conn: &Connection, t: i64, now: &Now<'_>) -> Result<Vec<i64>> {
     let Some(oldest) = oldest(conn)? else {
         return Ok(Vec::new());

@@ -1,0 +1,675 @@
+//! Reads the text around a time: screen text without its repeats, and
+//! transcripts.
+
+use rusqlite::{Connection, OptionalExtension, Row, Rows, params};
+
+use crate::assist_reader::{AssistError, AssistItem, AssistRead, AssistSource, Limits, Rest};
+use crate::error::Result;
+use crate::line_repeats::{LineRepeats, PictureText, Side};
+use crate::models::SearchFilter;
+use crate::screen_rows::{Now, standing_at};
+
+/// The range is not empty, and `at` is in it.
+pub(crate) struct Around {
+    pub from: i64,
+    pub to: i64,
+    pub at: i64,
+    pub filter: SearchFilter,
+    /// Pictures captured before this are never used.
+    pub earliest: i64,
+}
+
+struct Picture {
+    id: i64,
+    captured: i64,
+    display: String,
+    app: Option<String>,
+    title: Option<String>,
+    text: Option<String>,
+}
+
+struct Sound {
+    id: i64,
+    source: AssistSource,
+    text: String,
+}
+
+enum Entry {
+    Picture(Picture),
+    Sound(Sound),
+}
+
+const PICTURE_COLUMNS: &str = "id, timestamp, display_id, app_name, window_title, ocr_text";
+
+fn picture(row: &Row<'_>) -> rusqlite::Result<Picture> {
+    Ok(Picture {
+        id: row.get(0)?,
+        captured: row.get(1)?,
+        display: row.get(2)?,
+        app: row.get(3)?,
+        title: row.get(4)?,
+        text: row.get(5)?,
+    })
+}
+
+fn picture_entry(row: &Row<'_>) -> rusqlite::Result<(i64, Entry)> {
+    let picture = picture(row)?;
+    Ok((picture.captured, Entry::Picture(picture)))
+}
+
+fn sound_entry(row: &Row<'_>) -> rusqlite::Result<(i64, Entry)> {
+    let sound = Sound {
+        id: row.get(0)?,
+        source: AssistSource::of_sound(&row.get::<_, String>(2)?),
+        text: row.get::<_, String>(3)?.trim().to_owned(),
+    };
+    Ok((row.get(1)?, Entry::Sound(sound)))
+}
+
+/// Rows in time order, read one at a time.
+struct Stream<'s> {
+    rows: Rows<'s>,
+    load: fn(&Row<'_>) -> rusqlite::Result<(i64, Entry)>,
+    head: Option<(i64, Entry)>,
+}
+
+impl<'s> Stream<'s> {
+    fn new(
+        rows: Rows<'s>,
+        load: fn(&Row<'_>) -> rusqlite::Result<(i64, Entry)>,
+    ) -> rusqlite::Result<Self> {
+        let mut stream = Self {
+            rows,
+            load,
+            head: None,
+        };
+        stream.advance()?;
+        Ok(stream)
+    }
+
+    fn advance(&mut self) -> rusqlite::Result<()> {
+        self.head = self.rows.next()?.map(self.load).transpose()?;
+        Ok(())
+    }
+
+    fn time(&self) -> Option<i64> {
+        self.head.as_ref().map(|h| h.0)
+    }
+
+    fn take_at(&mut self, t: i64, out: &mut Vec<Entry>) -> rusqlite::Result<()> {
+        while self.time() == Some(t) {
+            out.extend(self.head.take().map(|h| h.1));
+            self.advance()?;
+        }
+        Ok(())
+    }
+}
+
+/// The moments on one side of the asked time, nearest first.
+struct Moments<'s> {
+    streams: Vec<Stream<'s>>,
+    /// The pictures that stood on screen at one time.
+    standing: Option<(i64, Vec<Picture>)>,
+}
+
+impl Moments<'_> {
+    fn next(&self, side: Side) -> Option<i64> {
+        let times = self.streams.iter().filter_map(Stream::time);
+        let times = times.chain(self.standing.as_ref().map(|s| s.0));
+        match side {
+            Side::Before => times.max(),
+            Side::After => times.min(),
+        }
+    }
+
+    fn take(&mut self, t: i64) -> rusqlite::Result<Vec<Entry>> {
+        let mut out = Vec::new();
+        for stream in &mut self.streams {
+            stream.take_at(t, &mut out)?;
+        }
+        if let Some((_, pictures)) = self.standing.take_if(|s| s.0 == t) {
+            out.extend(pictures.into_iter().map(Entry::Picture));
+        }
+        out.sort_by_key(|e| match e {
+            Entry::Picture(p) => (0, p.id),
+            Entry::Sound(s) => (1, s.id),
+        });
+        Ok(out)
+    }
+}
+
+/// The pictures that stood on screen at `t`, apart from ones captured at `t`,
+/// after it or before `earliest`.
+fn standing(conn: &Connection, t: i64, earliest: i64, now: &Now<'_>) -> Result<Vec<Picture>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PICTURE_COLUMNS} FROM screenshots WHERE id = ?1"
+    ))?;
+    let mut out = Vec::new();
+    for id in standing_at(conn, t, now)? {
+        let found = stmt.query_row([id], picture).optional()?;
+        out.extend(found.filter(|p| p.captured < t && p.captured >= earliest));
+    }
+    Ok(out)
+}
+
+/// One thing taken by the walk.
+struct Taken {
+    time: i64,
+    /// Orders the items of one moment.
+    place: usize,
+    /// The picture's number in [`LineRepeats`].
+    picture: Option<usize>,
+    item: AssistItem,
+    /// 0 while the item has no text.
+    size: usize,
+}
+
+pub(crate) fn read(
+    conn: &Connection,
+    around: &Around,
+    now: &Now<'_>,
+    limits: &Limits<'_>,
+) -> std::result::Result<AssistRead, AssistError> {
+    let &Around { from, to, at, .. } = around;
+    let screen = around.filter != SearchFilter::AudioOnly;
+    let sound = around.filter != SearchFilter::ScreenOnly;
+
+    let pictures = |range: &str, order: &str| {
+        conn.prepare(&format!(
+            "SELECT {PICTURE_COLUMNS} FROM screenshots
+             WHERE {range} AND ocr_text IS NOT NULL ORDER BY timestamp {order}, id {order}"
+        ))
+    };
+    let sounds = |range: &str, order: &str| {
+        conn.prepare(&format!(
+            "SELECT id, start_timestamp, source, transcript FROM audio_segments
+             WHERE {range} AND transcript IS NOT NULL
+             ORDER BY start_timestamp {order}, id {order}"
+        ))
+    };
+    let mut pictures_before = pictures("timestamp >= ?1 AND timestamp < ?2", "DESC")?;
+    let mut pictures_after = pictures("timestamp >= ?1 AND timestamp < ?2", "ASC")?;
+    let mut sounds_before = sounds("start_timestamp >= ?1 AND start_timestamp < ?2", "DESC")?;
+    let mut sounds_after = sounds("start_timestamp >= ?1 AND start_timestamp < ?2", "ASC")?;
+    let mut before = Moments {
+        streams: Vec::new(),
+        standing: None,
+    };
+    let mut after = Moments {
+        streams: Vec::new(),
+        standing: None,
+    };
+    // With nothing on screen, there is no moment.
+    let stood = |t| -> Result<_> {
+        let pictures = standing(conn, t, around.earliest, now)?;
+        Ok(Some((t, pictures)).filter(|s| !s.1.is_empty()))
+    };
+    if screen {
+        let rows = pictures_before.query(params![from, at])?;
+        before.streams.push(Stream::new(rows, picture_entry)?);
+        let rows = pictures_after.query(params![at, to])?;
+        after.streams.push(Stream::new(rows, picture_entry)?);
+        after.standing = stood(at)?;
+        if from < at {
+            before.standing = stood(from)?;
+        }
+    }
+    if sound {
+        let rows = sounds_before.query(params![from, at])?;
+        before.streams.push(Stream::new(rows, sound_entry)?);
+        let rows = sounds_after.query(params![at, to])?;
+        after.streams.push(Stream::new(rows, sound_entry)?);
+    }
+    let mut lines = LineRepeats::new();
+    let mut taken: Vec<Taken> = Vec::new();
+    // Where each picture of `lines` is in `taken`.
+    let mut of_picture: Vec<usize> = Vec::new();
+    let mut total = 0;
+    let mut undone = Vec::new();
+    let mut stopped = None;
+    let mut walked = false;
+    loop {
+        if walked && limits.walk_is_over() {
+            break;
+        }
+        walked = true;
+        let next = |m: &Moments<'_>, side| m.next(side).map(|t| (t.abs_diff(at), side, t));
+        let nearest = next(&before, Side::Before)
+            .into_iter()
+            .chain(next(&after, Side::After))
+            .min_by_key(|n| n.0);
+        let Some((_, side, time)) = nearest else {
+            break;
+        };
+        let entries = match side {
+            Side::Before => before.take(time)?,
+            Side::After => after.take(time)?,
+        };
+
+        let had_items = total > 0;
+        let first = taken.len();
+        let mut changes = Vec::new();
+        for (place, entry) in entries.into_iter().enumerate() {
+            let (picture, item) = match entry {
+                Entry::Sound(s) => (None, AssistItem::sound(s.source, time, s.text)),
+                Entry::Picture(p) => {
+                    let Some(text) = p.text else { continue };
+                    let change = lines.take(
+                        PictureText {
+                            display: &p.display,
+                            app: p.app.as_deref().unwrap_or_default(),
+                            title: p.title.as_deref().unwrap_or_default(),
+                            at: time,
+                            text: &text,
+                        },
+                        side,
+                    );
+                    let number = change.picture;
+                    changes.push(change);
+                    of_picture.push(taken.len());
+                    (
+                        Some(number),
+                        AssistItem::screen(time, p.captured, p.app, p.title),
+                    )
+                }
+            };
+            taken.push(Taken {
+                time,
+                place,
+                picture,
+                item,
+                size: 0,
+            });
+        }
+        let changed: Vec<usize> = changes.iter().flat_map(|c| c.changed()).collect();
+        let changed = changed.into_iter().map(|p| of_picture[p]);
+        for i in changed.chain(first..taken.len()).collect::<Vec<_>>() {
+            let t = &mut taken[i];
+            if let Some(p) = t.picture {
+                t.item.text = lines.text(p).unwrap_or_default();
+            }
+            total -= t.size;
+            t.size = if t.item.text.is_empty() {
+                0
+            } else {
+                (limits.item_size)(&t.item)
+            };
+            total += t.size;
+        }
+        if total > limits.budget {
+            if had_items {
+                undone = changes;
+                taken.truncate(first);
+                stopped = Some((side, time));
+            } else {
+                return Err(AssistError::BudgetTooSmall);
+            }
+            break;
+        }
+    }
+
+    // The nearest moment on each side that was not taken.
+    let left = |m: &Moments<'_>, side| match stopped {
+        Some((s, time)) if s == side => Some(time),
+        _ => m.next(side),
+    };
+    let left_before = left(&before, Side::Before);
+    let left_after = left(&after, Side::After);
+    let covered = (
+        left_before.map_or(from, |t| t + 1),
+        left_after.unwrap_or(to),
+    );
+    if !undone.is_empty() {
+        let given = lines.undo(undone);
+        for t in &mut taken {
+            if let Some(p) = t.picture {
+                t.item.text = given.text(p).unwrap_or_default();
+            }
+        }
+    }
+    taken.sort_by_key(|t| (t.time, t.place));
+    let items = taken.into_iter().map(|t| t.item);
+    Ok(AssistRead {
+        items: items.filter(|i| !i.text.is_empty()).collect(),
+        covered,
+        sources: around.filter,
+        rest: Rest::Text {
+            before: left_before.is_some(),
+            after: left_after.is_some(),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assist_reader::testing::*;
+    use crate::assist_reader::{AssistScope, AssistText};
+
+    const HOUR: i64 = 60 * MINUTE;
+    const PLENTY: usize = 1_000_000;
+
+    fn around(from: i64, to: i64, at: i64) -> AssistText {
+        AssistText {
+            from_ms: T0 + from,
+            to_ms: T0 + to,
+            at_ms: T0 + at,
+            filter: SearchFilter::All,
+        }
+    }
+
+    /// Each item's time after `T0`, its capture time after `T0` and its text.
+    fn items(read: &AssistRead) -> Vec<(i64, Option<i64>, &str)> {
+        let items = read.items.iter();
+        items
+            .map(|i| (i.at_ms - T0, i.captured_ms.map(|c| c - T0), i.text.as_str()))
+            .collect()
+    }
+
+    fn left(read: &AssistRead) -> (bool, bool) {
+        let Rest::Text { before, after } = read.rest else {
+            panic!("{:?}", read.rest)
+        };
+        (before, after)
+    }
+
+    #[test]
+    fn screen_text_and_sound_come_in_time_order() {
+        let s = Store::new();
+        s.span("2", T0 - HOUR, NOW);
+        s.sound("system", T0 + 4 * SECOND, Some(" they spoke "));
+        s.sound("mic", T0 + 2 * SECOND, Some("I spoke"));
+        s.shot("1", T0 + 2 * SECOND, "w", Some("one"));
+        s.shot("2", T0 + 3 * SECOND, "w", Some("two"));
+        s.shot("1", T0 + 6 * SECOND, "w", Some("one\nmore"));
+        let read = s
+            .reader
+            .read_text_at(&around(0, MINUTE, 5 * SECOND), &scope(PLENTY), NOW)
+            .unwrap();
+        let got: Vec<_> = read
+            .items
+            .iter()
+            .map(|i| (i.source, i.text.as_str()))
+            .collect();
+        use AssistSource::*;
+        // At 5 s both displays show what they showed before.
+        assert_eq!(
+            got,
+            [
+                (Mic, "I spoke"),
+                (System, "they spoke"),
+                (Screen, "one"),
+                (Screen, "two"),
+                (Screen, "one\nmore"),
+            ]
+        );
+        assert_eq!(read.items[2].captured_ms, Some(T0 + 2 * SECOND));
+        let times: Vec<_> = read.items.iter().map(|i| i.at_ms - T0).collect();
+        assert_eq!(times, [2, 4, 5, 5, 6].map(|s| s * SECOND));
+        assert_eq!(
+            (read.covered, left(&read)),
+            ((T0, T0 + MINUTE), (false, false))
+        );
+    }
+
+    #[test]
+    fn a_still_screen_is_in_a_later_range() {
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("a page"));
+        s.shot("1", T0 + 30 * MINUTE, "w", Some("the next page"));
+        let at = |at| {
+            let request = around(10 * MINUTE, 20 * MINUTE, at);
+            let read = s.reader.read_text_at(&request, &scope(PLENTY), NOW);
+            read.unwrap()
+        };
+        let read = at(15 * MINUTE);
+        assert_eq!(items(&read), [(15 * MINUTE, Some(0), "a page")]);
+        // The last moment of the range, when the asked time is its end.
+        let read = at(20 * MINUTE);
+        assert_eq!(items(&read), [(20 * MINUTE - 1, Some(0), "a page")]);
+    }
+
+    #[test]
+    fn a_picture_without_text_changes_nothing() {
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("a page"));
+        s.shot("1", T0 + 2 * SECOND, "w", None);
+        s.shot("1", T0 + 90 * SECOND, "w", Some("a page"));
+        for (at, given) in [(0, 0), (90 * SECOND, 90 * SECOND)] {
+            let request = around(0, 2 * MINUTE, at);
+            let read = s
+                .reader
+                .read_text_at(&request, &scope(PLENTY), NOW)
+                .unwrap();
+            assert_eq!(items(&read), [(given, None, "a page")]);
+        }
+    }
+
+    #[test]
+    fn the_screen_at_the_start_of_the_range_is_given() {
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("a page"));
+        s.shot("1", T0 + 12 * MINUTE, "w", Some("the next page"));
+        let request = around(10 * MINUTE, 20 * MINUTE, 15 * MINUTE);
+        let read = s
+            .reader
+            .read_text_at(&request, &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!(
+            items(&read),
+            [
+                (10 * MINUTE, Some(0), "a page"),
+                (15 * MINUTE, Some(12 * MINUTE), "the next page"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_screen_from_before_a_break_or_the_earliest_time_is_not_given() {
+        let s = Store::without_spans();
+        s.span("1", T0, T0 + 5 * MINUTE);
+        s.span("1", T0 + 9 * MINUTE, NOW);
+        s.shot("1", T0, "w", Some("a page"));
+        let request = around(10 * MINUTE, 20 * MINUTE, 15 * MINUTE);
+        let read = s
+            .reader
+            .read_text_at(&request, &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!(items(&read), []);
+
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("a page"));
+        for (earliest, count) in [(T0, 1), (T0 + 1, 0)] {
+            let scope = AssistScope {
+                earliest_ms: Some(earliest),
+                ..scope(PLENTY)
+            };
+            let read = s.reader.read_text_at(&request, &scope, NOW).unwrap();
+            assert_eq!(read.items.len(), count, "earliest {}", earliest - T0);
+        }
+    }
+
+    #[test]
+    fn an_asked_time_before_the_earliest_time_moves_up_to_it() {
+        let s = Store::new();
+        s.sound("mic", T0 + MINUTE, Some("old"));
+        s.shot("1", T0 + 3 * MINUTE, "w", Some("an old page"));
+        s.sound("mic", T0 + 4 * MINUTE, Some("still old"));
+        s.sound("mic", T0 + 6 * MINUTE, Some("new"));
+        s.shot("1", T0 + 7 * MINUTE, "w", Some("a new page"));
+        let scope = AssistScope {
+            earliest_ms: Some(T0 + 5 * MINUTE),
+            ..scope(PLENTY)
+        };
+        let request = around(0, 10 * MINUTE, 2 * MINUTE);
+        let read = s.reader.read_text_at(&request, &scope, NOW).unwrap();
+        assert_eq!(
+            items(&read),
+            [(6 * MINUTE, None, "new"), (7 * MINUTE, None, "a new page")]
+        );
+        assert_eq!(read.covered, (T0 + 5 * MINUTE, T0 + 10 * MINUTE));
+    }
+
+    #[test]
+    fn a_picture_does_not_stand_before_its_capture() {
+        let s = Store::new();
+        // Something older, so the recorded time starts before the picture.
+        s.sound("mic", T0, Some("words"));
+        s.shot("1", T0 + 15 * MINUTE + 1, "w", Some("a page"));
+        let request = around(10 * MINUTE, 20 * MINUTE, 15 * MINUTE);
+        let read = s
+            .reader
+            .read_text_at(&request, &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!(items(&read), [(15 * MINUTE + 1, None, "a page")]);
+    }
+
+    #[test]
+    fn a_time_after_the_present_reads_the_present() {
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("a page"));
+        let now = T0 + 12 * MINUTE;
+        let request = around(10 * MINUTE, 20 * MINUTE, 15 * MINUTE);
+        let read = s
+            .reader
+            .read_text_at(&request, &scope(PLENTY), now)
+            .unwrap();
+        assert_eq!(items(&read), [(12 * MINUTE, Some(0), "a page")]);
+        assert_eq!(read.covered, (T0 + 10 * MINUTE, now + 1));
+    }
+
+    #[test]
+    fn the_nearest_text_stays_and_the_rest_can_be_asked_for() {
+        let s = Store::new();
+        for i in 0..10 {
+            s.sound("mic", T0 + i * MINUTE, Some(&format!("part {i}")));
+        }
+        let request = around(0, 10 * MINUTE, 5 * MINUTE);
+        // Each part takes 7.
+        let read = s.reader.read_text_at(&request, &scope(21), NOW).unwrap();
+        let parts: Vec<_> = items(&read).iter().map(|i| i.2).collect();
+        assert_eq!(parts, ["part 4", "part 5", "part 6"]);
+        assert_eq!(read.covered, (T0 + 3 * MINUTE + 1, T0 + 7 * MINUTE));
+        assert_eq!(left(&read), (true, true));
+        // On a tie, the earlier one comes first.
+        let read = s.reader.read_text_at(&request, &scope(14), NOW).unwrap();
+        let parts: Vec<_> = items(&read).iter().map(|i| i.2).collect();
+        assert_eq!(parts, ["part 4", "part 5"]);
+    }
+
+    /// Every moment of `request`, by asking again from each edge.
+    fn all_moments(s: &Store, request: AssistText, budget: usize) -> Vec<(i64, i64)> {
+        let mut covered = Vec::new();
+        let mut open = vec![request];
+        while let Some(r) = open.pop() {
+            let read = s.reader.read_text_at(&r, &scope(budget), NOW).unwrap();
+            let (start, end) = read.covered;
+            assert!(start < end, "a read that covers nothing");
+            assert!(covered.len() < 200, "asking again never ends");
+            let (before, after) = left(&read);
+            covered.push(read.covered);
+            if after {
+                open.push(AssistText {
+                    from_ms: end,
+                    at_ms: end,
+                    ..r
+                });
+            }
+            if before {
+                open.push(AssistText {
+                    to_ms: start,
+                    at_ms: start,
+                    ..r
+                });
+            }
+        }
+        covered.sort_unstable();
+        covered
+    }
+
+    #[test]
+    fn a_small_budget_still_moves_on_past_a_still_screen() {
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("a page"));
+        s.shot("1", T0 + 9 * MINUTE, "w", Some("the next page"));
+        for budget in [14, 30] {
+            for at in [0, 5 * MINUTE, 8 * MINUTE, 10 * MINUTE] {
+                let covered = all_moments(&s, around(0, 10 * MINUTE, at), budget);
+                // The two captures, and the screen at the asked time.
+                assert!(covered.len() <= 3, "budget {budget}, {at}: {covered:?}");
+                assert_eq!(covered[0].0, T0);
+                assert_eq!(covered.last().unwrap().1, T0 + 10 * MINUTE);
+                assert!(covered.windows(2).all(|w| w[0].1 == w[1].0), "{covered:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_start_of_the_range_is_not_left_over() {
+        let s = Store::new();
+        s.sound("mic", T0 + MINUTE, Some("part"));
+        s.sound("mic", T0 + 3 * MINUTE, Some("part"));
+        let request = around(0, 5 * MINUTE, MINUTE);
+        let read = s.reader.read_text_at(&request, &scope(5), NOW).unwrap();
+        assert_eq!(left(&read), (false, true));
+        assert_eq!(read.covered, (T0, T0 + 3 * MINUTE));
+    }
+
+    #[test]
+    fn covered_reaches_up_to_the_moments_that_were_left() {
+        let s = Store::new();
+        for i in 0..5 {
+            s.sound("mic", T0 + i * MINUTE, Some("part"));
+        }
+        let request = around(0, 5 * MINUTE, 2 * MINUTE);
+        let read = s.reader.read_text_at(&request, &scope(5), NOW).unwrap();
+        assert_eq!(items(&read), [(2 * MINUTE, None, "part")]);
+        assert_eq!(read.covered, (T0 + MINUTE + 1, T0 + 3 * MINUTE));
+        assert_eq!(left(&read), (true, true));
+    }
+
+    #[test]
+    fn asking_again_from_each_edge_covers_every_moment_once() {
+        let s = Store::new();
+        s.span("2", T0 - HOUR, NOW);
+        let mut times = Vec::new();
+        for i in 0..40 {
+            let at = i * 7 * SECOND;
+            s.shot("1", T0 + at, "w", Some(&format!("clock {i}\nsame line")));
+            s.shot("2", T0 + at, "w", Some(&format!("other {}", i / 5)));
+            s.sound("mic", T0 + at + 1, Some(&format!("part {i}")));
+            times.extend([T0 + at, T0 + at + 1]);
+        }
+        let request = around(0, 5 * MINUTE, 2 * MINUTE);
+        for budget in [40, 60, 200, PLENTY] {
+            let covered = all_moments(&s, request, budget);
+            for t in &times {
+                let holds = covered.iter().filter(|c| c.0 <= *t && *t < c.1);
+                assert_eq!(holds.count(), 1, "budget {budget}, {}", t - T0);
+            }
+            assert_eq!(covered[0].0, T0);
+            assert_eq!(covered.last().unwrap().1, T0 + 5 * MINUTE);
+        }
+    }
+
+    #[test]
+    fn a_moment_that_does_not_fit_brings_back_what_it_replaced() {
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("send the rep"));
+        s.shot(
+            "1",
+            T0 + SECOND,
+            "w",
+            Some("send the report\nand a much longer line"),
+        );
+        let read = s
+            .reader
+            .read_text_at(&around(0, MINUTE, 0), &scope(20), NOW)
+            .unwrap();
+        assert_eq!(items(&read), [(0, None, "send the rep")]);
+        assert_eq!(
+            (read.covered, left(&read)),
+            ((T0, T0 + SECOND), (false, true))
+        );
+    }
+}

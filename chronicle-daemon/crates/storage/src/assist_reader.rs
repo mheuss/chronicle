@@ -1,23 +1,30 @@
 //! Reads for assistants, on a read-only connection of their own.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use crate::error::StorageError;
 use crate::models::{SearchFilter, SearchResult, SearchSource};
+use crate::read_text::{self, Around};
+use crate::screen_rows::Now;
 use crate::search;
 
 /// How long one read may take.
 const READ_LIMIT: Duration = Duration::from_secs(5);
+/// After this long, a text read takes no more moments.
+const WALK_LIMIT: Duration = Duration::from_secs(4);
 /// How many SQLite steps pass between two looks at the clock. Loading one row
 /// takes more steps than this, and its snippet can be slow.
 const STEPS_PER_CHECK: i32 = 10;
 /// Times a request may name: from 1970 to the year 9999.
 const CLOCK_MS: Range<i64> = 0..253_402_300_800_000;
+/// Longest range of a text read.
+const MAX_TEXT_RANGE_MS: i64 = 4 * 60 * 60 * 1000;
 const MAX_RESULTS: u32 = 50;
 const MAX_SNIPPET_CHARS: usize = 500;
 /// Longest app name and window title.
@@ -30,7 +37,7 @@ pub enum AssistError {
     BadRequest(&'static str),
     #[error("the read took too long; narrow the request")]
     TooSlow,
-    /// Not even the first match of the page fits.
+    /// Not even the first match of the page fits, or the first moment with text.
     #[error("the budget is too small")]
     BudgetTooSmall,
     #[error(transparent)]
@@ -144,6 +151,8 @@ impl AssistItem {
 pub enum Rest {
     /// The offset to ask for next, when more matches exist.
     Search { next_offset: Option<u32> },
+    /// Whether moments of the range before and after `covered` were not read.
+    Text { before: bool, after: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +186,15 @@ pub struct AssistSearch<'a> {
     pub offset: u32,
 }
 
+/// A read of the text in `[from_ms, to_ms)`, nearest to `at_ms` first.
+#[derive(Debug, Clone, Copy)]
+pub struct AssistText {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub at_ms: i64,
+    pub filter: SearchFilter,
+}
+
 /// What the caller allows and knows.
 #[derive(Clone, Copy)]
 pub struct AssistScope<'a> {
@@ -185,6 +203,8 @@ pub struct AssistScope<'a> {
     /// The most that `item_size` of all items may add up to.
     pub budget: usize,
     pub item_size: &'a dyn Fn(&AssistItem) -> usize,
+    /// The time between two pictures at present.
+    pub capture_interval_ms: i64,
 }
 
 /// The scope of a read that is running.
@@ -192,6 +212,7 @@ pub(crate) struct Limits<'a> {
     pub budget: usize,
     pub item_size: &'a dyn Fn(&AssistItem) -> usize,
     deadline: Instant,
+    walk_deadline: Instant,
 }
 
 impl Limits<'_> {
@@ -200,6 +221,11 @@ impl Limits<'_> {
             return Err(AssistError::TooSlow);
         }
         Ok(())
+    }
+
+    /// Whether a text read that has something to give stops here.
+    pub(crate) fn walk_is_over(&self) -> bool {
+        Instant::now() >= self.walk_deadline
     }
 }
 
@@ -227,15 +253,19 @@ pub struct AssistReader {
     db: PathBuf,
     /// `None` until the first read, and after a failed open.
     conn: Mutex<Option<Connection>>,
+    open_spans: Arc<Mutex<HashSet<i64>>>,
     limit: Duration,
+    walk_limit: Duration,
 }
 
 impl AssistReader {
-    pub(crate) fn new(db: PathBuf) -> Self {
+    pub(crate) fn new(db: PathBuf, open_spans: Arc<Mutex<HashSet<i64>>>) -> Self {
         Self {
             db,
             conn: Mutex::new(None),
+            open_spans,
             limit: READ_LIMIT,
+            walk_limit: WALK_LIMIT,
         }
     }
 
@@ -303,6 +333,59 @@ impl AssistReader {
         })
     }
 
+    pub fn read_text(
+        &self,
+        request: &AssistText,
+        scope: &AssistScope<'_>,
+    ) -> Result<AssistRead, AssistError> {
+        self.read_text_at(request, scope, chrono::Utc::now().timestamp_millis())
+    }
+
+    pub(crate) fn read_text_at(
+        &self,
+        request: &AssistText,
+        scope: &AssistScope<'_>,
+        now: i64,
+    ) -> Result<AssistRead, AssistError> {
+        check_range(request.from_ms, request.to_ms)?;
+        if request.to_ms - request.from_ms > MAX_TEXT_RANGE_MS {
+            return Err(AssistError::BadRequest("the range is over 4 hours"));
+        }
+        if request.at_ms < request.from_ms || request.at_ms > request.to_ms {
+            return Err(AssistError::BadRequest("the time is outside the range"));
+        }
+        let (from, to) = allowed(request.from_ms, request.to_ms, scope.earliest_ms, now);
+        if from == to {
+            let rest = Rest::Text {
+                before: false,
+                after: false,
+            };
+            return Ok(AssistRead::empty((from, to), request.filter, rest));
+        }
+        let around = Around {
+            from,
+            to,
+            at: request.at_ms.clamp(from, to - 1),
+            filter: request.filter,
+            earliest: scope.earliest_ms.unwrap_or(i64::MIN),
+        };
+        // The lock is free again after this line. Capture needs it.
+        let open = self
+            .open_spans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let present = Now {
+            // An open span lasts to the end of this millisecond.
+            at: now.saturating_add(1),
+            capture_interval_ms: scope.capture_interval_ms,
+            open: &open,
+        };
+        self.run(scope, |conn, limits| {
+            read_text::read(conn, &around, &present, limits)
+        })
+    }
+
     /// Run `read` in one transaction, and stop it when the time is up.
     fn run<T>(
         &self,
@@ -314,12 +397,14 @@ impl AssistReader {
             Some(conn) => conn,
             none => none.insert(open(&self.db)?),
         };
-        let deadline = Instant::now() + self.limit;
+        let started = Instant::now();
+        let deadline = started + self.limit;
         conn.progress_handler(STEPS_PER_CHECK, Some(move || Instant::now() >= deadline))?;
         let limits = Limits {
             budget: scope.budget,
             item_size: scope.item_size,
             deadline,
+            walk_deadline: started + self.walk_limit,
         };
         let snapshot = conn.unchecked_transaction()?;
         let result = read(&snapshot, &limits)?;
@@ -367,6 +452,7 @@ pub(crate) mod testing {
             earliest_ms: None,
             budget,
             item_size: &text_size,
+            capture_interval_ms: 2_000,
         }
     }
 
@@ -389,12 +475,17 @@ pub(crate) mod testing {
                 [],
             )
             .unwrap();
-            let reader = AssistReader::new(path);
+            let reader = AssistReader::new(path, Arc::default());
             Self { dir, db, reader }
         }
 
         pub fn with_limit(mut self, limit: Duration) -> Self {
             self.reader.limit = limit;
+            self
+        }
+
+        pub fn with_walk_limit(mut self, limit: Duration) -> Self {
+            self.reader.walk_limit = limit;
             self
         }
 
@@ -459,6 +550,15 @@ mod tests {
             filter: SearchFilter::All,
             limit: 50,
             offset: 0,
+        }
+    }
+
+    fn read(from_ms: i64, to_ms: i64, at_ms: i64) -> AssistText {
+        AssistText {
+            from_ms,
+            to_ms,
+            at_ms,
+            filter: SearchFilter::All,
         }
     }
 
@@ -573,7 +673,9 @@ mod tests {
                 ..find("kettle", range.0, range.1)
             };
             let read = s.reader.search_at(&request, &scope(budget), NOW).unwrap();
-            let Rest::Search { next_offset } = read.rest;
+            let Rest::Search { next_offset } = read.rest else {
+                panic!("{:?}", read.rest)
+            };
             (times(&read), next_offset)
         };
         let (full, next) = page(50, 0, PLENTY);
@@ -645,6 +747,7 @@ mod tests {
     fn a_bad_request_is_refused() {
         let s = Store::new();
         let end = 253_402_300_800_000;
+        let hour = 60 * MINUTE;
         let searches = [
             find("kettle", -1, T0),
             find("kettle", T0, end),
@@ -659,6 +762,19 @@ mod tests {
             let e = s.reader.search_at(r, &scope(PLENTY), NOW).unwrap_err();
             assert!(matches!(e, AssistError::BadRequest(_)), "{r:?}: {e}");
         }
+        let reads = [
+            read(-1, T0, 0),
+            read(T0, T0, T0),
+            read(T0, T0 + 1, T0 - 1),
+            read(T0, T0 + 1, T0 + 2),
+            read(T0, T0 + 4 * hour + 1, T0),
+        ];
+        for r in &reads {
+            let e = s.reader.read_text_at(r, &scope(PLENTY), NOW).unwrap_err();
+            assert!(matches!(e, AssistError::BadRequest(_)), "{r:?}: {e}");
+        }
+        let longest = read(T0, T0 + 4 * hour, T0 + 4 * hour);
+        assert!(s.reader.read_text_at(&longest, &scope(PLENTY), NOW).is_ok());
     }
 
     #[test]
@@ -673,9 +789,11 @@ mod tests {
             };
             let to = T0 + MINUTE;
             let found = s.reader.search_at(&find("kettle", T0, to), &scope, NOW);
-            let r = found.unwrap();
-            assert_eq!(r.items, []);
-            assert_eq!(r.covered, (earliest, earliest));
+            let text = s.reader.read_text_at(&read(T0, to, T0), &scope, NOW);
+            for r in [found.unwrap(), text.unwrap()] {
+                assert_eq!(r.items, []);
+                assert_eq!(r.covered, (earliest, earliest));
+            }
         }
     }
 
@@ -688,13 +806,17 @@ mod tests {
         }
         let (scope, to) = (scope(PLENTY), T0 + 5 * MINUTE);
         let found = s.reader.search_at(&find("kettle", T0, to), &scope, now);
-        let r = found.unwrap();
-        assert_eq!(times(&r), [MINUTE]);
-        assert_eq!(r.covered, (T0, now + 1));
+        let text = s.reader.read_text_at(&read(T0, to, to), &scope, now);
+        for r in [found.unwrap(), text.unwrap()] {
+            assert_eq!(times(&r), [MINUTE]);
+            assert_eq!(r.covered, (T0, now + 1));
+        }
         let later = now + MINUTE;
         let found = s.reader.search_at(&find("kettle", later, to), &scope, now);
-        let r = found.unwrap();
-        assert_eq!((r.items.len(), r.covered), (0, (later, later)));
+        let text = s.reader.read_text_at(&read(later, to, to), &scope, now);
+        for r in [found.unwrap(), text.unwrap()] {
+            assert_eq!((r.items.len(), r.covered), (0, (later, later)));
+        }
     }
 
     #[test]
@@ -740,6 +862,7 @@ mod tests {
                 .search(&find("kettle", T0, T0 + 1), &scope(9))
                 .is_ok()
         );
+        assert!(reader.read_text(&read(T0, T0 + 1, T0), &scope(9)).is_ok());
         drop(held);
     }
 
@@ -802,8 +925,10 @@ mod tests {
         let plans = s.plans_of(|r| {
             r.search_at(&find("kettle", T0, to), &scope(PLENTY), NOW)
                 .unwrap();
+            r.read_text_at(&read(T0, to, T0 + 1), &scope(PLENTY), NOW)
+                .unwrap();
         });
-        assert!(plans.len() > 5, "{plans:#?}");
+        assert!(plans.len() > 10, "{plans:#?}");
         for plan in &plans {
             let mut words = plan.split(' ');
             let whole = words.next() == Some("SCAN")
@@ -882,5 +1007,144 @@ mod tests {
         let request = find("words", T0, T0 + 1);
         let e = s.reader.search_at(&request, &slow, NOW).unwrap_err();
         assert!(matches!(e, AssistError::TooSlow), "{e}");
+    }
+
+    #[test]
+    fn a_text_read_that_ends_late_is_not_given() {
+        let s = Store::new().with_limit(Duration::from_millis(50));
+        s.sound("mic", T0, Some("a"));
+        s.sound("mic", T0 + 1, Some("b"));
+        // The second moment ends the time, and it is also over the budget.
+        let slow = |item: &AssistItem| {
+            if item.text == "b" {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            2
+        };
+        let slow = AssistScope {
+            item_size: &slow,
+            ..scope(2)
+        };
+        let request = read(T0, T0 + 2, T0);
+        let e = s.reader.read_text_at(&request, &slow, NOW).unwrap_err();
+        assert!(matches!(e, AssistError::TooSlow), "{e}");
+    }
+
+    #[test]
+    fn a_still_screen_is_given_for_the_present() {
+        let s = Store::without_spans();
+        s.shot("1", T0, "w", Some("a page"));
+        s.span("1", T0 - SECOND, T0 + 5 * SECOND);
+        let id = s.db.last_insert_rowid();
+        s.reader.open_spans.lock().unwrap().insert(id);
+        let now = T0 + 10 * SECOND;
+        for (from, to) in [(now, now + SECOND), (T0 + SECOND, now)] {
+            let request = read(from, to, to);
+            let read = s.reader.read_text_at(&request, &scope(PLENTY), now);
+            let item = &read.unwrap().items[0];
+            assert_eq!(item.captured_ms, Some(T0));
+        }
+    }
+
+    #[test]
+    fn a_span_that_closes_during_a_read_changes_nothing() {
+        let s = Store::without_spans();
+        s.shot("1", T0, "w", Some("a page"));
+        s.span("1", T0 - SECOND, T0 + 5 * SECOND);
+        let id = s.db.last_insert_rowid();
+        s.reader.open_spans.lock().unwrap().insert(id);
+        s.sound("mic", T0 + 8 * SECOND, Some("words"));
+        s.shot("1", T0 + 9 * SECOND, "w", None);
+        let now = T0 + 10 * SECOND;
+        let request = read(T0 + SECOND, now + SECOND, T0 + 6 * SECOND);
+        let quiet = s.reader.read_text_at(&request, &scope(PLENTY), now);
+        let close = |item: &AssistItem| {
+            let sql = "UPDATE capture_spans SET end_timestamp = ?1, end_reason = 'paused'
+                       WHERE id = ?2";
+            s.db.execute(sql, [T0 + 2 * SECOND, id]).unwrap();
+            s.reader.open_spans.lock().unwrap().clear();
+            text_size(item)
+        };
+        let closing = AssistScope {
+            item_size: &close,
+            ..scope(PLENTY)
+        };
+        let during = s.reader.read_text_at(&request, &closing, now).unwrap();
+        assert_eq!(during, quiet.unwrap());
+        let after = s.reader.read_text_at(&request, &scope(PLENTY), now);
+        assert_ne!(during, after.unwrap());
+    }
+
+    #[test]
+    fn a_text_read_does_not_hold_up_the_open_spans() {
+        let s = Store::new();
+        s.sound("mic", T0, Some("words"));
+        let free = std::cell::Cell::new(false);
+        let size = |item: &AssistItem| {
+            free.set(s.reader.open_spans.try_lock().is_ok());
+            item.text.len()
+        };
+        let watched = AssistScope {
+            item_size: &size,
+            ..scope(PLENTY)
+        };
+        let request = read(T0, T0 + 1, T0);
+        s.reader.read_text_at(&request, &watched, NOW).unwrap();
+        assert!(free.get());
+    }
+
+    /// A size function that takes a while for each item.
+    fn slow_size(item: &AssistItem) -> usize {
+        std::thread::sleep(Duration::from_millis(60));
+        text_size(item)
+    }
+
+    #[test]
+    fn a_long_text_read_gives_what_it_has() {
+        // The time is over from the start, and the first moment is still taken.
+        let s = Store::new().with_walk_limit(Duration::ZERO);
+        for i in 0..5 {
+            s.sound("mic", T0 + i, Some("words"));
+        }
+        let first = s
+            .reader
+            .read_text_at(&read(T0, T0 + 5, T0 + 2), &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.covered, (T0 + 2, T0 + 3));
+        assert!(matches!(
+            first.rest,
+            Rest::Text {
+                before: true,
+                after: true
+            }
+        ));
+        let before = read(T0, first.covered.0, first.covered.0);
+        let after = read(first.covered.1, T0 + 5, first.covered.1);
+        let s = s.with_walk_limit(WALK_LIMIT);
+        for rest in [before, after] {
+            let rest = s.reader.read_text_at(&rest, &scope(PLENTY), NOW).unwrap();
+            assert_eq!(rest.items.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_text_read_that_is_stuck_in_its_first_moment_is_stopped() {
+        let s = Store::new()
+            .with_walk_limit(Duration::from_millis(10))
+            .with_limit(Duration::from_millis(50));
+        for i in 0..3 {
+            s.sound("mic", T0 + i, Some("words"));
+        }
+        let slow = AssistScope {
+            item_size: &slow_size,
+            ..scope(PLENTY)
+        };
+        let around = read(T0, T0 + 3, T0);
+        let e = s.reader.read_text_at(&around, &slow, NOW).unwrap_err();
+        assert!(matches!(e, AssistError::TooSlow), "{e}");
+        let s = s.with_walk_limit(WALK_LIMIT).with_limit(READ_LIMIT);
+        let next = s.reader.read_text_at(&around, &scope(PLENTY), NOW);
+        assert_eq!(next.unwrap().items.len(), 3);
     }
 }

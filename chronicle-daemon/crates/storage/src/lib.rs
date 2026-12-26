@@ -24,6 +24,7 @@ pub mod media;
 pub mod models;
 pub(crate) mod playback_cache;
 pub mod playback_timeline;
+pub(crate) mod read_text;
 pub(crate) mod retention;
 pub(crate) mod schema;
 pub(crate) mod screen_rows;
@@ -33,7 +34,7 @@ pub(crate) mod search;
 
 pub use assist_reader::{
     AssistError, AssistItem, AssistRead, AssistReader, AssistScope, AssistSearch, AssistSource,
-    Rest,
+    AssistText, Rest,
 };
 pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
@@ -125,14 +126,15 @@ impl Storage {
         let base_dir = config.base_dir;
         let media_mgr = MediaManager::new(base_dir.clone())?;
         let playback = Arc::new(playback_cache::PlaybackCache::new(media_mgr.clone()));
-        let assist = AssistReader::new(base_dir.join("chronicle.db"));
+        let open_spans = Arc::default();
+        let assist = AssistReader::new(base_dir.join("chronicle.db"), Arc::clone(&open_spans));
         Ok(Self {
             pool,
             base_dir,
             media_mgr,
             media_total: Arc::default(),
             playback,
-            open_spans: Arc::default(),
+            open_spans,
             assist,
         })
     }
