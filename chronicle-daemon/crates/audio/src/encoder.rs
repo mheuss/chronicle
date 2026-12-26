@@ -8,7 +8,7 @@ use std::path::Path;
 
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
 
-use crate::{AudioError, Result, SAMPLE_RATE};
+use crate::{AudioError, CHANNEL_COUNT, Result, SAMPLE_RATE};
 
 /// 20ms frame at 48kHz.
 const FRAME_SIZE: usize = 960;
@@ -136,7 +136,7 @@ impl OggOpusEncoder {
         let mut head = Vec::with_capacity(19);
         head.extend_from_slice(b"OpusHead"); // Magic signature
         head.push(1); // Version
-        head.push(1); // Channel count: mono
+        head.push(CHANNEL_COUNT as u8); // Channel count
         head.extend_from_slice(&pre_skip.to_le_bytes()); // Pre-skip (encoder lookahead)
         head.extend_from_slice(&SAMPLE_RATE.to_le_bytes()); // Input sample rate
         head.extend_from_slice(&0u16.to_le_bytes()); // Output gain

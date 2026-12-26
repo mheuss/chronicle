@@ -1301,12 +1301,8 @@ mod tests {
             .encode_to_file(&samples, &path)
             .unwrap();
         let pcm = decode_opus_16k_mono(&path).unwrap();
-        // ~24137/3 ≈ 8046 samples @ 16 kHz, within one 20 ms frame (320) of slack.
-        assert!(
-            (7_700..=8_400).contains(&pcm.len()),
-            "expected ~8046 samples, got {}",
-            pcm.len()
-        );
+        // The end trim leaves 24137 / 3 = 8045 samples at 16 kHz, rounded down.
+        assert_eq!(pcm.len(), 24_137 / 3);
     }
 
     /// A 440 Hz tone at 0.2 over sample indices `range`, with a 1 rad phase
@@ -1335,6 +1331,7 @@ mod tests {
     }
 
     fn pre_skip_of(packets: &[ogg::Packet]) -> u64 {
+        assert!(packets[0].data.starts_with(b"OpusHead"), "not an OpusHead");
         u64::from(u16::from_le_bytes([
             packets[0].data[10],
             packets[0].data[11],
