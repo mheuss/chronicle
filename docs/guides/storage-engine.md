@@ -213,9 +213,9 @@ trigger does a delete-then-insert to replace the old entry.
    in any place. A quoted phrase with no letter or digit is ignored. If there are any
    "words together" matches, "words apart" matches fill the rest of the page. If
    there are none, or fewer than two terms count, run the plain "all words" query
-   and return one list with no sections. The "all words" query leaves out
-   repeated terms, and prefix terms that another term implies. That changes no
-   rows, only how much FTS5 reads.
+   and return one list with no sections. The "all words" and "words apart"
+   queries leave out repeated terms, and prefix terms that another term implies.
+   That changes no rows. Snippets and ranks can change.
 3. For each of these queries, read the ids newest first. Screenshots are read by row id.
    Audio is sorted by `start_timestamp` because a leftover segment can be saved
    long after it started. Merge the two by time.
@@ -240,10 +240,10 @@ Updating the text of an old row is safe because the row keeps its id.
 **Limits:**
 
 - A one-letter last word waits for a second letter or digit. A one-letter word
-  before other words, such as `c code`, still matches as a prefix and can be
-  slow, since FTS5 builds the whole match list for a prefix before it returns a
-  row. So can one character from a script without upper and lower case, such as
-  Chinese.
+  before other words, such as `c plan`, still matches as a prefix and can be
+  slow, unless another word starts with that letter. FTS5 builds the whole match
+  list for a prefix before it returns a row. One character from a script without
+  upper and lower case, such as Chinese, can be slow too.
 - A rare symbol can put a result under the wrong header or list one that should not
   match. A circled letter is one example.
 - After the clock is set back, new screenshots have earlier times but still list
