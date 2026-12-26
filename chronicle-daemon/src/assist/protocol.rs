@@ -292,7 +292,7 @@ mod read_tests {
         let whoami = protocol.handle_line(&id, br#"{"type":"whoami"}"#).await;
         assert_eq!(reply_type(&whoami), "whoami", "whoami still answers itself");
         assert_eq!(h.log(id).await.len(), 1, "whoami logs no read");
-        assert_eq!(h.layer.last_reader(), reader, "whoami takes no slot");
+        assert_eq!(h.layer.last_reader(), reader, "whoami runs no read");
     }
 
     #[tokio::test]
