@@ -931,12 +931,6 @@ mod tests {
             .unwrap();
 
         let pcm = decode_opus_mono(&path, 48_000).unwrap();
-        // 1 s at 48 kHz, within one 20 ms frame of encoder padding.
-        assert!(
-            (47_040..=48_960).contains(&pcm.len()),
-            "expected ~48000 samples, got {}",
-            pcm.len()
-        );
         // Exact lengths: the encoder flushes its tail and trims the padding.
         // The decode is the 48 000 samples encoded (16 000 at 16 kHz).
         assert_eq!(pcm.len(), 48_000);
