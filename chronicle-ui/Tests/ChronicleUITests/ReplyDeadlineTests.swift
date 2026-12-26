@@ -379,7 +379,15 @@ struct ReplyDeadlineTests {
         #expect(conn.segmentFetchTimeouts == 1)
         answering.turnOn()
         try #require(await waitUntil(ticks: 2_000) { conn.currentStatus != nil })
-        _ = try? await conn.getAudioSegment(id: 3, textFetch: true)
+        do {
+            let segment = try await conn.getAudioSegment(id: 3, textFetch: true)
+            #expect(reply != Self.errorReply, "an error reply came back as a segment")
+            #expect(segment?.id == 3)
+        } catch IPCError.daemonError {
+            #expect(reply == Self.errorReply, "a segment reply came back as a daemon error")
+        } catch {
+            Issue.record("the text fetch got no reply: \(error)")
+        }
         #expect(conn.segmentFetchTimeouts == 1)
         conn.disconnect()
         await log.awaitServers()

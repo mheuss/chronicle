@@ -23,7 +23,9 @@ final class TextFetchGate {
 
     /// Queues `owner` for the slot, unless it is queued already. `start` runs
     /// when the owner gets the slot. That can happen before this returns. The
-    /// owner then calls `release()` once.
+    /// owner then calls `record(_:)` with the fetch's result, and only after
+    /// that calls `release()` once. In the other order, the next fetch starts
+    /// before a second timeout closes the gate.
     func ask(
         _ owner: ObjectIdentifier,
         isPlaying: @escaping @MainActor () -> Bool,
