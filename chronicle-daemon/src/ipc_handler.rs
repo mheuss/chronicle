@@ -1288,7 +1288,7 @@ fn search_hit_from_storage(r: chronicle_storage::SearchResult) -> chronicle_ipc:
 /// mic gate's refusal (design §1.2).
 #[allow(
     clippy::disallowed_macros,
-    reason = "one per mic toggle or gate change: a drop empties the mic slot, and a failed start stores Error or NoDevice, not the Off state a tick retries from"
+    reason = "one per mic toggle or gate change: a drop empties the mic slot, a failed start stores Error or NoDevice, and a no-device toggle clears the setting, so a tick retries it at most once"
 )]
 pub(crate) fn map_outcome(outcome: chronicle_audio::MicToggleOutcome) -> chronicle_ipc::MicState {
     use chronicle_audio::MicToggleOutcome;
