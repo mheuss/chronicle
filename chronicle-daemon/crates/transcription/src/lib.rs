@@ -1345,9 +1345,9 @@ mod tests {
         ]))
     }
 
-    /// Writes `src`'s packets to `dst` with the granule positions the encoder
-    /// wrote before CHR-229: pre-skip plus 960 per packet, the last one included.
-    /// Returns the number of audio packets.
+    /// Writes `src`'s packets to `dst` with whole-frame granule positions:
+    /// pre-skip plus 960 per packet, the last one included. Returns the number
+    /// of audio packets.
     fn remux_with_whole_frame_granules(src: &Path, dst: &Path) -> usize {
         use ogg::writing::{PacketWriteEndInfo, PacketWriter};
         let packets = read_packets(src);
