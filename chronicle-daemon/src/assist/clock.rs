@@ -7,8 +7,8 @@ use chrono::{NaiveTime, TimeZone};
 pub trait Clock: Send + Sync + 'static {
     /// Milliseconds since the Unix epoch.
     fn now_ms(&self) -> i64;
-    /// The latest local midnight at or before `now_ms`, on the Mac's time zone
-    /// now.
+    /// The first local midnight of the day that holds `now_ms`, on the Mac's
+    /// time zone now.
     fn day_start_ms(&self, now_ms: i64) -> i64;
 }
 
