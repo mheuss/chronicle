@@ -305,7 +305,8 @@ pub fn encode(output: &ReadOutput) -> Vec<u8> {
     serde_json::to_vec(&envelope).expect("a read reply always serializes")
 }
 
-/// The JSON bytes of one item plus its comma, the way `encode` writes them.
+/// The JSON bytes of one item plus a comma. `encode` writes no comma before
+/// the first item, so a sum is one byte over, never under.
 pub fn item_bytes(item: &TextItem) -> usize {
     let json = serde_json::to_vec(item).expect("a text item always serializes");
     json.len() + 1
@@ -1787,6 +1788,7 @@ mod tests {
             "the map matches the row"
         );
     }
+
     #[tokio::test]
     async fn limit_how_far_back() {
         let week = Limits {
@@ -1926,6 +1928,7 @@ mod tests {
         assert_eq!(code(&after).as_deref(), Some("daily_cap_reached"));
         assert!(refused.seen().is_empty(), "the refused read never runs");
         assert_eq!(h.log(id).await.len(), 2, "no entry for the refusal");
+        assert_eq!(h.used_today(id), DAILY_TOKENS, "no charge for the refusal");
     }
 
     /// The map counted yesterday, so only the check inside the slot can
@@ -1952,8 +1955,9 @@ mod tests {
         assert_eq!(reply_type(&reply), "read", "exactly 1,000 left is enough");
     }
 
-    /// The map counted today, so the check before the slot refuses without
-    /// waiting for a slot another read holds.
+    /// The map counted today, so the check before the slot decides: it refuses
+    /// without waiting for a slot another read holds, and lets exactly 1,000
+    /// left through.
     #[tokio::test(start_paused = true)]
     async fn a_read_over_the_cap_is_refused_before_the_slot() {
         let setup = Setup::new().await;
@@ -2039,7 +2043,8 @@ mod tests {
     }
 
     /// The stub stands for storage. It raises the asked start to the scope's
-    /// earliest time.
+    /// earliest time. In the layer, this pins that a reply whose covered range
+    /// starts at the earliest time passes.
     #[tokio::test]
     async fn a_range_from_before_the_earliest_time_returns_nothing_from_before_it() {
         let week = Limits {
