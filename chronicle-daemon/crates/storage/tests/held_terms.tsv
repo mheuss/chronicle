@@ -1,0 +1,30 @@
+# Typed text and how search holds its last term: none, lone or after.
+# The third field is the held letter or digit, for "after" only.
+# Text uses \u{...} escapes, so no editor can change what a case holds.
+# Read by search.rs. Keep its case count in step.
+none		
+lone	c	
+lone	C	
+lone	\u{e9}	
+lone	e\u{301}	
+lone	\u{df}	
+lone	7	
+lone	c.	
+lone	(c	
+lone	"c	
+lone	- c	
+lone	& 7	
+none	"c"	
+none	co	
+none	\u{4e2d}	
+none	"plan b"	
+none	\u{201c}plan b\u{201d}	
+none	"plan b	
+none	c code	
+none	a-b	
+after	code t	t
+after	plan b	b
+after	plan b\u{20}	b
+after	iphone 7	7
+after	plan b ""	b
+after	6" c	c

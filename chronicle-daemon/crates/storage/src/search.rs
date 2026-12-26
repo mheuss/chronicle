@@ -75,7 +75,13 @@ pub(crate) fn search(
     if !query.chars().any(char::is_alphanumeric) {
         return Ok(Vec::new());
     }
-    let terms = sanitize_fts5_query(query);
+    let mut terms = sanitize_fts5_query(query);
+    if held(&terms) != Held::No {
+        terms.pop();
+    }
+    if !terms.iter().any(Term::counts) {
+        return Ok(Vec::new());
+    }
 
     // One snapshot for every read, so a delete in between can't shorten the page.
     let tx = conn.unchecked_transaction()?;
@@ -419,6 +425,36 @@ fn push_phrase(terms: &mut Vec<Term>, phrase: &str, prefix: bool) {
     }
 }
 
+/// How `search()` treats the last term while it is typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    No,
+    /// No term before it has a letter or digit.
+    Lone,
+    /// A term before it has a letter or digit.
+    After,
+}
+
+/// Says whether the last term waits for a second letter. In scripts without
+/// case, one character can be a whole word, so such a letter is never held.
+fn held(terms: &[Term]) -> Held {
+    let Some((last, before)) = terms.split_last() else {
+        return Held::No;
+    };
+    let mut found = last.text.chars().filter(|c| c.is_alphanumeric());
+    let (Some(one), None) = (found.next(), found.next()) else {
+        return Held::No;
+    };
+    if !last.prefix || !(one.is_uppercase() || one.is_lowercase() || one.is_numeric()) {
+        return Held::No;
+    }
+    if before.iter().any(Term::counts) {
+        Held::After
+    } else {
+        Held::Lone
+    }
+}
+
 /// A match has every term, in any order. FTS5 ANDs terms with only a space
 /// between them.
 fn all_words(terms: &[Term]) -> String {
@@ -477,6 +513,8 @@ fn map_fts5_error(err: rusqlite::Error, query_len: usize) -> StorageError {
 #[cfg(test)]
 mod tests {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::models::{AudioSegmentMetadata, ScreenshotMetadata};
@@ -1360,5 +1398,109 @@ mod tests {
         let results = search(&conn, "kubernetes.deployment", &SearchFilter::All, 10, 0).unwrap();
         assert_eq!(results.len(), 1);
         assert!(matches!(results[0].source, SearchSource::Audio(_)));
+    }
+
+    const HELD_CASES: &str = include_str!("../tests/held_terms.tsv");
+
+    /// Decodes the table's `\u{...}` escapes.
+    fn unescape(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("\\u{") {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at + 3..];
+            let end = tail.find('}').unwrap();
+            let code = u32::from_str_radix(&tail[..end], 16).unwrap();
+            out.push(char::from_u32(code).unwrap());
+            rest = &tail[end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The table's rows: the result and the typed text.
+    fn held_cases() -> Vec<(String, String)> {
+        HELD_CASES
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                assert_eq!(fields.len(), 3, "{line:?}");
+                (fields[0].to_string(), unescape(fields[1]))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_shared_cases_hold_the_right_term() {
+        let cases = held_cases();
+        assert_eq!(cases.len(), 26);
+        assert!(
+            cases.iter().any(|(_, typed)| typed == "e\u{301}"),
+            "the decomposed é must stay two scalars"
+        );
+        assert!(
+            cases.iter().any(|(_, typed)| typed == "plan b "),
+            "the trailing space must stay"
+        );
+        for (result, typed) in &cases {
+            let expected = match result.as_str() {
+                "none" => Held::No,
+                "lone" => Held::Lone,
+                "after" => Held::After,
+                other => panic!("unknown result {other:?}"),
+            };
+            assert_eq!(
+                held(&sanitize_fts5_query(typed)),
+                expected,
+                "typed: {typed:?}"
+            );
+        }
+    }
+
+    /// Counts the statements that run on `conn` from now on.
+    fn statements(conn: &mut Connection) -> Arc<AtomicUsize> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        let hook = move |_: TraceEvent<'_>| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        };
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(hook))
+            .unwrap();
+        count
+    }
+
+    #[test]
+    fn a_held_letter_alone_runs_no_query() {
+        let mut conn = setup_db();
+        screen_at(&conn, T0, "w1", "c code cat 7 77");
+        let ran = statements(&mut conn);
+        for query in ["c", "C", "7", "(c", "\"c", "- c", "& 7"] {
+            let results = search(&conn, query, &SearchFilter::All, 10, 0).unwrap();
+            assert!(results.is_empty(), "{query}");
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_held_letter_after_words_searches_the_words() {
+        let conn = setup_db();
+        screen_at(&conn, T0, "w1", "code review");
+        screen_at(&conn, T0 + 20 * MINUTE, "w2", "code only");
+        audio_at(&conn, T0 + 30 * MINUTE, "code talk");
+        screen_at(&conn, T0 + 40 * MINUTE, "w3", "kubernetes");
+        let held = search(&conn, "code t", &SearchFilter::All, 10, 0).unwrap();
+        let words = search(&conn, "code", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(sectioned(&held), sectioned(&words));
+        assert_eq!(held.len(), 3);
+    }
+
+    #[test]
+    fn a_quoted_letter_searches_exactly() {
+        let conn = setup_db();
+        let exact = screen_at(&conn, T0, "w1", "the c language");
+        screen_at(&conn, T0 + 20 * MINUTE, "w2", "code only");
+        let results = search(&conn, "\"c\"", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(hit_keys(&results), [("screen", exact)]);
     }
 }
