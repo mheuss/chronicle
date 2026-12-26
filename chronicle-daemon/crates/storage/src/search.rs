@@ -7,6 +7,8 @@ use crate::models::{AudioSegment, Screenshot, SearchFilter, SearchResult, Search
 
 /// Length of one block. Screenshots of one display, app and window title in one
 /// block share a result. Blocks are fixed to the clock.
+/// How many terms the snippets of a range search look for.
+const SNIPPET_TERMS: usize = 5;
 const BLOCK_MS: i64 = 10 * 60 * 1000;
 
 #[derive(PartialEq, Eq, Hash)]
@@ -54,6 +56,7 @@ impl Marks {
 }
 
 /// One search term: a word outside quotes, or a quoted phrase.
+#[derive(Clone)]
 struct Term {
     /// Holds no double quote and no NUL.
     text: String,
@@ -115,7 +118,8 @@ pub(crate) fn search_range(
     if !query.chars().any(char::is_alphanumeric) {
         return Ok(Vec::new());
     }
-    let match_query = all_words(&without_implied(sanitize_fts5_query(query)));
+    let terms = sanitize_fts5_query(query);
+    let match_query = all_words(&terms);
     let want = offset + limit;
     hits_in(
         conn,
@@ -127,11 +131,18 @@ pub(crate) fn search_range(
     )
     .and_then(|mut hits| {
         hits.drain(..offset.min(hits.len()));
-        let section = Section {
-            match_query,
+        let mut section = Section {
+            match_query: all_words(&snippet_terms(&terms)),
             words_together: None,
             hits,
         };
+        let found = load_results(conn, &section, Marks::None)?;
+        if found.len() == section.hits.len() {
+            return Ok(found);
+        }
+        // FTS5 finds no word in some symbols that count as letters here. With
+        // only such terms, the short query matches nothing.
+        section.match_query = match_query;
         load_results(conn, &section, Marks::None)
     })
     .map_err(|e| map_fts5_error(e, query.chars().count()))
@@ -540,48 +551,23 @@ fn all_words(terms: &[Term]) -> String {
     quoted.join(" ")
 }
 
-/// The terms without those that another term implies, such as "al" next to
-/// "alpha". The same rows match. FTS5's `snippet` compares all matches of a row
-/// with each other, so terms that match the same words would make it very slow.
-fn without_implied(terms: Vec<Term>) -> Vec<Term> {
-    let mut kept: Vec<(Term, Vec<String>)> = Vec::new();
-    for term in terms {
-        let words = ascii_words(&term.text);
-        if kept.iter().any(|(t, w)| implies(t, w, &term, &words)) {
+/// Up to `SNIPPET_TERMS` of the terms, without those that another one starts
+/// with. FTS5's `snippet` compares all matches of a row with each other and
+/// can't be stopped, so many terms for the same words would take very long.
+fn snippet_terms(terms: &[Term]) -> Vec<Term> {
+    let mut kept: Vec<(String, &Term)> = Vec::new();
+    for term in terms.iter().filter(|t| t.counts()) {
+        let text = term.text.to_lowercase();
+        if kept.iter().any(|(k, _)| k.starts_with(&text)) {
             continue;
         }
-        kept.retain(|(t, w)| !implies(&term, &words, t, w));
-        kept.push((term, words));
+        kept.retain(|(k, _)| !text.starts_with(k.as_str()));
+        kept.push((text, term));
+        if kept.len() == SNIPPET_TERMS {
+            break;
+        }
     }
-    kept.into_iter().map(|(term, _)| term).collect()
-}
-
-/// The words between the ASCII characters that FTS5 splits at. It splits at some
-/// others too, and those stay inside a word here.
-fn ascii_words(text: &str) -> Vec<String> {
-    text.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect()
-}
-
-/// Whether every row with `long` also has `short`. `false` when that isn't sure.
-fn implies(long: &Term, long_words: &[String], short: &Term, short_words: &[String]) -> bool {
-    let Some((last, before)) = short_words.split_last() else {
-        return false;
-    };
-    long_words
-        .windows(short_words.len())
-        .enumerate()
-        .any(|(i, part)| {
-            let whole = !long.prefix || i + part.len() < long_words.len();
-            part[..before.len()] == *before
-                && if short.prefix {
-                    part[before.len()].starts_with(last.as_str())
-                } else {
-                    whole && part[before.len()] == *last
-                }
-        })
+    kept.into_iter().map(|(_, term)| term.clone()).collect()
 }
 
 /// Every counted term next to the one before it, in typed order. Only the last
@@ -1551,32 +1537,20 @@ mod tests {
     }
 
     #[test]
-    fn implied_terms_are_left_out() {
+    fn snippets_look_for_a_few_different_terms() {
         for (query, kept) in [
             ("0 0 0", "\"0\"*"),
             ("al alpha ALP beta", "\"alpha\"* \"beta\"*"),
-            ("alpha al", "\"alpha\"*"),
-            ("a, a. (a)", "\"a,\"*"),
-            ("foo.bar foo ba", "\"foo.bar\"*"),
-            ("bar foo.bar baz", "\"foo.bar\"* \"baz\"*"),
-            ("\"red kettle\" red ket \"kettle\"", "\"red kettle\""),
-            // A word that may be partly typed says nothing about a whole one.
-            ("\"al\" alpha", "\"al\" \"alpha\"*"),
-            ("\"red\" red.kettle", "\"red.kettle\"*"),
-            ("al \"al\"", "\"al\""),
-            (
-                "\"red kettle\" \"kettle red\"",
-                "\"red kettle\" \"kettle red\"",
-            ),
-            ("e é", "\"e\"* \"é\"*"),
+            ("-- kettle", "\"kettle\"*"),
+            ("a b c d e f g", "\"a\"* \"b\"* \"c\"* \"d\"* \"e\"*"),
         ] {
-            let terms = without_implied(sanitize_fts5_query(query));
+            let terms = snippet_terms(&sanitize_fts5_query(query));
             assert_eq!(all_words(&terms), kept, "{query}");
         }
     }
 
     #[test]
-    fn the_same_rows_match_without_implied_terms() {
+    fn a_range_search_gives_every_row_that_matches() {
         let mut state = 7_u64;
         let mut below = move |n: usize| {
             state ^= state << 13;
@@ -1585,33 +1559,44 @@ mod tests {
             (state % n as u64) as usize
         };
         let words = [
-            "a", "al", "alp", "b", "be", "A", "é", "a.b", "al-be", "be—a", "一", "一a",
+            "a", "al", "alp", "b", "be", "A", "é", "a.b", "al-be", "be—a", "一", "al.—", "Ⓐ", "Ⓑ",
         ];
         let conn = setup_db();
-        for i in 0..400 {
-            let text: Vec<_> = (0..1 + below(5)).map(|_| words[below(12)]).collect();
-            screen_at(&conn, T0 + i, "w", &text.join(" "));
+        for i in 0..200 {
+            let text: Vec<_> = (0..1 + below(8)).map(|_| words[below(14)]).collect();
+            screen_at(&conn, T0 + i, &format!("w{i}"), &text.join(" "));
         }
         let mut stmt = conn
-            .prepare("SELECT rowid FROM screenshots_fts WHERE screenshots_fts MATCH ?1")
+            .prepare(
+                "SELECT rowid FROM screenshots_fts WHERE screenshots_fts MATCH ?1
+                 ORDER BY rowid DESC",
+            )
             .unwrap();
-        let mut rows = |terms: &[Term]| -> Vec<i64> {
-            let found = stmt.query_map([all_words(terms)], |r| r.get(0)).unwrap();
-            found.map(|row| row.unwrap()).collect()
-        };
-        let mut shorter = 0;
-        for _ in 0..3_000 {
-            let mut query = String::new();
-            for _ in 0..1 + below(4) {
-                let text: Vec<_> = (0..1 + below(2)).map(|_| words[below(12)]).collect();
+        let mut found = 0;
+        for _ in 0..1_000 {
+            let mut query = "Ⓐ Ⓑ Ⓒ Ⓓ Ⓔ ".repeat(below(2));
+            for _ in 0..1 + below(7) {
                 let quote = ["", "\""][below(2)];
-                query.push_str(&format!("{quote}{}{quote} ", text.join(" ")));
+                query.push_str(&format!("{quote}{}{quote} ", words[below(14)]));
             }
-            let all = sanitize_fts5_query(&query);
-            let kept = without_implied(sanitize_fts5_query(&query));
-            shorter += usize::from(kept.len() < all.len());
-            assert_eq!(rows(&kept), rows(&all), "{query}");
+            let all = all_words(&sanitize_fts5_query(&query));
+            let want: Vec<i64> = stmt
+                .query_map([all], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            let range = (T0, T0 + MINUTE);
+            let given = search_range(&conn, &query, &SearchFilter::All, range, 500, 0).unwrap();
+            let given: Vec<i64> = given
+                .iter()
+                .map(|result| match &result.source {
+                    SearchSource::Screen(s) => s.id,
+                    SearchSource::Audio(a) => panic!("sound {}", a.id),
+                })
+                .collect();
+            assert_eq!(given, want, "{query}");
+            found += want.len();
         }
-        assert!(shorter > 500, "{shorter}");
+        assert!(found > 1_000, "{found}");
     }
 }
