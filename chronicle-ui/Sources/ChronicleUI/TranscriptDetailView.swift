@@ -6,6 +6,11 @@ struct TranscriptDetailView: View {
     @State private var state: TranscriptLoadState = .loading
     @State private var playback: PlaybackController?
     @State private var fetchedRef: TranscriptRef?
+    @Environment(TextFetchGate.self) private var textFetches
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var follow: TranscriptFollow?
+    @State private var scroll = FollowScroll()
+    @State private var scrolledTo: TranscriptRef?
 
     private struct LoadKey: Hashable {
         let ref: TranscriptRef
@@ -32,8 +37,13 @@ struct TranscriptDetailView: View {
                         playerArea(playback, segmentStartMs: segment.startTimestampMs)
                         Divider()
                     }
-                    transcriptBody(segment)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if let follow {
+                        followList(follow)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        transcriptBody(segment)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
             case .removed:
                 ContentUnavailableView(
@@ -55,7 +65,15 @@ struct TranscriptDetailView: View {
         .onChange(of: state) { old, new in
             TranscriptLoadState.pauseOnLeavingLoaded(from: old, to: new, playback)
         }
-        .onDisappear { playback?.teardown() }
+        .onChange(of: playback?.currentRange) { _, range in follow?.merge(range?.segments) }
+        .onChange(of: playback?.positionMs) { _, _ in syncPlayHead() }
+        .onChange(of: playback?.isPlaying) { _, _ in syncPlayHead() }
+        .onChange(of: playback?.userActions) { _, _ in resumeFollowing() }
+        .onChange(of: connection.isConnected) { _, connected in follow?.connectionChanged(connected) }
+        .onDisappear {
+            follow?.close()
+            playback?.teardown()
+        }
     }
 
     @ViewBuilder
@@ -117,6 +135,55 @@ struct TranscriptDetailView: View {
         }
     }
 
+    private func followList(_ follow: TranscriptFollow) -> some View {
+        let visible = follow.visibleBlocks
+        let playing = Set(follow.playing)
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(visible.enumerated()), id: \.element.ref) { index, block in
+                    FollowBlockRow(
+                        block: block,
+                        startLabel: follow.startLabel(at: index, in: visible),
+                        line: follow.line(for: block),
+                        isPlaying: playing.contains(block.ref))
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollPosition(id: $scrolledTo, anchor: .top)
+        .onScrollPhaseChange { _, phase in
+            if FollowScroll.isUserScroll(phase) { scroll.userScrolled() }
+        }
+        .onChange(of: follow.playing.first) { _, first in
+            guard scroll.following, let first else { return }
+            show(first)
+        }
+        .overlay(alignment: .bottom) {
+            if !scroll.following {
+                Button("Back to playback") { resumeFollowing() }
+                    .padding(8)
+            }
+        }
+    }
+
+    private func show(_ ref: TranscriptRef) {
+        if reduceMotion {
+            scrolledTo = ref
+        } else {
+            withAnimation { scrolledTo = ref }
+        }
+    }
+
+    private func resumeFollowing() {
+        scroll.resume()
+        if let target = follow?.resumeTarget { show(target) }
+    }
+
+    private func syncPlayHead() {
+        guard let playback else { return }
+        follow?.update(positionMs: playback.positionMs, isPlaying: playback.isPlaying)
+    }
+
     private func load(connected: Bool) async {
         state = .loading
         guard connected else { return }
@@ -134,6 +201,7 @@ struct TranscriptDetailView: View {
         } catch {
             result = .failure(error)
         }
+        textFetches.windowFetched(result, isFirst: isFirst)
         // Cancelled means the window closed or a newer load owns `state`.
         if Task.isCancelled { return }
         if let next = TranscriptLoadState.after(result, for: ref) {
@@ -146,11 +214,61 @@ struct TranscriptDetailView: View {
                     },
                     makePlayer: { AVQueuePlayback() }
                 )
+                if follow == nil, case .loaded(let segment) = next {
+                    follow = TranscriptFollow(
+                        hit: segment, gate: textFetches,
+                        fetch: { [connection] id in try await connection.getAudioSegment(id: id, textFetch: true) },
+                        isConnected: { [connection] in connection.isConnected })
+                }
             }
         }
     }
 
     private static func date(_ ms: Int64) -> Date {
         Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
+    }
+}
+
+/// One block in a Transcript window's list.
+struct FollowBlockRow: View {
+    let block: FollowBlock
+    let startLabel: String
+    let line: BlockLine
+    let isPlaying: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(SourceLabel.of(block.source))
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.12)))
+                Text(startLabel).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                if isPlaying {
+                    Image(systemName: "speaker.wave.2.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
+            switch line {
+            case .text(let text):
+                Text(text).textSelection(.enabled)
+            case .note(let note):
+                Text(note).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(isPlaying ? Color.accentColor.opacity(0.12) : Color.clear)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(SourceLabel.of(block.source)), \(startLabel). \(spoken)")
+        .accessibilityAddTraits(isPlaying ? .isSelected : [])
+    }
+
+    private var spoken: String {
+        switch line {
+        case .text(let text), .note(let text): text
+        }
     }
 }
