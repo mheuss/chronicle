@@ -1,7 +1,7 @@
 # Typed text and how search holds its last term: none, lone or after.
 # The third field is the held letter or digit, for "after" only.
 # Text uses \u{...} escapes, so no editor can change what a case holds.
-# Read by search.rs. Keep its case count in step.
+# Read by search.rs and by SearchHoldTests.swift. Keep both counts in step.
 none		
 lone	c	
 lone	C	

@@ -30,6 +30,7 @@ struct SearchPanel: View {
     enum SearchContent: Equatable {
         case disconnected
         case prompt
+        case keepTyping
         case searchFailed
         case noMatches
         case results
@@ -62,13 +63,30 @@ struct SearchPanel: View {
         queryEmpty: Bool,
         isLoading: Bool,
         searchError: Bool,
-        hasResults: Bool
+        hasResults: Bool,
+        heldLone: Bool = false
     ) -> SearchContent {
         if !connected { return .disconnected }
         if queryEmpty { return .prompt }
+        if heldLone { return .keepTyping }
         if !isLoading && searchError { return .searchFailed }
         if !isLoading && !hasResults { return .noMatches }
         return .results
+    }
+
+    nonisolated static func sendsRequest(for key: SearchKey) -> Bool {
+        !key.query.isEmpty && SearchHold.of(key.query) != .lone
+    }
+
+    /// Starts a search for `key`, or clears the list when `key` sends nothing.
+    nonisolated static func startSearch(
+        for key: SearchKey, paging: inout SearchPaging
+    ) -> SearchPaging.Request? {
+        guard sendsRequest(for: key) else {
+            paging.clear()
+            return nil
+        }
+        return paging.newSearch(for: key)
     }
 
     /// Consecutive hits that share a section.
@@ -298,12 +316,17 @@ struct SearchPanel: View {
             queryEmpty: searchKey.query.isEmpty,
             isLoading: paging.isSearching,
             searchError: paging.searchFailed,
-            hasResults: !results.isEmpty
+            hasResults: !results.isEmpty,
+            heldLone: SearchHold.of(searchKey.query) == .lone
         ) {
         case .disconnected:
             EmptyView()
         case .prompt:
             Text("Start typing to search your history")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .keepTyping:
+            Text("Keep typing to search")
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .searchFailed:
@@ -417,14 +440,10 @@ struct SearchPanel: View {
     }
 
     private func runSearch(_ key: SearchKey) async {
-        guard !key.query.isEmpty else {
-            paging.clear()
-            return
-        }
         // Start before the debounce. A failure message then goes away at the first
         // keystroke. `.noMatches` also stays hidden while a search is queued
         // (CHR-68).
-        let request = paging.newSearch(for: key)
+        guard let request = Self.startSearch(for: key, paging: &paging) else { return }
         try? await Task.sleep(for: .milliseconds(200))
         guard !Task.isCancelled, paging.isPending(request) else {
             paging.cancel(request)
