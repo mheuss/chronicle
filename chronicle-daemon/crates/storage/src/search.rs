@@ -1361,4 +1361,34 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(matches!(results[0].source, SearchSource::Audio(_)));
     }
+
+    #[test]
+    fn the_plans_of_a_search_of_all_time() {
+        let mut conn = setup_db();
+        screen_at(&conn, T0, "w", "kubernetes cluster");
+        audio_at(&conn, T0, "kubernetes cluster");
+        let seen = schema::trace(&mut conn);
+        search(&conn, "kubernetes cluster", &SearchFilter::All, 10, 0).unwrap();
+        let ran = seen.lock().unwrap().clone();
+        let plans = schema::plans(&conn, &ran);
+        assert_eq!(
+            plans,
+            [
+                "SCAN screenshots_fts VIRTUAL TABLE INDEX 192:M3",
+                "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)",
+                "SCAN audio_fts VIRTUAL TABLE INDEX 0:M1",
+                "SEARCH a USING INTEGER PRIMARY KEY (rowid=?)",
+                "USE TEMP B-TREE FOR ORDER BY",
+                "SCAN screenshots_fts VIRTUAL TABLE INDEX 192:M3",
+                "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)",
+                "SCAN audio_fts VIRTUAL TABLE INDEX 0:M1",
+                "SEARCH a USING INTEGER PRIMARY KEY (rowid=?)",
+                "USE TEMP B-TREE FOR ORDER BY",
+                "SCAN screenshots_fts VIRTUAL TABLE INDEX 0:M3><",
+                "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)",
+                "SCAN audio_fts VIRTUAL TABLE INDEX 0:M1><",
+                "SEARCH a USING INTEGER PRIMARY KEY (rowid=?)",
+            ]
+        );
+    }
 }

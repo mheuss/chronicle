@@ -852,4 +852,29 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_plans_of_a_frames_request() {
+        let mut conn = setup_db();
+        span(&conn, "1", SINCE, SINCE + 60_000, None);
+        picture(&conn, "1", SINCE);
+        let none = HashSet::new();
+        let seen = schema::trace(&mut conn);
+        frames_in(&conn, "1", SINCE, SINCE + 9_000, 0, &at(SINCE, &none)).unwrap();
+        let ran = seen.lock().unwrap().clone();
+        let plans = schema::plans(&conn, &ran);
+        assert_eq!(
+            plans,
+            [
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_timestamp",
+                "SEARCH audio_segments USING INDEX idx_audio_timestamp",
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_display_time (display_id=? AND timestamp<?)",
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_display_time (display_id=? AND timestamp>?)",
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_display_time (display_id=? AND timestamp<?)",
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_display_time (display_id=? AND timestamp>?)",
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_display_time (display_id=? AND timestamp>? AND timestamp<?)",
+                "SEARCH screenshots USING INTEGER PRIMARY KEY (rowid=?)",
+            ]
+        );
+    }
 }
