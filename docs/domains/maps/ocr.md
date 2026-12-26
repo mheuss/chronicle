@@ -6,6 +6,7 @@
 
 ## Boundary
 
+- inside: splitting a wide picture into overlapping strips — `chronicle-daemon/crates/ocr/src/strips.rs` — `plan`
 - inside: extracting text from image bytes — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text_from_bytes`
 - inside: the vocabulary for an extraction failure — `chronicle-daemon/crates/ocr/src/lib.rs` — `OcrError`
 - outside: deciding which images get extracted and when — `chronicle-daemon/src/pipeline.rs` — `ocr_loop`
@@ -19,6 +20,7 @@
 ## Owned Files
 
 - chronicle-daemon/crates/ocr/src/lib.rs
+- chronicle-daemon/crates/ocr/src/strips.rs
 
 ## Depends On
 
