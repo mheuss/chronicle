@@ -370,7 +370,8 @@ fn cut(
         if let Some(end) = item.text.rfind('\n') {
             item.text.truncate(end);
         } else {
-            // The most characters that fit, and at least one.
+            // The most characters that fit. At least half stay, so that no text
+            // pays for the others alone.
             let room = limits.budget.saturating_sub(total - sizes[i]);
             let whole = item.text.clone();
             let ends: Vec<usize> = whole.char_indices().skip(1).map(|c| c.0).collect();
@@ -378,7 +379,8 @@ fn cut(
                 item.text = whole[..end].to_owned();
                 (limits.item_size)(item) <= room
             });
-            item.text = whole[..ends[fits.saturating_sub(1)]].to_owned();
+            let keep = fits.max(ends.len() / 2 + 1);
+            item.text = whole[..ends[keep - 1]].to_owned();
         }
         sizes[i] = (limits.item_size)(item);
     }
@@ -841,6 +843,75 @@ mod tests {
         assert!(matches!(cut(3), Err(AssistError::BudgetTooSmall)));
     }
 
+    /// The texts of the sounds `texts`, all of one time, with `budget`.
+    fn cut_sounds(texts: &[&str], budget: usize) -> Vec<String> {
+        let s = Store::new();
+        for text in texts {
+            s.sound("mic", T0, Some(text));
+        }
+        let request = around(0, MINUTE, 0);
+        let read = s.reader.read_text_at(&request, &scope(budget), NOW);
+        read.unwrap().items.into_iter().map(|i| i.text).collect()
+    }
+
+    #[test]
+    fn the_text_with_the_most_bytes_is_cut_first() {
+        assert_eq!(cut_sounds(&["abcde", "語語語"], 15), ["abcde", "語語"]);
+        assert_eq!(cut_sounds(&["abcd", "wxyz"], 9), ["abc", "wxyz"]);
+    }
+
+    #[test]
+    fn two_long_lines_share_the_budget() {
+        let cut = cut_sounds(&[&"a".repeat(40), &"b".repeat(38)], 40);
+        assert_eq!([cut[0].len(), cut[1].len()], [19, 19]);
+    }
+
+    #[test]
+    fn an_item_without_text_takes_no_room_in_a_cut() {
+        let s = Store::new();
+        s.shot("1", T0, "w", Some(""));
+        s.sound("mic", T0, Some("abcdefgh"));
+        let ten_more = |item: &AssistItem| item.text.len() + 10;
+        let scope = AssistScope {
+            item_size: &ten_more,
+            ..scope(17)
+        };
+        let read = s.reader.read_text_at(&around(0, MINUTE, 0), &scope, NOW);
+        assert_eq!(items(&read.unwrap()), [(0, None, "abcdefg")]);
+    }
+
+    #[test]
+    fn the_mark_of_a_cut_counts_too() {
+        let s = Store::new();
+        s.sound("mic", T0, Some("abcdefghij"));
+        let marked = |item: &AssistItem| item.text.len() + if item.text_cut { 5 } else { 0 };
+        let scope = AssistScope {
+            item_size: &marked,
+            ..scope(9)
+        };
+        let read = s.reader.read_text_at(&around(0, MINUTE, 0), &scope, NOW);
+        assert_eq!(items(&read.unwrap()), [(0, None, "abcd")]);
+    }
+
+    #[test]
+    fn a_cut_that_takes_long_is_stopped() {
+        let s = Store::new().with_limit(Duration::from_millis(100));
+        s.shot("1", T0, "w", Some(&"line\n".repeat(200)));
+        let sizes = Cell::new(0);
+        let size = |item: &AssistItem| {
+            sizes.set(sizes.get() + 1);
+            std::thread::sleep(Duration::from_millis(5));
+            item.text.len()
+        };
+        let slow = AssistScope {
+            item_size: &size,
+            ..scope(10)
+        };
+        let read = s.reader.read_text_at(&around(0, MINUTE, 0), &slow, NOW);
+        assert!(matches!(read, Err(AssistError::TooSlow)));
+        assert!(sizes.get() < 100, "{} sizes", sizes.get());
+    }
+
     #[test]
     fn a_cut_never_splits_a_character() {
         let s = Store::new();
@@ -848,5 +919,15 @@ mod tests {
         let request = around(0, MINUTE, 0);
         let read = s.reader.read_text_at(&request, &scope(9), NOW).unwrap();
         assert_eq!(items(&read), [(0, None, "語語")]);
+        let read = s.reader.read_text_at(&request, &scope(3), NOW);
+        assert!(matches!(read, Err(AssistError::BudgetTooSmall)));
+    }
+
+    #[test]
+    fn a_single_character_that_does_not_fit_is_an_error() {
+        let s = Store::new();
+        s.sound("mic", T0, Some("語"));
+        let read = s.reader.read_text_at(&around(0, MINUTE, 0), &scope(3), NOW);
+        assert!(matches!(read, Err(AssistError::BudgetTooSmall)));
     }
 }
