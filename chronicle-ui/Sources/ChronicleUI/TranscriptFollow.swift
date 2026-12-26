@@ -279,7 +279,7 @@ final class TranscriptFollow {
     /// The first waiting block at or after the play head, else the nearest
     /// one before it.
     private func nextWaiting() -> FollowBlock? {
-        let waiting = blocks.filter { $0.answer == nil && $0.ref != inFlight }
+        let waiting = blocks.filter { $0.answer == nil }
         return waiting.first { $0.endMs > positionMs } ?? waiting.last
     }
 
@@ -339,9 +339,10 @@ final class TranscriptFollow {
         askForSlot()
     }
 
-    /// Waits `lossRetryDelay` before asking again. This avoids a burst of asks
-    /// while the session is still going down. `connectionChanged(true)` asks
-    /// sooner.
+    /// Asks again after `lossRetryDelay`. A reconnect that lands while the
+    /// failed fetch is still in flight asks nothing, because `inFlight` is set,
+    /// so this timer asks then. It also spaces out asks while the session goes
+    /// down.
     private func retryAfterLoss() {
         guard !lossRetryPending else { return }
         lossRetryPending = true

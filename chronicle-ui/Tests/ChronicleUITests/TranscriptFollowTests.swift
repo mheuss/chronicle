@@ -468,6 +468,7 @@ struct TranscriptFollowFetchTests {
         f.update(positionMs: Made.start + 90_000, isPlaying: true)
         gate.windowFetched(.success(nil), isFirst: false)
         #expect(gate.isClosed)
+        #expect(!gate.busy)
         #expect(texts.calls.count == 2)
         #expect(otherTexts.calls.isEmpty)
         texts.replies[s.id] = [.success(Made.detail(s))]
@@ -526,6 +527,71 @@ struct TranscriptFollowFetchTests {
         gate.release()
         #expect(texts.calls.isEmpty)
         #expect(!gate.busy)
+    }
+
+    @Test func aStartWithNoConnectionHandsTheSlotOn() {
+        let texts = FakeTexts()
+        let gate = TextFetchGate()
+        let first = GateCaller(gate)
+        first.ask()
+        let f = follow(texts, gate: gate)
+        f.merge([Made.segment(2, Made.start + 30_000)])
+        let next = GateCaller(gate)
+        next.ask()
+        texts.connected = false
+        withExtendedLifetime(f) { gate.release() }
+        #expect(next.starts == 1)
+        #expect(texts.calls.isEmpty)
+    }
+
+    @Test func aDroppedWindowHandsTheSlotOn() {
+        let texts = FakeTexts()
+        let gate = TextFetchGate()
+        let first = GateCaller(gate)
+        first.ask()
+        var f: TranscriptFollow? = follow(texts, gate: gate)
+        f?.merge([Made.segment(2, Made.start + 30_000)])
+        let next = GateCaller(gate)
+        next.ask()
+        f = nil
+        gate.release()
+        #expect(next.starts == 1)
+        #expect(texts.calls.isEmpty)
+    }
+
+    @Test func aClosedWindowIgnoresLaterMerges() {
+        let texts = FakeTexts()
+        let gate = TextFetchGate()
+        let f = follow(texts, gate: gate)
+        f.close()
+        f.merge([Made.segment(2, Made.start + 30_000)])
+        #expect(!gate.busy)
+        #expect(texts.calls.isEmpty)
+    }
+
+    @Test func theLossRetryAsksWhenTheReconnectCameMidFetch() async {
+        let texts = FakeTexts()
+        let s = Made.segment(2, Made.start + 30_000)
+        let gate = TextFetchGate()
+        let inFlight = HeldRead()
+        texts.holds[s.id] = inFlight
+        texts.replies[s.id] = [.failure(IPCError.connectionClosed), .success(Made.detail(s))]
+        let timers = HeldRead()
+        let asked = DurationLog()
+        let f = follow(texts, gate: gate, sleep: { duration in
+            asked.durations.append(duration)
+            await timers.wait()
+        })
+        f.merge([s])
+        #expect(await waitUntil { texts.calls == [2] })
+        f.connectionChanged(true)
+        await inFlight.release()
+        #expect(await waitUntil { asked.durations.count == 2 && !gate.busy })
+        #expect(asked.durations.contains(TranscriptFollow.lossRetryDelay))
+        #expect(texts.calls == [2])
+        await timers.release()
+        #expect(await waitUntil { f.blocks.first { $0.ref == Made.ref(s) }?.answer == .text("made-up words") })
+        #expect(texts.calls == [2, 2])
     }
 
     @Test func aWindowClosedMidFetchReleasesTheSlotOnce() async {
