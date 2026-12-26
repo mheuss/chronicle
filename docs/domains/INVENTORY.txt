@@ -17,6 +17,7 @@ chronicle-daemon/crates/capture/src/handler.rs
 chronicle-daemon/crates/capture/src/lib.rs
 chronicle-daemon/crates/capture/src/metadata.rs
 chronicle-daemon/crates/capture/src/pixel_buffer.rs
+chronicle-daemon/crates/ipc/src/assist.rs
 chronicle-daemon/crates/ipc/src/lib.rs
 chronicle-daemon/crates/ipc/src/retention.rs
 chronicle-daemon/crates/ipc/src/server.rs

@@ -2,13 +2,14 @@
 
 **Status:** Decided 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21
 **Owns:** The daemon–UI wire — the request and response vocabulary, the value types carried on it, the socket transport at both ends, the dispatch that turns a request into a response and gathers what it reports, and the rules that keep the two sides talking across a version gap.
-**Code:** `chronicle-daemon/crates/ipc/src/lib.rs`, `chronicle-daemon/crates/ipc/src/retention.rs`, `chronicle-daemon/crates/ipc/src/server.rs`, `chronicle-daemon/src/ipc_handler.rs`, `chronicle-daemon/src/media_presence.rs`, `chronicle-daemon/src/peer_auth.rs`, `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift`, `chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift`, `chronicle-ui/Sources/ChronicleUI/DataRoot.swift`
+**Code:** `chronicle-daemon/crates/ipc/src/lib.rs`, `chronicle-daemon/crates/ipc/src/retention.rs`, `chronicle-daemon/crates/ipc/src/server.rs`, `chronicle-daemon/crates/ipc/src/assist.rs`, `chronicle-daemon/src/ipc_handler.rs`, `chronicle-daemon/src/media_presence.rs`, `chronicle-daemon/src/peer_auth.rs`, `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift`, `chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift`, `chronicle-ui/Sources/ChronicleUI/DataRoot.swift`
 
 ## Boundary
 
 - inside: declaring the request and response vocabulary both processes serialize against — `chronicle-daemon/crates/ipc/src/lib.rs` — `Request`
 - inside: accepting connections on the Unix socket, framing newline-delimited JSON, and bounding a request line — `chronicle-daemon/crates/ipc/src/server.rs` — `IpcServer`
 - inside: the daemon-side gate that writes the per-run secret next to the socket and checks the one a connection presents — `chronicle-daemon/src/peer_auth.rs` — `ContainerSecretAuthenticator`
+- inside: declaring the assistant socket's hello, requests, replies and error codes, and each code's fixed message — `chronicle-daemon/crates/ipc/src/assist.rs` — `AssistErrorCode`
 - inside: the trait a daemon-side handler implements to answer a request — `chronicle-daemon/crates/ipc/src/lib.rs` — `RequestHandler`
 - inside: dispatching each request variant against the daemon's runtime and shaping the response — `chronicle-daemon/src/ipc_handler.rs` — `DaemonHandler`
 - inside: converting a domain's own type into the wire shape at the daemon boundary — `chronicle-daemon/src/ipc_handler.rs` — `search_hit_from_storage`
@@ -28,6 +29,7 @@
 
 ## Owned Files
 
+- chronicle-daemon/crates/ipc/src/assist.rs
 - chronicle-daemon/crates/ipc/src/lib.rs
 - chronicle-daemon/crates/ipc/src/retention.rs
 - chronicle-daemon/crates/ipc/src/server.rs
@@ -52,9 +54,9 @@
 - pipeline — `chronicle-daemon/src/main.rs` — `IpcServer`
 - capture — `chronicle-daemon/src/mic_gate.rs` — `map_outcome`
 - capture — `chronicle-daemon/src/permission_gate.rs` — `MicState`
-- capture — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:739`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`
+- capture — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:740`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`
 - storage — `chronicle-daemon/crates/storage/src/lib.rs` — `Retention`
-- background-work — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:739`, not the wire — `chronicle-daemon/src/retention_task.rs` — `CancellationToken`
+- background-work — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:740`, not the wire — `chronicle-daemon/src/retention_task.rs` — `CancellationToken`
 - transcription — `chronicle-daemon/src/provisioning.rs` — `TranscriptionStats`
 - UI — `chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift` — `DaemonConnection`
 
@@ -104,4 +106,4 @@ boundary that `storage` owns.
 
 - CHR-56 — `ipc_handler.rs` mixes protocol dispatch with daemon runtime wiring; labelled `needs-domain` with the measurement added as a comment rather than a duplicate ticket
 - CHR-154 — `DaemonConnection.swift` holds the transport class and the 25 wire types in one file
-- CHR-155 — this crate's bare re-export of `tokio_util`'s `CancellationToken` at `crates/ipc/src/lib.rs:739` is the daemon's only path to the type. So the map shows a background-work dependency on IPC that is a build artifact rather than a protocol edge
+- CHR-155 — this crate's bare re-export of `tokio_util`'s `CancellationToken` at `crates/ipc/src/lib.rs:740` is the daemon's only path to the type. So the map shows a background-work dependency on IPC that is a build artifact rather than a protocol edge
