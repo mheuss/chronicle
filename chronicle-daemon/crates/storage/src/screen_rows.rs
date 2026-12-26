@@ -321,8 +321,8 @@ pub(crate) fn timeline(
     })
 }
 
-/// The recorded time of a display, and every picture that stands anywhere in
-/// `[lo, hi)` with the time it stands for.
+/// The recorded time of a display around `[lo, hi)`, and every picture that
+/// stands anywhere in it with the time it stands for.
 fn placed_around(
     conn: &Connection,
     display: &str,
