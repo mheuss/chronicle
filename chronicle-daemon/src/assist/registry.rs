@@ -138,7 +138,8 @@ impl Registry {
         self.write.lock().await
     }
 
-    /// Change the map. `guard` must be this registry's write lock.
+    /// Change the map. `guard` must be this registry's write lock. `f` runs
+    /// under the map's own lock, so it must not call back into the registry.
     pub fn publish(
         &self,
         guard: &tokio::sync::MutexGuard<'_, ()>,
@@ -279,7 +280,9 @@ mod tests {
 
         let guard = registry.write().await;
         registry.publish(&guard, |map| {
-            map.insert(token.hash(), entry(None, None));
+            let mut added = entry(None, None);
+            added.row.token_hash = token.hash().0;
+            map.insert(token.hash(), added);
         });
         drop(guard);
 
