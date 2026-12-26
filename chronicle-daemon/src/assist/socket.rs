@@ -571,6 +571,7 @@ mod tests {
         let storage = testing::open_storage(dir.path()).await;
         let (_, first) = testing::add(&storage, "First", NOON_MS, ALL).await;
         let (_, second) = testing::add(&storage, "Second", NOON_MS, ALL).await;
+        let (_, third) = testing::add(&storage, "Third", NOON_MS, ALL).await;
         let registry = Registry::load(Arc::clone(&storage), Arc::new(TestClock::new(NOON_MS, 0)))
             .await
             .unwrap();
@@ -593,32 +594,57 @@ mod tests {
         .await
         .unwrap();
 
-        // Fill every open slot with clients that send requests and never read
-        // a reply. Their replies back up until each send times out.
+        // Take every open slot, and see both caps refuse, before any client is
+        // stuck: a stuck client's send timeout could free a slot during a slow
+        // check.
+        // `first` is refused while the total has room, so only its own cap can
+        // refuse it. `third` is refused once the total is full.
         let per_assistant = limits.open_per_peer.unwrap();
-        let mut writers = Vec::new();
-        for token in [&first, &second] {
+        let mut accepted = Vec::new();
+        for (token, refused, cap) in [
+            (&first, &first, "per-assistant cap"),
+            (&second, &third, "total cap"),
+        ] {
             for _ in 0..per_assistant {
-                let stream = hello_when_free(&assist_path, token.as_str()).await;
+                let (stream, ack) = hello(&assist_path, token.as_str()).await;
+                assert!(ack.contains("\"ok\":true"), "{ack}");
+                accepted.push(stream);
+            }
+            let code = tokio::time::timeout(
+                Duration::from_secs(10),
+                refusal_code(&assist_path, refused.as_str()),
+            )
+            .await
+            .expect("a refusal closes the connection");
+            assert_eq!(code, "too_many_connections", "{cap}");
+        }
+
+        // Each client now sends requests and never reads a reply. Its replies
+        // back up until its send times out. The task hands back its stream, so
+        // only the server can free the slot.
+        let writers: Vec<_> = accepted
+            .into_iter()
+            .map(|stream| {
                 let mut stream = stream.into_inner();
-                writers.push(tokio::spawn(async move {
+                tokio::spawn(async move {
                     let requests = b"{\"type\":\"whoami\"}\n".repeat(4_000);
                     let _ = stream.write_all(&requests).await;
                     stream
-                }));
-            }
-        }
-        assert_eq!(
-            refusal_code(&assist_path, first.as_str()).await,
-            "too_many_connections",
-            "the stuck clients hold every open slot"
-        );
+                })
+            })
+            .collect();
 
-        // Fill the pending cap with clients that never say hello.
+        // Fill the pending cap with clients that never say hello. One more is
+        // closed at once.
         let mut silent = Vec::new();
         for _ in 0..limits.pending {
             silent.push(UnixStream::connect(&assist_path).await.unwrap());
         }
+        let mut over = UnixStream::connect(&assist_path).await.unwrap();
+        assert!(
+            closed_within(&mut over, Duration::from_secs(5)).await,
+            "the silent clients hold every pending slot"
+        );
 
         let secret = std::fs::read_to_string(&secret_path).unwrap();
         let mut app = BufReader::new(UnixStream::connect(&ipc_path).await.unwrap());
@@ -648,13 +674,11 @@ mod tests {
                 held.push(hello_when_free(&assist_path, token.as_str()).await);
             }
         }
-        assert_eq!(held.len(), limits.open_total.unwrap());
         drop(held);
         drop(writers);
 
         // Every pending slot comes back: a full set of new silent clients is
         // held open, and one more is closed at once.
-        tokio::time::sleep(Duration::from_millis(100)).await;
         let mut again = Vec::new();
         for _ in 0..limits.pending {
             again.push(UnixStream::connect(&assist_path).await.unwrap());
