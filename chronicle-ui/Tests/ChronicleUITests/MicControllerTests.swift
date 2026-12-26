@@ -455,7 +455,7 @@ struct MicControllerTests {
         // A held off-toggle occupies the queue. A re-check is triggered, then
         // the user toggles again before the re-check runs.
         let first = Task { await mic.setEnabled(false) }
-        #expect(await eventually { !daemon.log.isEmpty })
+        #expect(await waitUntil { !daemon.log.isEmpty })
         let check = await started { await mic.recheck() }
         let second = await started { await mic.setEnabled(false) }
         daemon.release()
@@ -470,7 +470,7 @@ struct MicControllerTests {
         daemon.holdSet = true
         let mic = controller(daemon, pollLimit: 500)
         let toggle = Task { await mic.setEnabled(false) }
-        #expect(await eventually { !daemon.log.isEmpty })
+        #expect(await waitUntil { !daemon.log.isEmpty })
         let a = await started { await mic.recheck() }
         let b = await started { await mic.recheck() }
         daemon.release()
@@ -578,7 +578,7 @@ struct MicControllerTests {
         daemon.holdSet = true
         let mic = controller(daemon, reads: ["denied"], pollLimit: 500)
         let running = Task { await mic.recheck() }
-        #expect(await eventually { daemon.log.contains("set(false)") })
+        #expect(await waitUntil { daemon.log.contains("set(false)") })
         // The first re-check is past its start, so this one must not merge.
         let next = await started { await mic.recheck() }
         daemon.release()
