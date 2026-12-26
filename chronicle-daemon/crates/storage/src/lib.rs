@@ -78,14 +78,17 @@ pub struct Storage {
 
 /// Logs a metadata failure unless one is logged already, and the recovery once
 /// every read works. Returns whether it logged.
-fn note_metadata(logged: &std::sync::atomic::AtomicBool, failure: Option<&std::io::Error>) -> bool {
+fn note_metadata(
+    logged: &std::sync::atomic::AtomicBool,
+    failure: Option<(&str, &std::io::Error)>,
+) -> bool {
     use std::sync::atomic::Ordering;
     match failure {
-        Some(e) => {
+        Some((file, e)) => {
             let first = !logged.swap(true, Ordering::Relaxed);
             if first {
                 log::warn!(
-                    "failed to read database file metadata: {e}; later failures aren't logged \
+                    "failed to read {file} file metadata: {e}; later failures aren't logged \
                      until every read works"
                 );
             }
@@ -1009,18 +1012,18 @@ impl Storage {
 
             // DB file size (include WAL and SHM sidecars)
             let db_path = media_mgr.base_dir().join("chronicle.db");
-            let mut failure: Option<std::io::Error> = None;
+            let mut failure: Option<(&str, std::io::Error)> = None;
             let db_size_bytes = match std::fs::metadata(&db_path) {
                 Ok(m) => m.len(),
                 Err(e) => {
-                    failure.get_or_insert(e);
+                    failure.get_or_insert(("database", e));
                     0
                 }
             };
             let wal_size = match std::fs::metadata(db_path.with_extension("db-wal")) {
                 Ok(m) => m.len(),
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    failure.get_or_insert(e);
+                    failure.get_or_insert(("WAL", e));
                     0
                 }
                 Err(_) => 0, // WAL file not existing is normal
@@ -1028,12 +1031,15 @@ impl Storage {
             let shm_size = match std::fs::metadata(db_path.with_extension("db-shm")) {
                 Ok(m) => m.len(),
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    failure.get_or_insert(e);
+                    failure.get_or_insert(("SHM", e));
                     0
                 }
                 Err(_) => 0,
             };
-            note_metadata(&metadata_failure_logged, failure.as_ref());
+            note_metadata(
+                &metadata_failure_logged,
+                failure.as_ref().map(|(file, e)| (*file, e)),
+            );
             let db_size_bytes = db_size_bytes + wal_size + shm_size;
 
             let total_disk_usage_bytes = db_size_bytes.saturating_add(media_bytes);
@@ -1143,11 +1149,11 @@ mod tests {
     fn metadata_failures_log_once_until_a_read_works() {
         let logged = std::sync::atomic::AtomicBool::new(false);
         let e = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert!(note_metadata(&logged, Some(&e())));
-        assert!(!note_metadata(&logged, Some(&e())));
+        assert!(note_metadata(&logged, Some(("WAL", &e()))));
+        assert!(!note_metadata(&logged, Some(("WAL", &e()))));
         assert!(note_metadata(&logged, None));
         assert!(!note_metadata(&logged, None));
-        assert!(note_metadata(&logged, Some(&e())));
+        assert!(note_metadata(&logged, Some(("WAL", &e()))));
     }
 
     fn span_write(id: Option<i64>, end: i64, reason: Option<EndReason>) -> SpanWrite {

@@ -1963,6 +1963,47 @@ mod tests {
     }
 
     #[test]
+    fn a_run_keeps_one_count_across_tables() {
+        let undeletable = |path: std::path::PathBuf| {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir_all(path.join("keep")).unwrap();
+        };
+        let fill = |conn: &Connection, mgr: &crate::media::MediaManager| {
+            insert_aged_shot_with_file(conn, mgr, 0);
+            undeletable(mgr.base_dir().join("screenshots").join("s0.heif"));
+            insert_aged_audio_with_file(conn, mgr, 0, FIXTURE_BYTES, None);
+            undeletable(mgr.base_dir().join("audio").join("a0.opus"));
+        };
+
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        fill(&conn, &mgr);
+        let stats = run_cleanup_with_pause(
+            &conn,
+            &mgr,
+            &mut up_to_now(),
+            &stop_after(usize::MAX),
+            &|| (),
+        )
+        .unwrap();
+        assert_eq!(stats.files_not_deleted, 2);
+
+        // A full screenshot batch, then a stop at the next batch, so the run
+        // returns from the screenshot table with the audio table untouched.
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        fill(&conn, &mgr);
+        for i in 1..=CLEANUP_BATCH_SIZE {
+            insert_aged_shot_with_file(&conn, &mgr, i);
+        }
+        let stats =
+            run_cleanup_with_pause(&conn, &mgr, &mut up_to_now(), &stop_after(1), &|| ()).unwrap();
+        assert_eq!(stats.outcome, CleanupOutcome::StopObserved);
+        assert_eq!(stats.audio_segments_deleted, 0);
+        assert_eq!(stats.files_not_deleted, 1);
+    }
+
+    #[test]
     fn only_a_run_s_first_failed_delete_is_logged() {
         let e = || StorageError::Io(std::io::ErrorKind::PermissionDenied.into());
         let mut count = 0;

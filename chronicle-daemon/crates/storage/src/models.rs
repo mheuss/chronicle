@@ -359,5 +359,6 @@ mod tests {
         assert_eq!(stats.audio_segments_deleted, 0);
         assert_eq!(stats.capture_spans_deleted, 0);
         assert_eq!(stats.bytes_freed, 0);
+        assert_eq!(stats.files_not_deleted, 0);
     }
 }
