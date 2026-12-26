@@ -2432,8 +2432,6 @@ done"#,
         }
     }
 
-    /// A `FakeTranscriber` already installed in an `EngineHandle` — the shape
-    /// `transcribe_loop` takes now that it resolves per segment.
     fn exact_info(lines: &[crate::test_log::Line], needle: &str, text: &str) {
         let infos = crate::test_log::matching(lines, log::Level::Info, needle);
         assert_eq!(infos.len(), 1, "{lines:#?}");
@@ -2643,6 +2641,8 @@ done"#,
         );
     }
 
+    /// A `FakeTranscriber` already installed in an `EngineHandle` — the shape
+    /// `transcribe_loop` takes now that it resolves per segment.
     fn handle_with(engine: FakeTranscriber) -> Arc<crate::provisioning::EngineHandle> {
         let handle = Arc::new(crate::provisioning::EngineHandle::new());
         handle.set(Arc::new(engine));
