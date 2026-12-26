@@ -21,6 +21,7 @@ chronicle-daemon/crates/ipc/src/lib.rs
 chronicle-daemon/crates/ipc/src/retention.rs
 chronicle-daemon/crates/ipc/src/server.rs
 chronicle-daemon/crates/ocr/src/lib.rs
+chronicle-daemon/crates/storage/src/assistants.rs
 chronicle-daemon/crates/storage/src/audio.rs
 chronicle-daemon/crates/storage/src/capture_spans.rs
 chronicle-daemon/crates/storage/src/error.rs

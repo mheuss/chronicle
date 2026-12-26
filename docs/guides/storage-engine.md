@@ -110,6 +110,7 @@ chronicle-daemon/crates/storage/src/
 ├── retention.rs       Batch cleanup, orphan file sweep
 ├── playback_cache.rs  Decoded WAV cache for playback: segments and mixed ranges, a 64 MB cap, wipe, reconcile
 ├── playback_timeline.rs  Pure playback rules: runs, range plans, silence, mixing, fingerprints (ADR-026)
+├── assistants.rs      Rows of the assistant and read-log tables (migration 007)
 └── migrations/
     ├── 001_initial_schema.sql
     ├── 002_path_indexes.sql
@@ -127,9 +128,9 @@ thread pool.
 The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`,
 `schema`, `playback_cache`, `capture_spans`, `screen_rows`) are all `pub(crate)`.
 Callers interact through the `Storage` struct. Beside `error`, `media`, and
-`models`, two more modules are public. `playback_timeline` and `screen_timeline`
+`models`, three more modules are public. `playback_timeline` and `screen_timeline`
 hold pure rules and no I/O. The daemon reads their types when it converts a
-result to a wire reply.
+result to a wire reply. `assistants` holds the assistant tables' types and queries.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs
 `setup_connection()` on every new connection to set PRAGMAs: `journal_mode=WAL`,

@@ -12,6 +12,8 @@ use r2d2_sqlite::SqliteConnectionManager;
 
 use crate::media::{MediaManager, MediaTotal, StaleOnDrop};
 
+/// Rows of the assistant tables of migration 007.
+pub mod assistants;
 pub(crate) mod audio;
 pub(crate) mod capture_spans;
 /// Error types for storage operations.
@@ -29,6 +31,7 @@ pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
 
+pub use assistants::AssistantRow;
 pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
 pub use models::{
@@ -597,6 +600,89 @@ impl Storage {
     pub async fn wipe_playback_cache(&self) -> Result<()> {
         let cache = Arc::clone(&self.playback);
         tokio::task::spawn_blocking(move || cache.wipe()).await?
+    }
+
+    // --- Assistant operations ---
+
+    /// Store a new assistant and return its id. A token hash that is already
+    /// stored is refused.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_assistant(
+        &self,
+        name: &str,
+        token_hash: [u8; 32],
+        added_at_ms: i64,
+        max_age_days: Option<u32>,
+        screen: bool,
+        audio: bool,
+        allow_locked: bool,
+    ) -> Result<i64> {
+        let pool = self.pool.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::insert(
+                &conn,
+                &name,
+                &token_hash,
+                added_at_ms,
+                max_age_days,
+                screen,
+                audio,
+                allow_locked,
+            )
+        })
+        .await?
+    }
+
+    /// Store new limits for an assistant. False when no assistant on the list
+    /// has this id.
+    pub async fn set_assistant_limits(
+        &self,
+        id: i64,
+        max_age_days: Option<u32>,
+        screen: bool,
+        audio: bool,
+        allow_locked: bool,
+    ) -> Result<bool> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::set_limits(&conn, id, max_age_days, screen, audio, allow_locked)
+        })
+        .await?
+    }
+
+    /// Store `at_ms` as an assistant's renewal time. False when no assistant on
+    /// the list has this id.
+    pub async fn renew_assistant(&self, id: i64, at_ms: i64) -> Result<bool> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::renew(&conn, id, at_ms)
+        })
+        .await?
+    }
+
+    /// Mark an assistant removed at `at_ms`. False when no assistant on the
+    /// list has this id.
+    pub async fn remove_assistant(&self, id: i64, at_ms: i64) -> Result<bool> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::remove(&conn, id, at_ms)
+        })
+        .await?
+    }
+
+    /// Every stored assistant, removed ones included, in id order.
+    pub async fn load_assistants(&self) -> Result<Vec<AssistantRow>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::load(&conn)
+        })
+        .await?
     }
 
     // --- Retention operations ---
