@@ -75,7 +75,7 @@ pub(crate) fn initial_deadline_ms(
     std::cmp::max(start_delay_end, due)
 }
 
-/// The scheduler's four dependencies, behind one seam.
+/// The scheduler's five dependencies, behind one seam.
 ///
 /// Production uses [`StorageCleanupOps`]. Tests supply a fake with a
 /// controllable run duration, a panicking variant, and a clock that tracks
@@ -164,8 +164,8 @@ impl CleanupOps for StorageCleanupOps {
 
 /// True if this error is a panic in a blocking storage worker.
 ///
-/// Classifies the cleanup run and both checkpoint calls — they all cross the
-/// same `spawn_blocking` boundary. `JoinError` also covers cancellation, which
+/// Classifies the cleanup run, both checkpoint calls and the read-log prune —
+/// they all cross the same `spawn_blocking` boundary. `JoinError` also covers cancellation, which
 /// is not a panic and not fatal; `a_cancelled_join_is_not_a_worker_panic` pins
 /// that half.
 fn is_worker_panic(e: &StorageError) -> bool {
@@ -232,8 +232,8 @@ where
         // The `.max(0)` is a real guard, and like `biased;` below it is
         // unpinned: no test drives `next_attempt` under `now_ms()`, because the
         // first deadline is floored at the start delay and every later one is a
-        // period out, with only result handling and the checkpoint write
-        // between the two clock reads — and the one test that steps the clock
+        // period out, with only result handling, the checkpoint write and the
+        // read-log prune between the two clock reads — and the one test that steps the clock
         // there steps it backwards, which only inflates the wait. Delete the
         // guard and a negative i64 becomes a ~u64::MAX millisecond sleep, which
         // the clamp below then truncates to one period, so the already-due run
