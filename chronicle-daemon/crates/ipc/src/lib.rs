@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 mod retention;
 pub use retention::{DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS, Rejected, Retention};
+pub mod assist;
 
 // ---------------------------------------------------------------------------
 // Protocol messages
@@ -733,7 +734,9 @@ pub trait RequestHandler: Send + Sync + 'static {
 
 mod server;
 
-pub use server::{IpcServer, PeerAuthenticator, ServerError};
+pub use server::{
+    HelloVerdict, IpcServer, LineProtocol, LogLimiter, PeerAuthenticator, ServerError, ServerLimits,
+};
 pub use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]

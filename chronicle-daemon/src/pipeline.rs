@@ -3018,7 +3018,7 @@ done"#,
         let samples: Vec<f32> = (0..48_000)
             .map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * amplitude)
             .collect();
-        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+        OggOpusEncoder::new(24_000, opus::Application::Voip)
             .encode_to_file(&samples, path)
             .unwrap();
     }

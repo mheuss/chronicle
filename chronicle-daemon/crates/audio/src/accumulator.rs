@@ -43,7 +43,7 @@ impl SegmentAccumulator {
         sender: mpsc::Sender<CompletedSegment>,
     ) -> Self {
         let samples_per_segment = sample_rate as usize * segment_duration_secs as usize;
-        let encoder = OggOpusEncoder::new(1, bitrate, application);
+        let encoder = OggOpusEncoder::new(bitrate, application);
         Self {
             source,
             buffer: Vec::new(),

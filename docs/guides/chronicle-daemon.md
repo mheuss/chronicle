@@ -77,12 +77,16 @@ flowchart TD
    "another chronicle-daemon is already running" if another daemon holds it.
 5. `checked_socket_path()` — fails startup when `ipc.sock` under the data
    root would be longer than the 103 bytes a Unix socket address holds.
+   `assist.sock` checks its own path when it starts. A path too long for it
+   leaves only that socket closed, with one warning.
 6. `permissions::preflight()` — reads Screen Recording and Microphone and
    logs both. `run` seeds the supervisor's `sr_denied` gate from that read.
    The daemon keeps running and serves search. Capture
    starts once a helper read says the grant is there (CHR-96).
 7. `Storage::open()` — opens/migrates SQLite database, and logs how long that
-   took
+   took. After it, `Registry::open()` loads the assistant list. A failed
+   load logs a warning and leaves the list empty. The daemon then runs on
+   without assistants.
 8. `storage.status()` — primes the storage status snapshot so the first
    `Status` request doesn't see zeros. If the read fails, the snapshot keeps
    zero counters until a refresh succeeds. The disk use is the total an earlier
@@ -94,7 +98,11 @@ flowchart TD
    bind and before it accepts connections, it writes `ipc.secret` next to the
    socket through the `PeerAuthenticator`. Startup fails if that write fails.
    The sleep and wake observer and the screen lock watcher start earlier in
-   `run()`, before it.
+   `run()`, before it. So does `AssistSocket::startup()`, right after the
+   cancellation token is made. It opens `assist.sock` beside `ipc.sock` while
+   the list holds an assistant. With an empty list, it removes a stale
+   `assist.sock` file instead. A failed open logs a warning. The daemon then
+   runs on without that socket.
 10. `AudioPipeline::create()` — prepares the audio handler, dispatch queue, and
    encoding thread used by ScreenCaptureKit audio callbacks. The microphone tap
    is built later, when the mic is first turned on.
