@@ -24,6 +24,8 @@ pub struct PipelineLogs {
     staged_delete: LimitedLog,
     ocr_full: LimitedLog,
     ocr_closed: LimitedLog,
+    audio_store: LimitedLog,
+    transcription_full: LimitedLog,
 }
 
 impl Default for PipelineLogs {
@@ -33,6 +35,8 @@ impl Default for PipelineLogs {
             staged_delete: LimitedLog::new(module_path!()),
             ocr_full: LimitedLog::new(module_path!()),
             ocr_closed: LimitedLog::new(module_path!()),
+            audio_store: LimitedLog::new(module_path!()),
+            transcription_full: LimitedLog::new(module_path!()),
         }
     }
 }
@@ -808,6 +812,10 @@ pub async fn audio_store_loop(
         match process_audio_segment(&storage, &segment).await {
             Ok((row_id, dest_path)) => {
                 counters
+                    .logs
+                    .audio_store
+                    .recovered(format_args!("audio segments are stored again"));
+                counters
                     .audio_segments_persisted
                     .fetch_add(1, Ordering::Relaxed);
                 match transcription.try_enqueue(TranscriptionJob {
@@ -818,15 +826,20 @@ pub async fn audio_store_loop(
                         counters
                             .transcription_enqueued
                             .fetch_add(1, Ordering::Relaxed);
+                        counters
+                            .logs
+                            .transcription_full
+                            .recovered(format_args!("the transcription queue takes jobs again"));
                     }
                     TranscriptionEnqueueResult::ChannelFull => {
                         let n = counters
                             .transcription_dropped
                             .fetch_add(1, Ordering::Relaxed)
                             + 1;
-                        if n.is_multiple_of(100) {
-                            log::warn!("transcription channel full; shedding (total drops: {n})");
-                        }
+                        counters.logs.transcription_full.failed(
+                            log::Level::Warn,
+                            format_args!("transcription channel full; shedding (total drops: {n})"),
+                        );
                     }
                     TranscriptionEnqueueResult::ChannelClosed => {
                         counters
@@ -851,10 +864,14 @@ pub async fn audio_store_loop(
                 }
             }
             Err(e) => {
-                log::error!(
-                    "Failed to store audio segment (source={}, ts={}): {e}",
-                    segment.source.as_str(),
-                    segment.start_timestamp
+                counters.logs.audio_store.failed(
+                    log::Level::Error,
+                    format_args!(
+                        "Failed to store audio segment (source={}, ts={}): {}",
+                        segment.source.as_str(),
+                        segment.start_timestamp,
+                        cause(&e)
+                    ),
                 );
             }
         }
@@ -920,6 +937,110 @@ mod tests {
     /// `TokioTranscriptionSink` over an empty `EngineHandle` has the same
     /// behavior, because the gate short-circuits before the channel is
     /// touched. The receiver is dropped immediately for the same reason.
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_audio_store_failure_logs_once_without_a_path() {
+        use crate::pipeline::counters::PipelineCounters;
+        use chronicle_audio::{AudioSource, CompletedSegment};
+        let (storage, dir) = temp_storage().await;
+        let staging = dir.path().join("audio-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let good = staging.join("good.opus");
+        std::fs::write(&good, b"good data").unwrap();
+        let (tx, rx) = mpsc::channel(256);
+        for i in 0..200 {
+            tx.send(CompletedSegment {
+                source: AudioSource::System,
+                path: PathBuf::from("/nonexistent/bad.opus"),
+                start_timestamp: 1_700_000_000_000 + i * 30_000,
+                end_timestamp: 1_700_000_030_000 + i * 30_000,
+            })
+            .await
+            .unwrap();
+        }
+        tx.send(CompletedSegment {
+            source: AudioSource::Microphone,
+            path: good,
+            start_timestamp: 1_800_000_000_000,
+            end_timestamp: 1_800_000_030_000,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        let log = crate::test_log::start();
+        audio_store_loop(storage, rx, disabled_sink(), PipelineCounters::new()).await;
+        let lines = log.take();
+        let errors =
+            crate::test_log::matching(&lines, log::Level::Error, "Failed to store audio segment");
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert_eq!(
+            errors[0].text,
+            "Failed to store audio segment (source=system, ts=1700000000000): NotFound"
+        );
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "audio segments are stored again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "audio segments are stored again after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transcription_shedding_logs_its_first_drop() {
+        use crate::pipeline::counters::PipelineCounters;
+        // A sink that is full for its first 200 jobs.
+        struct FullFor(std::sync::atomic::AtomicUsize);
+        impl sinks::TranscriptionSink for FullFor {
+            fn try_enqueue(&self, _: sinks::TranscriptionJob) -> sinks::TranscriptionEnqueueResult {
+                if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                    sinks::TranscriptionEnqueueResult::ChannelFull
+                } else {
+                    sinks::TranscriptionEnqueueResult::Enqueued
+                }
+            }
+        }
+        let (storage, dir) = temp_storage().await;
+        let staging = dir.path().join("audio-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let (tx, rx) = mpsc::channel(256);
+        for i in 0..201 {
+            let file = staging.join(format!("{i}.opus"));
+            std::fs::write(&file, b"data").unwrap();
+            tx.send(chronicle_audio::CompletedSegment {
+                source: chronicle_audio::AudioSource::System,
+                path: file,
+                start_timestamp: 1_700_000_000_000 + i * 30_000,
+                end_timestamp: 1_700_000_030_000 + i * 30_000,
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        let log = crate::test_log::start();
+        let sink = Arc::new(FullFor(std::sync::atomic::AtomicUsize::new(0)));
+        audio_store_loop(storage, rx, sink, PipelineCounters::new()).await;
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "transcription channel full");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            "transcription channel full; shedding (total drops: 1)"
+        );
+        let infos = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "the transcription queue takes jobs again",
+        );
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "the transcription queue takes jobs again after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
     fn disabled_sink() -> Arc<dyn sinks::TranscriptionSink> {
         let (tx, _rx) = mpsc::channel(1);
         Arc::new(sinks::TokioTranscriptionSink {
