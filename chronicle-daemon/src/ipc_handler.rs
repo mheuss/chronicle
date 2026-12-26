@@ -491,7 +491,7 @@ impl DaemonHandler {
 
     #[allow(
         clippy::disallowed_macros,
-        reason = "one line per user pause or resume"
+        reason = "at most two lines per user pause or resume"
     )]
     fn send_capture_command(&self, action: CaptureAction) -> Response {
         // Explicit readiness gate — mirrors the mic_ready check in SetMicEnabled.
@@ -579,7 +579,10 @@ impl DaemonHandler {
     /// reached `Verifying`, `Ready` or `Error` before this read — a disk
     /// precheck failure gets there almost immediately. The wire contract is
     /// the honest one: whatever the state is after the decision.
-    #[allow(clippy::disallowed_macros, reason = "one line per user model command")]
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "at most two lines per user model command"
+    )]
     fn set_whisper_model(&self, variant: &str) -> Response {
         let stats = || self.transcription_status.stats(self.storage.base_dir());
 

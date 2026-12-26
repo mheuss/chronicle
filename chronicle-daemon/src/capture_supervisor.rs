@@ -7,7 +7,7 @@
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "one line per state change, start or stop; the exclusion refresh line goes through a limiter"
+    reason = "a few lines per state change, start or stop; the exclusion refresh line goes through a limiter"
 )]
 
 use std::path::PathBuf;

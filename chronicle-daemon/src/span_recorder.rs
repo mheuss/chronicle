@@ -5,7 +5,7 @@
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "logs a failure run's first line and its recovery"
+    reason = "one line per clock jump, capture stop or writer exit; a write failure run logs its first line and its recovery"
 )]
 
 use std::collections::{BTreeMap, HashMap};

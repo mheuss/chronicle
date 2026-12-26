@@ -4,7 +4,7 @@
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "one line before the process exits"
+    reason = "once, at startup, if the watchdog thread can't start"
 )]
 
 use std::sync::Arc;

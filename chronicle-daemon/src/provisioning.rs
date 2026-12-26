@@ -14,7 +14,7 @@
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "one line per model command or download step"
+    reason = "one line per model command, download step or startup load step"
 )]
 
 use std::path::Path;

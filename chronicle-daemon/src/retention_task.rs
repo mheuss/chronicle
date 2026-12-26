@@ -15,7 +15,7 @@
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "one line per cleanup run or scheduler start"
+    reason = "a few lines per cleanup run or scheduler start"
 )]
 
 use std::collections::HashSet;
