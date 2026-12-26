@@ -3106,6 +3106,7 @@ mod tests {
         for _ in 0..200 {
             handler.handle(timeline_request(PICTURE_AT + 1, PICTURE_AT, false));
         }
+        handler.handle(timeline_request(PICTURE_AT, PICTURE_AT + 1, false));
         let lines = log.take();
         one_line(
             &lines,
@@ -3115,6 +3116,12 @@ mod tests {
                 "get_screen_timeline {}..{PICTURE_AT} is not a valid range",
                 PICTURE_AT + 1
             ),
+        );
+        one_line(
+            &lines,
+            log::Level::Info,
+            "get_screen_timeline works again",
+            "get_screen_timeline works again after 200 failures",
         );
         crate::test_log::assert_no_path(&lines);
     }
@@ -3174,6 +3181,76 @@ mod tests {
             log::Level::Info,
             "prepare_playback_range works again",
             "prepare_playback_range works again after 200 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    /// Storage failures, then one invalid request of the same kind, then a
+    /// success. One recovery line counts all 201, so both arms share a limiter.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lasting_playback_range_failure_shares_a_limiter_with_invalid_ranges() {
+        let (handler, dir) = handler_with_a_picture().await;
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE audio_segments RENAME TO hidden_segments")
+            .unwrap();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            handler.handle(Request::PreparePlaybackRange {
+                from_ms: PICTURE_AT,
+            });
+        }
+        handler.handle(Request::PreparePlaybackRange { from_ms: i64::MIN });
+        db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
+            .unwrap();
+        handler.handle(Request::PreparePlaybackRange {
+            from_ms: PICTURE_AT,
+        });
+        let lines = log.take();
+        one_line(
+            &lines,
+            log::Level::Warn,
+            "prepare_playback_range",
+            &format!("prepare_playback_range {PICTURE_AT} failed: Unknown"),
+        );
+        one_line(
+            &lines,
+            log::Level::Info,
+            "prepare_playback_range works again",
+            "prepare_playback_range works again after 201 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    /// The same shape for frames.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lasting_frames_failure_shares_a_limiter_with_invalid_frames() {
+        let (handler, dir) = handler_with_a_picture().await;
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE screenshots RENAME TO hidden_shots")
+            .unwrap();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            handler.handle(frames_request(PICTURE_AT, PICTURE_AT + 1, 0));
+        }
+        handler.handle(frames_request(PICTURE_AT, PICTURE_AT + 1, -1));
+        db.execute_batch("ALTER TABLE hidden_shots RENAME TO screenshots")
+            .unwrap();
+        handler.handle(frames_request(PICTURE_AT, PICTURE_AT + 1, 0));
+        let lines = log.take();
+        one_line(
+            &lines,
+            log::Level::Warn,
+            "get_frames",
+            &format!(
+                "get_frames {PICTURE_AT}..{} failed: Unknown",
+                PICTURE_AT + 1
+            ),
+        );
+        one_line(
+            &lines,
+            log::Level::Info,
+            "get_frames works again",
+            "get_frames works again after 201 failures",
         );
         crate::test_log::assert_no_path(&lines);
     }
