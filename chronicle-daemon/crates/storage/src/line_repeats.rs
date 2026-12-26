@@ -114,14 +114,11 @@ fn is_half_typed((short, s): &(&str, Key), (long, l): &(&str, Key)) -> bool {
     if s.key.len() >= l.key.len() || !l.key.starts_with(&s.key) {
         return false;
     }
-    let mut rest = long[l.ends[s.ends.len() - 1]..].chars();
+    let rest = &long[l.ends[s.ends.len() - 1]..];
+    let in_number = |c: char| c.is_whitespace() || c == '\'' || c == '’';
+    let group = rest.trim_start_matches(in_number);
     let number_goes_on = short.trim_end().ends_with(char::is_numeric)
-        && match rest.next() {
-            Some(c) if c.is_whitespace() || c == '\'' || c == '’' => {
-                rest.next().is_some_and(char::is_numeric)
-            }
-            next => next.is_some_and(|c| c.is_numeric() || c == ',' || c == '.'),
-        };
+        && (group.starts_with(char::is_numeric) || rest.starts_with([',', '.']));
     !number_goes_on
 }
 
@@ -1162,7 +1159,9 @@ mod tests {
             ("Invoice total: １５０", "Invoice total: １５００"),
             ("Invoice total: 150", "Invoice total: 150 000"),
             ("Invoice total: 150", "Invoice total: 150\u{2009}000"),
+            ("Invoice total: 150", "Invoice total: 150  000"),
             ("Invoice total: 150", "Invoice total: 150'000"),
+            ("Invoice total: 150", "Invoice total: 150’000"),
             ("• Invoice  total: 150", "Invoice total: 1500"),
             ("status is", "status is ok"),
         ] {
@@ -1253,8 +1252,8 @@ mod tests {
         let list = shots(&[
             (0, "send the rep"),
             (2, "Mail"),
-            (100, "send the rep\nx\nsend the rep"),
-            (102, "x\nsend the report"),
+            (100, "send the rep\nanother long line\nsend the rep"),
+            (102, "send the report"),
         ]);
         assert_eq!(texts(&forward(&list))[0], "send the rep");
     }
