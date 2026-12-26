@@ -114,9 +114,10 @@ pub(crate) const UNAVAILABLE_LIMIT: u8 = 3;
 pub(crate) struct SrGate {
     unavailable_streak: u8,
     /// A flapping helper resets the streak on every answered read, so the
-    /// streak's lines go through a limiter (ADR-029). If an outage starts
-    /// within a minute of an earlier line, its recovery line may be missing
-    /// or count too few reads. The gate's own line shows the reopen.
+    /// streak's lines go through a limiter (ADR-029), except the line for the
+    /// read that closes the gate. If an outage starts within a minute of an
+    /// earlier line, its recovery line may be missing or count too few reads.
+    /// The gate's own line shows the reopen.
     unavailable: LimitedLog,
 }
 
