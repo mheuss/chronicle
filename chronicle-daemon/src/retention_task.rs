@@ -92,7 +92,8 @@ pub(crate) trait CleanupOps: Send + Sync {
     /// Record a completed run's finish time.
     async fn write_last_cleanup(&self, value_ms: i64) -> Result<(), StorageError>;
     /// Prune the assistants' read log under the assistant list's write lock.
-    async fn prune_assist(&self) -> Result<AssistPruneStats, StorageError>;
+    /// `None` when no list is wired or it isn't loaded, so nothing ran.
+    async fn prune_assist(&self) -> Result<Option<AssistPruneStats>, StorageError>;
 }
 
 /// The production implementation, over the real [`Storage`].
@@ -140,14 +141,14 @@ impl CleanupOps for StorageCleanupOps {
             .await
     }
 
-    async fn prune_assist(&self) -> Result<AssistPruneStats, StorageError> {
+    async fn prune_assist(&self) -> Result<Option<AssistPruneStats>, StorageError> {
         let Some(registry) = &self.assist else {
-            return Ok(AssistPruneStats::default());
+            return Ok(None);
         };
         let guard = registry.write().await;
         if !registry.is_loaded() {
             log::warn!("the assistant list is not loaded, so no read log or assistant is pruned");
-            return Ok(AssistPruneStats::default());
+            return Ok(None);
         }
         let now_ms = registry.clock().now_ms();
         let day_start_ms = registry.clock().day_start_ms(now_ms);
@@ -161,7 +162,7 @@ impl CleanupOps for StorageCleanupOps {
                 map.retain(|_, entry| !pruned.contains(&entry.row.id))
             });
         }
-        Ok(stats)
+        Ok(Some(stats))
     }
 }
 
@@ -300,7 +301,10 @@ where
                             ),
                         }
                         match ops.prune_assist().await {
-                            Ok(pruned) => log::info!("assistant read log pruned: {pruned:?}"),
+                            Ok(Some(pruned)) => {
+                                log::info!("assistant read log pruned: {pruned:?}")
+                            }
+                            Ok(None) => {}
                             Err(e) if is_worker_panic(&e) => {
                                 log::error!(
                                     "assistant read log prune panicked; stopping the scheduler: {}",
@@ -595,7 +599,7 @@ mod loop_tests {
             }
             Ok(())
         }
-        async fn prune_assist(&self) -> Result<AssistPruneStats, StorageError> {
+        async fn prune_assist(&self) -> Result<Option<AssistPruneStats>, StorageError> {
             self.prunes.fetch_add(1, Ordering::SeqCst);
             if self.prune_panics {
                 return Err(StorageError::Join(join_error_from_panic().await));
@@ -603,7 +607,7 @@ mod loop_tests {
             if self.prune_fails {
                 return Err(StorageError::Other("db busy".into()));
             }
-            Ok(AssistPruneStats::default())
+            Ok(Some(AssistPruneStats::default()))
         }
     }
 
@@ -1267,7 +1271,11 @@ mod loop_tests {
         );
         drop(held);
 
-        let stats = prune.await.unwrap().unwrap();
+        let stats = prune
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("a wired, loaded list prunes");
         assert_eq!(
             stats,
             AssistPruneStats {
@@ -1334,7 +1342,7 @@ mod loop_tests {
         let ops = StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false))
             .with_assist(Arc::clone(&registry));
 
-        let stats = ops.prune_assist().await.unwrap();
+        let stats = ops.prune_assist().await.unwrap().unwrap();
 
         assert_eq!(stats.assistant_ids, [first, last]);
         assert!(registry.lookup(&first_token.hash()).is_none(), "pruned");
@@ -1383,7 +1391,7 @@ mod loop_tests {
 
         let stats = ops.prune_assist().await.unwrap();
 
-        assert_eq!(stats, AssistPruneStats::default());
+        assert_eq!(stats, None, "nothing ran");
         let entries = storage.read_log_page(Some(gone), None, 200).await.unwrap();
         assert_eq!(entries.len(), 1, "the old entry stays");
         assert_eq!(
