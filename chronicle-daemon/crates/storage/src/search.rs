@@ -438,8 +438,9 @@ enum Held {
     After,
 }
 
-/// Says whether the last term waits for a second letter or digit. In scripts without
-/// case, one character can be a whole word, so such a letter is never held.
+/// Says whether the last term waits for a second letter or digit. In scripts
+/// without case, one character can be a whole word, so such a letter is never
+/// held.
 fn held(terms: &[Term]) -> Held {
     let Some((last, before)) = terms.split_last() else {
         return Held::No;

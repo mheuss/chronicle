@@ -174,6 +174,7 @@ struct LookbackFocusTests {
         try await press("f", code: 3, .command)
         #expect(await waitUntil { isTyping })
         try await press("m", code: 46)
+        try await press("e", code: 14)
         #expect(await waitUntil { table(in: window.contentView)?.numberOfRows == 50 })
         await settle()
         #expect(offsets.withLock { $0 } == [0])
