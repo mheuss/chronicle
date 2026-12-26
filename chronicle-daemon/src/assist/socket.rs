@@ -518,8 +518,15 @@ mod tests {
     async fn hello_when_free(path: &Path, token: &str) -> BufReader<UnixStream> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let (stream, ack) = hello(path, token).await;
-            if ack.contains("\"ok\":true") {
+            // A connection the pending cap closes at once may refuse the
+            // write, so a failed write is one more try, not a panic.
+            let mut stream = BufReader::new(UnixStream::connect(path).await.unwrap());
+            let line = format!("{{\"type\":\"hello\",\"token\":\"{token}\"}}\n");
+            let mut ack = String::new();
+            if stream.get_mut().write_all(line.as_bytes()).await.is_ok()
+                && stream.read_line(&mut ack).await.is_ok()
+                && ack.contains("\"ok\":true")
+            {
                 return stream;
             }
             assert!(
@@ -615,7 +622,7 @@ mod tests {
                 refusal_code(&assist_path, refused.as_str()),
             )
             .await
-            .expect("a refusal closes the connection");
+            .unwrap_or_else(|_| panic!("the {cap} refused nothing within 10 s"));
             assert_eq!(code, "too_many_connections", "{cap}");
         }
 

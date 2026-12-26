@@ -169,9 +169,9 @@ impl CleanupOps for StorageCleanupOps {
 /// True if this error is a panic in a blocking storage worker.
 ///
 /// Classifies the cleanup run, both checkpoint calls and the read-log prune —
-/// they all cross the same `spawn_blocking` boundary. `JoinError` also covers cancellation, which
-/// is not a panic and not fatal; `a_cancelled_join_is_not_a_worker_panic` pins
-/// that half.
+/// they all cross the same `spawn_blocking` boundary. `JoinError` also covers
+/// cancellation, which is not a panic and not fatal;
+/// `a_cancelled_join_is_not_a_worker_panic` pins that half.
 fn is_worker_panic(e: &StorageError) -> bool {
     matches!(e, StorageError::Join(j) if j.is_panic())
 }
@@ -237,8 +237,9 @@ where
         // unpinned: no test drives `next_attempt` under `now_ms()`, because the
         // first deadline is floored at the start delay and every later one is a
         // period out, with only result handling, the checkpoint write and the
-        // read-log prune between the two clock reads — and the one test that steps the clock
-        // there steps it backwards, which only inflates the wait. Delete the
+        // read-log prune between the two clock reads — and the one test that
+        // steps the clock there steps it backwards, which only inflates the
+        // wait. Delete the
         // guard and a negative i64 becomes a ~u64::MAX millisecond sleep, which
         // the clamp below then truncates to one period, so the already-due run
         // is delayed by one full period rather than the scheduler being wedged
@@ -1185,10 +1186,22 @@ mod loop_tests {
 
         tokio::time::sleep(Duration::from_secs(3 * 60 + 1)).await;
         assert_eq!(ops.run_count(), 1);
+        assert!(
+            ops.writes.lock().unwrap().is_empty(),
+            "the checkpoint write failed"
+        );
         assert_eq!(ops.prunes.load(Ordering::SeqCst), 1);
 
         cancel.cancel();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unwired_prune_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::assist::testing::open_storage(dir.path()).await;
+        let ops = StorageCleanupOps::new(storage, Arc::new(|| false));
+        assert_eq!(ops.prune_assist().await.unwrap(), None);
     }
 
     #[tokio::test(start_paused = true)]

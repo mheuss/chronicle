@@ -516,7 +516,6 @@ mod tests {
         ];
         for (line, class) in cases {
             assert_eq!(parse_request(line).unwrap_err(), class);
-            assert!(!class.contains("password"));
             assert_eq!(
                 json(&protocol.handle_line(&f.id, line).await)["code"],
                 "bad_request"
@@ -530,6 +529,18 @@ mod tests {
         let (protocol, _) = f.protocol(LockReading::Unlocked).await;
         assert_eq!(json(&protocol.too_many())["code"], "too_many_connections");
         assert_eq!(json(&protocol.too_large())["code"], "request_too_large");
+    }
+
+    #[tokio::test]
+    async fn an_accepted_hello_logs_under_its_own_assistants_id() {
+        let f = fixture(ALL).await;
+        let (other, other_token) = testing::add(&f.storage, "Other", NOON_MS - DAY_MS, ALL).await;
+        let (protocol, _) = f.protocol(LockReading::Unlocked).await;
+        accepted(protocol.hello(&hello_line(f.token.as_str())));
+        accepted(protocol.hello(&hello_line(other_token.as_str())));
+        let mut ids: Vec<i64> = protocol.hello_log.lock().unwrap().keys().copied().collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [f.id, other]);
     }
 
     #[tokio::test]

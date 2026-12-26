@@ -260,12 +260,16 @@ pub trait PeerAuthenticator: Send + Sync + 'static {
 }
 
 /// Remove the socket file, logging any failure other than "not found".
-fn remove_socket_file(path: &Path) {
-    if let Err(e) = std::fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        log::warn!("failed to remove socket file {name}: {e}");
+/// Returns whether a file was removed.
+fn remove_socket_file(path: &Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            log::warn!("failed to remove socket file {name}: {e}");
+            false
+        }
     }
 }
 
@@ -291,10 +295,13 @@ struct AppProtocol<H> {
     bad_request_log: LogLimiter,
 }
 
+/// The app's socket file name.
+const APP_SOCKET: &str = "ipc.sock";
+
 /// The log line for a request that didn't parse. It holds only the kind of
 /// error, since serde's message can quote part of the request.
 fn bad_request_line(e: &serde_json::Error) -> String {
-    format!("ipc.sock request not understood: {:?}", e.classify())
+    format!("{APP_SOCKET} request not understood: {:?}", e.classify())
 }
 
 impl<H: RequestHandler> AppProtocol<H> {
@@ -326,7 +333,7 @@ impl<H: RequestHandler> AppProtocol<H> {
 impl<H: RequestHandler> LineProtocol for AppProtocol<H> {
     type Peer = ();
 
-    const SOCKET: &'static str = "ipc.sock";
+    const SOCKET: &'static str = APP_SOCKET;
 
     fn hello(&self, line: &[u8]) -> HelloVerdict<()> {
         app_hello(self.authenticator.as_ref(), line)
@@ -558,8 +565,8 @@ impl<P: LineProtocol> Shared<P> {
         }
     }
 
-    /// Log a connection the server closed for a limit, at most once per
-    /// second, with the socket's name.
+    /// Log a connection the server closed, for a limit or a failed read, at
+    /// most once per second, with the socket's name.
     fn log_closed(&self, level: log::Level, reason: &str) {
         if self.closed_log.allow_now() {
             log::log!(level, "{} connection closed: {reason}", P::SOCKET);
@@ -657,7 +664,7 @@ where
                 break;
             }
             LineRead::Failed(e) => {
-                log::error!("IPC read error: {e}");
+                shared.log_closed(log::Level::Error, &format!("read failed: {:?}", e.kind()));
                 break;
             }
         }
@@ -666,7 +673,7 @@ where
         // over the limit. Reject at or over the limit.
         let len = buf.len() as u64;
         if len > limits.max_line || (len == limits.max_line && !buf.ends_with(b"\n")) {
-            log::warn!("IPC request exceeded max line length");
+            shared.log_closed(log::Level::Warn, "request over the line limit");
             shared.send(&mut writer, shared.protocol.too_large()).await;
             break; // close connection — framing is desynced
         }
@@ -747,8 +754,9 @@ impl IpcServer {
                 }
                 Err(_) => {
                     // Nobody home — remove the stale file
-                    log::info!("Removing a stale {}", P::SOCKET);
-                    remove_socket_file(socket_path);
+                    if remove_socket_file(socket_path) {
+                        log::info!("removed a stale {}", P::SOCKET);
+                    }
                 }
             }
         }
@@ -2342,6 +2350,7 @@ mod tests {
 
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert!(!task.is_finished(), "with no send timeout, the ack waits");
+        assert_eq!(shared.open.total(), 1, "the ack holds an open slot");
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
