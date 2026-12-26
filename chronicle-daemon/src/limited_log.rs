@@ -50,7 +50,8 @@ impl LimitedLog {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Logs `line` at `level` unless a line went out in the last `PERIOD`.
+    /// Logs `line` at `level` unless a failure or summary line went out in the
+    /// last `PERIOD`.
     /// Otherwise logs it at debug.
     pub(crate) fn failed(&self, level: log::Level, line: fmt::Arguments<'_>) {
         let now = Instant::now();
@@ -80,7 +81,8 @@ impl LimitedLog {
     }
 
     /// Logs `line` at info after a logged failure, or as a summary when
-    /// failures went unlogged and `PERIOD` has passed since the last line.
+    /// failures went unlogged and `PERIOD` has passed since the last failure or
+    /// summary line.
     pub(crate) fn recovered(&self, line: fmt::Arguments<'_>) {
         let now = Instant::now();
         let say = {
