@@ -2307,7 +2307,7 @@ mod tests {
         let path = dir.join("audio").join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let samples = vec![0.05f32; 48_000 * seconds];
-        chronicle_audio::OggOpusEncoder::new(1, 64_000, opus::Application::Voip)
+        chronicle_audio::OggOpusEncoder::new(64_000, opus::Application::Voip)
             .encode_to_file(&samples, &path)
             .unwrap();
         path.to_string_lossy().into_owned()
@@ -2463,7 +2463,7 @@ mod tests {
         let samples: Vec<f32> = (skip..skip + 48_000 * seconds)
             .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0 + 1.0).sin() * 0.2)
             .collect();
-        chronicle_audio::OggOpusEncoder::new(1, 64_000, opus::Application::Voip)
+        chronicle_audio::OggOpusEncoder::new(64_000, opus::Application::Voip)
             .encode_to_file(&samples, &path)
             .unwrap();
         path.to_string_lossy().into_owned()
@@ -2472,7 +2472,7 @@ mod tests {
     fn write_samples(dir: &std::path::Path, name: &str, samples: &[f32]) -> String {
         let path = dir.join("audio").join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        chronicle_audio::OggOpusEncoder::new(1, 64_000, opus::Application::Voip)
+        chronicle_audio::OggOpusEncoder::new(64_000, opus::Application::Voip)
             .encode_to_file(samples, &path)
             .unwrap();
         path.to_string_lossy().into_owned()
@@ -2514,6 +2514,9 @@ mod tests {
             .map(|w| (w[1] - w[0]).abs())
             .fold(0.0f32, f32::max);
         assert!(max_step < 0.05, "step {max_step} at the boundary");
+        for block in x[edge - 480..edge + 480].chunks(48) {
+            assert!(rms(block) > 0.07, "a quiet 1 ms block at the join");
+        }
         assert!(rms(&x[edge - 4_800..edge - 480]) > 0.1, "the tone plays");
     }
 
@@ -2522,7 +2525,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn ranges_prepared_apart_fade_on_both_sides_of_the_handoff() {
+    async fn ranges_prepared_apart_join_with_no_gap_at_the_handoff() {
         let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, dir) =
             handler_with_full_channels(8, true).await;
         let start = 1_700_000_000_000;
@@ -2544,20 +2547,16 @@ mod tests {
         };
         assert_eq!(r1.to_ms, start + 60_000);
         let (x1, x2) = (wav_samples(&r1.path), wav_samples(&r2.path));
-        let step = |x: &[f32]| {
-            x.windows(2)
-                .map(|w| (w[1] - w[0]).abs())
-                .fold(0.0f32, f32::max)
-        };
-        assert!(
-            x1.last().unwrap().abs() < 0.01,
-            "range 1 ends in the faded hole"
-        );
-        assert!(x2[0].abs() < 0.01, "range 2 fades in");
-        assert!(step(&x1[x1.len() - 4_800..]) < 0.05);
-        assert!(step(&x2[..4_800]) < 0.05);
-        assert!(rms(&x1[x1.len() - 4_800..x1.len() - 480]) > 0.1);
-        assert!(rms(&x2[480..4_800]) > 0.1);
+        let mut joined = x1[x1.len() - 4_800..].to_vec();
+        joined.extend_from_slice(&x2[..4_800]);
+        let max_step = joined
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_step < 0.05, "step {max_step} at the handoff");
+        for block in joined.chunks(48) {
+            assert!(rms(block) > 0.07, "a quiet 1 ms block at the handoff");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
