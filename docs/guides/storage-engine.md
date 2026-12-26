@@ -502,6 +502,15 @@ the old files would go at a later start.
 A cleanup can run at the same time. It only removes files and rows, and no row is
 ever added for an old file. So an old file with no row never gets one.
 
+### Assistant read log (`prune_assist`)
+
+`Storage::prune_assist` deletes read-log entries older than the cleanup cutoff.
+It never deletes an entry from the current local day, even when the cutoff is
+later than the day's start. The caller passes that start in `day_start_ms`.
+Then it deletes each removed assistant that has no entries left, with its token
+hash. It returns those assistants' ids. With retention set to keep everything,
+or to a value that isn't valid, it deletes nothing.
+
 ## How disk use is counted
 
 `Storage::status()` reports the size of the database plus a running total of the

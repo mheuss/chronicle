@@ -31,7 +31,9 @@ pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
 
-pub use assistants::{AssistantRow, CommitOutcome, NewReadLogEntry, ReadLogEntry};
+pub use assistants::{
+    AssistPruneStats, AssistantRow, CommitOutcome, NewReadLogEntry, ReadLogEntry,
+};
 pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
 pub use models::{
@@ -871,6 +873,19 @@ impl Storage {
                 bytes_freed,
                 ..CleanupStats::default()
             })
+        })
+        .await?
+    }
+
+    /// Prune read-log entries older than the retention cutoff, but none at or
+    /// after `day_start_ms`. Then delete the removed assistants that have no
+    /// entries left, and return their ids. Keeping everything, or an invalid
+    /// setting, prunes nothing.
+    pub async fn prune_assist(&self, now_ms: i64, day_start_ms: i64) -> Result<AssistPruneStats> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            retention::prune_assist(&conn, now_ms, day_start_ms)
         })
         .await?
     }

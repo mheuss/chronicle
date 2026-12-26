@@ -8,6 +8,7 @@ pub use chronicle_ipc::MAX_RETENTION_DAYS;
 use chronicle_ipc::Retention;
 
 use crate::StopSignal;
+use crate::assistants::AssistPruneStats;
 use crate::error::{Result, StorageError};
 use crate::media::MediaManager;
 use crate::models::{CleanupOutcome, CleanupStats};
@@ -411,6 +412,26 @@ fn cleanup_spans(
             return Ok(out);
         }
     }
+}
+
+/// Delete the assistant read-log entries older than both the retention cutoff
+/// and `day_start_ms`, then the removed assistants with no entries left. Keeping
+/// everything, or an invalid setting, deletes nothing.
+pub(crate) fn prune_assist(
+    conn: &Connection,
+    now_ms: i64,
+    day_start_ms: i64,
+) -> Result<AssistPruneStats> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let stats = match Retention::from_stored(stored_setting(&tx)?.as_deref()) {
+        Retention::Days { value } => {
+            let cutoff = compute_cutoff(now_ms, i64::from(value))?;
+            crate::assistants::prune(&tx, cutoff.min(day_start_ms))?
+        }
+        Retention::Disabled | Retention::Invalid => AssistPruneStats::default(),
+    };
+    tx.commit()?;
+    Ok(stats)
 }
 
 /// The most files that one sweep deletes. A crash leaves at most a file or two

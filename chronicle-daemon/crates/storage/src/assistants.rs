@@ -251,6 +251,35 @@ fn log_entry(r: &Row<'_>) -> rusqlite::Result<ReadLogEntry> {
     })
 }
 
+/// What [`Storage::prune_assist`](crate::Storage::prune_assist) deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AssistPruneStats {
+    /// Read-log entries.
+    pub entries: u64,
+    /// The ids of the removed assistants that had no entries left, in order.
+    pub assistant_ids: Vec<i64>,
+}
+
+/// Delete the entries before `before_ms`, then the removed assistants that have
+/// no entries left. Returns the deleted assistants' ids, so the caller can drop
+/// them from memory without reading the database again.
+pub(crate) fn prune(conn: &Connection, before_ms: i64) -> Result<AssistPruneStats> {
+    let entries = conn.execute("DELETE FROM assist_reads WHERE at < ?1", [before_ms])?;
+    let mut assistant_ids = conn
+        .prepare(
+            "DELETE FROM assistants WHERE removed_at IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM assist_reads WHERE assist_reads.assistant_id = assistants.id) \
+             RETURNING id",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    assistant_ids.sort_unstable();
+    Ok(AssistPruneStats {
+        entries: entries as u64,
+        assistant_ids,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -663,5 +692,190 @@ mod tests {
         assert_eq!(mine.len(), 200);
         let few = storage.read_log_page(None, None, 5).await.unwrap();
         assert_eq!(few.len(), 5);
+    }
+
+    async fn times(storage: &Storage, assistant_id: i64) -> Vec<i64> {
+        page(storage, Some(assistant_id), None, 200)
+            .await
+            .iter()
+            .map(|&(at, _)| at)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn prune_uses_the_retention_cutoff() {
+        let (_dir, storage) = open().await;
+        let id = add(&storage, 1).await;
+        log_read(&storage, id, NOW - 31 * DAY, 10).await;
+        log_read(&storage, id, NOW - 29 * DAY, 10).await;
+        let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
+        assert_eq!(
+            stats,
+            AssistPruneStats {
+                entries: 1,
+                assistant_ids: vec![]
+            }
+        );
+        assert_eq!(times(&storage, id).await, [NOW - 29 * DAY]);
+    }
+
+    #[tokio::test]
+    async fn prune_never_reaches_into_today_even_past_the_cutoff() {
+        let (_dir, storage) = open().await;
+        storage.set_config("retention_days", "1").await.unwrap();
+        let id = add(&storage, 1).await;
+        // A 25-hour day, as when daylight saving time ends.
+        let day_start = NOW - 25 * HOUR;
+        let before_cutoff_but_today = NOW - 24 * HOUR - HOUR / 2;
+        log_read(&storage, id, day_start - 1, 10).await;
+        log_read(&storage, id, day_start, 10).await;
+        log_read(&storage, id, before_cutoff_but_today, 10).await;
+        let stats = storage.prune_assist(NOW, day_start).await.unwrap();
+        assert_eq!(
+            stats,
+            AssistPruneStats {
+                entries: 1,
+                assistant_ids: vec![]
+            }
+        );
+        assert_eq!(
+            times(&storage, id).await,
+            [before_cutoff_but_today, day_start]
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_does_nothing_when_retention_keeps_everything() {
+        for value in ["0", "soon"] {
+            let (_dir, storage) = open().await;
+            let used = add(&storage, 1).await;
+            log_read(&storage, used, NOW - 400 * DAY, 10).await;
+            let removed = add(&storage, 2).await;
+            assert!(
+                storage
+                    .remove_assistant(removed, NOW - 300 * DAY)
+                    .await
+                    .unwrap()
+            );
+            storage
+                .pool
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE config SET value = ?1 WHERE key = 'retention_days'",
+                    params![value],
+                )
+                .unwrap();
+            let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
+            assert_eq!(stats, AssistPruneStats::default(), "{value}");
+            assert_eq!(times(&storage, used).await, [NOW - 400 * DAY], "{value}");
+            assert_eq!(storage.load_assistants().await.unwrap().len(), 2, "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_takes_a_removed_assistant_only_once_its_entries_are_gone() {
+        let (_dir, storage) = open().await;
+        let gone = add(&storage, 1).await;
+        log_read(&storage, gone, NOW - 40 * DAY, 10).await;
+        assert!(
+            storage
+                .remove_assistant(gone, NOW - 35 * DAY)
+                .await
+                .unwrap()
+        );
+        let kept = add(&storage, 2).await;
+        log_read(&storage, kept, NOW - 40 * DAY, 10).await;
+        log_read(&storage, kept, NOW - 2 * DAY, 10).await;
+        assert!(storage.remove_assistant(kept, NOW - DAY).await.unwrap());
+
+        let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
+
+        assert_eq!(
+            stats,
+            AssistPruneStats {
+                entries: 2,
+                assistant_ids: vec![gone]
+            }
+        );
+        let hashes: Vec<[u8; 32]> = storage
+            .load_assistants()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.token_hash)
+            .collect();
+        assert_eq!(hashes, [[2; 32]]);
+        assert_eq!(times(&storage, kept).await, [NOW - 2 * DAY]);
+    }
+
+    #[tokio::test]
+    async fn prune_never_takes_an_assistant_on_the_list() {
+        let (_dir, storage) = open().await;
+        let unused = add(&storage, 1).await;
+        let used = add(&storage, 2).await;
+        log_read(&storage, used, NOW - 40 * DAY, 10).await;
+        let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
+        assert_eq!(
+            stats,
+            AssistPruneStats {
+                entries: 1,
+                assistant_ids: vec![]
+            }
+        );
+        let ids: Vec<i64> = storage
+            .load_assistants()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, [unused, used]);
+    }
+
+    #[tokio::test]
+    async fn prune_never_lets_a_new_assistant_reuse_a_pruned_id() {
+        let (_dir, storage) = open().await;
+        let gone = add(&storage, 1).await;
+        assert!(storage.remove_assistant(gone, NOW - DAY).await.unwrap());
+        let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
+        assert_eq!(
+            stats,
+            AssistPruneStats {
+                entries: 0,
+                assistant_ids: vec![gone]
+            }
+        );
+        assert!(storage.load_assistants().await.unwrap().is_empty());
+        let next = add(&storage, 2).await;
+        assert_ne!(
+            next, gone,
+            "a pruned assistant's id is never given out again"
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_returns_the_id_of_each_assistant_it_takes() {
+        let (_dir, storage) = open().await;
+        let first = add(&storage, 1).await;
+        let used = add(&storage, 2).await;
+        let last = add(&storage, 3).await;
+        let listed = add(&storage, 4).await;
+        log_read(&storage, used, NOW - 2 * DAY, 10).await;
+        for id in [last, used, first] {
+            assert!(storage.remove_assistant(id, NOW - DAY).await.unwrap());
+        }
+
+        let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
+
+        assert_eq!(stats.assistant_ids, [first, last], "in id order");
+        let ids: Vec<i64> = storage
+            .load_assistants()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, [used, listed]);
     }
 }
