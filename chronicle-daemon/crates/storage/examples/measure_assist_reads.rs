@@ -5,7 +5,11 @@
 //! It takes no arguments. It first deletes folders that a killed run left in the
 //! temporary directory. It opens only the folder it makes there, and deletes it
 //! at the end.
+//!
+//! The store was just written, so its pages are in memory. After hours of other
+//! work, a first read takes longer.
 
+use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,13 +32,15 @@ const FIRST_DAYS: i64 = 3;
 const DAY: i64 = 86_400_000;
 const HOUR: i64 = 3_600_000;
 const HOURS_A_DAY: i64 = 8;
+/// The second half of a day is calm: only a clock changes, once a minute.
+const HALF: i64 = HOURS_A_DAY / 2 * HOUR;
 const INTERVAL: i64 = 2_000;
 const SOUNDS_A_DAY: i64 = 3_334;
 /// Lines in a picture. Each is about 60 characters long.
 const LINES: usize = 55;
-/// A word in every picture of the made-up days.
+/// A word in every picture and transcript of the made-up days.
 const EVERYWHERE: &str = "harbor";
-/// A word in about 1 of 2,000 pictures.
+/// A word in about 1 of 2,000 pictures of screens that are not calm.
 const RARE: &str = "zyzzyva";
 const BUDGET: usize = 80_000;
 
@@ -100,8 +106,8 @@ impl Words {
     }
 }
 
-/// One display's screen. A window stays for up to 7 minutes, and one line
-/// changes from picture to picture.
+/// One display's screen. While it is not calm, a window stays for up to 7
+/// minutes, and one line changes from picture to picture.
 struct Screen {
     lines: Vec<String>,
     title: String,
@@ -109,16 +115,22 @@ struct Screen {
 }
 
 impl Screen {
-    fn next(&mut self, words: &mut Words) -> String {
-        if self.left == 0 {
+    fn next(&mut self, words: &mut Words, at: i64) -> String {
+        let calm = at >= HALF;
+        if self.left == 0 && !calm {
             self.left = 5 + words.random.below(205);
             self.title = format!("window {}", words.random.below(400));
             self.lines = (0..LINES).map(|_| words.line()).collect();
         }
-        self.left -= 1;
-        let line = words.random.below(LINES);
-        self.lines[line] = words.line();
-        let rare = if words.random.below(2_000) == 0 {
+        if calm {
+            self.left = 0;
+            self.lines[LINES - 1] = format!("clock {}", at / 60_000);
+        } else {
+            self.left -= 1;
+            let line = words.random.below(LINES);
+            self.lines[line] = words.line();
+        }
+        let rare = if !calm && words.random.below(2_000) == 0 {
             RARE
         } else {
             ""
@@ -162,7 +174,7 @@ fn build(db: &Path, start: i64, days: std::ops::Range<i64>, words: &mut Words) -
         )?;
         for n in 0..HOURS_A_DAY * HOUR / INTERVAL {
             for (id, screen) in &mut screens {
-                let text = screen.next(words);
+                let text = screen.next(words, n * INTERVAL);
                 shot.execute(params![from + n * INTERVAL, *id, screen.title, text])?;
             }
         }
@@ -175,7 +187,11 @@ fn build(db: &Path, start: i64, days: std::ops::Range<i64>, words: &mut Words) -
             let at = from + n * (HOURS_A_DAY * HOUR / SOUNDS_A_DAY);
             let text: Vec<String> = (0..8).map(|_| words.line()).collect();
             let source = if n % 2 == 0 { "mic" } else { "system" };
-            sound.execute(params![at, source, text.join("")])?;
+            sound.execute(params![
+                at,
+                source,
+                format!("{EVERYWHERE} {}", text.join(""))
+            ])?;
         }
         drop((shot, sound));
         tx.commit()?;
@@ -213,17 +229,44 @@ fn ms(time: Duration) -> f64 {
 
 /// Prints a result and returns whether it is within its target.
 fn report(what: &str, times: &mut [Duration], target_ms: f64) -> bool {
+    let first = ms(times[0]);
     let (median, p95) = (ms(percentile(times, 50)), ms(percentile(times, 95)));
+    let slowest = ms(percentile(times, 100));
     let within = p95 < target_ms;
     let verdict = if within { "ok" } else { "MISSED" };
-    println!("{what}: median {median:.1} ms, p95 {p95:.1} ms, under {target_ms} ms: {verdict}");
+    println!(
+        "{what}: median {median:.1} ms, p95 {p95:.1} ms, first {first:.1} ms, slowest {slowest:.1} ms, under {target_ms} ms: {verdict}"
+    );
     within
+}
+
+/// The result of a read, or `None` when it hit the 5-second stop. Its time then
+/// misses every target.
+fn unless_stopped<T>(result: Result<T, AssistError>) -> Fallible<Option<T>> {
+    match result {
+        Ok(read) => Ok(Some(read)),
+        Err(AssistError::TooSlow) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// A time in the middle of a recorded day.
 fn some_time(random: &mut Random, start: i64, days: i64) -> i64 {
     let day = random.below(days as usize) as i64;
     start + day * DAY + HOUR + random.below(6 * HOUR as usize) as i64
+}
+
+/// A search for 100 short words in all days. The offset makes it read every
+/// match, so that it hits the 5-second stop on 30 days.
+fn slow_search(short: &str, from_ms: i64, to_ms: i64) -> AssistSearch<'_> {
+    AssistSearch {
+        query: short,
+        from_ms,
+        to_ms,
+        filter: SearchFilter::All,
+        limit: 20,
+        offset: 1_000_000,
+    }
 }
 
 fn measure_reads(storage: &Storage, start: i64, days: i64) -> Fallible<bool> {
@@ -250,7 +293,7 @@ fn measure_reads(storage: &Storage, start: i64, days: i64) -> Fallible<bool> {
                     offset: 0,
                 };
                 let started = Instant::now();
-                reader.search(&request, &scope())?;
+                unless_stopped(reader.search(&request, &scope()))?;
                 times.push(started.elapsed());
             }
             within &= report(&format!("search {query:?} in {name}"), &mut times, 200.0);
@@ -260,26 +303,41 @@ fn measure_reads(storage: &Storage, start: i64, days: i64) -> Fallible<bool> {
         ("15 minutes", HOUR / 4, 200.0),
         ("4 hours", 4 * HOUR, 1_000.0),
     ] {
-        for at_end in [false, true] {
-            let mut times = Vec::new();
-            for _ in 0..40 {
-                let from = some_time(&mut random, start, days) - HOUR;
-                let request = AssistText {
-                    from_ms: from,
-                    to_ms: from + length,
-                    at_ms: from + if at_end { length } else { length / 2 },
-                    filter: SearchFilter::All,
-                };
-                let started = Instant::now();
-                reader.read_text(&request, &scope())?;
-                times.push(started.elapsed());
+        // Sound would fill the budget long before 4 hours of calm screens are read.
+        for (kind, half, filter) in [
+            ("changing", 0, SearchFilter::All),
+            ("calm", HALF, SearchFilter::ScreenOnly),
+        ] {
+            for at_end in [false, true] {
+                let (mut times, mut covered) = (Vec::new(), Vec::new());
+                for _ in 0..40 {
+                    let day = random.below(days as usize) as i64;
+                    let from = start
+                        + day * DAY
+                        + half
+                        + random.below((HALF - length) as usize + 1) as i64;
+                    let request = AssistText {
+                        from_ms: from,
+                        to_ms: from + length,
+                        at_ms: from + if at_end { length } else { length / 2 },
+                        filter,
+                    };
+                    let started = Instant::now();
+                    let read = unless_stopped(reader.read_text(&request, &scope()))?;
+                    times.push(started.elapsed());
+                    covered.push(read.map_or(0, |r| r.covered.1 - r.covered.0));
+                }
+                covered.sort_unstable();
+                let place = if at_end { "end" } else { "middle" };
+                let minutes = covered[covered.len() / 2] as f64 / 60_000.0;
+                within &= report(
+                    &format!(
+                        "text of {name} of {kind} screens from the {place}, {minutes:.0} minutes covered"
+                    ),
+                    &mut times,
+                    target,
+                );
             }
-            let place = if at_end { "end" } else { "middle" };
-            within &= report(
-                &format!("text of {name} from its {place}"),
-                &mut times,
-                target,
-            );
         }
     }
     Ok(within)
@@ -394,8 +452,8 @@ fn read_without_pause(storage: &Storage, start: i64, end: i64, stop: &AtomicBool
         Err(AssistError::TooSlow) => 1,
         Err(e) => panic!("a read failed: {e}"),
     };
-    let find = |query| AssistSearch {
-        query,
+    let everywhere = AssistSearch {
+        query: EVERYWHERE,
         from_ms: start,
         to_ms: end,
         filter: SearchFilter::All,
@@ -403,15 +461,16 @@ fn read_without_pause(storage: &Storage, start: i64, end: i64, stop: &AtomicBool
         offset: 0,
     };
     while !stop.load(Ordering::Relaxed) {
-        counts.others_stopped += stopped(reader.search(&find(EVERYWHERE), &scope()));
+        counts.others_stopped += stopped(reader.search(&everywhere, &scope()));
+        // Of calm screens without sound, so that the budget lasts long.
         let text = AssistText {
-            from_ms: start + HOUR,
-            to_ms: start + 5 * HOUR,
-            at_ms: start + 3 * HOUR,
-            filter: SearchFilter::All,
+            from_ms: start + HALF,
+            to_ms: start + 2 * HALF,
+            at_ms: start + HALF + HALF / 2,
+            filter: SearchFilter::ScreenOnly,
         };
         counts.others_stopped += stopped(reader.read_text(&text, &scope()));
-        counts.short_stopped += stopped(reader.search(&find(&short), &scope()));
+        counts.short_stopped += stopped(reader.search(&slow_search(&short, start, end), &scope()));
         counts.rounds += 1;
     }
     counts
@@ -419,7 +478,7 @@ fn read_without_pause(storage: &Storage, start: i64, end: i64, stop: &AtomicBool
 
 async fn measure_inserts(storage: &Arc<Storage>, start: i64) -> Fallible<bool> {
     let end = start + DAYS * DAY;
-    let mut alone = insert_times(storage, end).await?;
+    let mut before = insert_times(storage, end).await?;
     let stop = Arc::new(AtomicBool::new(false));
     let reads = {
         let (storage, stop) = (Arc::clone(storage), Arc::clone(&stop));
@@ -429,31 +488,47 @@ async fn measure_inserts(storage: &Arc<Storage>, start: i64) -> Fallible<bool> {
     stop.store(true, Ordering::Relaxed);
     let counts = reads.join().map_err(|_| "the reads panicked")?;
     let mut beside = beside?;
+    // The first inserts after the build can be slow, so the inserts beside the
+    // reads are compared with the better of two runs.
+    let mut after = insert_times(storage, end + 2 * HOUR).await?;
     println!("{} rounds of reads ran beside the inserts", counts.rounds);
     println!(
         "5-second stops: {} searches for 100 short words, {} other reads",
         counts.short_stopped, counts.others_stopped
     );
-    let p95 = |t: &mut [Duration]| ms(percentile(t, 95));
-    let slowest = |t: &mut [Duration]| ms(percentile(t, 100));
-    let (a95, b95) = (p95(&mut alone), p95(&mut beside));
-    let (amax, bmax) = (slowest(&mut alone), slowest(&mut beside));
-    println!("inserts alone: p95 {a95:.1} ms, slowest {amax:.1} ms");
-    println!("inserts beside reads: p95 {b95:.1} ms, slowest {bmax:.1} ms");
-    let within = b95 - a95 <= 10.0 && bmax - amax <= 100.0 && counts.short_stopped > 0;
+    let print = |name: &str, times: &mut [Duration]| {
+        let (p95, slowest) = (ms(percentile(times, 95)), ms(percentile(times, 100)));
+        println!("inserts {name}: p95 {p95:.1} ms, slowest {slowest:.1} ms");
+        (p95, slowest)
+    };
+    let first = print("alone, before", &mut before);
+    let second = print("alone, after", &mut after);
+    let (p95, slowest) = print("beside reads", &mut beside);
+    let within = p95 - first.0.min(second.0) <= 10.0 && slowest - first.1.min(second.1) <= 100.0;
     println!("inserts: {}", if within { "ok" } else { "MISSED" });
-    Ok(within)
+    let stopped = counts.short_stopped > 0;
+    if !stopped {
+        println!("MISSED: no search for 100 short words reached the 5-second stop");
+    }
+    Ok(within && stopped)
 }
 
 /// Remove what a killed run left: folders in the temporary directory with this
-/// program's prefix and its marker.
+/// program's prefix and its marker. A run that is still going holds a lock on
+/// its marker.
 fn remove_leftovers(temp: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(temp)? {
         let entry = entry?;
         let ours = entry.file_name().to_string_lossy().starts_with(PREFIX);
         // Neither `file_type` nor `symlink_metadata` follows a link.
-        let marker = entry.path().join(MARKER).symlink_metadata();
-        if ours && entry.file_type()?.is_dir() && marker.is_ok_and(|m| m.is_file()) {
+        let marker = entry.path().join(MARKER);
+        let marked = marker.symlink_metadata().is_ok_and(|m| m.is_file());
+        if ours && entry.file_type()?.is_dir() && marked {
+            match File::open(&marker)?.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
             println!("removing {}", entry.path().display());
             std::fs::remove_dir_all(entry.path())?;
         }
@@ -480,6 +555,18 @@ async fn run(folder: &Path) -> Fallible<bool> {
     println!("{FIRST_DAYS} days took {:.0?}", started.elapsed());
     let within = measure_reads(&storage, start, FIRST_DAYS)?;
     measure_hard_screens(folder, start).await?;
+    let short = short_words();
+    let started = Instant::now();
+    let end = start + FIRST_DAYS * DAY;
+    unless_stopped(
+        storage
+            .assist_reader()
+            .search(&slow_search(&short, start, end), &scope()),
+    )?;
+    println!(
+        "search for 100 short words in {FIRST_DAYS} days: {:.0} ms. It has to reach 5 s on {DAYS} days",
+        ms(started.elapsed())
+    );
     if !within {
         println!("a target is missed on {FIRST_DAYS} days, so the rest is not built");
         return Ok(false);
@@ -505,9 +592,13 @@ async fn main() -> Fallible<()> {
     let temp = std::env::temp_dir();
     remove_leftovers(&temp)?;
     let folder = tempfile::Builder::new().prefix(PREFIX).tempdir_in(&temp)?;
-    std::fs::write(folder.path().join(MARKER), "")?;
+    let marker = File::create(folder.path().join(MARKER))?;
+    marker.lock()?;
     println!("using {}", folder.path().display());
     let within = run(folder.path()).await;
+    if let Err(e) = &within {
+        println!("stopped: {e}");
+    }
     folder.close()?;
     if !within? {
         return Err("a target is missed".into());
