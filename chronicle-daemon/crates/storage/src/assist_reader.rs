@@ -1120,7 +1120,7 @@ mod tests {
     #[test]
     fn a_word_that_is_asked_for_many_times_is_found_quickly() {
         let s = Store::new();
-        for i in 0..5 {
+        for i in 0..20 {
             s.shot("1", T0 + i, &format!("w{i}"), Some(&"0 ".repeat(1_800)));
         }
         // FTS5 finds no word in the circled letters.
@@ -1130,7 +1130,7 @@ mod tests {
                 .reader
                 .search_at(&find(&query, T0, NOW), &scope(PLENTY), NOW)
                 .unwrap();
-            assert_eq!(found.items.len(), 5);
+            assert_eq!(found.items.len(), 20);
         }
     }
 
