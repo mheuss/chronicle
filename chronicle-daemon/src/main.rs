@@ -1,3 +1,4 @@
+mod assist;
 mod capture_runtime;
 mod capture_supervisor;
 mod child_process;
