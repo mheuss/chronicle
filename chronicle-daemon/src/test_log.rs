@@ -96,6 +96,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(clippy::disallowed_macros, reason = "a test of the test logger")]
     fn a_thread_keeps_only_its_own_lines() {
         let log = start();
         log::warn!(target: "probe", "here");

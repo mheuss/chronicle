@@ -5,6 +5,11 @@
 //! Display sleep without a lock has no flag. macOS ends the stream with
 //! -3815, and StartRetry's fallback restarts capture once displays return.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "one line per state change, start or stop; the exclusion refresh line goes through a limiter"
+)]
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};

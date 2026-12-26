@@ -1,6 +1,8 @@
 //! Chooses the daemon's log backend: unified logging when
 //! `CHRONICLE_LOG_BACKEND=oslog`, otherwise env_logger on stderr.
 
+#![allow(clippy::disallowed_macros, reason = "the logger's own fatal path")]
+
 const LOG_BACKEND_ENV: &str = "CHRONICLE_LOG_BACKEND";
 const OSLOG_SUBSYSTEM: &str = "dev.heuss.chronicle";
 const FATAL_TARGET: &str = "chronicle_daemon";

@@ -45,7 +45,10 @@ fn set(class: qos_class_t) {
 fn note_qos_failure(logged: &std::sync::atomic::AtomicBool, rc: libc::c_int) -> bool {
     let first = !logged.swap(true, std::sync::atomic::Ordering::Relaxed);
     if first {
-        log::warn!("could not set a thread's QoS: error {rc}; later failures aren't logged");
+        #[expect(clippy::disallowed_macros, reason = "latched, once per process")]
+        {
+            log::warn!("could not set a thread's QoS: error {rc}; later failures aren't logged");
+        }
     }
     first
 }

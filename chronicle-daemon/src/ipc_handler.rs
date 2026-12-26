@@ -489,6 +489,10 @@ impl DaemonHandler {
         Arc::clone(&self.storage)
     }
 
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "one line per user pause or resume"
+    )]
     fn send_capture_command(&self, action: CaptureAction) -> Response {
         // Explicit readiness gate — mirrors the mic_ready check in SetMicEnabled.
         if !self.capture_ready.load(Ordering::Acquire) {
@@ -575,6 +579,7 @@ impl DaemonHandler {
     /// reached `Verifying`, `Ready` or `Error` before this read — a disk
     /// precheck failure gets there almost immediately. The wire contract is
     /// the honest one: whatever the state is after the decision.
+    #[allow(clippy::disallowed_macros, reason = "one line per user model command")]
     fn set_whisper_model(&self, variant: &str) -> Response {
         let stats = || self.transcription_status.stats(self.storage.base_dir());
 
@@ -646,6 +651,10 @@ impl DaemonHandler {
 
     /// Store a retention period, or ask first when it is shorter. The lock
     /// covers only database work and the snapshot.
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "one line per user retention command"
+    )]
     async fn change_retention(&self, days: i64, confirmed: bool) -> Response {
         use chronicle_storage::RetentionChange;
 
@@ -949,10 +958,16 @@ impl RequestHandler for DaemonHandler {
                         let n = SEARCH_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
                         if should_sample_search(n) {
                             let latency_us = elapsed.as_micros();
-                            log::info!(
-                                "search latency sample: q_len={} filter={filter:?} hits={hit_count} latency_us={latency_us}",
-                                query.chars().count()
-                            );
+                            #[expect(
+                                clippy::disallowed_macros,
+                                reason = "sampled, 1 in 20 successful searches"
+                            )]
+                            {
+                                log::info!(
+                                    "search latency sample: q_len={} filter={filter:?} hits={hit_count} latency_us={latency_us}",
+                                    query.chars().count()
+                                );
+                            }
                         }
                         Response::Search { ok: true, hits }
                     }
@@ -1180,9 +1195,12 @@ impl RequestHandler for DaemonHandler {
                         pending: false,
                     },
                     Err(RecvTimeoutError::Timeout) => {
-                        log::warn!(
-                            "mic toggle enabled={enabled} reply timed out; outcome unconfirmed"
-                        );
+                        #[expect(clippy::disallowed_macros, reason = "one per user toggle")]
+                        {
+                            log::warn!(
+                                "mic toggle enabled={enabled} reply timed out; outcome unconfirmed"
+                            );
+                        }
                         Response::SetMicEnabled {
                             ok: false,
                             state: MicState::from_u8(self.mic_state.load(Ordering::Acquire)),
@@ -1190,7 +1208,10 @@ impl RequestHandler for DaemonHandler {
                         }
                     }
                     Err(e @ RecvTimeoutError::Disconnected) => {
-                        log::warn!("mic toggle reply failed: {e}");
+                        #[expect(clippy::disallowed_macros, reason = "one per user toggle")]
+                        {
+                            log::warn!("mic toggle reply failed: {e}");
+                        }
                         Response::SetMicEnabled {
                             ok: false,
                             state: MicState::Error,
@@ -1262,6 +1283,10 @@ fn search_hit_from_storage(r: chronicle_storage::SearchResult) -> chronicle_ipc:
 /// Map a microphone-toggle outcome to the wire-level mic state. A failure is
 /// `error` whatever the permission: `permission_denied` comes only from the
 /// mic gate's refusal (design §1.2).
+#[allow(
+    clippy::disallowed_macros,
+    reason = "one per mic toggle or gate change: a drop empties the mic slot, and a failed start stores Error or NoDevice, not the Off state a tick retries from"
+)]
 pub(crate) fn map_outcome(outcome: chronicle_audio::MicToggleOutcome) -> chronicle_ipc::MicState {
     use chronicle_audio::MicToggleOutcome;
     use chronicle_ipc::MicState;

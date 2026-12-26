@@ -16,6 +16,11 @@
 //! The daemon drives all of this from `pipeline::transcribe_loop`; nothing here
 //! spawns tasks or touches the database.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "a library crate's per-item lines use inline latches (ADR-029)"
+)]
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 

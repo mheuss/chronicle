@@ -101,7 +101,10 @@ pub async fn capture_store_loop<M>(
     if crate::fault_hook::take(crate::fault_hook::HANG_STOP_JOIN) {
         std::future::pending::<()>().await;
     }
-    log::info!("Capture→store loop exiting (frame channel closed)");
+    #[expect(clippy::disallowed_macros, reason = "once per loop end")]
+    {
+        log::info!("Capture→store loop exiting (frame channel closed)");
+    }
 }
 
 async fn process_frame<M>(
@@ -357,17 +360,23 @@ pub async fn ocr_loop(
         record_ocr(&storage, &logs, row_id, &image_path, result).await;
         live.finish();
     }
-    log::info!("OCR loop exiting (channel closed)");
+    #[expect(clippy::disallowed_macros, reason = "once per loop end")]
+    {
+        log::info!("OCR loop exiting (channel closed)");
+    }
 }
 
 /// Warning for a shutdown that gives up on queued segments. Shared by both of
 /// `transcribe_loop`'s `stop_after_current` breaks so the two cannot drift.
 fn warn_abandoned_queue(abandoned: usize) {
-    log::warn!(
-        "shutdown grace expired; stopping after the current segment — \
-         {abandoned} queued segment(s) left untranscribed \
-         (transcript = NULL, recoverable by backfill)"
-    );
+    #[expect(clippy::disallowed_macros, reason = "once per shutdown")]
+    {
+        log::warn!(
+            "shutdown grace expired; stopping after the current segment — \
+             {abandoned} queued segment(s) left untranscribed \
+             (transcript = NULL, recoverable by backfill)"
+        );
+    }
 }
 
 /// Limiters for the transcription lines. One per operation (ADR-029).
@@ -762,7 +771,10 @@ pub async fn transcribe_loop(
             break;
         }
     }
-    log::info!("Transcribe loop exiting");
+    #[expect(clippy::disallowed_macros, reason = "once per loop end")]
+    {
+        log::info!("Transcribe loop exiting");
+    }
 }
 
 /// Bridge std::sync::mpsc to tokio::mpsc for audio segments.
@@ -784,11 +796,17 @@ pub fn bridge_audio_segments(
 ) {
     while let Ok(segment) = sync_rx.recv() {
         if async_tx.blocking_send(segment).is_err() {
-            log::info!("Audio bridge: tokio channel closed, stopping");
+            #[expect(clippy::disallowed_macros, reason = "once per bridge end")]
+            {
+                log::info!("Audio bridge: tokio channel closed, stopping");
+            }
             break;
         }
     }
-    log::info!("Audio bridge thread exiting (sync channel closed)");
+    #[expect(clippy::disallowed_macros, reason = "once per bridge end")]
+    {
+        log::info!("Audio bridge thread exiting (sync channel closed)");
+    }
 }
 
 /// Receive completed audio segments, move files from staging to permanent
@@ -854,10 +872,16 @@ pub async fn audio_store_loop(
                         // identical ERROR lines a day.
                         if !worker_gone_reported {
                             worker_gone_reported = true;
-                            log::error!(
-                                "transcription worker is gone; segment {row_id} and every \
-                                 later segment will go untranscribed (logged once)"
-                            );
+                            #[expect(
+                                clippy::disallowed_macros,
+                                reason = "latched, once per process"
+                            )]
+                            {
+                                log::error!(
+                                    "transcription worker is gone; segment {row_id} and every \
+                                     later segment will go untranscribed (logged once)"
+                                );
+                            }
                         }
                     }
                     TranscriptionEnqueueResult::Disabled => {} // no model — idle, not a drop
@@ -876,7 +900,10 @@ pub async fn audio_store_loop(
             }
         }
     }
-    log::info!("Audio store loop exiting (channel closed)");
+    #[expect(clippy::disallowed_macros, reason = "once per loop end")]
+    {
+        log::info!("Audio store loop exiting (channel closed)");
+    }
 }
 
 async fn process_audio_segment(

@@ -7,6 +7,11 @@
 //! Opus segments are delivered over an mpsc channel for downstream storage
 //! and transcription.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "a library crate's per-item lines use inline latches (ADR-029)"
+)]
+
 mod accumulator;
 mod device;
 mod drops;

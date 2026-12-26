@@ -4,6 +4,11 @@
 //! the boot `reconcile` before the loop starts (see the single-writer note in
 //! `main.rs`).
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "one line per mic toggle or gate change; an unavailable read logs at debug"
+)]
+
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 

@@ -96,21 +96,27 @@ struct PassReport {
 impl PassReport {
     fn log(&self) {
         if *self != Self::default() {
-            log::info!(
-                "OCR backfill pass: {} completed, {} failed, {} given up, \
-                 {} outside the screenshots folder, ended early: {}",
-                self.completed,
-                self.failed,
-                self.gave_up,
-                self.outside,
-                self.stopped
-            );
+            #[expect(clippy::disallowed_macros, reason = "once per pass")]
+            {
+                log::info!(
+                    "OCR backfill pass: {} completed, {} failed, {} given up, \
+                     {} outside the screenshots folder, ended early: {}",
+                    self.completed,
+                    self.failed,
+                    self.gave_up,
+                    self.outside,
+                    self.stopped
+                );
+            }
         }
         if self.gave_up >= MANY_GIVEN_UP {
-            log::warn!(
-                "OCR backfill gave up {} screenshots whose image files are missing",
-                self.gave_up
-            );
+            #[expect(clippy::disallowed_macros, reason = "once per pass")]
+            {
+                log::warn!(
+                    "OCR backfill gave up {} screenshots whose image files are missing",
+                    self.gave_up
+                );
+            }
         }
     }
 
@@ -148,7 +154,10 @@ impl OcrBackfill {
             _ = cancel.cancelled() => {}
             _ = self.passes() => {}
         }
-        log::info!("OCR backfill exiting");
+        #[expect(clippy::disallowed_macros, reason = "once per task end")]
+        {
+            log::info!("OCR backfill exiting");
+        }
     }
 
     async fn passes(&mut self) {
@@ -178,7 +187,13 @@ impl OcrBackfill {
                 let rows = match self.storage.pending_ocr(attempts, below_id, BATCH).await {
                     Ok(rows) => rows,
                     Err(e) => {
-                        log::warn!("OCR backfill could not list pending screenshots: {e}");
+                        #[expect(
+                            clippy::disallowed_macros,
+                            reason = "ends the pass, once per pass"
+                        )]
+                        {
+                            log::warn!("OCR backfill could not list pending screenshots: {e}");
+                        }
                         report.stopped = true;
                         return;
                     }
@@ -223,12 +238,18 @@ impl OcrBackfill {
         if (self.on_external_power)() {
             return;
         }
-        log::info!("OCR backfill is paused until external power is back");
+        #[expect(clippy::disallowed_macros, reason = "once per power change")]
+        {
+            log::info!("OCR backfill is paused until external power is back");
+        }
         self.ocr.end().await;
         while !(self.on_external_power)() {
             tokio::time::sleep(self.power_recheck).await;
         }
-        log::info!("OCR backfill resumes on external power");
+        #[expect(clippy::disallowed_macros, reason = "once per power change")]
+        {
+            log::info!("OCR backfill resumes on external power");
+        }
     }
 
     /// Runs OCR on one row and records the outcome. `None` means that the row
@@ -261,7 +282,10 @@ impl OcrBackfill {
                 Ok(true) => {}
                 Ok(false) => return None,
                 Err(e) => {
-                    log::warn!("OCR backfill could not check screenshot {}: {e}", row.id);
+                    #[expect(clippy::disallowed_macros, reason = "ends the pass, once per pass")]
+                    {
+                        log::warn!("OCR backfill could not check screenshot {}: {e}", row.id);
+                    }
                     return Some(OcrOutcome::Stop);
                 }
             }
@@ -273,10 +297,13 @@ impl OcrBackfill {
         // A child of another build could write over the model cache that the
         // live worker is using (ADR-023).
         if self.exe.has_changed() {
-            log::warn!(
-                "OCR backfill is off until the daemon restarts: \
-                 its binary has changed or can't be read"
-            );
+            #[expect(clippy::disallowed_macros, reason = "ends the pass, once per pass")]
+            {
+                log::warn!(
+                    "OCR backfill is off until the daemon restarts: \
+                     its binary has changed or can't be read"
+                );
+            }
             return Some(OcrOutcome::Stop);
         }
         let result = self.ocr.extract(&row.image_path).await;

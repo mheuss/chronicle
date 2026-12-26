@@ -3,6 +3,11 @@
 //! Runs Apple Vision text recognition on captured screenshots and
 //! feeds extracted text into the storage engine for FTS5 indexing.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "a library crate's per-item lines use inline latches (ADR-029)"
+)]
+
 /// Errors from OCR text extraction.
 #[derive(Debug, thiserror::Error)]
 pub enum OcrError {

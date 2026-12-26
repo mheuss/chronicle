@@ -6,6 +6,11 @@
 //! (`whisper_model`). Deliberately not JSON — see the CHR-103 design's
 //! Data Architecture and anti-scope.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "one line per settings write, which follows a user command or a gate change"
+)]
+
 use chronicle_transcription::{DEFAULT_VARIANT, ModelVariant, parse_variant};
 use std::collections::BTreeMap;
 use std::io::Write;

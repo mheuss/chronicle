@@ -2,6 +2,11 @@
 //! and for the held Resume reply (CHR-187).
 //! Nothing here touches the supervisor, the audio pipeline or the settings file.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "limited per unavailable streak, or one line per state change"
+)]
+
 use std::future::Future;
 use std::time::Duration;
 

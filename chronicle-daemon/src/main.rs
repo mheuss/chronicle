@@ -118,6 +118,10 @@ impl Default for StatusLogs {
 ///
 /// The sweep goes first, so the first walk in this task already sees what it
 /// deleted and the two never read the disk at once.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "the orphan sweep's result, once per start"
+)]
 async fn sweep_then_refresh_status(
     storage: Arc<Storage>,
     snapshot: Arc<ArcSwap<ipc_handler::StorageStatusSnapshot>>,
@@ -270,6 +274,10 @@ fn spawn_poison_exit_watchdog(grace: std::time::Duration) {
 }
 
 /// Exit with `code` after `grace` if the shutdown has not finished.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "once, if the watchdog can't start"
+)]
 fn spawn_exit_watchdog(grace: std::time::Duration, code: u8) {
     let spawned = std::thread::Builder::new()
         .name("exit-watchdog".into())
@@ -338,6 +346,10 @@ fn cancellation_stop_signal(
 /// Assumes the caller has already raised the task's stop signal. Called
 /// without that, the post-grace wait runs out the whole remaining run rather
 /// than the batch it is already on.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "once per cleanup task end, at shutdown"
+)]
 async fn join_cleanup_task(
     mut handle: tokio::task::JoinHandle<Result<(), chronicle_storage::StorageError>>,
     grace: std::time::Duration,
@@ -376,6 +388,7 @@ async fn join_cleanup_task(
 /// the time is up, updates that are still queued are dropped. A write that is
 /// running goes on in the blocking pool and holds up the runtime's teardown. The
 /// loop watchdog ends the process if it never returns.
+#[allow(clippy::disallowed_macros, reason = "once, at shutdown")]
 async fn join_span_writer(mut handle: tokio::task::JoinHandle<()>, grace: Duration) -> bool {
     match tokio::time::timeout(grace, &mut handle).await {
         Ok(Ok(())) => false,
@@ -409,6 +422,10 @@ async fn join_span_writer(mut handle: tokio::task::JoinHandle<()>, grace: Durati
 /// and the UI is now reporting the new variant as active, so a silent failure
 /// here means the daemon quietly reverts on next start — exactly the
 /// divergence AD-10 exists to prevent.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "one line per model provisioning event"
+)]
 fn handle_provision_event(base_dir: &std::path::Path, evt: provisioning::ProvisionEvent) {
     match evt {
         provisioning::ProvisionEvent::Ready { variant } => {
@@ -442,6 +459,7 @@ fn handle_provision_event(base_dir: &std::path::Path, evt: provisioning::Provisi
 /// that arm — the handler tests supply their own fake loop, so an `await`
 /// there would stall the real event loop for the length of a download with
 /// the whole suite still green.
+#[allow(clippy::disallowed_macros, reason = "one line per user model command")]
 fn begin_model_switch(
     provisioner: &Arc<provisioning::ProvisionerContext>,
     variant: chronicle_transcription::ModelVariant,
@@ -485,6 +503,10 @@ fn begin_model_switch(
 /// Arm or clear the start-retry schedule from a reconcile outcome (CHR-136):
 /// `StartFailed` arms the next backoff or fallback step; every other outcome
 /// ends the incident and restores the schedule.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "one line per capture start retry, paced by the retry back-off"
+)]
 fn note_reconcile_outcome(
     outcome: &ReconcileOutcome,
     start_retry: &mut StartRetry,
@@ -587,6 +609,10 @@ async fn lock_recheck_due(locked: bool, tick: &mut tokio::time::Interval) {
 
 /// The recheck arm's test. A screen recorded as locked that now reads
 /// unlocked is an unlock nothing has acted on yet.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "one line per unlock that the 60 s re-read finds"
+)]
 fn recheck_finds_unlock<M>(supervisor: &mut CaptureSupervisor<'_, M>) -> bool
 where
     M: crate::pipeline::sinks::AppMetadataProvider + 'static + ?Sized,
@@ -743,6 +769,7 @@ fn startup(
     }
 }
 
+#[allow(clippy::disallowed_macros, reason = "once per start")]
 fn main() -> std::process::ExitCode {
     // The permission helper (design §1.3) exits before logging, IPC or capture.
     if let Some(code) = permissions::run_status_command(
@@ -809,6 +836,7 @@ fn create_group_container() {
         NSFileManager::defaultManager().containerURLForSecurityApplicationGroupIdentifier(&group);
 }
 
+#[allow(clippy::disallowed_macros, reason = "once per start")]
 fn run_main() -> Result<u8> {
     let storage_config = StorageConfig::from_env()?;
     create_group_container();
@@ -829,6 +857,10 @@ fn run_main() -> Result<u8> {
     instance_lock::run_holding(lock, runtime, run(storage_config, socket_path))
 }
 
+#[allow(
+    clippy::disallowed_macros,
+    reason = "startup, shutdown, and one line per main-loop event, paced by the death budget and the retry back-off; a new per-tick line here needs LimitedLog"
+)]
 async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> Result<u8> {
     // --- Permission preflight ---
     let boot = permissions::preflight();
@@ -2087,6 +2119,7 @@ const OCR_STOPPED: &str = "OCR loop stopped";
 
 /// Waits for `ocr_loop` to end. The supervisor holds the queue's sender until
 /// shutdown, so ending while the event loop runs means it panicked.
+#[allow(clippy::disallowed_macros, reason = "once, before the process exits")]
 async fn ocr_loop_stopped(handle: &mut tokio::task::JoinHandle<()>) -> &'static str {
     // The panic hook has already logged the message.
     let panicked = handle.await.is_err_and(|e| e.is_panic());
@@ -2096,6 +2129,7 @@ async fn ocr_loop_stopped(handle: &mut tokio::task::JoinHandle<()>) -> &'static 
 
 /// Ends `ocr_loop`, which kills the OCR worker and drops the queued jobs.
 /// Returns true if the loop had panicked.
+#[allow(clippy::disallowed_macros, reason = "once, at shutdown")]
 async fn stop_ocr(handle: tokio::task::JoinHandle<()>) -> bool {
     handle.abort();
     match handle.await {

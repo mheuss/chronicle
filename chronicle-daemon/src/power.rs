@@ -14,6 +14,7 @@
 //! Screen lock is `session_lock.rs`; display sleep without a lock is StartRetry's
 //! fallback (CHR-57).
 
+#![allow(clippy::disallowed_macros, reason = "one line per power event")]
 #![allow(non_upper_case_globals, non_camel_case_types)]
 
 use std::ffi::c_void;

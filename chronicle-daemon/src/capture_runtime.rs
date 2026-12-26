@@ -27,6 +27,11 @@
 //!   for best-effort cleanup. The engine's own `Drop` impl tears down
 //!   SCStreams. Final state is not guaranteed clean — prefer `stop().await`.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "one line per runtime start or stop"
+)]
+
 use std::sync::Arc;
 
 use chronicle_capture::{CaptureConfig, CaptureEngine, CaptureError};

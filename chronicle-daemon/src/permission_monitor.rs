@@ -1,6 +1,8 @@
 //! Reads both permissions through the helper on a timer (design §2).
 //! It only sends reads. Acting on them is left to the event loop (design §3, N5).
 
+#![allow(clippy::disallowed_macros, reason = "logs a read when it changes")]
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;

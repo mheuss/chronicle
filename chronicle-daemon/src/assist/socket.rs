@@ -53,6 +53,7 @@ impl AssistSocket {
     /// Open the socket if the list isn't empty. Otherwise remove a socket file
     /// an earlier run left. A path too long for a socket leaves it closed,
     /// with one warning that names the limit.
+    #[expect(clippy::disallowed_macros, reason = "once per start")]
     pub async fn startup(&mut self) -> Result<(), ServerError> {
         if too_long(&self.path) {
             log::warn!(

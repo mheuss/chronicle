@@ -1,6 +1,11 @@
 //! OCR in a child process the daemon can kill (ADR-023). `run_worker` is the
 //! child's side, and `OcrClient` is the daemon's.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "one line per worker launch, end or replacement, paced by the launch back-off"
+)]
+
 use std::fs::File;
 use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};

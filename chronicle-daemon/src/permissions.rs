@@ -76,7 +76,13 @@ pub(crate) fn check_microphone() -> MicrophoneStatus {
         2 => MicrophoneStatus::Denied,        // AVAuthorizationStatusDenied
         3 => MicrophoneStatus::Authorized,    // AVAuthorizationStatusAuthorized
         _ => {
-            log::warn!("Unknown AVAuthorizationStatus value: {status}");
+            #[expect(
+                clippy::disallowed_macros,
+                reason = "only the one-shot permission helper process reads it, and that process exits before a logger is set up"
+            )]
+            {
+                log::warn!("Unknown AVAuthorizationStatus value: {status}");
+            }
             MicrophoneStatus::Denied
         }
     }
@@ -339,15 +345,24 @@ fn preflight_with(
 ) -> BootPermissions {
     let screen = read_screen();
     let mic = read_mic();
-    log::info!("Microphone permission: {mic:?}");
+    #[expect(clippy::disallowed_macros, reason = "once, at startup preflight")]
+    {
+        log::info!("Microphone permission: {mic:?}");
+    }
     match screen {
         ScreenRecordingStatus::Authorized => {
-            log::info!("Screen recording permission: Authorized");
+            #[expect(clippy::disallowed_macros, reason = "once, at startup preflight")]
+            {
+                log::info!("Screen recording permission: Authorized");
+            }
         }
         ScreenRecordingStatus::Denied => {
-            log::warn!(
-                "Screen recording permission: Denied — capture stays off until it is granted"
-            );
+            #[expect(clippy::disallowed_macros, reason = "once, at startup preflight")]
+            {
+                log::warn!(
+                    "Screen recording permission: Denied — capture stays off until it is granted"
+                );
+            }
         }
     }
     BootPermissions { screen, mic }
