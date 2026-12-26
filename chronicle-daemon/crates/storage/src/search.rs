@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, ToSql, Transaction, params};
@@ -7,9 +8,9 @@ use crate::models::{AudioSegment, Screenshot, SearchFilter, SearchResult, Search
 
 /// Length of one block. Screenshots of one display, app and window title in one
 /// block share a result. Blocks are fixed to the clock.
-/// How many terms the snippets of a range search look for.
-const SNIPPET_TERMS: usize = 5;
 const BLOCK_MS: i64 = 10 * 60 * 1000;
+/// The most terms that the snippets of a range search look for at once.
+const SNIPPET_TERMS: usize = 5;
 
 #[derive(PartialEq, Eq, Hash)]
 struct BlockKey {
@@ -132,18 +133,21 @@ pub(crate) fn search_range(
     .and_then(|mut hits| {
         hits.drain(..offset.min(hits.len()));
         let mut section = Section {
-            match_query: all_words(&snippet_terms(&terms)),
+            match_query,
             words_together: None,
             hits,
         };
-        let found = load_results(conn, &section, Marks::None)?;
-        if found.len() == section.hits.len() {
-            return Ok(found);
+        let mut found = Vec::new();
+        for few in snippet_terms(&terms).chunks(SNIPPET_TERMS) {
+            section.match_query = all_words(few);
+            found = load_results(conn, &section, Marks::None)?;
+            // Some terms hold only symbols in which FTS5 finds no word. If all
+            // of these do, they match nothing. Otherwise they match every hit.
+            if found.len() == section.hits.len() {
+                break;
+            }
         }
-        // FTS5 finds no word in some symbols that count as letters here. With
-        // only such terms, the short query matches nothing.
-        section.match_query = match_query;
-        load_results(conn, &section, Marks::None)
+        Ok(found)
     })
     .map_err(|e| map_fts5_error(e, query.chars().count()))
 }
@@ -551,20 +555,17 @@ fn all_words(terms: &[Term]) -> String {
     quoted.join(" ")
 }
 
-/// Up to `SNIPPET_TERMS` of the terms, without those that another one starts
-/// with. FTS5's `snippet` compares all matches of a row with each other and
-/// can't be stopped, so many terms for the same words would take very long.
+/// The terms without those that another one starts with, the longest first.
+/// FTS5's `snippet` compares all matches of a row with each other and can't be
+/// stopped, so many terms for the same words would take very long.
 fn snippet_terms(terms: &[Term]) -> Vec<Term> {
+    let mut sorted: Vec<(String, &Term)> =
+        terms.iter().map(|t| (t.text.to_lowercase(), t)).collect();
+    sorted.sort_by_key(|(text, _)| Reverse(text.len()));
     let mut kept: Vec<(String, &Term)> = Vec::new();
-    for term in terms.iter().filter(|t| t.counts()) {
-        let text = term.text.to_lowercase();
-        if kept.iter().any(|(k, _)| k.starts_with(&text)) {
-            continue;
-        }
-        kept.retain(|(k, _)| !text.starts_with(k.as_str()));
-        kept.push((text, term));
-        if kept.len() == SNIPPET_TERMS {
-            break;
+    for (text, term) in sorted {
+        if !kept.iter().any(|(k, _)| k.starts_with(&text)) {
+            kept.push((text, term));
         }
     }
     kept.into_iter().map(|(_, term)| term.clone()).collect()
@@ -1537,12 +1538,12 @@ mod tests {
     }
 
     #[test]
-    fn snippets_look_for_a_few_different_terms() {
+    fn snippets_look_for_different_terms() {
         for (query, kept) in [
             ("0 0 0", "\"0\"*"),
             ("al alpha ALP beta", "\"alpha\"* \"beta\"*"),
-            ("-- kettle", "\"kettle\"*"),
-            ("a b c d e f g", "\"a\"* \"b\"* \"c\"* \"d\"* \"e\"*"),
+            ("-- red kettle", "\"kettle\"* \"red\"* \"--\"*"),
+            ("a b c d e alpha", "\"alpha\"* \"b\"* \"c\"* \"d\"* \"e\"*"),
         ] {
             let terms = snippet_terms(&sanitize_fts5_query(query));
             assert_eq!(all_words(&terms), kept, "{query}");

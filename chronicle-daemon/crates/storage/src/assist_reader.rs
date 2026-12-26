@@ -820,12 +820,15 @@ mod tests {
         for i in 0..5 {
             s.shot("1", T0 + i, &format!("w{i}"), Some(&"0 ".repeat(1_800)));
         }
-        let query = "0 ".repeat(100);
-        let found = s
-            .reader
-            .search_at(&find(&query, T0, NOW), &scope(PLENTY), NOW)
-            .unwrap();
-        assert_eq!(found.items.len(), 5);
+        // FTS5 finds no word in the circled letters.
+        for symbols in ["", "Ⓐ Ⓑ Ⓒ Ⓓ Ⓔ "] {
+            let query = format!("{symbols}{}", "0 ".repeat(100));
+            let found = s
+                .reader
+                .search_at(&find(&query, T0, NOW), &scope(PLENTY), NOW)
+                .unwrap();
+            assert_eq!(found.items.len(), 5);
+        }
     }
 
     #[test]
