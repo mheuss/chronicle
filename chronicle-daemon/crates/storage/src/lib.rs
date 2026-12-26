@@ -81,6 +81,38 @@ pub struct Storage {
     metadata_failure_logged: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// The database file's size and its WAL and SHM sidecars' sizes, with the
+/// first failed read and the file it names. A missing sidecar is normal.
+fn db_file_sizes(
+    db_path: &std::path::Path,
+) -> (u64, u64, u64, Option<(&'static str, std::io::Error)>) {
+    let mut failure: Option<(&'static str, std::io::Error)> = None;
+    let db_size_bytes = match std::fs::metadata(db_path) {
+        Ok(m) => m.len(),
+        Err(e) => {
+            failure.get_or_insert(("database", e));
+            0
+        }
+    };
+    let wal_size = match std::fs::metadata(db_path.with_extension("db-wal")) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            failure.get_or_insert(("WAL", e));
+            0
+        }
+        Err(_) => 0, // WAL file not existing is normal
+    };
+    let shm_size = match std::fs::metadata(db_path.with_extension("db-shm")) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            failure.get_or_insert(("SHM", e));
+            0
+        }
+        Err(_) => 0,
+    };
+    (db_size_bytes, wal_size, shm_size, failure)
+}
+
 /// Logs a metadata failure unless one is logged already, and the recovery once
 /// every read works. Returns whether it logged.
 fn note_metadata(
@@ -1017,30 +1049,7 @@ impl Storage {
 
             // DB file size (include WAL and SHM sidecars)
             let db_path = media_mgr.base_dir().join("chronicle.db");
-            let mut failure: Option<(&str, std::io::Error)> = None;
-            let db_size_bytes = match std::fs::metadata(&db_path) {
-                Ok(m) => m.len(),
-                Err(e) => {
-                    failure.get_or_insert(("database", e));
-                    0
-                }
-            };
-            let wal_size = match std::fs::metadata(db_path.with_extension("db-wal")) {
-                Ok(m) => m.len(),
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    failure.get_or_insert(("WAL", e));
-                    0
-                }
-                Err(_) => 0, // WAL file not existing is normal
-            };
-            let shm_size = match std::fs::metadata(db_path.with_extension("db-shm")) {
-                Ok(m) => m.len(),
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    failure.get_or_insert(("SHM", e));
-                    0
-                }
-                Err(_) => 0,
-            };
+            let (db_size_bytes, wal_size, shm_size, failure) = db_file_sizes(&db_path);
             note_metadata(
                 &metadata_failure_logged,
                 failure.as_ref().map(|(file, e)| (*file, e)),
@@ -1149,6 +1158,21 @@ mod tests {
     use super::*;
     use crate::screen_timeline::EndReason;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_failed_sidecar_read_names_its_file() {
+        for (ext, label) in [("db-wal", "WAL"), ("db-shm", "SHM")] {
+            let dir = tempdir().unwrap();
+            let db = dir.path().join("chronicle.db");
+            std::fs::write(&db, b"x").unwrap();
+            // A link to itself fails to read with a loop error, not NotFound.
+            let side = db.with_extension(ext);
+            std::os::unix::fs::symlink(&side, &side).unwrap();
+            let (db_size, _, _, failure) = db_file_sizes(&db);
+            assert_eq!(db_size, 1);
+            assert_eq!(failure.map(|(file, _)| file), Some(label));
+        }
+    }
 
     #[test]
     fn metadata_failures_log_once_until_a_read_works() {

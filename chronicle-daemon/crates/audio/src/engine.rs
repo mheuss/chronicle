@@ -481,6 +481,10 @@ fn note_encoding(failing: &mut bool, source: AudioSource, result: &crate::Result
             log::info!("encoding works again for {}", source.as_str());
             true
         }
+        Err(e) => {
+            log::debug!("encoding error for {}: {e}", source.as_str());
+            false
+        }
         _ => false,
     }
 }

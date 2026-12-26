@@ -93,15 +93,14 @@ fn apply_mic_intent(
         read => {
             let _ = audio.drop_microphone();
             // Architectural Decision 11: a failed read is not a permission
-            // event, so only a real refusal clears the intent (AD 10).
-            if read != PermissionRead::Unavailable {
-                settings::write_mic_setting(base_dir, false);
-            }
-            // The helper's own limited line covers an unavailable read. A real refusal
-            // repeats each tick while the cleared setting can't be saved (ADR-029).
+            // event, so only a real refusal clears the intent (AD 10). The
+            // helper's own limited line covers an unavailable read. A real
+            // refusal repeats each tick while the cleared setting can't be
+            // saved (ADR-029).
             if read == PermissionRead::Unavailable {
                 log::debug!("mic gate: refused start, permission={read:?}");
             } else {
+                settings::write_mic_setting(base_dir, false);
                 refusal.failed(
                     log::Level::Info,
                     format_args!("mic gate: refused start, permission={read:?}"),

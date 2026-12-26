@@ -41,15 +41,21 @@ fn init_backend(backend: Backend, rust_log: Option<&str>, default_filter: &str) 
         )
         .init(),
         Backend::OsLog => {
-            prepare_oslog();
-            let filter = build_filter(rust_log, default_filter);
+            let logger = oslog_logger(build_filter(rust_log, default_filter));
             // set_boxed_logger leaves the global maximum level at Off.
-            log::set_max_level(filter.filter());
-            let _ = log::set_boxed_logger(Box::new(Filtered {
-                filter,
-                inner: oslog::OsLogger::new(OSLOG_SUBSYSTEM),
-            }));
+            log::set_max_level(logger.filter.filter());
+            let _ = log::set_boxed_logger(Box::new(logger));
         }
+    }
+}
+
+/// The oslog backend's logger, set up but not installed, so a test can check
+/// the setup.
+fn oslog_logger(filter: env_filter::Filter) -> Filtered<oslog::OsLogger> {
+    prepare_oslog();
+    Filtered {
+        filter,
+        inner: oslog::OsLogger::new(OSLOG_SUBSYSTEM),
     }
 }
 
@@ -267,7 +273,7 @@ mod tests {
     fn oslog_backend_redacts_device_identity() {
         let _hook = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(chronicle_audio::device_identity_in_logs());
-        prepare_oslog();
+        let _logger = oslog_logger(build_filter(None, crate::DEFAULT_LOG_FILTER));
         assert!(
             FATAL_SINK.get().is_some(),
             "the oslog backend sets the direct fatal sink"

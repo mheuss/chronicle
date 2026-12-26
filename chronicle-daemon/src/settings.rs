@@ -183,6 +183,37 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn a_lasting_rename_failure_logs_once_then_its_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join(SETTINGS_FILE);
+        std::fs::create_dir(&blocker).unwrap();
+        std::fs::write(blocker.join("keep"), b"x").unwrap();
+        let map = BTreeMap::from([("mic".to_string(), "off".to_string())]);
+        let limit = LimitedLog::new(module_path!());
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            assert!(write_all_with(dir.path(), &map, &limit).is_err());
+        }
+        std::fs::remove_dir_all(&blocker).unwrap();
+        write_all_with(dir.path(), &map, &limit).unwrap();
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "settings");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            "failed to persist settings file: IsADirectory"
+        );
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "settings are written again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "settings are written again after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[test]
     fn a_lasting_write_failure_logs_once_then_its_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("not-yet");

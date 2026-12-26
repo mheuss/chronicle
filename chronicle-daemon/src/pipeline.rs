@@ -2932,6 +2932,46 @@ done"#,
         );
     }
 
+    /// A run that ends on a skipped segment still logs its recovery.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_failure_recovers_on_a_skip_and_on_cancel() {
+        for cancelled in [false, true] {
+            let (storage, row, path, dir) = persist_segment_with_opus().await;
+            let handle = handle_with(base_engine("hi"));
+            let cancel = chronicle_ipc::CancellationToken::new();
+            let db = raw_connection(&dir);
+            db.execute_batch("ALTER TABLE audio_segments RENAME TO hidden_segments")
+                .unwrap();
+            let logs = TranscribeLogs::default();
+            let log = crate::test_log::start();
+            for _ in 0..3 {
+                run_backfill(&handle, &storage, &logs, &cancel, row, path.clone()).await;
+            }
+            db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
+                .unwrap();
+            // A cancelled check skips a row that needs work. A missing row
+            // needs none.
+            let target = if cancelled {
+                cancel.cancel();
+                row
+            } else {
+                row + 1_000
+            };
+            let outcome =
+                run_backfill(&handle, &storage, &logs, &cancel, target, path.clone()).await;
+            assert!(
+                matches!(outcome, crate::pipeline::sinks::BackfillOutcome::Skipped),
+                "cancelled={cancelled}"
+            );
+            let lines = log.take();
+            exact_info(
+                &lines,
+                "segments can be checked again",
+                "segments can be checked again after 3 failures",
+            );
+        }
+    }
+
     /// A `FakeTranscriber` already installed in an `EngineHandle` — the shape
     /// `transcribe_loop` takes now that it resolves per segment.
     fn handle_with(engine: FakeTranscriber) -> Arc<crate::provisioning::EngineHandle> {
