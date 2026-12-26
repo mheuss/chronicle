@@ -323,6 +323,7 @@ pub fn tokens(json: &[u8]) -> u32 {
 enum DropReason {
     Sources,
     Covered,
+    NotReady,
     ItemSource,
     ItemTime,
     CapturedTime,
@@ -334,6 +335,7 @@ impl std::fmt::Display for DropReason {
         f.write_str(match self {
             DropReason::Sources => "the sources differ from the scope",
             DropReason::Covered => "covered starts before the earliest time",
+            DropReason::NotReady => "a not-ready count is for a source the scope leaves out",
             DropReason::ItemSource => "an item's source is switched off",
             DropReason::ItemTime => "an item is from before the earliest time",
             DropReason::CapturedTime => "a capture time is before the earliest time",
@@ -351,6 +353,12 @@ fn checked_reply(scope: &ReadScope, output: &ReadOutput) -> Result<Vec<u8>, Drop
     let before_earliest = |ms: i64| scope.earliest_ms.is_some_and(|earliest| ms < earliest);
     if before_earliest(output.covered.0) {
         return Err(DropReason::Covered);
+    }
+    let not_ready = output.not_ready;
+    if (!has_screen(scope.sources) && not_ready.pictures > 0)
+        || (!has_audio(scope.sources) && not_ready.sound > 0)
+    {
+        return Err(DropReason::NotReady);
     }
     for item in &output.items {
         if !item.source.allowed_by(scope.sources) {
@@ -628,6 +636,31 @@ impl Layer {
             return Err(AssistErrorCode::Locked);
         }
         let reply_tokens = tokens(&finished.reply);
+        let today_ms = self.registry.clock().day_start_ms(commit_ms);
+        // The day start can move during the read, at midnight or with a time
+        // zone change. Then today's use is summed again before the cap check.
+        let used = if entry.day_start_ms == today_ms {
+            entry.tokens_today
+        } else {
+            let since = self
+                .registry
+                .storage()
+                .read_tokens_since(assistant_id, today_ms);
+            match since.await {
+                Ok(tokens) => tokens,
+                Err(e) => {
+                    warn_limited(
+                        &self.warn_log,
+                        format_args!("assistant {assistant_id}: use not summed: {}", e.for_log()),
+                    );
+                    return Err(AssistErrorCode::Internal);
+                }
+            }
+        };
+        let used_now = used.saturating_add(u64::from(reply_tokens));
+        if used_now > DAILY_TOKENS {
+            return Err(AssistErrorCode::DailyCapReached);
+        }
         let count = finished.output.items.len();
         let log_entry = NewReadLogEntry {
             assistant_id,
@@ -652,38 +685,11 @@ impl Layer {
         }
         #[cfg(test)]
         self.wait_if_held().await;
-        let today_ms = self.registry.clock().day_start_ms(commit_ms);
-        // The day start can move during the read, at midnight or with a time
-        // zone change. Then sum the day again. The sum holds this read's entry.
-        let summed = if entry.day_start_ms == today_ms {
-            None
-        } else {
-            let since = self
-                .registry
-                .storage()
-                .read_tokens_since(assistant_id, today_ms);
-            match since.await {
-                Ok(tokens) => Some(tokens),
-                Err(e) => {
-                    warn_limited(
-                        &self.warn_log,
-                        format_args!("assistant {assistant_id}: use not summed: {}", e.for_log()),
-                    );
-                    None
-                }
-            }
-        };
         self.registry.publish(&guard, |map| {
             if let Some(entry) = map.values_mut().find(|e| e.row.id == assistant_id) {
                 entry.row.last_used_at_ms = Some(commit_ms);
-                if entry.day_start_ms == today_ms {
-                    entry.tokens_today += u64::from(reply_tokens);
-                } else if let Some(tokens) = summed {
-                    entry.day_start_ms = today_ms;
-                    entry.tokens_today = tokens;
-                }
-                // A failed sum keeps the old day start, so the next read's
-                // check inside the slot sums the day again.
+                entry.day_start_ms = today_ms;
+                entry.tokens_today = used_now;
             }
         });
         drop(finished.slot);
@@ -1193,7 +1199,22 @@ mod tests {
         let screen_item = vec![item(Source::Screen, NOON_MS, WORDS)];
         let old_item = vec![item(Source::Mic, earliest - 1, WORDS)];
         let long_item = vec![item(Source::Mic, NOON_MS, &WORDS.repeat(40))];
+        let screen = ReadScope::new(Some(earliest), SearchFilter::ScreenOnly, REPLY_TOKENS);
+        let pending = |sources: SearchFilter, pictures: u32, sound: u32| ReadOutput {
+            not_ready: NotReady { pictures, sound },
+            ..reply(sources, earliest, vec![])
+        };
         let cases = [
+            (
+                audio,
+                pending(SearchFilter::AudioOnly, 1, 0),
+                DropReason::NotReady,
+            ),
+            (
+                screen,
+                pending(SearchFilter::ScreenOnly, 0, 1),
+                DropReason::NotReady,
+            ),
             (
                 audio,
                 reply(SearchFilter::All, earliest, vec![]),
@@ -1238,6 +1259,17 @@ mod tests {
             vec![item(Source::Mic, earliest, WORDS)],
         );
         assert_eq!(checked_reply(&all, &fine).ok(), Some(encode(&fine)));
+        for (scope, output) in [
+            (audio, pending(SearchFilter::AudioOnly, 0, 2)),
+            (screen, pending(SearchFilter::ScreenOnly, 2, 0)),
+            (all, pending(SearchFilter::All, 2, 2)),
+        ] {
+            assert!(
+                checked_reply(&scope, &output).is_ok(),
+                "{:?}",
+                output.not_ready
+            );
+        }
     }
 
     /// Asserts that `id` has no read-log entry, no use today and no last use,
@@ -1612,6 +1644,72 @@ mod tests {
             "the earlier read falls inside the new day"
         );
         assert_eq!(h.registry.tokens_today(id).await.unwrap(), 900);
+    }
+
+    /// 495,000 fall on the day before at UTC and inside the new day at UTC+9,
+    /// so a 20,000-token reply would take the new day over the cap.
+    #[tokio::test]
+    async fn a_time_zone_change_during_a_read_still_meets_the_cap() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        testing::log_read(&setup.storage, id, MIDNIGHT_MS - HOUR_MS, 495_000).await;
+        let h = setup.load().await;
+        let last_use = h.registry.by_id(id).unwrap().row.last_used_at_ms;
+        let (stub, mut gate) =
+            StubRead::held(SearchFilter::All, |store| Ok(sized(store, REPLY_TOKENS)));
+        let serving = h.spawn_serve(id, stub);
+        gate.entered().await;
+        h.clock.set_utc_offset_secs(9 * 3600);
+        gate.release();
+        let reply = serving.await.unwrap();
+        assert_eq!(code(&reply).as_deref(), Some("daily_cap_reached"));
+        assert_eq!(h.log(id).await.len(), 1, "no entry for the refused read");
+        let entry = h.registry.by_id(id).unwrap();
+        assert_eq!(entry.row.last_used_at_ms, last_use, "the last use stays");
+        assert!(entry.tokens_today <= DAILY_TOKENS);
+    }
+
+    #[tokio::test]
+    async fn a_time_zone_change_during_a_read_allows_exactly_the_cap() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        testing::log_read(&setup.storage, id, MIDNIGHT_MS - HOUR_MS, 480_000).await;
+        let h = setup.load().await;
+        let (stub, mut gate) =
+            StubRead::held(SearchFilter::All, |store| Ok(sized(store, REPLY_TOKENS)));
+        let serving = h.spawn_serve(id, stub);
+        gate.entered().await;
+        h.clock.set_utc_offset_secs(9 * 3600);
+        gate.release();
+        assert_eq!(reply_type(&serving.await.unwrap()), "read");
+        assert_eq!(h.used_today(id), DAILY_TOKENS, "exactly the cap is allowed");
+        assert_eq!(h.log(id).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_sum_at_the_commit_sends_internal_and_changes_nothing() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let before = h.registry.by_id(id).unwrap();
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(vec![]));
+        let serving = h.spawn_serve(id, stub);
+        gate.entered().await;
+        h.clock.set_utc_offset_secs(9 * 3600);
+        h.hide_read_log();
+        gate.release();
+        let reply = serving.await.unwrap();
+        h.show_read_log();
+        assert_eq!(code(&reply).as_deref(), Some("internal"));
+        assert!(h.log(id).await.is_empty(), "no entry");
+        let after = h.registry.by_id(id).unwrap();
+        assert_eq!(
+            after.day_start_ms, before.day_start_ms,
+            "the day start stays"
+        );
+        assert_eq!(after.tokens_today, before.tokens_today);
+        assert_eq!(after.row.last_used_at_ms, None, "no last use");
+        assert!(!h.layer.reading_now(), "the slot is free");
     }
 
     #[tokio::test]

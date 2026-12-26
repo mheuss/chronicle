@@ -336,6 +336,22 @@ impl Harness {
             .tokens_today
     }
 
+    /// Hides the read log from the daemon, through a second connection, so
+    /// every query on it fails. `show_read_log` puts it back.
+    pub fn hide_read_log(&self) {
+        self.read_log_sql("ALTER TABLE assist_reads RENAME TO assist_reads_hidden;");
+    }
+
+    pub fn show_read_log(&self) {
+        self.read_log_sql("ALTER TABLE assist_reads_hidden RENAME TO assist_reads;");
+    }
+
+    fn read_log_sql(&self, sql: &str) {
+        let path = self.storage.base_dir().join("chronicle.db");
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(sql).unwrap();
+    }
+
     /// Makes every read-log insert fail, through a second connection.
     pub fn fail_commits(&self) {
         let path = self.storage.base_dir().join("chronicle.db");
