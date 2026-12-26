@@ -80,8 +80,8 @@ impl LimitedLog {
         }
     }
 
-    /// Counts a failure toward the next recovery line without logging it, for
-    /// a failure the caller logs on its own.
+    /// Adds a failure to the run with no line from this limiter. Only the
+    /// "after N failures" recovery line shows it.
     pub(crate) fn count(&self) {
         self.state().run += 1;
     }

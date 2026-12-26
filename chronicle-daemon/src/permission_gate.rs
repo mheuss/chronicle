@@ -114,7 +114,9 @@ pub(crate) const UNAVAILABLE_LIMIT: u8 = 3;
 pub(crate) struct SrGate {
     unavailable_streak: u8,
     /// A flapping helper resets the streak on every answered read, so the
-    /// streak's early lines go through a limiter (ADR-029).
+    /// streak's lines go through a limiter (ADR-029). If an outage starts
+    /// within a minute of an earlier line, its recovery line may be missing
+    /// or count too few reads. The gate's own line shows the reopen.
     unavailable: LimitedLog,
 }
 
@@ -568,7 +570,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_sr_outage_recovers_with_its_whole_count() {
+    async fn an_sr_outage_after_a_quiet_minute_recovers_with_its_count() {
         let mut g = SrGate::default();
         let lines = crate::test_log::start();
         for _ in 0..10 {
@@ -596,7 +598,6 @@ mod tests {
     async fn unavailable_streaks_under_a_closed_gate_stay_limited() {
         let mut g = SrGate::default();
         let lines = crate::test_log::start();
-        // Five minutes of Denied then three Unavailable, every 2 s.
         for _ in 0..38 {
             assert_eq!(g.decide(true, false, Denied), None);
             tokio::time::advance(Duration::from_secs(2)).await;
