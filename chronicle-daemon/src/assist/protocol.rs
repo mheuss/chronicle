@@ -8,12 +8,17 @@ use chronicle_ipc::assist::{AssistErrorCode, AssistHello, AssistReply, AssistReq
 use chronicle_ipc::{HelloAck, HelloTag, HelloVerdict, LineProtocol, LogLimiter};
 use serde_json::error::Category;
 
+use super::layer::{AssistRead, Layer};
 use super::registry::{Entry, Limits, MIN_TOKENS_LEFT, Registry};
 use super::token::hash_presented;
 use crate::session_lock::LockReading;
 
 /// Reads the screen lock state. Tests pass their own.
 pub type LockProbe = Arc<dyn Fn() -> LockReading + Send + Sync>;
+
+/// The line that routes to a test's read.
+#[cfg(test)]
+const TEST_READ_LINE: &[u8] = br#"{"type":"stub_read"}"#;
 
 /// The protocol of `assist.sock`. A connection's peer is its assistant's id.
 pub struct AssistProtocol {
@@ -24,16 +29,30 @@ pub struct AssistProtocol {
     /// Holds each assistant's accepted-hello line to one a second, so one
     /// assistant's hellos never hide another's.
     hello_log: std::sync::Mutex<HashMap<i64, LogLimiter>>,
+    layer: Arc<Layer>,
+    #[cfg(test)]
+    test_reads: std::sync::Mutex<std::collections::HashMap<i64, Arc<dyn AssistRead>>>,
 }
 
 impl AssistProtocol {
-    pub fn new(registry: Arc<Registry>, lock: LockProbe) -> Self {
+    pub fn new(registry: Arc<Registry>, lock: LockProbe, layer: Arc<Layer>) -> Self {
         Self {
             registry,
             lock,
             warn_log: LogLimiter::new(),
             hello_log: std::sync::Mutex::new(HashMap::new()),
+            layer,
+            #[cfg(test)]
+            test_reads: std::sync::Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn test_read_for(&self, peer: i64, line: &[u8]) -> Option<Arc<dyn AssistRead>> {
+        if line != TEST_READ_LINE {
+            return None;
+        }
+        self.test_reads.lock().unwrap().get(&peer).cloned()
     }
 
     /// Whether assistant `id`'s accepted hello may be logged, at `elapsed` on
@@ -71,6 +90,8 @@ impl AssistProtocol {
         };
         let clock = self.registry.clock();
         let now_ms = clock.now_ms();
+        // After a time-zone change this counts no use until a read sums the
+        // day again. The read itself still meets the exact cap.
         let left = entry.tokens_left(clock.day_start_ms(now_ms));
         let limits = Limits::of(&entry.row);
         let lock_allows = limits.allow_locked || (self.lock)() == LockReading::Unlocked;
@@ -122,7 +143,17 @@ impl LineProtocol for AssistProtocol {
     }
 
     fn handle_line(&self, peer: &Self::Peer, line: &[u8]) -> impl Future<Output = Vec<u8>> + Send {
-        std::future::ready(self.reply(*peer, line))
+        let id = *peer;
+        #[cfg(test)]
+        let read = self.test_read_for(id, line).or_else(|| read_for(line));
+        #[cfg(not(test))]
+        let read = read_for(line);
+        async move {
+            match read {
+                Some(read) => self.layer.serve(id, read).await,
+                None => self.reply(id, line),
+            }
+        }
     }
 
     fn too_many(&self) -> Vec<u8> {
@@ -170,6 +201,14 @@ fn parse_request(line: &[u8]) -> Result<AssistRequest, &'static str> {
     })
 }
 
+/// The read a line asks for, or none for a line that `AssistProtocol::reply`
+/// answers. A line that fails to parse goes to `reply`, which logs its class.
+fn read_for(line: &[u8]) -> Option<Arc<dyn AssistRead>> {
+    match parse_request(line).ok()? {
+        AssistRequest::Whoami => None,
+    }
+}
+
 /// Logs `line` as a warning, at most once a second for `limit`.
 pub(super) fn warn_limited(limit: &LogLimiter, line: std::fmt::Arguments<'_>) {
     warn_limited_at(limit, limit.elapsed(), line);
@@ -182,6 +221,208 @@ fn warn_limited_at(limit: &LogLimiter, elapsed: Duration, line: std::fmt::Argume
         log::warn!("{line}");
     }
     logged
+}
+
+#[cfg(test)]
+mod read_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use chronicle_ipc::{
+        CancellationToken, LineProtocol, SearchFilter, ServerLimits, StreamServer,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+    use super::*;
+    use crate::assist::layer::{LastReader, REPLY_TOKENS, Source};
+    use crate::assist::stub::*;
+    use crate::assist::testing::{self, ALL, NOON_MS, TestToken};
+    use crate::session_lock::LockReading;
+
+    fn protocol_for(h: &Harness) -> Arc<AssistProtocol> {
+        let layer = Arc::clone(&h.layer);
+        Arc::new(AssistProtocol::new(
+            Arc::clone(&h.registry),
+            h.lock.probe(),
+            layer,
+        ))
+    }
+
+    /// How much the slow helper's pipe holds each way. Its reply is about
+    /// 80,000 bytes.
+    const PIPE_BYTES: usize = 1024;
+
+    /// Serves one in-memory pipe that holds `capacity` bytes each way, sends
+    /// the hello on it, and reads the answer.
+    async fn connect(
+        server: &StreamServer<AssistProtocol>,
+        capacity: usize,
+        token: &TestToken,
+    ) -> BufReader<DuplexStream> {
+        let (client, served) = tokio::io::duplex(capacity);
+        server.serve(served);
+        let mut conn = BufReader::new(client);
+        let hello = format!("{{\"type\":\"hello\",\"token\":\"{}\"}}\n", token.as_str());
+        conn.get_mut().write_all(hello.as_bytes()).await.unwrap();
+        let mut ack = Vec::new();
+        conn.read_until(b'\n', &mut ack).await.unwrap();
+        conn
+    }
+
+    #[tokio::test]
+    async fn a_read_line_reaches_the_layer() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let items = vec![item(Source::Mic, NOON_MS, "heard")];
+        let stub = StubRead::new(SearchFilter::All, answer(items));
+        protocol.test_reads.lock().unwrap().insert(id, stub.clone());
+        let reply = protocol.handle_line(&id, TEST_READ_LINE).await;
+        assert_eq!(reply_type(&reply), "read");
+        assert_eq!(stub.seen().len(), 1);
+        assert_eq!(h.log(id).await.len(), 1);
+        let whoami = protocol.handle_line(&id, br#"{"type":"whoami"}"#).await;
+        assert_eq!(reply_type(&whoami), "whoami", "whoami still answers itself");
+    }
+
+    #[tokio::test]
+    async fn the_reading_state_follows_the_slot_and_the_last_reader() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(vec![]));
+        protocol.test_reads.lock().unwrap().insert(id, stub);
+        assert!(!protocol.layer.reading_now());
+        assert_eq!(protocol.layer.last_reader(), None);
+        let serving = tokio::spawn({
+            let protocol = Arc::clone(&protocol);
+            async move { protocol.handle_line(&id, TEST_READ_LINE).await }
+        });
+        gate.entered().await;
+        assert!(protocol.layer.reading_now());
+        let running = LastReader {
+            id,
+            ended_at_ms: None,
+            reading: true,
+        };
+        assert_eq!(protocol.layer.last_reader(), Some(running));
+        gate.release();
+        assert_eq!(reply_type(&serving.await.unwrap()), "read");
+        assert!(!protocol.layer.reading_now());
+        let ended = LastReader {
+            id,
+            ended_at_ms: Some(NOON_MS),
+            reading: false,
+        };
+        assert_eq!(protocol.layer.last_reader(), Some(ended));
+        h.lock.set(LockReading::Locked);
+        let refused = StubRead::new(SearchFilter::All, answer(vec![]));
+        protocol.test_reads.lock().unwrap().insert(id, refused);
+        let reply = protocol.handle_line(&id, TEST_READ_LINE).await;
+        assert_eq!(code(&reply).as_deref(), Some("locked"));
+        assert_eq!(protocol.layer.last_reader(), Some(ended));
+    }
+
+    /// The paused clock moves only when every task waits. So a bound that
+    /// runs out means the other read could not go on.
+    #[tokio::test(start_paused = true)]
+    async fn a_helper_that_never_reads_its_reply_holds_up_no_other_read() {
+        let setup = Setup::new().await;
+        let (slow, slow_token) = testing::add(&setup.storage, "Slow", NOON_MS, ALL).await;
+        let (other, other_token) = testing::add(&setup.storage, "Other", NOON_MS, ALL).await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let full = StubRead::new(SearchFilter::All, |store| Ok(sized(store, REPLY_TOKENS)));
+        let small = StubRead::new(SearchFilter::All, answer(vec![]));
+        protocol.test_reads.lock().unwrap().insert(slow, full);
+        protocol.test_reads.lock().unwrap().insert(other, small);
+        let limits = ServerLimits {
+            hello_deadline: Duration::from_secs(60 * 60),
+            ..ServerLimits::ASSIST
+        };
+        let server = StreamServer::new(Arc::clone(&protocol), limits, CancellationToken::new());
+
+        let mut slow_conn = connect(&server, PIPE_BYTES, &slow_token).await;
+        slow_conn
+            .get_mut()
+            .write_all(b"{\"type\":\"stub_read\"}\n")
+            .await
+            .unwrap();
+        let committed = tokio::time::timeout(Duration::from_secs(1), async {
+            while h.log(slow).await.is_empty() || h.layer.reading_now() {
+                tokio::task::yield_now().await;
+            }
+        });
+        committed
+            .await
+            .expect("the slow read commits and frees the slot");
+
+        let mut other_conn = connect(&server, 64 * 1024, &other_token).await;
+        other_conn
+            .get_mut()
+            .write_all(b"{\"type\":\"stub_read\"}\n")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let answered = tokio::time::timeout(
+            Duration::from_secs(1),
+            other_conn.read_until(b'\n', &mut reply),
+        );
+        answered
+            .await
+            .expect("the other read is answered within 1 s")
+            .unwrap();
+        assert_eq!(reply_type(reply.trim_ascii_end()), "read");
+
+        // The send to the slow helper stays blocked until its timeout closes
+        // the connection. The pipe then holds only the part that fit. Sleep
+        // past the timeout, since on a paused clock both would end together.
+        tokio::time::sleep(limits.send_timeout.unwrap() + Duration::from_millis(1)).await;
+        let mut taken = Vec::new();
+        slow_conn.read_to_end(&mut taken).await.unwrap();
+        assert!(taken.len() <= PIPE_BYTES, "{} bytes", taken.len());
+        assert!(!taken.ends_with(b"\n"), "the reply was never sent whole");
+    }
+
+    async fn whoami_data(protocol: &AssistProtocol, id: i64) -> serde_json::Value {
+        let line = protocol.handle_line(&id, br#"{"type":"whoami"}"#).await;
+        let reply: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        reply["data"].clone()
+    }
+
+    #[tokio::test]
+    async fn after_a_time_zone_change_the_first_read_corrects_whoami() {
+        use crate::assist::registry::DAILY_TOKENS;
+        use crate::assist::testing::{DAY_MS, HOUR_MS};
+
+        let setup = Setup::new().await;
+        let id = setup.add_at(ALL, NOON_MS - DAY_MS).await;
+        testing::log_read(&setup.storage, id, NOON_MS - HOUR_MS, 499_500).await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let stub = StubRead::new(SearchFilter::All, answer(vec![]));
+        protocol.test_reads.lock().unwrap().insert(id, stub.clone());
+        assert_eq!(whoami_data(&protocol, id).await["tokens_left_today"], 500);
+
+        // 15:00 on the same date at UTC+3, whose day began at 21:00 UTC.
+        h.clock.set_utc_offset_secs(3 * 3600);
+        let before = whoami_data(&protocol, id).await;
+        assert_eq!(
+            before["tokens_left_today"], DAILY_TOKENS,
+            "no use counted yet"
+        );
+        assert_eq!(before["reads_allowed_now"], true);
+
+        let reply = protocol.handle_line(&id, TEST_READ_LINE).await;
+        assert_eq!(code(&reply).as_deref(), Some("daily_cap_reached"));
+        assert!(stub.seen().is_empty(), "the read is held to the exact cap");
+
+        let after = whoami_data(&protocol, id).await;
+        assert_eq!(after["tokens_left_today"], 500, "the read summed the day");
+        assert_eq!(after["reads_allowed_now"], false);
+    }
 }
 
 #[cfg(test)]
@@ -223,7 +464,11 @@ mod tests {
                 .await
                 .unwrap();
             let lock: LockProbe = Arc::new(move || reading);
-            (AssistProtocol::new(Arc::clone(&registry), lock), registry)
+            let layer = Arc::new(Layer::new(Arc::clone(&registry), Arc::clone(&lock)));
+            (
+                AssistProtocol::new(Arc::clone(&registry), lock, layer),
+                registry,
+            )
         }
     }
 

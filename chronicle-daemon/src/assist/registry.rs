@@ -194,7 +194,6 @@ impl Registry {
 
     /// Today's use of assistant `id`. When the day start has changed since the
     /// map counted it, the read log is summed again under the write lock.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
     pub async fn tokens_today(&self, id: i64) -> Result<u64, StorageError> {
         let day_start_ms = self.clock.day_start_ms(self.clock.now_ms());
         match self.by_id(id) {

@@ -865,12 +865,18 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let cancel = CancellationToken::new();
 
     // --- Assistant socket: open only while the list holds an assistant ---
+    let assist_lock: assist::protocol::LockProbe = Arc::new(session_lock::read);
+    let assist_layer = Arc::new(assist::layer::Layer::new(
+        Arc::clone(&assist_registry),
+        Arc::clone(&assist_lock),
+    ));
     let mut assist_socket = assist::socket::AssistSocket::new(
         socket_path.with_file_name(assist::socket::ASSIST_SOCKET_NAME),
         Arc::clone(&assist_registry),
         Arc::new(assist::protocol::AssistProtocol::new(
             Arc::clone(&assist_registry),
-            Arc::new(session_lock::read),
+            assist_lock,
+            assist_layer,
         )),
         cancel.clone(),
     );
