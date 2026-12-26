@@ -250,6 +250,7 @@ pub(crate) fn read(
         let first = taken.len();
         let mut changes = Vec::new();
         for (place, entry) in entries.into_iter().enumerate() {
+            limits.check_time()?;
             let (picture, item) = match entry {
                 Entry::Sound(s) => (None, AssistItem::sound(s.source, time, s.text)),
                 Entry::Picture(p) => {
@@ -281,9 +282,14 @@ pub(crate) fn read(
                 size: 0,
             });
         }
-        let changed: Vec<usize> = changes.iter().flat_map(|c| c.changed()).collect();
-        let changed = changed.into_iter().map(|p| of_picture[p]);
-        for i in changed.chain(first..taken.len()).collect::<Vec<_>>() {
+        let changed = changes.iter().flat_map(|c| c.changed());
+        let changed = changed.map(|p| of_picture[p]);
+        let mut touched: Vec<usize> = changed.chain(first..taken.len()).collect();
+        // A picture is in there once for each line it lost.
+        touched.sort_unstable();
+        touched.dedup();
+        for i in touched {
+            limits.check_time()?;
             let t = &mut taken[i];
             if let Some(p) = t.picture {
                 t.item.text = lines.text(p).unwrap_or_default();
@@ -342,6 +348,9 @@ pub(crate) fn read(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::assist_reader::testing::*;
     use crate::assist_reader::{AssistScope, AssistText};
@@ -410,6 +419,105 @@ mod tests {
             (read.covered, left(&read)),
             ((T0, T0 + MINUTE), (false, false))
         );
+    }
+
+    #[test]
+    fn a_text_read_gives_only_the_sources_it_asks_for() {
+        use AssistSource::{Mic, Screen};
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("a page"));
+        s.sound("mic", T0 + 3 * MINUTE, Some("words"));
+        s.shot("1", T0 + 4 * MINUTE, "w", Some("the next page"));
+        for (filter, sources) in [
+            (SearchFilter::All, vec![Screen, Mic, Screen]),
+            (SearchFilter::ScreenOnly, vec![Screen, Screen]),
+            (SearchFilter::AudioOnly, vec![Mic]),
+        ] {
+            let request = AssistText {
+                filter,
+                ..around(MINUTE, 5 * MINUTE, 2 * MINUTE)
+            };
+            let read = s
+                .reader
+                .read_text_at(&request, &scope(PLENTY), NOW)
+                .unwrap();
+            let given: Vec<_> = read.items.iter().map(|i| i.source).collect();
+            assert_eq!((given, read.sources), (sources, filter));
+        }
+    }
+
+    #[test]
+    fn a_finished_line_takes_the_place_of_a_half_typed_one() {
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("send the rep"));
+        s.shot("1", T0 + SECOND, "w", Some("send the report"));
+        // A budget of 16 holds only the finished line.
+        for budget in [PLENTY, 16] {
+            let read = s
+                .reader
+                .read_text_at(&around(0, MINUTE, 0), &scope(budget), NOW)
+                .unwrap();
+            assert_eq!(items(&read), [(SECOND, None, "send the report")]);
+        }
+    }
+
+    #[test]
+    fn a_picture_that_loses_many_lines_is_measured_once() {
+        let s = Store::new();
+        let half = "Notes\nsend the rep\nread the let\ncall the plum";
+        s.shot("1", T0, "w", Some(half));
+        let whole = "Notes\nsend the report\nread the letter\ncall the plumber";
+        s.shot("1", T0 + SECOND, "w", Some(whole));
+        let sizes = Cell::new(0);
+        let size = |item: &AssistItem| {
+            sizes.set(sizes.get() + 1);
+            text_size(item)
+        };
+        let counted = AssistScope {
+            item_size: &size,
+            ..scope(PLENTY)
+        };
+        let read = s.reader.read_text_at(&around(0, MINUTE, 0), &counted, NOW);
+        assert_eq!(read.unwrap().items.len(), 2);
+        // The first picture alone, then both.
+        assert_eq!(sizes.get(), 3);
+    }
+
+    #[test]
+    fn a_moment_with_many_pictures_is_stopped_in_between() {
+        let s = Store::new().with_limit(Duration::from_millis(100));
+        for shot in 0..60 {
+            let lines = (0..600).map(|i| format!("line {}", (i * 7 + shot * 11) % 601));
+            let text = lines.collect::<Vec<_>>().join("\n");
+            s.shot("1", T0, "w", Some(&text));
+        }
+        let started = Instant::now();
+        let read = s
+            .reader
+            .read_text_at(&around(0, MINUTE, 0), &scope(PLENTY), NOW);
+        assert!(matches!(read, Err(AssistError::TooSlow)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn items_that_take_long_to_measure_are_stopped_in_between() {
+        let s = Store::new().with_limit(Duration::from_millis(100));
+        for i in 0..40 {
+            s.sound("mic", T0, Some(&format!("words {i}")));
+        }
+        let sizes = Cell::new(0);
+        let size = |_: &AssistItem| {
+            sizes.set(sizes.get() + 1);
+            std::thread::sleep(Duration::from_millis(10));
+            1
+        };
+        let slow = AssistScope {
+            item_size: &size,
+            ..scope(PLENTY)
+        };
+        let read = s.reader.read_text_at(&around(0, MINUTE, 0), &slow, NOW);
+        assert!(matches!(read, Err(AssistError::TooSlow)));
+        assert!(sizes.get() < 40, "every item was measured");
     }
 
     #[test]
