@@ -1,4 +1,4 @@
-//! Rules for which lines of a picture repeat what was already given. No I/O.
+//! Rules for when two lines of screen text are equal. No I/O.
 
 /// A line as it is compared.
 struct Key {
@@ -12,23 +12,35 @@ fn is_dropped_mark(c: char) -> bool {
     )
 }
 
+fn is_currency_sign(c: char) -> bool {
+    matches!(c, '$' | '¢'..='¥' | '\u{20a0}'..='\u{20cf}')
+}
+
 impl Key {
     fn new(text: &str) -> Self {
         let chars: Vec<(usize, char)> = text.char_indices().collect();
         let mut key = String::with_capacity(text.len());
-        let digit = |c: Option<&(usize, char)>| c.is_some_and(|(_, c)| c.is_numeric());
+        let digit = |c: Option<char>| c.is_some_and(char::is_numeric);
+        // The last character so far that is no space, and the last one that is
+        // no currency sign either.
+        let (mut before, mut before_mark) = (None, None);
         for (i, &(_, c)) in chars.iter().enumerate() {
-            let before = chars[..i].iter().rev().find(|(_, c)| !c.is_whitespace());
-            let after = chars[i + 1..].iter().find(|(_, c)| !c.is_whitespace());
+            let mut rest = chars[i + 1..].iter().map(|c| c.1);
             let kept = if c.is_whitespace() {
-                // One space stands for a run of them.
-                let last = !chars.get(i + 1).is_some_and(|(_, c)| c.is_whitespace());
-                last && digit(before) && digit(after)
+                // The last space of a run stands for the run.
+                digit(before) && digit(rest.next())
             } else if is_dropped_mark(c) {
-                digit(before) || digit(after)
+                let after = rest.find(|&c| !c.is_whitespace() && !is_currency_sign(c));
+                digit(before_mark) || digit(after)
             } else {
                 true
             };
+            if !c.is_whitespace() {
+                before = Some(c);
+                if !is_currency_sign(c) {
+                    before_mark = Some(c);
+                }
+            }
             if !kept {
                 continue;
             }
@@ -43,14 +55,15 @@ impl Key {
             }
         }
         if key.is_empty() {
-            // Nothing was kept: the line is blank, or holds only dropped marks. `\n`
-            // sets it apart from every other key.
-            key = format!("\n{}", text.trim());
+            // The line is blank, or holds only dropped marks.
+            key = text.trim().to_owned();
         }
         Self { key }
     }
 }
 
+/// Whether two lines are equal once common misreads by text recognition are set
+/// aside.
 pub fn same_line(a: &str, b: &str) -> bool {
     Key::new(a).key == Key::new(b).key
 }
@@ -67,6 +80,11 @@ mod tests {
             ("- 5", "5"),
             ("1.1", "11"),
             ("1 50", "150"),
+            ("5.", "5"),
+            ("-$500", "$500"),
+            ("- $ 500", "$500"),
+            ("-₹500", "₹500"),
+            ("500 €-", "500 €"),
             ("a < b", "a > b"),
             ("fail", "fall"),
             ("１.５", "１５"),
@@ -90,6 +108,11 @@ mod tests {
             ("• next step", "next  step"),
             ("a - b", "a — b"),
             ("5  5", "5 5"),
+            ("1\u{a0}5", "1 5"),
+            ("Item 5", "Item5"),
+            ("5 items", "5items"),
+            ("a,;:'\"`·|_–b", "ab"),
+            ("  ...  ", "..."),
         ] {
             assert!(same_line(a, b), "{a:?} and {b:?}");
         }
