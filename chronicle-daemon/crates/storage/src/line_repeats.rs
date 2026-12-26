@@ -117,7 +117,7 @@ fn is_half_typed((short, s): &(&str, Key), (long, l): &(&str, Key)) -> bool {
     let mut rest = long[l.ends[s.ends.len() - 1]..].chars();
     let number_goes_on = short.trim_end().ends_with(char::is_numeric)
         && match rest.next() {
-            Some(' ' | '\u{a0}' | '\u{202f}' | '\'' | '’') => {
+            Some(c) if c.is_whitespace() || c == '\'' || c == '’' => {
                 rest.next().is_some_and(char::is_numeric)
             }
             next => next.is_some_and(|c| c.is_numeric() || c == ',' || c == '.'),
@@ -482,7 +482,8 @@ impl LineRepeats {
         };
         let mut new = pictures.new_lines(&lines, picture.at, side, known);
         if side == Side::After {
-            // A line that was taken back as half-typed is on screen again.
+            // A line that no item gives, because it was half-typed, is on screen
+            // again.
             for (new, id) in new.iter_mut().zip(&lines.ids) {
                 *new |= display.given.get(id).is_none_or(VecDeque::is_empty);
             }
@@ -1160,6 +1161,7 @@ mod tests {
             ("Invoice total: 150", "Invoice total: 150,000"),
             ("Invoice total: １５０", "Invoice total: １５００"),
             ("Invoice total: 150", "Invoice total: 150 000"),
+            ("Invoice total: 150", "Invoice total: 150\u{2009}000"),
             ("Invoice total: 150", "Invoice total: 150'000"),
             ("• Invoice  total: 150", "Invoice total: 1500"),
             ("status is", "status is ok"),
