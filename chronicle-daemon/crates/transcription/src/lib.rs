@@ -16,6 +16,11 @@
 //! The daemon drives all of this from `pipeline::transcribe_loop`; nothing here
 //! spawns tasks or touches the database.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "the guard covers the daemon only; a library crate limits its own per-item lines (ADR-029)"
+)]
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -385,7 +390,7 @@ impl<T> StateSlot<T> {
                 // `use_state` gets the corrupted state on this very call.
                 *slot = None;
                 self.slot.clear_poison();
-                log::warn!("discarding transcription state after a panic");
+                log::debug!("discarding transcription state after a panic");
                 slot
             }
         };
@@ -411,8 +416,9 @@ impl<T> StateSlot<T> {
             // Whisper-specific wording on purpose: this string is the anchor
             // CHR-18's live verification greps for. The count is the check.
             // One build per engine, plus one per discard that a later call
-            // rebuilds.
-            log::warn!(
+            // rebuilds. It logs at debug, so a live check reads debug lines.
+            // The daemon's limited transcription line carries the error.
+            log::debug!(
                 "discarding transcription state after an error (built {} so far)",
                 self.creation_count()
             );

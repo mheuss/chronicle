@@ -1,6 +1,8 @@
 //! Chooses the daemon's log backend: unified logging when
 //! `CHRONICLE_LOG_BACKEND=oslog`, otherwise env_logger on stderr.
 
+#![allow(clippy::disallowed_macros, reason = "the logger's own fatal path")]
+
 const LOG_BACKEND_ENV: &str = "CHRONICLE_LOG_BACKEND";
 const OSLOG_SUBSYSTEM: &str = "dev.heuss.chronicle";
 const FATAL_TARGET: &str = "chronicle_daemon";
@@ -39,21 +41,32 @@ fn init_backend(backend: Backend, rust_log: Option<&str>, default_filter: &str) 
         )
         .init(),
         Backend::OsLog => {
-            chronicle_audio::set_device_identity_in_logs(false);
-            let filter = build_filter(rust_log, default_filter);
+            let logger = oslog_logger(build_filter(rust_log, default_filter));
             // set_boxed_logger leaves the global maximum level at Off.
-            log::set_max_level(filter.filter());
-            let _ = log::set_boxed_logger(Box::new(Filtered {
-                filter,
-                inner: oslog::OsLogger::new(OSLOG_SUBSYSTEM),
-            }));
-            // Not the `log` facade: OsLogger formats under a lock, so a panic in
-            // a Display impl would deadlock a hook that logged through it.
-            let handle =
-                FATAL_SINK.get_or_init(|| oslog::OsLog::new(OSLOG_SUBSYSTEM, FATAL_TARGET));
-            install_panic_hook(move |line| handle.with_level(oslog::Level::Fault, line));
+            log::set_max_level(logger.filter.filter());
+            let _ = log::set_boxed_logger(Box::new(logger));
         }
     }
+}
+
+/// The oslog backend's logger, set up but not installed, so a test can check
+/// the setup.
+fn oslog_logger(filter: env_filter::Filter) -> Filtered<oslog::OsLogger> {
+    prepare_oslog();
+    Filtered {
+        filter,
+        inner: oslog::OsLogger::new(OSLOG_SUBSYSTEM),
+    }
+}
+
+/// The oslog backend's setup apart from the logger: device identity is
+/// redacted, and panics and fatal lines get a direct unified-logging sink.
+fn prepare_oslog() {
+    chronicle_audio::set_device_identity_in_logs(false);
+    // Not the `log` facade: OsLogger formats under a lock, so a panic in
+    // a Display impl would deadlock a hook that logged through it.
+    let handle = FATAL_SINK.get_or_init(|| oslog::OsLog::new(OSLOG_SUBSYSTEM, FATAL_TARGET));
+    install_panic_hook(move |line| handle.with_level(oslog::Level::Fault, line));
 }
 
 /// Passes each panic to `sink`, then runs the previous hook. Under launchd the
@@ -260,7 +273,7 @@ mod tests {
     fn oslog_backend_redacts_device_identity() {
         let _hook = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(chronicle_audio::device_identity_in_logs());
-        init_backend(Backend::OsLog, None, "off");
+        let _logger = oslog_logger(build_filter(None, crate::DEFAULT_LOG_FILTER));
         assert!(
             FATAL_SINK.get().is_some(),
             "the oslog backend sets the direct fatal sink"

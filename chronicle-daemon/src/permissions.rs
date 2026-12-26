@@ -7,6 +7,8 @@
 
 use objc2_foundation::NSString;
 
+use crate::limited_log::LimitedLog;
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -74,7 +76,13 @@ pub(crate) fn check_microphone() -> MicrophoneStatus {
         2 => MicrophoneStatus::Denied,        // AVAuthorizationStatusDenied
         3 => MicrophoneStatus::Authorized,    // AVAuthorizationStatusAuthorized
         _ => {
-            log::warn!("Unknown AVAuthorizationStatus value: {status}");
+            #[expect(
+                clippy::disallowed_macros,
+                reason = "only the one-shot permission helper process reads it, and that process exits before a logger is set up"
+            )]
+            {
+                log::warn!("Unknown AVAuthorizationStatus value: {status}");
+            }
             MicrophoneStatus::Denied
         }
     }
@@ -184,23 +192,28 @@ pub(crate) const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// process's own read goes stale (design §1.3), so every gate input comes
 /// from here.
 pub(crate) fn fresh_microphone_status() -> PermissionRead {
-    match std::env::current_exe() {
-        Ok(exe) => fresh_status_with(&exe, MICROPHONE, &run_helper),
-        Err(e) => {
-            log::warn!("permission helper: current_exe failed: {e}");
-            PermissionRead::Unavailable
-        }
-    }
+    fresh_status(MICROPHONE, &MICROPHONE_HELPER)
 }
 
 /// The Screen Recording permission as a fresh helper process reads it (design §2).
 /// `CGPreflightScreenCaptureAccess` keeps its first answer in a running process.
 /// The daemon never decides on its own read after boot.
 pub(crate) fn fresh_screen_recording_status() -> PermissionRead {
+    fresh_status(SCREEN_RECORDING, &SCREEN_RECORDING_HELPER)
+}
+
+/// Each permission's helper lines share one limiter for the process (ADR-029).
+static MICROPHONE_HELPER: LimitedLog = LimitedLog::new(module_path!());
+static SCREEN_RECORDING_HELPER: LimitedLog = LimitedLog::new(module_path!());
+
+fn fresh_status(name: &str, limit: &LimitedLog) -> PermissionRead {
     match std::env::current_exe() {
-        Ok(exe) => fresh_status_with(&exe, SCREEN_RECORDING, &run_helper),
+        Ok(exe) => fresh_status_with(&exe, name, &run_helper, limit),
         Err(e) => {
-            log::warn!("permission helper: current_exe failed: {e}");
+            limit.failed(
+                log::Level::Warn,
+                format_args!("permission helper: current_exe failed: {e}"),
+            );
             PermissionRead::Unavailable
         }
     }
@@ -232,11 +245,21 @@ pub(crate) fn fresh_status_with(
     exe: &std::path::Path,
     name: &str,
     run: &HelperRunner<'_>,
+    limit: &LimitedLog,
 ) -> PermissionRead {
-    helper_read(exe, name, run).unwrap_or_else(|e| {
-        log::warn!("permission helper: no answer for {name}: {e}");
-        PermissionRead::Unavailable
-    })
+    match helper_read(exe, name, run) {
+        Ok(read) => {
+            limit.recovered(format_args!("permission helper answers again for {name}"));
+            read
+        }
+        Err(e) => {
+            limit.failed(
+                log::Level::Warn,
+                format_args!("permission helper: no answer for {name}: {e}"),
+            );
+            PermissionRead::Unavailable
+        }
+    }
 }
 
 fn helper_read(
@@ -322,15 +345,24 @@ fn preflight_with(
 ) -> BootPermissions {
     let screen = read_screen();
     let mic = read_mic();
-    log::info!("Microphone permission: {mic:?}");
+    #[expect(clippy::disallowed_macros, reason = "once, at startup preflight")]
+    {
+        log::info!("Microphone permission: {mic:?}");
+    }
     match screen {
         ScreenRecordingStatus::Authorized => {
-            log::info!("Screen recording permission: Authorized");
+            #[expect(clippy::disallowed_macros, reason = "once, at startup preflight")]
+            {
+                log::info!("Screen recording permission: Authorized");
+            }
         }
         ScreenRecordingStatus::Denied => {
-            log::warn!(
-                "Screen recording permission: Denied — capture stays off until it is granted"
-            );
+            #[expect(clippy::disallowed_macros, reason = "once, at startup preflight")]
+            {
+                log::warn!(
+                    "Screen recording permission: Denied — capture stays off until it is granted"
+                );
+            }
         }
     }
     BootPermissions { screen, mic }
@@ -341,6 +373,33 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_lasting_helper_failure_logs_once_then_its_recovery() {
+        let limit = LimitedLog::new(module_path!());
+        let fails = |_: &Path, _: &[&str], _: Duration| Err(HelperError::UnexpectedOutput);
+        let answers = |_: &Path, _: &[&str], _: Duration| Ok("authorized\n".to_string());
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            fresh_status_with(Path::new("/unused"), "microphone", &fails, &limit);
+        }
+        fresh_status_with(Path::new("/unused"), "microphone", &answers, &limit);
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "permission helper");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            "permission helper: no answer for microphone: its output wasn't a permission word"
+        );
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "permission helper answers again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "permission helper answers again for microphone after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
 
     #[test]
     fn preflight_takes_the_mic_from_the_fresh_reader() {
@@ -362,19 +421,39 @@ mod tests {
     fn fresh_status_parses_each_word() {
         let exe = Path::new("/unused");
         assert_eq!(
-            fresh_status_with(exe, "microphone", &answer(Some("authorized\n"))),
+            fresh_status_with(
+                exe,
+                "microphone",
+                &answer(Some("authorized\n")),
+                &LimitedLog::new(module_path!())
+            ),
             PermissionRead::Authorized
         );
         assert_eq!(
-            fresh_status_with(exe, "microphone", &answer(Some("denied\n"))),
+            fresh_status_with(
+                exe,
+                "microphone",
+                &answer(Some("denied\n")),
+                &LimitedLog::new(module_path!())
+            ),
             PermissionRead::Denied
         );
         assert_eq!(
-            fresh_status_with(exe, "microphone", &answer(Some("not_determined\n"))),
+            fresh_status_with(
+                exe,
+                "microphone",
+                &answer(Some("not_determined\n")),
+                &LimitedLog::new(module_path!())
+            ),
             PermissionRead::NotDetermined
         );
         assert_eq!(
-            fresh_status_with(exe, "microphone", &answer(Some("restricted\n"))),
+            fresh_status_with(
+                exe,
+                "microphone",
+                &answer(Some("restricted\n")),
+                &LimitedLog::new(module_path!())
+            ),
             PermissionRead::Restricted
         );
     }
@@ -385,11 +464,21 @@ mod tests {
         // No answer (spawn error, timeout, non-zero exit) and unknown output
         // are both Unavailable. Neither falls back to the in-process read.
         assert_eq!(
-            fresh_status_with(exe, "microphone", &answer(None)),
+            fresh_status_with(
+                exe,
+                "microphone",
+                &answer(None),
+                &LimitedLog::new(module_path!())
+            ),
             PermissionRead::Unavailable
         );
         assert_eq!(
-            fresh_status_with(exe, "microphone", &answer(Some("yes\n"))),
+            fresh_status_with(
+                exe,
+                "microphone",
+                &answer(Some("yes\n")),
+                &LimitedLog::new(module_path!())
+            ),
             PermissionRead::Unavailable
         );
     }
@@ -402,7 +491,12 @@ mod tests {
             assert_eq!(timeout, HELPER_TIMEOUT);
             Ok("authorized".to_string())
         };
-        fresh_status_with(Path::new("/unused"), "microphone", &run);
+        fresh_status_with(
+            Path::new("/unused"),
+            "microphone",
+            &run,
+            &LimitedLog::new(module_path!()),
+        );
         assert_eq!(*seen.borrow(), vec!["--permission-status", "microphone"]);
     }
 
@@ -502,7 +596,12 @@ mod tests {
             seen.borrow_mut().extend(args.iter().map(|s| s.to_string()));
             Ok("denied\n".to_string())
         };
-        let read = fresh_status_with(Path::new("/unused"), SCREEN_RECORDING, &run);
+        let read = fresh_status_with(
+            Path::new("/unused"),
+            SCREEN_RECORDING,
+            &run,
+            &LimitedLog::new(module_path!()),
+        );
         assert_eq!(read, PermissionRead::Denied);
         assert_eq!(
             *seen.borrow(),

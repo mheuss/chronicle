@@ -3,6 +3,11 @@
 //! Listens on a Unix domain socket and handles JSON request/response
 //! communication with the Chronicle UI.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "the guard covers the daemon only; a library crate limits its own per-item lines (ADR-029)"
+)]
+
 use serde::{Deserialize, Serialize};
 
 mod retention;
