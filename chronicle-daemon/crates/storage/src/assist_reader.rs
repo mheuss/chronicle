@@ -595,6 +595,7 @@ pub(crate) mod testing {
                 "ocr_attempts = 2",
                 "ocr_attempts = 3",
                 "ocr_completed_at = 1",
+                "ocr_text = 'words'",
                 "ocr_text = 'words', ocr_completed_at = 1",
             ]
             .iter()
