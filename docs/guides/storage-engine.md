@@ -240,10 +240,10 @@ Updating the text of an old row is safe because the row keeps its id.
 **Limits:**
 
 - A one-letter last word waits for a second letter or digit. A one-letter word
-  before other words, such as `c plan`, still matches as a prefix and can be
-  slow, unless another word starts with that letter. FTS5 builds the whole match
-  list for a prefix before it returns a row. One character from a script without
-  upper and lower case, such as Chinese, can be slow too.
+  before other words, such as `c plan`, can still match as a prefix and be slow.
+  FTS5 builds the whole match list for a prefix before it returns a row. One
+  character from a script without upper and lower case, such as Chinese, can be
+  slow too.
 - A rare symbol can put a result under the wrong header or list one that should not
   match. A circled letter is one example.
 - After the clock is set back, new screenshots have earlier times but still list
