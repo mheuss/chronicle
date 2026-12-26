@@ -287,6 +287,13 @@ fn harden_socket_permissions(path: &Path) -> Result<(), ServerError> {
 struct AppProtocol<H> {
     handler: H,
     authenticator: Arc<dyn PeerAuthenticator>,
+    bad_request_log: LogLimiter,
+}
+
+/// The log line for a request that didn't parse. It holds only the kind of
+/// error, since serde's message can quote part of the request.
+fn bad_request_line(e: &serde_json::Error) -> String {
+    format!("ipc.sock request not understood: {:?}", e.classify())
 }
 
 impl<H: RequestHandler> AppProtocol<H> {
@@ -300,7 +307,9 @@ impl<H: RequestHandler> AppProtocol<H> {
             Ok(text) => match serde_json::from_str::<Request>(text.trim()) {
                 Ok(req) => self.handler.handle(req),
                 Err(e) => {
-                    log::warn!("Invalid IPC request: {e}");
+                    if self.bad_request_log.allow_now() {
+                        log::warn!("{}", bad_request_line(&e));
+                    }
                     Response::Error {
                         ok: false,
                         code: ErrorCode::InvalidRequest,
@@ -524,6 +533,7 @@ struct Shared<P: LineProtocol> {
     /// Kept apart from `reject_log`, so a peer that keeps timing out can't
     /// hide the reject lines.
     closed_log: LogLimiter,
+    accept_log: LogLimiter,
 }
 
 impl<P: LineProtocol> Shared<P> {
@@ -535,6 +545,7 @@ impl<P: LineProtocol> Shared<P> {
             open: OpenConns::new(limits.open_total, limits.open_per_peer),
             reject_log: RejectLog::new(),
             closed_log: LogLimiter::new(),
+            accept_log: LogLimiter::new(),
         }
     }
 
@@ -693,6 +704,7 @@ impl IpcServer {
         let protocol = Arc::new(AppProtocol {
             handler,
             authenticator,
+            bad_request_log: LogLimiter::new(),
         });
         Self::start_with(
             socket_path,
@@ -787,26 +799,52 @@ impl IpcServer {
         }
     }
 
-    async fn accept_loop<P: LineProtocol>(
-        listener: UnixListener,
+    async fn accept_loop<P: LineProtocol, A: Acceptor>(
+        mut listener: A,
         shared: Arc<Shared<P>>,
         cancel: CancellationToken,
     ) {
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                result = listener.accept() => {
+                result = listener.next_conn() => {
                     match result {
-                        Ok((stream, _addr)) => {
+                        Ok(stream) => {
                             tokio::spawn(serve_connection(stream, Arc::clone(&shared), cancel.clone()));
                         }
                         Err(e) => {
-                            log::error!("IPC accept error: {e}");
+                            if shared.accept_log.allow_now() {
+                                log::error!("{} accept error: {e}", P::SOCKET);
+                            }
+                            // An error that lasts, such as running out of file
+                            // descriptors, would otherwise spin the loop.
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                _ = tokio::time::sleep(ACCEPT_RETRY) => {}
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/// How long the accept loop waits after an accept error.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// Where a server's connections come from.
+trait Acceptor: Send + 'static {
+    type Stream: AsyncRead + AsyncWrite + Send + 'static;
+
+    fn next_conn(&mut self) -> impl Future<Output = std::io::Result<Self::Stream>> + Send;
+}
+
+impl Acceptor for UnixListener {
+    type Stream = tokio::net::UnixStream;
+
+    async fn next_conn(&mut self) -> std::io::Result<Self::Stream> {
+        self.accept().await.map(|(stream, _addr)| stream)
     }
 }
 
@@ -2310,5 +2348,98 @@ mod tests {
             .unwrap();
         assert_eq!(shared.open.total(), 0);
         assert_eq!(shared.pending.available_permits(), TEST_LIMITS.pending);
+    }
+
+    /// Fails its first `errors` calls, then waits for good. Records when each
+    /// call came.
+    struct FailingAcceptor {
+        calls: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+        errors: usize,
+    }
+
+    impl Acceptor for FailingAcceptor {
+        type Stream = tokio::io::DuplexStream;
+
+        async fn next_conn(&mut self) -> std::io::Result<Self::Stream> {
+            let calls = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(tokio::time::Instant::now());
+                calls.len()
+            };
+            if calls > self.errors {
+                std::future::pending::<()>().await;
+            }
+            tokio::task::yield_now().await;
+            Err(std::io::Error::other("out of file descriptors"))
+        }
+    }
+
+    fn failing_accept_loop(
+        errors: usize,
+        cancel: &CancellationToken,
+    ) -> (
+        JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    ) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let acceptor = FailingAcceptor {
+            calls: Arc::clone(&calls),
+            errors,
+        };
+        let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), TEST_LIMITS));
+        let task = tokio::spawn(IpcServer::accept_loop(acceptor, shared, cancel.clone()));
+        (task, calls)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_accept_error_waits_before_the_next_accept() {
+        let cancel = CancellationToken::new();
+        let (task, calls) = failing_accept_loop(1_000, &cancel);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let calls = calls.lock().unwrap().clone();
+        assert!(
+            (10..=12).contains(&calls.len()),
+            "about ten accepts in a second, got {}",
+            calls.len()
+        );
+        assert!(
+            calls
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] >= ACCEPT_RETRY)
+        );
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_ends_the_wait_after_an_accept_error() {
+        let cancel = CancellationToken::new();
+        let (task, calls) = failing_accept_loop(1_000, &cancel);
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "waiting after the first error"
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_millis(1), task)
+            .await
+            .expect("the shutdown ended the wait")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_bad_request_line_holds_no_request_text() {
+        let err =
+            serde_json::from_str::<Request>(r#"{"type":"words_from_the_request"}"#).unwrap_err();
+        assert!(
+            err.to_string().contains("words_from_the_request"),
+            "serde's own message quotes the request: {err}"
+        );
+        let line = bad_request_line(&err);
+        assert!(!line.contains("words_from_the_request"), "{line}");
+        assert_eq!(line, "ipc.sock request not understood: Data");
     }
 }
