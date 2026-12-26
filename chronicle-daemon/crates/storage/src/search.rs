@@ -438,7 +438,7 @@ enum Held {
     After,
 }
 
-/// Says whether the last term waits for a second letter. In scripts without
+/// Says whether the last term waits for a second letter or digit. In scripts without
 /// case, one character can be a whole word, so such a letter is never held.
 fn held(terms: &[Term]) -> Held {
     let Some((last, before)) = terms.split_last() else {
@@ -1653,6 +1653,7 @@ mod tests {
             SearchFilter::AudioOnly,
         ];
         let (mut compared, mut differed, mut rows, mut crossed) = (0, 0, 0, 0);
+        let mut reduced_with_rows = 0;
         for _ in 0..1_500 {
             let mut parts: Vec<String> = Vec::new();
             for _ in 0..1 + rng.below(5) {
@@ -1676,7 +1677,8 @@ mod tests {
                 continue;
             }
             let terms = sanitize_fts5_query(&query);
-            if all_words(&terms) != all_words_unreduced(&terms) {
+            let reduced = all_words(&terms) != all_words_unreduced(&terms);
+            if reduced {
                 differed += 1;
             }
             let filter = &filters[rng.below(3)];
@@ -1702,6 +1704,9 @@ mod tests {
             );
             compared += 1;
             rows += want.len();
+            if reduced && !want.is_empty() {
+                reduced_with_rows += 1;
+            }
             if want.iter().any(|(_, s)| *s == Some(true))
                 && want.iter().any(|(_, s)| *s == Some(false))
             {
@@ -1710,6 +1715,7 @@ mod tests {
         }
         assert!(compared > 1_000, "{compared}");
         assert!(differed > 200, "{differed}");
+        assert!(reduced_with_rows > 150, "{reduced_with_rows}");
         assert!(rows > 500, "{rows}");
         assert!(
             crossed > 0,
