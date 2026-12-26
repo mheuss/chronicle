@@ -158,7 +158,8 @@ pub enum Rest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssistRead {
     pub items: Vec<AssistItem>,
-    /// The time the reply covers, without its end.
+    /// The stretch that was read, without its end. Near the present, sound that
+    /// is still being recorded is missing.
     pub covered: (i64, i64),
     pub sources: SearchFilter,
     pub rest: Rest,
