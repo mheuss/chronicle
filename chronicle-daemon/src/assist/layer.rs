@@ -1921,11 +1921,11 @@ mod tests {
         let fits = StubRead::new(SearchFilter::All, |store| Ok(sized(store, 5_000)));
         assert_eq!(reply_type(&h.layer.serve(id, fits).await), "read");
         assert_eq!(h.used_today(id), DAILY_TOKENS);
-        let after = h
-            .layer
-            .serve(id, StubRead::new(SearchFilter::All, answer(vec![])))
-            .await;
+        let refused = StubRead::new(SearchFilter::All, answer(vec![]));
+        let after = h.layer.serve(id, refused.clone()).await;
         assert_eq!(code(&after).as_deref(), Some("daily_cap_reached"));
+        assert!(refused.seen().is_empty(), "the refused read never runs");
+        assert_eq!(h.log(id).await.len(), 2, "no entry for the refusal");
     }
 
     /// The map counted yesterday, so only the check inside the slot can
@@ -1958,14 +1958,22 @@ mod tests {
     async fn a_read_over_the_cap_is_refused_before_the_slot() {
         let setup = Setup::new().await;
         let id = setup.add(ALL).await;
+        let edge = setup.add(ALL).await;
         testing::log_read(&setup.storage, id, NOON_MS - MINUTE_MS, 499_001).await;
+        testing::log_read(&setup.storage, edge, NOON_MS - MINUTE_MS, 499_000).await;
         let h = setup.load().await;
         let held = Arc::clone(&h.layer.slot).try_acquire_owned().unwrap();
         let stub = StubRead::new(SearchFilter::All, answer(vec![]));
         let reply = h.layer.serve(id, stub.clone()).await;
         assert_eq!(code(&reply).as_deref(), Some("daily_cap_reached"));
         assert!(stub.seen().is_empty(), "the read never runs");
+        assert_eq!(h.log(id).await.len(), 1, "only the seeded entry");
         drop(held);
+        let reply = h
+            .layer
+            .serve(edge, StubRead::new(SearchFilter::All, answer(vec![])))
+            .await;
+        assert_eq!(reply_type(&reply), "read", "exactly 1,000 left is enough");
     }
 
     #[tokio::test(start_paused = true)]
