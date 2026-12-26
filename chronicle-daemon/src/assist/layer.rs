@@ -376,10 +376,8 @@ fn lock_allows(reading: LockReading, limits: &Limits) -> bool {
     limits.allow_locked || reading == LockReading::Unlocked
 }
 
-/// True when the stored age limit is now shorter than the one the scope was
-/// built from, or a source in the scope is now switched off. The lock setting
-/// is `lock_allows`'s check. It compares stored values, so time passing alone
-/// never trips it.
+/// True when `now` has a shorter age limit than `then`, or switches off a source
+/// in `sources`. It compares stored values, so time alone never trips it.
 fn tightened(then: &Limits, now: &Limits, sources: SearchFilter) -> bool {
     let shorter = match (then.max_age_days, now.max_age_days) {
         (_, None) => false,

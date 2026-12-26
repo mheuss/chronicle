@@ -16,7 +16,7 @@
 - inside: holding the assistant list in memory by token hash. It also owns the lock for every change to assistants and the read log — `chronicle-daemon/src/assist/registry.rs` — `Registry`
 - inside: judging the token hello on the assistant socket and answering its requests — `chronicle-daemon/src/assist/protocol.rs` — `AssistProtocol`
 - inside: opening the assistant socket while the list holds an assistant and closing it when the list empties — `chronicle-daemon/src/assist/socket.rs` — `AssistSocket`
-- inside: the scope an assistant read runs in, the one slot reads share, the reply encoder and token count, and the commit that logs a read before its reply is sent — `chronicle-daemon/src/assist/layer.rs` — `Layer`
+- inside: the scope an assistant read runs in and the one slot reads share. It also owns the reply encoder, the token count and the commit that logs a read before its reply is sent — `chronicle-daemon/src/assist/layer.rs` — `Layer`
 - inside: a stand-in read with a set answer, built only into tests of the assistant read path — `chronicle-daemon/src/assist/stub.rs` — `StubRead`
 - inside: the trait a daemon-side handler implements to answer a request — `chronicle-daemon/crates/ipc/src/lib.rs` — `RequestHandler`
 - inside: dispatching each request variant against the daemon's runtime and shaping the response — `chronicle-daemon/src/ipc_handler.rs` — `DaemonHandler`
