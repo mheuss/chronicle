@@ -120,7 +120,8 @@ impl ServerLimits {
 
 /// What a protocol makes of a connection's first line.
 pub enum HelloVerdict<P> {
-    /// Serve the connection as `peer`, after sending `ack`.
+    /// Serve the connection as `peer`, after sending `ack`, unless an
+    /// open-connection cap is full.
     Accept { peer: P, ack: Vec<u8> },
     /// Send `reply` if there is one, then close. `reason` goes to the
     /// rate-limited log.
@@ -2088,7 +2089,7 @@ mod tests {
         let mut rest = Vec::new();
         tokio::time::timeout(Duration::from_secs(1), reader.read_to_end(&mut rest))
             .await
-            .expect("cut once the idle time passed, counted from the start of the line")
+            .expect("cut once the idle time passed, counted from the start of the wait")
             .unwrap();
         assert!(rest.is_empty(), "a cut line gets no reply");
     }
