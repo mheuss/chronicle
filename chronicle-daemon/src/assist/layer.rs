@@ -767,6 +767,7 @@ mod tests {
         };
         assert_eq!(stub.seen(), [seen]);
     }
+
     #[tokio::test]
     async fn a_read_is_served_inside_its_scope() {
         let limits = Limits {
@@ -802,6 +803,8 @@ mod tests {
             item_budget_bytes: 80_000 - ENVELOPE_ALLOWANCE_BYTES,
         };
         assert_eq!(stub.seen(), [seen]);
+        let utility = libc::qos_class_t::QOS_CLASS_UTILITY as u32;
+        assert_eq!(stub.qos_classes(), [utility], "the read runs at utility");
         assert!(!h.layer.reading_now());
     }
 

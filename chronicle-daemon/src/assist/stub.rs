@@ -34,6 +34,7 @@ pub struct StubRead {
     wanted: SearchFilter,
     respond: Box<Respond>,
     seen: Mutex<Vec<Seen>>,
+    qos_classes: Mutex<Vec<u32>>,
     hold: Option<Hold>,
 }
 
@@ -89,12 +90,18 @@ impl StubRead {
             wanted,
             respond,
             seen: Mutex::new(Vec::new()),
+            qos_classes: Mutex::new(Vec::new()),
             hold,
         }
     }
 
     pub fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
+    }
+
+    /// The QoS class of the thread each run ran on.
+    pub fn qos_classes(&self) -> Vec<u32> {
+        self.qos_classes.lock().unwrap().clone()
     }
 }
 
@@ -116,6 +123,10 @@ impl AssistRead for StubRead {
             scope: *store.scope(),
             item_budget_bytes: store.item_budget_bytes(),
         });
+        self.qos_classes
+            .lock()
+            .unwrap()
+            .push(crate::qos::current() as u32);
         if let Some(hold) = &self.hold {
             let _ = hold.entered.send(());
             let _ = hold.release.lock().unwrap().recv();

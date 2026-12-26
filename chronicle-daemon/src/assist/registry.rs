@@ -448,9 +448,11 @@ mod tests {
             !sum.is_finished(),
             "the new day is summed under the write lock"
         );
+        // A sum taken before the lock would miss this use.
+        testing::log_read(&storage, id, NOON_MS + DAY_MS, 300).await;
         drop(held);
 
-        assert_eq!(sum.await.unwrap().unwrap(), 0);
+        assert_eq!(sum.await.unwrap().unwrap(), 300);
     }
 
     #[tokio::test]
