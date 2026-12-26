@@ -21,7 +21,7 @@
 - inside: changing the retention period one request at a time, asking before a shorter one, and saying why a change failed — `chronicle-ui/Sources/ChronicleUI/RetentionModel.swift` — `RetentionModel`
 - inside: what the Microphone row shows, chosen from the permission read, Status and the connection — `chronicle-ui/Sources/ChronicleUI/MicRowState.swift` — `MicRowState`
 - inside: playing stored audio as back-to-back clock-time ranges, holding stops, and recovering when a file goes away — `chronicle-ui/Sources/ChronicleUI/PlaybackController.swift` — `PlaybackController`
-- inside: the one text fetch slot for Transcript windows, and its timeout count — `chronicle-ui/Sources/ChronicleUI/TranscriptFollow.swift` — `TextFetchGate`
+- inside: which stored segments a Transcript window lists, their text, and the one text fetch slot all windows share — `chronicle-ui/Sources/ChronicleUI/TranscriptFollow.swift` — `TranscriptFollow`
 - inside: asking macOS for microphone access — `chronicle-ui/Sources/ChronicleUI/MicrophonePermission.swift` — `MicrophonePermission`
 - inside: whether macOS has a default input device, read before the microphone prompt — `chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift` — `InputDeviceCheck`
 - inside: the bundle keys that make this process a menu bar agent with no Dock icon — `chronicle-ui/Sources/ChronicleUI/Info.plist` — `LSUIElement`

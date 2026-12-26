@@ -1,4 +1,4 @@
-import Foundation
+import SwiftUI
 
 /// Holds one text fetch slot for Transcript windows to share. Also counts
 /// text fetch timeouts in a row.
@@ -90,5 +90,187 @@ final class TextFetchGate {
         let next = waiting.remove(at: index)
         busy = true
         next.start()
+    }
+}
+
+/// One stored segment in a Transcript window's list.
+struct FollowBlock: Equatable {
+    enum Answer: Equatable, Sendable {
+        case text(String)
+        case notTranscribed
+        case noSpeech
+        case removed
+        case failed
+    }
+
+    let ref: TranscriptRef
+    let endMs: Int64
+    let source: String
+    /// Nil while its text is still to come.
+    var answer: Answer?
+
+    var startMs: Int64 { ref.startTimestampMs }
+
+    func covers(_ ms: Int64) -> Bool { startMs <= ms && ms < endMs }
+
+    /// Start, then mic before system, then row id.
+    static func listOrder(_ a: FollowBlock, _ b: FollowBlock) -> Bool {
+        if a.startMs != b.startMs { return a.startMs < b.startMs }
+        if a.sourceRank != b.sourceRank { return a.sourceRank < b.sourceRank }
+        return a.ref.id < b.ref.id
+    }
+
+    private var sourceRank: Int {
+        switch source {
+        case "mic": 0
+        case "system": 1
+        default: 2
+        }
+    }
+
+    /// Returns `removed` for a row that is gone or whose id now belongs to
+    /// another recording.
+    static func answer(for segment: AudioSegmentDetail?, ref: TranscriptRef) -> Answer {
+        guard let segment, ref.matches(segment) else { return .removed }
+        switch TranscriptBody.of(segment) {
+        case .text(let text): return .text(text)
+        case .noSpeech: return .noSpeech
+        case .notTranscribed: return .notTranscribed
+        }
+    }
+}
+
+/// What a block shows under its tag and time.
+enum BlockLine: Equatable, Sendable {
+    case text(String)
+    case note(String)
+}
+
+/// The text blocks of one Transcript window: the stored segments playback has
+/// reached, their text, and which ones sit at the play head.
+@MainActor
+@Observable
+final class TranscriptFollow {
+    static let loadingDelay: Duration = .seconds(1)
+
+    /// In list order.
+    private(set) var blocks: [FollowBlock]
+    private(set) var positionMs: Int64
+    private(set) var isPlaying = false
+    /// Blocks added at least `loadingDelay` ago. It only matters for those still waiting.
+    private(set) var overdue: Set<TranscriptRef> = []
+    let hitRef: TranscriptRef
+
+    @ObservationIgnored private let gate: TextFetchGate
+    @ObservationIgnored private let sleep: @MainActor (Duration) async -> Void
+    @ObservationIgnored private var known: Set<TranscriptRef>
+
+    init(
+        hit: AudioSegmentDetail, gate: TextFetchGate,
+        sleep: @escaping @MainActor (Duration) async -> Void = { try? await Task.sleep(for: $0) }
+    ) {
+        let ref = TranscriptRef(id: hit.id, startTimestampMs: hit.startTimestampMs)
+        hitRef = ref
+        blocks = [FollowBlock(ref: ref, endMs: hit.endTimestampMs, source: hit.source,
+                              answer: FollowBlock.answer(for: hit, ref: ref))]
+        known = [ref]
+        positionMs = hit.startTimestampMs
+        self.gate = gate
+        self.sleep = sleep
+    }
+
+    /// Adds the segments not listed yet. Nil adds none. An older daemon sends nil.
+    func merge(_ segments: [PlaybackSegment]?) {
+        var added: [TranscriptRef] = []
+        for segment in segments ?? [] {
+            let ref = TranscriptRef(id: segment.id, startTimestampMs: segment.startMs)
+            guard known.insert(ref).inserted else { continue }
+            blocks.append(FollowBlock(ref: ref, endMs: segment.endMs, source: segment.source, answer: nil))
+            added.append(ref)
+        }
+        guard !added.isEmpty else { return }
+        blocks.sort(by: FollowBlock.listOrder)
+        Task { [weak self, sleep] in
+            await sleep(Self.loadingDelay)
+            self?.overdue.formUnion(added)
+        }
+    }
+
+    func update(positionMs: Int64, isPlaying: Bool) {
+        if self.positionMs != positionMs { self.positionMs = positionMs }
+        if self.isPlaying != isPlaying { self.isPlaying = isPlaying }
+    }
+
+    func isVisible(_ block: FollowBlock) -> Bool {
+        if block.ref == hitRef { return true }
+        switch block.answer {
+        case .noSpeech: return false
+        case .some: return true
+        case nil: return block.covers(positionMs) && (overdue.contains(block.ref) || gate.isClosed)
+        }
+    }
+
+    var visibleBlocks: [FollowBlock] { blocks.filter(isVisible) }
+
+    /// The visible blocks at the play head, in list order.
+    var playing: [TranscriptRef] { visibleBlocks.filter { $0.covers(positionMs) }.map(\.ref) }
+
+    /// Where following goes back to: the first playing block, else the last
+    /// visible block that starts before the play head.
+    var resumeTarget: TranscriptRef? {
+        let visible = visibleBlocks
+        return (visible.first { $0.covers(positionMs) } ?? visible.last { $0.startMs <= positionMs })?.ref
+    }
+
+    func line(for block: FollowBlock) -> BlockLine {
+        switch block.answer {
+        case .text(let text): .text(text)
+        case .notTranscribed: .note("Not transcribed yet")
+        case .noSpeech: .note("No speech was found in this audio")
+        case .removed: .note("Transcript removed")
+        case .failed: .note("Couldn't load this text")
+        case nil: .note(gate.isClosed ? "Couldn't load this text. Open the transcript again to retry." : "Loading…")
+        }
+    }
+
+    /// The start time of `visible[index]`. It has its date when its day differs
+    /// from the day of the block above. The first block is compared with the
+    /// hit's day.
+    func startLabel(
+        at index: Int, in visible: [FollowBlock], timeZone: TimeZone = .current, locale: Locale = .current
+    ) -> String {
+        let ms = visible[index].startMs
+        let above = index > 0 ? visible[index - 1].startMs : hitRef.startTimestampMs
+        let dated = !Self.sameDay(ms, above, timeZone: timeZone)
+        return PlaybackTime.clockTime(ms, withDate: dated, timeZone: timeZone, locale: locale)
+    }
+
+    static func sameDay(_ a: Int64, _ b: Int64, timeZone: TimeZone) -> Bool {
+        var calendar = Calendar.current
+        calendar.timeZone = timeZone
+        return calendar.isDate(
+            Date(timeIntervalSince1970: Double(a) / 1000), inSameDayAs: Date(timeIntervalSince1970: Double(b) / 1000))
+    }
+
+    func setAnswer(_ answer: FollowBlock.Answer, for ref: TranscriptRef) {
+        guard let index = blocks.firstIndex(where: { $0.ref == ref }) else { return }
+        blocks[index].answer = answer
+    }
+}
+
+/// Whether a Transcript window's list follows the play head.
+struct FollowScroll: Equatable {
+    private(set) var following = true
+
+    mutating func userScrolled() { following = false }
+    mutating func resume() { following = true }
+
+    /// The phases a person's scroll goes through. A scroll made in code shows as
+    /// `animating` or no phase at all.
+    static func isUserScroll(_ phase: ScrollPhase) -> Bool {
+        switch phase {
+        case .tracking, .interacting, .decelerating: true
+        case .idle, .animating: false
+        }
     }
 }
