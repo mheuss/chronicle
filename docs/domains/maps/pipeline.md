@@ -2,7 +2,7 @@
 
 **Status:** Decided 2026-09-17, revised 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-06, revised 2026-12-08, revised 2026-12-09, revised 2026-12-10, revised 2026-12-24
 **Owns:** The daemon binary itself — the stage loops that move a captured item to storage, the contracts they run on, the counters they report through, and the process that wires them together.
-**Code:** `chronicle-daemon/src/pipeline.rs`, `chronicle-daemon/src/pipeline/`, `chronicle-daemon/src/main.rs`, `chronicle-daemon/src/instance_lock.rs`, `chronicle-daemon/src/logging.rs`, `chronicle-daemon/src/loop_watchdog.rs`, `chronicle-daemon/src/settings.rs`, `chronicle-daemon/src/drop_reporter.rs`, `chronicle-daemon/src/fault_hook.rs`, `chronicle-daemon/src/child_process.rs`, `chronicle-daemon/src/ocr_worker.rs`, `chronicle-daemon/src/qos.rs`, `chronicle-daemon/build.rs`
+**Code:** `chronicle-daemon/src/pipeline.rs`, `chronicle-daemon/src/pipeline/`, `chronicle-daemon/src/main.rs`, `chronicle-daemon/src/instance_lock.rs`, `chronicle-daemon/src/logging.rs`, `chronicle-daemon/src/loop_watchdog.rs`, `chronicle-daemon/src/settings.rs`, `chronicle-daemon/src/drop_reporter.rs`, `chronicle-daemon/src/fault_hook.rs`, `chronicle-daemon/src/child_process.rs`, `chronicle-daemon/src/ocr_worker.rs`, `chronicle-daemon/src/qos.rs`, `chronicle-daemon/src/limited_log.rs`, `chronicle-daemon/src/test_log.rs`, `chronicle-daemon/build.rs`
 
 ## Boundary
 
@@ -11,6 +11,8 @@
 - inside: crossing from a synchronous producer thread to the async runtime — `chronicle-daemon/src/pipeline.rs` — `bridge_audio_segments`
 - inside: counting what each stage dropped — `chronicle-daemon/src/pipeline/counters.rs` — `PipelineCounters`
 - inside: turning the real-time callbacks' drop counters into at most one log line per period, off the threads that count — `chronicle-daemon/src/drop_reporter.rs` — `run_reporter`
+- inside: limiting a log line that a failure can repeat for every item to one a minute, and logging its recovery — `chronicle-daemon/src/limited_log.rs` — `LimitedLog`
+- inside: keeping each test thread's log lines, so tests assert what was logged — `chronicle-daemon/src/test_log.rs` — `start`
 - inside: caching foreground-app lookups behind a clock so every frame does not pay for one — `chronicle-daemon/src/pipeline/metadata.rs` — `CachingAppMetadataProvider`
 - inside: constructing every domain and ordering startup and shutdown between them — `chronicle-daemon/src/main.rs` — `run`
 - inside: refusing to start while another daemon holds the data directory, and holding that claim until the runtime is gone — `chronicle-daemon/src/instance_lock.rs` — `run_holding`
@@ -37,6 +39,7 @@
 - chronicle-daemon/src/drop_reporter.rs
 - chronicle-daemon/src/fault_hook.rs
 - chronicle-daemon/src/instance_lock.rs
+- chronicle-daemon/src/limited_log.rs
 - chronicle-daemon/src/logging.rs
 - chronicle-daemon/src/loop_watchdog.rs
 - chronicle-daemon/src/main.rs
@@ -49,6 +52,7 @@
 - chronicle-daemon/src/pipeline/sinks.rs
 - chronicle-daemon/src/qos.rs
 - chronicle-daemon/src/settings.rs
+- chronicle-daemon/src/test_log.rs
 
 ## Depends On
 

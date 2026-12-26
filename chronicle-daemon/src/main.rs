@@ -6,6 +6,7 @@ mod drop_reporter;
 mod fault_hook;
 mod instance_lock;
 mod ipc_handler;
+mod limited_log;
 mod logging;
 mod loop_watchdog;
 mod media_presence;
@@ -24,6 +25,8 @@ mod session_lock;
 mod settings;
 mod span_recorder;
 mod stall_watch;
+#[cfg(test)]
+mod test_log;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};

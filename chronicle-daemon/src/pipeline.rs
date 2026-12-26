@@ -12,10 +12,54 @@ use chronicle_capture::{CapturedFrame, encode_heif};
 use chronicle_storage::{AudioSegmentMetadata, ScreenshotMetadata, Storage};
 use tokio::sync::mpsc;
 
+use crate::limited_log::LimitedLog;
 use crate::ocr_worker::{OcrClient, OcrFailure, Reply};
 use crate::pipeline::sinks::LiveOcr;
 
 const HEIF_QUALITY: f64 = 0.65;
+
+/// Limiters for the capture path's per-frame lines (ADR-029).
+pub struct PipelineLogs {
+    frame: LimitedLog,
+    staged_delete: LimitedLog,
+    ocr_full: LimitedLog,
+    ocr_closed: LimitedLog,
+}
+
+impl Default for PipelineLogs {
+    fn default() -> Self {
+        Self {
+            frame: LimitedLog::new(module_path!()),
+            staged_delete: LimitedLog::new(module_path!()),
+            ocr_full: LimitedLog::new(module_path!()),
+            ocr_closed: LimitedLog::new(module_path!()),
+        }
+    }
+}
+
+/// A failure's cause for a log line. A storage error's own text can hold a path.
+fn cause(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<chronicle_storage::StorageError>() {
+        Some(storage) => storage.for_log(),
+        None => e.to_string(),
+    }
+}
+
+/// Logs one frame's outcome through the frame limiter.
+fn note_frame(logs: &PipelineLogs, display_id: u32, timestamp: i64, result: &anyhow::Result<()>) {
+    match result {
+        Ok(()) => logs
+            .frame
+            .recovered(format_args!("frames are stored again")),
+        Err(e) => logs.frame.failed(
+            log::Level::Error,
+            format_args!(
+                "Failed to process frame (display={display_id}, ts={timestamp}): {}",
+                cause(e)
+            ),
+        ),
+    }
+}
 
 /// Receive captured frames, encode to HEIF, store metadata in the database,
 /// and forward (row_id, image_path) to the OCR task.
@@ -33,25 +77,21 @@ pub async fn capture_store_loop<M>(
     use std::sync::atomic::Ordering;
 
     while let Some(frame) = frame_rx.recv().await {
-        if let Err(e) = process_frame(
+        let result = process_frame(
             &storage,
             &frame,
             ocr.as_ref(),
             meta.as_ref(),
             counters.as_ref(),
         )
-        .await
-        {
+        .await;
+        if result.is_err() {
             // Counted here so every `process_frame` failure edge
             // (allocate_path, encode_heif, harden_file, DB insert) is
             // reflected in `capture.frames_failed`, not just the DB path.
             counters.frames_failed.fetch_add(1, Ordering::Relaxed);
-            log::error!(
-                "Failed to process frame (display={}, ts={}): {e}",
-                frame.display_id,
-                frame.timestamp
-            );
         }
+        note_frame(&counters.logs, frame.display_id, frame.timestamp, &result);
     }
     #[cfg(debug_assertions)]
     if crate::fault_hook::take(crate::fault_hook::HANG_STOP_JOIN) {
@@ -85,11 +125,18 @@ where
 
     // Harden file permissions (encode_heif writes directly, bypassing MediaManager)
     if let Err(e) = storage.media_manager().harden_file(&image_path) {
-        if let Err(del_err) = storage.media_manager().delete_file(&image_path) {
-            log::error!(
-                "failed to harden {} and cleanup also failed: {del_err}",
-                image_path.display()
-            );
+        match storage.media_manager().delete_file(&image_path) {
+            Ok(_) => counters
+                .logs
+                .staged_delete
+                .recovered(format_args!("staged screenshots are deleted again")),
+            Err(del_err) => counters.logs.staged_delete.failed(
+                log::Level::Error,
+                format_args!(
+                    "failed to harden a new screenshot, and failed to delete it: {}",
+                    del_err.for_log()
+                ),
+            ),
         }
         return Err(e.into());
     }
@@ -129,7 +176,16 @@ where
     let row_id = match sink.insert(record).await {
         Ok(id) => id,
         Err(e) => {
-            sink.delete_file(&image_path);
+            match sink.delete_file(&image_path) {
+                Ok(()) => counters
+                    .logs
+                    .staged_delete
+                    .recovered(format_args!("staged screenshots are deleted again")),
+                Err(del) => counters.logs.staged_delete.failed(
+                    log::Level::Warn,
+                    format_args!("failed to delete a staged screenshot: {}", del.for_log()),
+                ),
+            }
             // `frames_failed` is incremented in the caller
             // (`capture_store_loop`) so that earlier failures (encode,
             // harden, path allocation) are counted on the same edge.
@@ -142,16 +198,24 @@ where
     match ocr.try_enqueue(OcrJob { row_id, image_path }) {
         OcrEnqueueResult::Enqueued => {
             counters.ocr_enqueued.fetch_add(1, Ordering::Relaxed);
+            counters
+                .logs
+                .ocr_full
+                .recovered(format_args!("the OCR queue takes jobs again"));
         }
         OcrEnqueueResult::ChannelFull => {
             let n = counters.ocr_dropped.fetch_add(1, Ordering::Relaxed) + 1;
-            if n.is_multiple_of(100) {
-                log::warn!("OCR channel full; shedding load (total drops: {n})");
-            }
+            counters.logs.ocr_full.failed(
+                log::Level::Warn,
+                format_args!("OCR channel full; shedding load (total drops: {n})"),
+            );
         }
         OcrEnqueueResult::ChannelClosed => {
-            counters.ocr_dropped.fetch_add(1, Ordering::Relaxed);
-            log::warn!("OCR channel closed; enqueue dropped");
+            let n = counters.ocr_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            counters.logs.ocr_closed.failed(
+                log::Level::Warn,
+                format_args!("OCR channel closed; enqueue dropped (total drops: {n})"),
+            );
         }
     }
     Ok(())
@@ -1661,18 +1725,27 @@ done"#,
     struct FakeSink {
         insert_returns: std::sync::Mutex<Option<anyhow::Result<i64>>>,
         deletes: std::sync::Mutex<Vec<PathBuf>>,
+        delete_fails: bool,
     }
     impl FakeSink {
         fn ok(id: i64) -> Self {
             Self {
                 insert_returns: std::sync::Mutex::new(Some(Ok(id))),
                 deletes: std::sync::Mutex::new(Vec::new()),
+                delete_fails: false,
             }
         }
         fn failing() -> Self {
             Self {
                 insert_returns: std::sync::Mutex::new(Some(Err(anyhow::anyhow!("db down")))),
                 deletes: std::sync::Mutex::new(Vec::new()),
+                delete_fails: false,
+            }
+        }
+        fn failing_with_undeletable_file() -> Self {
+            Self {
+                delete_fails: true,
+                ..Self::failing()
             }
         }
         fn deletes(&self) -> Vec<PathBuf> {
@@ -1691,8 +1764,14 @@ done"#,
                 .take()
                 .unwrap_or_else(|| Err(anyhow::anyhow!("no prepared result")))
         }
-        fn delete_file(&self, path: &std::path::Path) {
+        fn delete_file(&self, path: &std::path::Path) -> chronicle_storage::Result<()> {
             self.deletes.lock().unwrap().push(path.to_path_buf());
+            if self.delete_fails {
+                let e =
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "/staging/a.heif");
+                return Err(chronicle_storage::StorageError::Io(e));
+            }
+            Ok(())
         }
     }
 
@@ -1728,6 +1807,155 @@ done"#,
             phash: None,
             resolution: None,
         }
+    }
+
+    fn path_error() -> anyhow::Error {
+        let e = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "/Users/x/a.heif");
+        chronicle_storage::StorageError::Io(e).into()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_frame_failure_logs_once_then_its_recovery() {
+        let logs = PipelineLogs::default();
+        let log = crate::test_log::start();
+        for i in 0..200 {
+            note_frame(&logs, 1, i, &Err(path_error()));
+        }
+        note_frame(&logs, 1, 200, &Ok(()));
+        let lines = log.take();
+        let errors =
+            crate::test_log::matching(&lines, log::Level::Error, "Failed to process frame");
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        assert_eq!(errors[0].target, "chronicle_daemon::pipeline");
+        let infos = crate::test_log::matching(&lines, log::Level::Info, "frames are stored again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_staged_delete_failure_logs_once_without_a_path() {
+        use crate::pipeline::counters::PipelineCounters;
+        let counters = PipelineCounters::new();
+        let sink = FakeSink::failing_with_undeletable_file();
+        let ocr = FakeOcr(crate::pipeline::sinks::OcrEnqueueResult::Enqueued);
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            let _ = insert_and_enqueue(
+                sample_metadata(),
+                "/staging/a.heif".into(),
+                &sink,
+                &ocr,
+                &counters,
+            )
+            .await;
+        }
+        let ok = FakeSink::failing();
+        let _ = insert_and_enqueue(
+            sample_metadata(),
+            "/staging/a.heif".into(),
+            &ok,
+            &ocr,
+            &counters,
+        )
+        .await;
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "staged screenshot");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert!(!warns[0].text.contains('/'), "{}", warns[0].text);
+        assert_eq!(
+            crate::test_log::matching(
+                &lines,
+                log::Level::Info,
+                "staged screenshots are deleted again"
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ocr_shedding_logs_its_first_drop_then_once_a_period() {
+        use crate::pipeline::counters::PipelineCounters;
+        use crate::pipeline::sinks::OcrEnqueueResult;
+        let counters = PipelineCounters::new();
+        let full = FakeOcr(OcrEnqueueResult::ChannelFull);
+        let log = crate::test_log::start();
+        for _ in 0..250 {
+            insert_and_enqueue(
+                sample_metadata(),
+                "/s/a.heif".into(),
+                &FakeSink::ok(1),
+                &full,
+                &counters,
+            )
+            .await
+            .unwrap();
+        }
+        tokio::time::advance(crate::limited_log::PERIOD).await;
+        insert_and_enqueue(
+            sample_metadata(),
+            "/s/a.heif".into(),
+            &FakeSink::ok(1),
+            &full,
+            &counters,
+        )
+        .await
+        .unwrap();
+        let open = FakeOcr(OcrEnqueueResult::Enqueued);
+        insert_and_enqueue(
+            sample_metadata(),
+            "/s/a.heif".into(),
+            &FakeSink::ok(1),
+            &open,
+            &counters,
+        )
+        .await
+        .unwrap();
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "OCR channel full");
+        assert_eq!(warns.len(), 2, "{lines:#?}");
+        assert!(
+            warns[0].text.contains("total drops: 1"),
+            "{}",
+            warns[0].text
+        );
+        assert!(
+            warns[1].text.contains("249 more since the last line"),
+            "{}",
+            warns[1].text
+        );
+        assert_eq!(
+            crate::test_log::matching(&lines, log::Level::Info, "the OCR queue takes jobs again")
+                .len(),
+            1
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_ocr_channel_logs_once() {
+        use crate::pipeline::counters::PipelineCounters;
+        let counters = PipelineCounters::new();
+        let closed = FakeOcr(crate::pipeline::sinks::OcrEnqueueResult::ChannelClosed);
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            insert_and_enqueue(
+                sample_metadata(),
+                "/s/a.heif".into(),
+                &FakeSink::ok(1),
+                &closed,
+                &counters,
+            )
+            .await
+            .unwrap();
+        }
+        let lines = log.take();
+        assert_eq!(
+            crate::test_log::matching(&lines, log::Level::Warn, "OCR channel closed").len(),
+            1,
+            "{lines:#?}"
+        );
+        crate::test_log::assert_no_path(&lines);
     }
 
     #[tokio::test]
