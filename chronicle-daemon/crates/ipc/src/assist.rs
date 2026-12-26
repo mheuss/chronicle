@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::HelloTag;
 
-/// The first line on `assist.sock`. It has no `Debug`, so nothing can print
-/// the token.
+/// The first line on `assist.sock`. It has no `Debug`, so formatting the
+/// hello can't print the token.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct AssistHello {
     #[serde(rename = "type")]
@@ -42,7 +42,7 @@ impl AssistErrorCode {
             Self::Expired => {
                 "This assistant's access expired after 30 days without use. Renew it in Chronicle's settings."
             }
-            Self::Locked => "Chronicle doesn't share anything while the screen is locked.",
+            Self::Locked => "This assistant can't read while the screen is locked.",
             Self::SourceOff => {
                 "This assistant isn't allowed to read the history this request asks for."
             }
