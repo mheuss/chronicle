@@ -925,7 +925,7 @@ mod tests {
         let samples: Vec<f32> = (0..48_000)
             .map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.2)
             .collect();
-        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+        OggOpusEncoder::new(24_000, opus::Application::Voip)
             .encode_to_file(&samples, &path)
             .unwrap();
 
@@ -973,7 +973,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("seg.opus");
         let samples = vec![0.1f32; 48_000];
-        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+        OggOpusEncoder::new(24_000, opus::Application::Voip)
             .encode_to_file(&samples, &path)
             .unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
@@ -1002,7 +1002,7 @@ mod tests {
         let samples: Vec<f32> = (0..48_000)
             .map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.2)
             .collect();
-        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+        OggOpusEncoder::new(24_000, opus::Application::Voip)
             .encode_to_file(&samples, &path)
             .unwrap();
 
@@ -1032,7 +1032,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("empty.opus");
         // Zero samples → a headers-only stream (OpusHead + OpusTags, no audio).
-        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+        OggOpusEncoder::new(24_000, opus::Application::Voip)
             .encode_to_file(&[], &path)
             .unwrap();
         let pcm = decode_opus_16k_mono(&path).unwrap();
@@ -1099,7 +1099,7 @@ mod tests {
         // bitrate (AudioConfig::default().bitrate), then decode like the
         // pipeline does.
         let opus = dir.path().join("tts.opus");
-        OggOpusEncoder::new(1, 64_000, opus::Application::Voip)
+        OggOpusEncoder::new(64_000, opus::Application::Voip)
             .encode_to_file(&samples, &opus)
             .unwrap();
         let pcm = decode_opus_16k_mono(&opus).unwrap();
@@ -1301,7 +1301,7 @@ mod tests {
         let samples: Vec<f32> = (0..24_137)
             .map(|i| (i as f32 * 200.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.2)
             .collect();
-        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+        OggOpusEncoder::new(24_000, opus::Application::Voip)
             .encode_to_file(&samples, &path)
             .unwrap();
         let pcm = decode_opus_16k_mono(&path).unwrap();

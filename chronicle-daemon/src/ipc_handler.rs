@@ -2307,7 +2307,7 @@ mod tests {
         let path = dir.join("audio").join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let samples = vec![0.05f32; 48_000 * seconds];
-        chronicle_audio::OggOpusEncoder::new(1, 64_000, opus::Application::Voip)
+        chronicle_audio::OggOpusEncoder::new(64_000, opus::Application::Voip)
             .encode_to_file(&samples, &path)
             .unwrap();
         path.to_string_lossy().into_owned()
@@ -2463,7 +2463,7 @@ mod tests {
         let samples: Vec<f32> = (skip..skip + 48_000 * seconds)
             .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0 + 1.0).sin() * 0.2)
             .collect();
-        chronicle_audio::OggOpusEncoder::new(1, 64_000, opus::Application::Voip)
+        chronicle_audio::OggOpusEncoder::new(64_000, opus::Application::Voip)
             .encode_to_file(&samples, &path)
             .unwrap();
         path.to_string_lossy().into_owned()
@@ -2472,7 +2472,7 @@ mod tests {
     fn write_samples(dir: &std::path::Path, name: &str, samples: &[f32]) -> String {
         let path = dir.join("audio").join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        chronicle_audio::OggOpusEncoder::new(1, 64_000, opus::Application::Voip)
+        chronicle_audio::OggOpusEncoder::new(64_000, opus::Application::Voip)
             .encode_to_file(samples, &path)
             .unwrap();
         path.to_string_lossy().into_owned()
