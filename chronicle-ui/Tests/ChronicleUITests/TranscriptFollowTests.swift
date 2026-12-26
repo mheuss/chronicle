@@ -81,6 +81,21 @@ struct TextFetchGateTests {
         #expect(b.starts == 1)
     }
 
+    @Test func aStartThatReleasesAtOnceHandsTheSlotOn() {
+        let gate = TextFetchGate()
+        let a = GateCaller(gate), quick = GateCaller(gate), c = GateCaller(gate)
+        a.ask()
+        gate.ask(quick.id, isPlaying: { false }, start: {
+            quick.starts += 1
+            gate.release()
+        })
+        c.ask()
+        gate.release()
+        #expect(quick.starts == 1)
+        #expect(c.starts == 1)
+        #expect(gate.busy)
+    }
+
     @Test func twoTimeoutsInARowCloseTheGate() {
         let gate = TextFetchGate()
         let a = GateCaller(gate)
@@ -170,7 +185,7 @@ struct TranscriptFollowBlockTests {
         gate: TextFetchGate = TextFetchGate(), sleep: @escaping @MainActor (Duration) async -> Void = { _ in }
     ) -> TranscriptFollow {
         TranscriptFollow(hit: Made.detail(hit, text: hitText, transcribed: transcribed),
-                         gate: gate, sleep: sleep)
+                         gate: gate, fetch: { _ in nil }, isConnected: { false }, sleep: sleep)
     }
 
     @Test func mergeSortsAcrossSourcesAndDropsDuplicates() {
@@ -228,7 +243,7 @@ struct TranscriptFollowBlockTests {
         #expect(f.line(for: block) == .note("Loading…"))
     }
 
-    @Test func aClosedGateShowsThePlayHeadBlockAsNotLoadedYet() {
+    @Test func aClosedGateShowsThePlayHeadBlockAsNotLoadedYet() async {
         let gate = TextFetchGate()
         gate.record(.failure(IPCError.replyTimedOut))
         gate.record(.failure(IPCError.replyTimedOut))
@@ -238,6 +253,7 @@ struct TranscriptFollowBlockTests {
         f.merge([other])
         let block = f.visibleBlocks.first { $0.ref == Made.ref(other) }
         #expect(block.map(f.line(for:)) == .note("Couldn't load this text. Open the transcript again to retry."))
+        await hold.release()
     }
 
     @Test func theHitBlockAlwaysShows() {
@@ -270,6 +286,7 @@ struct TranscriptFollowBlockTests {
         #expect(f.playing == [Made.ref(Made.hit)])
         f.update(positionMs: Made.start + 20_000, isPlaying: true)
         #expect(f.playing == [Made.ref(Made.hit), Made.ref(system)])
+        #expect(f.resumeTarget == Made.ref(Made.hit))
         f.update(positionMs: Made.start + 40_000, isPlaying: true)
         #expect(f.playing == [])
         #expect(f.resumeTarget == Made.ref(system))
@@ -338,5 +355,199 @@ struct TranscriptFollowBlockTests {
     func onlyUserPhasesCountAsUserScrolls(phase: ScrollPhase, user: Bool) {
         let counted = FollowScroll.isUserScroll(phase)
         if user { #expect(counted) } else { #expect(!counted) }
+    }
+}
+
+@MainActor
+final class FakeTexts {
+    var calls: [Int64] = []
+    /// Replies for each id, used in order.
+    var replies: [Int64: [Result<AudioSegmentDetail?, any Error>]] = [:]
+    var holds: [Int64: HeldRead] = [:]
+    var connected = true
+
+    func fetch(_ id: Int64) async throws -> AudioSegmentDetail? {
+        calls.append(id)
+        if let hold = holds[id] { await hold.wait() }
+        guard let reply = replies[id]?.first else {
+            Issue.record("no reply queued for \(id)")
+            throw CancellationError()
+        }
+        replies[id]?.removeFirst()
+        return try reply.get()
+    }
+}
+
+enum ReplyKind: CaseIterable, Sendable {
+    case text, noSpeech, notTranscribed, missing, otherRecording, refused
+}
+
+@Suite("Transcript follow fetches", .watchdog)
+@MainActor
+struct TranscriptFollowFetchTests {
+    func follow(
+        _ texts: FakeTexts, gate: TextFetchGate = TextFetchGate(),
+        sleep: @escaping @MainActor (Duration) async -> Void = { _ in }
+    ) -> TranscriptFollow {
+        TranscriptFollow(hit: Made.detail(Made.hit), gate: gate,
+                         fetch: { try await texts.fetch($0) },
+                         isConnected: { texts.connected }, sleep: sleep)
+    }
+
+    @Test func fetchesStartNearestThePlayHead() async {
+        let texts = FakeTexts()
+        let before = Made.segment(2, Made.start - 60_000)
+        let atHead = Made.segment(3, Made.start + 30_000, "system")
+        let after = Made.segment(4, Made.start + 60_000)
+        for s in [before, atHead, after] { texts.replies[s.id] = [.success(Made.detail(s))] }
+        let hold = HeldRead()
+        texts.holds[atHead.id] = hold
+        let f = follow(texts)
+        f.update(positionMs: Made.start + 35_000, isPlaying: true)
+        f.merge([before, atHead, after])
+        #expect(await waitUntil { texts.calls == [3] })
+        await hold.release()
+        #expect(await waitUntil { texts.calls == [3, 4, 2] })
+    }
+
+    @Test("each reply kind sets its answer", arguments: ReplyKind.allCases)
+    func eachReplyKindSetsItsAnswer(kind: ReplyKind) async {
+        let texts = FakeTexts()
+        let s = Made.segment(2, Made.start + 30_000)
+        let expected: FollowBlock.Answer
+        switch kind {
+        case .text:
+            texts.replies[s.id] = [.success(Made.detail(s, text: "made-up words"))]
+            expected = .text("made-up words")
+        case .noSpeech:
+            texts.replies[s.id] = [.success(Made.detail(s, text: nil, transcribed: true))]
+            expected = .noSpeech
+        case .notTranscribed:
+            texts.replies[s.id] = [.success(Made.detail(s, text: nil, transcribed: false))]
+            expected = .notTranscribed
+        case .missing:
+            texts.replies[s.id] = [.success(nil)]
+            expected = .removed
+        case .otherRecording:
+            texts.replies[s.id] = [.success(Made.detail(Made.segment(2, Made.start + 999_000)))]
+            expected = .removed
+        case .refused:
+            texts.replies[s.id] = [.failure(IPCError.daemonError("no", code: nil))]
+            expected = .failed
+        }
+        let f = follow(texts)
+        f.merge([s])
+        #expect(await waitUntil { f.blocks.first { $0.ref == Made.ref(s) }?.answer == expected })
+    }
+
+    @Test func aTimeoutLeavesTheBlockWaitingAndRetries() async {
+        let texts = FakeTexts()
+        let s = Made.segment(2, Made.start + 30_000)
+        texts.replies[s.id] = [.failure(IPCError.replyTimedOut), .success(Made.detail(s))]
+        let gate = TextFetchGate()
+        let f = follow(texts, gate: gate)
+        f.merge([s])
+        #expect(await waitUntil { f.blocks.first { $0.ref == Made.ref(s) }?.answer == .text("made-up words") })
+        #expect(texts.calls == [2, 2])
+        #expect(gate.timeouts == 0)
+    }
+
+    @Test func twoTimeoutsStopFetchesUntilAFirstFetchReply() async {
+        let texts = FakeTexts(), otherTexts = FakeTexts()
+        let s = Made.segment(2, Made.start + 30_000)
+        let o = Made.segment(5, Made.start + 30_000, "system")
+        let gate = TextFetchGate()
+        texts.replies[s.id] = [.failure(IPCError.replyTimedOut), .failure(IPCError.replyTimedOut)]
+        let f = follow(texts, gate: gate)
+        let other = follow(otherTexts, gate: gate)
+        f.merge([s])
+        #expect(await waitUntil { gate.isClosed && !gate.busy })
+        other.merge([o])
+        f.connectionChanged(true)
+        f.update(positionMs: Made.start + 31_000, isPlaying: true)
+        f.update(positionMs: Made.start + 90_000, isPlaying: true)
+        gate.windowFetched(.success(nil), isFirst: false)
+        #expect(gate.isClosed)
+        #expect(texts.calls.count == 2)
+        #expect(otherTexts.calls.isEmpty)
+        texts.replies[s.id] = [.success(Made.detail(s))]
+        otherTexts.replies[o.id] = [.success(Made.detail(o))]
+        gate.windowFetched(.success(nil), isFirst: true)
+        #expect(await waitUntil { f.blocks.first { $0.ref == Made.ref(s) }?.answer == .text("made-up words") })
+        #expect(await waitUntil { other.blocks.first { $0.ref == Made.ref(o) }?.answer == .text("made-up words") })
+        #expect(texts.calls.count == 3)
+    }
+
+    @Test func aConnectionLossWaitsForTheConnectionWithoutUsingATry() async {
+        let texts = FakeTexts()
+        let s = Made.segment(2, Made.start + 30_000)
+        let gate = TextFetchGate()
+        texts.replies[s.id] = [.failure(IPCError.connectionClosed)]
+        let retry = HeldRead()
+        let woke = DurationLog()
+        let f = follow(texts, gate: gate, sleep: { duration in
+            await retry.wait()
+            woke.durations.append(duration)
+        })
+        f.merge([s])
+        #expect(await waitUntil { texts.calls.count == 1 && !gate.busy })
+        #expect(texts.calls.count == 1)
+        #expect(gate.timeouts == 0)
+        texts.replies[s.id] = [.success(Made.detail(s))]
+        f.connectionChanged(true)
+        #expect(await waitUntil { f.blocks.first { $0.ref == Made.ref(s) }?.answer == .text("made-up words") })
+        await retry.release()
+        #expect(await waitUntil { woke.durations.count == 2 })
+        #expect(texts.calls.count == 2)
+    }
+
+    @Test func aReplyAfterASeekIsKept() async {
+        let texts = FakeTexts()
+        let s = Made.segment(2, Made.start + 30_000)
+        let hold = HeldRead()
+        texts.holds[s.id] = hold
+        texts.replies[s.id] = [.success(Made.detail(s))]
+        let f = follow(texts)
+        f.merge([s])
+        #expect(await waitUntil { texts.calls == [2] })
+        f.update(positionMs: Made.start + 3_600_000, isPlaying: true)
+        await hold.release()
+        #expect(await waitUntil { f.blocks.first { $0.ref == Made.ref(s) }?.answer == .text("made-up words") })
+    }
+
+    @Test func aClosedWindowAsksNoMore() async {
+        let texts = FakeTexts()
+        let gate = TextFetchGate()
+        let other = GateCaller(gate)
+        other.ask()
+        let f = follow(texts, gate: gate)
+        f.merge([Made.segment(2, Made.start + 30_000)])
+        f.close()
+        gate.release()
+        #expect(texts.calls.isEmpty)
+        #expect(!gate.busy)
+    }
+
+    @Test func aWindowClosedMidFetchReleasesTheSlotOnce() async {
+        let texts = FakeTexts()
+        let s = Made.segment(2, Made.start + 30_000)
+        let hold = HeldRead()
+        texts.holds[s.id] = hold
+        texts.replies[s.id] = [.success(Made.detail(s))]
+        let gate = TextFetchGate()
+        let f = follow(texts, gate: gate)
+        f.merge([s])
+        #expect(await waitUntil { texts.calls == [2] })
+        let other = GateCaller(gate)
+        other.ask()
+        #expect(other.starts == 0)
+        f.close()
+        await hold.release()
+        #expect(await waitUntil { other.starts == 1 })
+        #expect(gate.busy)
+        gate.release()
+        #expect(!gate.busy)
+        #expect(other.starts == 1)
+        #expect(texts.calls == [2])
     }
 }

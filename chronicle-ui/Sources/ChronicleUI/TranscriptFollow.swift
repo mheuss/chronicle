@@ -164,9 +164,17 @@ final class TranscriptFollow {
     @ObservationIgnored private let gate: TextFetchGate
     @ObservationIgnored private let sleep: @MainActor (Duration) async -> Void
     @ObservationIgnored private var known: Set<TranscriptRef>
+    @ObservationIgnored private let fetch: @MainActor (Int64) async throws -> AudioSegmentDetail?
+    @ObservationIgnored private let isConnected: @MainActor () -> Bool
+    @ObservationIgnored private var asking = false
+    @ObservationIgnored private var inFlight: TranscriptRef?
+    @ObservationIgnored private var closed = false
+    @ObservationIgnored private var lossRetryPending = false
 
     init(
         hit: AudioSegmentDetail, gate: TextFetchGate,
+        fetch: @escaping @MainActor (Int64) async throws -> AudioSegmentDetail?,
+        isConnected: @escaping @MainActor () -> Bool,
         sleep: @escaping @MainActor (Duration) async -> Void = { try? await Task.sleep(for: $0) }
     ) {
         let ref = TranscriptRef(id: hit.id, startTimestampMs: hit.startTimestampMs)
@@ -177,6 +185,8 @@ final class TranscriptFollow {
         positionMs = hit.startTimestampMs
         self.gate = gate
         self.sleep = sleep
+        self.fetch = fetch
+        self.isConnected = isConnected
     }
 
     /// Adds the segments not listed yet. Nil adds none. An older daemon sends nil.
@@ -194,6 +204,7 @@ final class TranscriptFollow {
             await sleep(Self.loadingDelay)
             self?.overdue.formUnion(added)
         }
+        askForSlot()
     }
 
     func update(positionMs: Int64, isPlaying: Bool) {
@@ -250,6 +261,96 @@ final class TranscriptFollow {
         calendar.timeZone = timeZone
         return calendar.isDate(
             Date(timeIntervalSince1970: Double(a) / 1000), inSameDayAs: Date(timeIntervalSince1970: Double(b) / 1000))
+    }
+
+    static let lossRetryDelay: Duration = .seconds(1)
+
+    func connectionChanged(_ connected: Bool) {
+        if connected { askForSlot() }
+    }
+
+    /// Takes this window out of the gate's list. A fetch in flight still
+    /// releases the slot when it ends.
+    func close() {
+        closed = true
+        gate.leave(ObjectIdentifier(self))
+    }
+
+    /// The first waiting block at or after the play head, else the nearest
+    /// one before it.
+    private func nextWaiting() -> FollowBlock? {
+        let waiting = blocks.filter { $0.answer == nil && $0.ref != inFlight }
+        return waiting.first { $0.endMs > positionMs } ?? waiting.last
+    }
+
+    private func askForSlot() {
+        guard !closed, !asking, inFlight == nil, isConnected(), nextWaiting() != nil else { return }
+        asking = true
+        let gate = gate
+        gate.ask(
+            ObjectIdentifier(self),
+            isPlaying: { [weak self] in self?.isPlaying ?? false },
+            start: { [weak self] in
+                guard let self else {
+                    gate.release()
+                    return
+                }
+                self.asking = false
+                self.startFetch()
+            })
+    }
+
+    private func startFetch() {
+        guard !closed, isConnected(), let block = nextWaiting() else {
+            gate.release()
+            return
+        }
+        let ref = block.ref
+        inFlight = ref
+        let fetch = fetch, gate = gate
+        Task { [weak self] in
+            let result: Result<AudioSegmentDetail?, any Error>
+            do {
+                result = .success(try await fetch(ref.id))
+            } catch {
+                result = .failure(error)
+            }
+            gate.record(result)
+            self?.finish(ref, result)
+            gate.release()
+        }
+    }
+
+    /// A timeout leaves the block waiting. The model asks again at once. The gate's
+    /// count stops that after `TextFetchGate.maxTimeouts`.
+    private func finish(_ ref: TranscriptRef, _ result: Result<AudioSegmentDetail?, any Error>) {
+        inFlight = nil
+        switch result {
+        case .success(let segment):
+            setAnswer(FollowBlock.answer(for: segment, ref: ref), for: ref)
+        case .failure(let error as IPCError) where error == .replyTimedOut:
+            break
+        case .failure(let error as IPCError) where error.isConnectionLoss:
+            retryAfterLoss()
+            return
+        case .failure:
+            setAnswer(.failed, for: ref)
+        }
+        askForSlot()
+    }
+
+    /// Waits `lossRetryDelay` before asking again. This avoids a burst of asks
+    /// while the session is still going down. `connectionChanged(true)` asks
+    /// sooner.
+    private func retryAfterLoss() {
+        guard !lossRetryPending else { return }
+        lossRetryPending = true
+        Task { [weak self, sleep] in
+            await sleep(Self.lossRetryDelay)
+            guard let self else { return }
+            self.lossRetryPending = false
+            self.askForSlot()
+        }
     }
 
     func setAnswer(_ answer: FollowBlock.Answer, for ref: TranscriptRef) {
