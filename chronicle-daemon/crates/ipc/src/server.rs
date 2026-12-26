@@ -158,9 +158,10 @@ pub trait LineProtocol: Send + Sync + 'static {
 }
 
 /// Read the first line, at most `max_hello_len` bytes within `deadline`, and
-/// return it without its newline, or `None` when no whole line came in time. It reads from the buffered reader the request
-/// loop reuses, and it sets the `Take` limit to `max_line` before it returns, so
-/// a byte after the hello is not lost.
+/// return it without its newline. It returns `None` when the read times out,
+/// fails, gets no bytes, or is cut at the limit. It reads from the buffered
+/// reader the request loop reuses, and it sets the `Take` limit to `max_line`
+/// before it returns, so a byte after the hello is not lost.
 async fn read_hello<R: AsyncRead + Unpin>(
     reader: &mut BufReader<tokio::io::Take<R>>,
     deadline: Duration,
