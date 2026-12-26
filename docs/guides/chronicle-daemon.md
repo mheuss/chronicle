@@ -75,9 +75,10 @@ flowchart TD
 4. `instance_lock::acquire()` — takes an exclusive lock on `chronicle.lock` in
    the data directory, before the Tokio runtime exists. Exits with status 0 and
    "another chronicle-daemon is already running" if another daemon holds it.
-5. `checked_socket_path()` — fails startup when `ipc.sock` or `assist.sock`
-   under the data root would be longer than the 103 bytes a Unix socket
-   address holds. `assist.sock` is the longer name, so its path decides.
+5. `checked_socket_path()` — fails startup when `ipc.sock` under the data
+   root would be longer than the 103 bytes a Unix socket address holds.
+   `assist.sock` checks its own path when it starts. A path too long for it
+   leaves only that socket closed, with one warning.
 6. `permissions::preflight()` — reads Screen Recording and Microphone and
    logs both. `run` seeds the supervisor's `sr_denied` gate from that read.
    The daemon keeps running and serves search. Capture

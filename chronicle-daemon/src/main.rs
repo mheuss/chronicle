@@ -673,20 +673,19 @@ const MAX_SOCKET_PATH_BYTES: usize = 103;
 
 const SOCKET_NAME: &str = "ipc.sock";
 
-/// [`SOCKET_NAME`] under `base_dir`, once both sockets' paths fit; `assist.sock`
-/// is the longer. A longer path would fail only at `bind`, after the preflight
-/// and storage open, and without naming the limit.
+/// [`SOCKET_NAME`] under `base_dir`. A longer path would fail only at `bind`,
+/// after the preflight and storage open, and without naming the limit.
+/// `assist.sock` checks its own length when it starts, and a path too long for
+/// it leaves only that socket closed.
 fn checked_socket_path(base_dir: &std::path::Path) -> Result<std::path::PathBuf> {
-    for name in [SOCKET_NAME, assist::socket::ASSIST_SOCKET_NAME] {
-        let path = base_dir.join(name);
-        let len = path.as_os_str().len();
-        anyhow::ensure!(
-            len <= MAX_SOCKET_PATH_BYTES,
-            "socket path {} is {len} bytes, over the {MAX_SOCKET_PATH_BYTES}-byte limit",
-            path.display()
-        );
-    }
-    Ok(base_dir.join(SOCKET_NAME))
+    let path = base_dir.join(SOCKET_NAME);
+    let len = path.as_os_str().len();
+    anyhow::ensure!(
+        len <= MAX_SOCKET_PATH_BYTES,
+        "socket path {} is {len} bytes, over the {MAX_SOCKET_PATH_BYTES}-byte limit",
+        path.display()
+    );
+    Ok(path)
 }
 
 /// `AlreadyRunning` is a clean exit. Under launchd's
@@ -2405,11 +2404,10 @@ mod tests {
         assert_eq!(std::time::Duration::from_secs(secs), super::EXIT_TIMEOUT);
     }
 
-    /// A base whose `assist.sock` path, the longer of the two, is `total` bytes.
     fn base_for_socket_len(total: usize) -> std::path::PathBuf {
-        let name = crate::assist::socket::ASSIST_SOCKET_NAME;
-        let base = std::path::PathBuf::from(format!("/{}", "a".repeat(total - 2 - name.len())));
-        assert_eq!(base.join(name).as_os_str().len(), total);
+        let name_len = 1 + SOCKET_NAME.len();
+        let base = std::path::PathBuf::from(format!("/{}", "a".repeat(total - 1 - name_len)));
+        assert_eq!(base.join(SOCKET_NAME).as_os_str().len(), total);
         base
     }
 
@@ -2512,12 +2510,7 @@ mod tests {
         let base = base_for_socket_len(104);
         let err = checked_socket_path(&base).unwrap_err().to_string();
         assert!(
-            err.contains(
-                &base
-                    .join(crate::assist::socket::ASSIST_SOCKET_NAME)
-                    .display()
-                    .to_string()
-            ),
+            err.contains(&base.join(SOCKET_NAME).display().to_string()),
             "{err}"
         );
         assert!(err.contains("is 104 bytes"), "{err}");
@@ -2525,13 +2518,16 @@ mod tests {
     }
 
     #[test]
-    fn the_check_measures_the_longer_assist_socket_path() {
-        let base = base_for_socket_len(104);
+    fn the_check_passes_a_root_too_long_only_for_assist_sock() {
+        let base = base_for_socket_len(MAX_SOCKET_PATH_BYTES);
         assert!(
-            base.join(SOCKET_NAME).as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
-            "ipc.sock alone fits"
+            base.join(crate::assist::socket::ASSIST_SOCKET_NAME)
+                .as_os_str()
+                .len()
+                > MAX_SOCKET_PATH_BYTES,
+            "assist.sock alone is too long"
         );
-        assert!(checked_socket_path(&base).is_err());
+        assert_eq!(checked_socket_path(&base).unwrap(), base.join(SOCKET_NAME));
     }
 
     #[test]

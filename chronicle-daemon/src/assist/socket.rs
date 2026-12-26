@@ -22,6 +22,11 @@ pub struct AssistSocket {
     limits: ServerLimits,
 }
 
+/// Whether `path` is too long for a Unix socket address.
+fn too_long(path: &std::path::Path) -> bool {
+    path.as_os_str().len() > crate::MAX_SOCKET_PATH_BYTES
+}
+
 impl AssistSocket {
     pub fn new(
         path: PathBuf,
@@ -46,8 +51,16 @@ impl AssistSocket {
     }
 
     /// Open the socket if the list isn't empty. Otherwise remove a socket file
-    /// an earlier run left.
+    /// an earlier run left. A path too long for a socket leaves it closed,
+    /// with one warning that names the limit.
     pub async fn startup(&mut self) -> Result<(), ServerError> {
+        if too_long(&self.path) {
+            log::warn!(
+                "assist.sock stays closed: its path is over the {}-byte limit for a socket",
+                crate::MAX_SOCKET_PATH_BYTES
+            );
+            return Ok(());
+        }
         if self.registry.list_len() == 0 {
             match std::fs::remove_file(&self.path) {
                 Ok(()) => log::info!("removed a stale {}", self.path.display()),
@@ -60,9 +73,9 @@ impl AssistSocket {
 
     /// Open or close the socket to match the list. A caller that changed the
     /// list holds the registry's write lock. A close returns once the socket
-    /// file is gone.
+    /// file is gone. A path too long for a socket keeps it closed.
     pub async fn sync(&mut self) -> Result<(), ServerError> {
-        let wanted = self.registry.list_len() > 0;
+        let wanted = self.registry.list_len() > 0 && !too_long(&self.path);
         if wanted && self.server.is_none() {
             let server = IpcServer::start_with(
                 &self.path,
@@ -241,5 +254,82 @@ mod tests {
         stream.read_line(&mut line).await.unwrap();
         let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply["code"], "request_too_large");
+    }
+
+    /// `ipc.sock` fits the socket limit under this root, and `assist.sock`,
+    /// three bytes longer, doesn't.
+    fn root_too_long_only_for_assist_sock(dir: &Path) -> std::path::PathBuf {
+        let limit = crate::MAX_SOCKET_PATH_BYTES;
+        let pad = limit - dir.as_os_str().len() - "/".len() - "/ipc.sock".len();
+        let root = dir.join("r".repeat(pad));
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(root.join("ipc.sock").as_os_str().len(), limit);
+        assert!(root.join(ASSIST_SOCKET_NAME).as_os_str().len() > limit);
+        root
+    }
+
+    #[tokio::test]
+    async fn a_root_too_long_for_assist_sock_leaves_it_closed_and_ipc_sock_answers() {
+        use chronicle_ipc::{IpcServer, Request, RequestHandler, Response};
+
+        use crate::peer_auth::ContainerSecretAuthenticator;
+
+        struct Echo;
+        impl RequestHandler for Echo {
+            fn handle(&self, _req: Request) -> Response {
+                Response::Error {
+                    ok: false,
+                    code: chronicle_ipc::ErrorCode::InvalidRequest,
+                    message: "answered".to_string(),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_too_long_only_for_assist_sock(dir.path());
+        let storage = testing::open_storage(&root).await;
+        testing::add(&storage, "Helper", NOON_MS, ALL).await;
+        let registry = Registry::load(storage, Arc::new(TestClock::new(NOON_MS, 0)))
+            .await
+            .unwrap();
+        assert_eq!(registry.list_len(), 1, "an assistant would open the socket");
+        let cancel = CancellationToken::new();
+
+        let mut assist = assist_socket(&root, &registry, &cancel);
+        assist
+            .startup()
+            .await
+            .expect("a path too long only for assist.sock is no error");
+        assist.sync().await.unwrap();
+        assert!(
+            !root.join(ASSIST_SOCKET_NAME).exists(),
+            "assist.sock stays closed"
+        );
+
+        let ipc_path = root.join("ipc.sock");
+        let secret_path = root.join("ipc.secret");
+        let _app = IpcServer::start(
+            &ipc_path,
+            Echo,
+            Arc::new(ContainerSecretAuthenticator::new(secret_path.clone())),
+            cancel.clone(),
+        )
+        .await
+        .expect("ipc.sock starts");
+        let secret = std::fs::read_to_string(&secret_path).unwrap();
+        let (mut app, ack) = first_line(
+            &ipc_path,
+            &format!("{{\"type\":\"hello\",\"secret\":\"{secret}\"}}"),
+        )
+        .await;
+        assert!(ack.contains("\"ok\":true"), "{ack}");
+        app.get_mut()
+            .write_all(b"{\"type\":\"status\"}\n")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        app.read_line(&mut reply).await.unwrap();
+        assert!(reply.contains("answered"), "ipc.sock answers: {reply}");
+        cancel.cancel();
     }
 }
