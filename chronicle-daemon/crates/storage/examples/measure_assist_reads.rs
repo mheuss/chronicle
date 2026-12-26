@@ -1,0 +1,513 @@
+//! Measures the reads for assistants on 30 days of made-up data, and what they
+//! do to capture's inserts. Needs an estimated 8 GB of temporary space. Run it alone:
+//!   cargo run --release -p chronicle-storage --example measure_assist_reads
+//!
+//! It takes no arguments. It first deletes folders that a killed run left in the
+//! temporary directory. It opens only the folder it makes there, and deletes it
+//! at the end.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use chronicle_storage::{
+    AssistError, AssistItem, AssistScope, AssistSearch, AssistText, ScreenshotMetadata,
+    SearchFilter, Storage, StorageConfig,
+};
+use rusqlite::{Connection, params};
+
+type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+
+const PREFIX: &str = "chronicle-measure-assist-";
+const MARKER: &str = "made-by-measure-assist-reads";
+
+const DAYS: i64 = 30;
+/// The first part to build and measure.
+const FIRST_DAYS: i64 = 3;
+const DAY: i64 = 86_400_000;
+const HOUR: i64 = 3_600_000;
+const HOURS_A_DAY: i64 = 8;
+const INTERVAL: i64 = 2_000;
+const SOUNDS_A_DAY: i64 = 3_334;
+/// Lines in a picture. Each is about 60 characters long.
+const LINES: usize = 55;
+/// A word in every picture.
+const EVERYWHERE: &str = "harbor";
+/// A word in about 1 of 2,000 pictures.
+const RARE: &str = "zyzzyva";
+const BUDGET: usize = 80_000;
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        ((self.0 >> 33) % n as u64) as usize
+    }
+}
+
+/// 100 words of two letters. Every picture has all of them, so a search for them
+/// is slow.
+fn short_words() -> String {
+    let words: Vec<String> = ('a'..='z')
+        .flat_map(|a| ('a'..='d').map(move |b| format!("{a}{b}")))
+        .take(100)
+        .collect();
+    words.join(" ")
+}
+
+/// Text from 40,000 made-up words, with the first ones used most.
+struct Words {
+    random: Random,
+    words: Vec<String>,
+    short: String,
+}
+
+impl Words {
+    fn new() -> Self {
+        let mut random = Random(11);
+        let mut words: Vec<String> = ["deploy", "failed"].map(String::from).into();
+        while words.len() < 40_000 {
+            let len = 3 + random.below(8);
+            words.push(
+                (0..len)
+                    .map(|_| (b'a' + random.below(26) as u8) as char)
+                    .collect(),
+            );
+        }
+        Self {
+            random,
+            words,
+            short: short_words(),
+        }
+    }
+
+    fn line(&mut self) -> String {
+        let mut line = String::new();
+        while line.len() < 56 {
+            let common = self.random.below(3) == 0;
+            let word = self
+                .random
+                .below(if common { 200 } else { self.words.len() });
+            line.push_str(&self.words[word]);
+            line.push(' ');
+        }
+        line
+    }
+}
+
+/// One display's screen. A window stays for up to 7 minutes, and one line
+/// changes from picture to picture.
+struct Screen {
+    lines: Vec<String>,
+    title: String,
+    left: usize,
+}
+
+impl Screen {
+    fn next(&mut self, words: &mut Words) -> String {
+        if self.left == 0 {
+            self.left = 5 + words.random.below(205);
+            self.title = format!("window {}", words.random.below(400));
+            self.lines = (0..LINES).map(|_| words.line()).collect();
+        }
+        self.left -= 1;
+        let line = words.random.below(LINES);
+        self.lines[line] = words.line();
+        let rare = if words.random.below(2_000) == 0 {
+            RARE
+        } else {
+            ""
+        };
+        let short = &words.short;
+        format!("{EVERYWHERE} {rare}\n{short}\n{}", self.lines.join("\n"))
+    }
+}
+
+/// Add the days in `days`, counted from `start`.
+fn build(db: &Path, start: i64, days: std::ops::Range<i64>, words: &mut Words) -> Fallible<()> {
+    let conn = Connection::open(db)?;
+    conn.pragma_update(None, "synchronous", "OFF")?;
+    // The made-up spans count from the start, as if they had always been kept.
+    conn.execute(
+        "UPDATE config SET value = '0' WHERE key = 'spans_since'",
+        [],
+    )?;
+    let mut screens = ["1", "2"].map(|id| {
+        let screen = Screen {
+            lines: Vec::new(),
+            title: String::new(),
+            left: 0,
+        };
+        (id, screen)
+    });
+    for day in days {
+        let from = start + day * DAY;
+        let tx = conn.unchecked_transaction()?;
+        for id in ["1", "2"] {
+            tx.execute(
+                "INSERT INTO capture_spans (display_id, start_timestamp, end_timestamp, end_reason)
+                 VALUES (?1, ?2, ?3, 'quit')",
+                params![id, from, from + HOURS_A_DAY * HOUR],
+            )?;
+        }
+        let mut shot = tx.prepare(
+            "INSERT INTO screenshots (timestamp, display_id, app_name, window_title, image_path,
+                 ocr_text, ocr_completed_at)
+             VALUES (?1, ?2, 'Application', ?3, '/made-up/' || ?1 || ?2, ?4, 1)",
+        )?;
+        for n in 0..HOURS_A_DAY * HOUR / INTERVAL {
+            for (id, screen) in &mut screens {
+                let text = screen.next(words);
+                shot.execute(params![from + n * INTERVAL, *id, screen.title, text])?;
+            }
+        }
+        let mut sound = tx.prepare(
+            "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path,
+                 transcript, whisper_model)
+             VALUES (?1, ?1 + 30000, ?2, '/made-up/' || ?1, ?3, 'base')",
+        )?;
+        for n in 0..SOUNDS_A_DAY {
+            let at = from + n * (HOURS_A_DAY * HOUR / SOUNDS_A_DAY);
+            let text: Vec<String> = (0..8).map(|_| words.line()).collect();
+            let source = if n % 2 == 0 { "mic" } else { "system" };
+            sound.execute(params![at, source, text.join("")])?;
+        }
+        drop((shot, sound));
+        tx.commit()?;
+        println!("day {} is built", day + 1);
+    }
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    Ok(())
+}
+
+fn item_size(item: &AssistItem) -> usize {
+    serde_json::to_string(&item.text).map_or(usize::MAX, |t| t.len())
+        + item.app.as_ref().map_or(0, String::len)
+        + item.window_title.as_ref().map_or(0, String::len)
+        + 160
+}
+
+fn scope() -> AssistScope<'static> {
+    AssistScope {
+        earliest_ms: None,
+        budget: BUDGET,
+        item_size: &item_size,
+        max_transcribe_attempts: 3,
+        capture_interval_ms: INTERVAL,
+    }
+}
+
+fn percentile(times: &mut [Duration], of_100: usize) -> Duration {
+    times.sort_unstable();
+    times[(times.len() * of_100).div_ceil(100) - 1]
+}
+
+fn ms(time: Duration) -> f64 {
+    time.as_secs_f64() * 1_000.0
+}
+
+/// Prints a result and returns whether it is within its target.
+fn report(what: &str, times: &mut [Duration], target_ms: f64) -> bool {
+    let (median, p95) = (ms(percentile(times, 50)), ms(percentile(times, 95)));
+    let within = p95 < target_ms;
+    let verdict = if within { "ok" } else { "MISSED" };
+    println!("{what}: median {median:.1} ms, p95 {p95:.1} ms, under {target_ms} ms: {verdict}");
+    within
+}
+
+/// A time in the middle of a recorded day.
+fn some_time(random: &mut Random, start: i64, days: i64) -> i64 {
+    let day = random.below(days as usize) as i64;
+    start + day * DAY + HOUR + random.below(6 * HOUR as usize) as i64
+}
+
+fn measure_reads(storage: &Storage, start: i64, days: i64) -> Fallible<bool> {
+    let reader = storage.assist_reader();
+    let mut random = Random(23);
+    let mut within = true;
+    let end = start + days * DAY;
+    let both = "deploy failed";
+    for (name, length) in [("1 hour", HOUR), ("1 day", DAY), ("all days", days * DAY)] {
+        for query in [RARE, EVERYWHERE, both] {
+            let mut times = Vec::new();
+            for _ in 0..40 {
+                let from = if length == days * DAY {
+                    start
+                } else {
+                    some_time(&mut random, start, days).min(end - length)
+                };
+                let request = AssistSearch {
+                    query,
+                    from_ms: from,
+                    to_ms: from + length,
+                    filter: SearchFilter::All,
+                    limit: 20,
+                    offset: 0,
+                };
+                let started = Instant::now();
+                reader.search(&request, &scope())?;
+                times.push(started.elapsed());
+            }
+            within &= report(&format!("search {query:?} in {name}"), &mut times, 200.0);
+        }
+    }
+    for (name, length, target) in [
+        ("15 minutes", HOUR / 4, 200.0),
+        ("4 hours", 4 * HOUR, 1_000.0),
+    ] {
+        for at_end in [false, true] {
+            let mut times = Vec::new();
+            for _ in 0..40 {
+                let from = some_time(&mut random, start, days) - HOUR;
+                let request = AssistText {
+                    from_ms: from,
+                    to_ms: from + length,
+                    at_ms: from + if at_end { length } else { length / 2 },
+                    filter: SearchFilter::All,
+                };
+                let started = Instant::now();
+                reader.read_text(&request, &scope())?;
+                times.push(started.elapsed());
+            }
+            let place = if at_end { "end" } else { "middle" };
+            within &= report(
+                &format!("text of {name} from its {place}"),
+                &mut times,
+                target,
+            );
+        }
+    }
+    Ok(within)
+}
+
+/// Times text reads of 4 hours of one display. Two columns swap places in every
+/// tenth picture, which makes the pictures hard to compare.
+/// No target applies to them.
+async fn measure_hard_screens(folder: &Path, start: i64) -> Fallible<()> {
+    let mut words = Words::new();
+    for lines in [LINES, 600] {
+        let folder = folder.join(format!("hard-{lines}"));
+        std::fs::create_dir(&folder)?;
+        let storage = Storage::open(StorageConfig {
+            base_dir: folder.clone(),
+            pool_size: 1,
+        })
+        .await?;
+        let page: Vec<String> = (0..lines).map(|_| words.line()).collect();
+        let swapped = [&page[lines / 2..], &page[..lines / 2]].concat();
+        let conn = Connection::open(folder.join("chronicle.db"))?;
+        conn.pragma_update(None, "synchronous", "OFF")?;
+        let tx = conn.unchecked_transaction()?;
+        for n in 0..4 * HOUR / INTERVAL {
+            let page = if n % 10 == 9 { &swapped } else { &page };
+            tx.execute(
+                "INSERT INTO screenshots (timestamp, display_id, app_name, window_title,
+                     image_path, ocr_text, ocr_completed_at)
+                 VALUES (?1, '1', 'Application', 'hard', '/made-up/' || ?1, ?2, 1)",
+                params![
+                    start + n * INTERVAL,
+                    format!("clock {}\n{}", n / 30, page.join("\n"))
+                ],
+            )?;
+        }
+        tx.commit()?;
+        let request = AssistText {
+            from_ms: start,
+            to_ms: start + 4 * HOUR,
+            at_ms: start + 2 * HOUR,
+            filter: SearchFilter::ScreenOnly,
+        };
+        // So large that only the time can stop a read.
+        let scope = AssistScope {
+            budget: 10 * BUDGET,
+            ..scope()
+        };
+        let (mut times, mut whole, mut stopped) = (Vec::new(), 0, 0);
+        for _ in 0..5 {
+            let started = Instant::now();
+            match storage.assist_reader().read_text(&request, &scope) {
+                Ok(read) => whole += i32::from(read.covered == (request.from_ms, request.to_ms)),
+                Err(AssistError::TooSlow) => stopped += 1,
+                Err(e) => return Err(e.into()),
+            }
+            times.push(started.elapsed());
+        }
+        println!(
+            "no target, two columns that swap, {lines} lines: median {:.0} ms, slowest {:.0} ms, {whole} of 5 covered all, {stopped} gave an error",
+            ms(percentile(&mut times, 50)),
+            ms(percentile(&mut times, 100)),
+        );
+    }
+    Ok(())
+}
+
+/// The time of each picture insert. It inserts one every 100 ms for 60 s,
+/// through the connection pool as capture does.
+async fn insert_times(storage: &Storage, from: i64) -> Fallible<Vec<Duration>> {
+    let mut words = Words::new();
+    let mut times = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    for n in 0..600 {
+        let text: Vec<String> = (0..LINES).map(|_| words.line()).collect();
+        tick.tick().await;
+        let picture = ScreenshotMetadata {
+            timestamp: from + n * 100,
+            display_id: "1".into(),
+            app_name: Some("Application".into()),
+            app_bundle_id: None,
+            window_title: Some("inserted".into()),
+            image_path: format!("/made-up/inserted/{from}/{n}"),
+            ocr_text: Some(text.join("\n")),
+            phash: None,
+            resolution: None,
+        };
+        let started = Instant::now();
+        storage.insert_screenshot(picture).await?;
+        times.push(started.elapsed());
+    }
+    Ok(times)
+}
+
+/// What [`read_without_pause`] did.
+#[derive(Default)]
+struct Counts {
+    /// Each round is a search, a text read and a search for the short words.
+    rounds: u32,
+    /// Searches for the short words that hit the 5-second stop.
+    short_stopped: u32,
+    /// Other reads that hit it.
+    others_stopped: u32,
+}
+
+/// Reads one after the other until `stop`.
+fn read_without_pause(storage: &Storage, start: i64, end: i64, stop: &AtomicBool) -> Counts {
+    let reader = storage.assist_reader();
+    let short = short_words();
+    let mut counts = Counts::default();
+    let stopped = |result: Result<_, AssistError>| match result {
+        Ok(_) => 0,
+        Err(AssistError::TooSlow) => 1,
+        Err(e) => panic!("a read failed: {e}"),
+    };
+    let find = |query| AssistSearch {
+        query,
+        from_ms: start,
+        to_ms: end,
+        filter: SearchFilter::All,
+        limit: 20,
+        offset: 0,
+    };
+    while !stop.load(Ordering::Relaxed) {
+        counts.others_stopped += stopped(reader.search(&find(EVERYWHERE), &scope()));
+        let text = AssistText {
+            from_ms: start + HOUR,
+            to_ms: start + 5 * HOUR,
+            at_ms: start + 3 * HOUR,
+            filter: SearchFilter::All,
+        };
+        counts.others_stopped += stopped(reader.read_text(&text, &scope()));
+        counts.short_stopped += stopped(reader.search(&find(&short), &scope()));
+        counts.rounds += 1;
+    }
+    counts
+}
+
+async fn measure_inserts(storage: &Arc<Storage>, start: i64) -> Fallible<bool> {
+    let end = start + DAYS * DAY;
+    let mut alone = insert_times(storage, end).await?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads = {
+        let (storage, stop) = (Arc::clone(storage), Arc::clone(&stop));
+        std::thread::spawn(move || read_without_pause(&storage, start, end, &stop))
+    };
+    let beside = insert_times(storage, end + HOUR).await;
+    stop.store(true, Ordering::Relaxed);
+    let counts = reads.join().map_err(|_| "the reads panicked")?;
+    let mut beside = beside?;
+    println!("{} rounds of reads ran beside the inserts", counts.rounds);
+    println!(
+        "5-second stops: {} searches for 100 short words, {} other reads",
+        counts.short_stopped, counts.others_stopped
+    );
+    let p95 = |t: &mut [Duration]| ms(percentile(t, 95));
+    let slowest = |t: &mut [Duration]| ms(percentile(t, 100));
+    let (a95, b95) = (p95(&mut alone), p95(&mut beside));
+    let (amax, bmax) = (slowest(&mut alone), slowest(&mut beside));
+    println!("inserts alone: p95 {a95:.1} ms, slowest {amax:.1} ms");
+    println!("inserts beside reads: p95 {b95:.1} ms, slowest {bmax:.1} ms");
+    let within = b95 - a95 <= 10.0 && bmax - amax <= 100.0 && counts.short_stopped > 0;
+    println!("inserts: {}", if within { "ok" } else { "MISSED" });
+    Ok(within)
+}
+
+/// Remove what a killed run left: folders in the temporary directory with this
+/// program's prefix and its marker.
+fn remove_leftovers(temp: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(temp)? {
+        let entry = entry?;
+        let ours = entry.file_name().to_string_lossy().starts_with(PREFIX);
+        // Not through a link: `file_type` doesn't follow one.
+        if ours && entry.file_type()?.is_dir() && entry.path().join(MARKER).is_file() {
+            println!("removing {}", entry.path().display());
+            std::fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+async fn run(folder: &Path) -> Fallible<bool> {
+    let storage = Arc::new(
+        Storage::open(StorageConfig {
+            base_dir: folder.to_path_buf(),
+            pool_size: 4,
+        })
+        .await?,
+    );
+    let db = folder.join("chronicle.db");
+    // Far enough back that the inserts at the end are in the past too.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let start = now.as_millis() as i64 - (DAYS + 2) * DAY;
+    let mut words = Words::new();
+
+    let started = Instant::now();
+    build(&db, start, 0..FIRST_DAYS, &mut words)?;
+    println!("{FIRST_DAYS} days took {:.0?}", started.elapsed());
+    let within = measure_reads(&storage, start, FIRST_DAYS)?;
+    measure_hard_screens(folder, start).await?;
+    if !within {
+        println!("a target is missed on {FIRST_DAYS} days, so the rest is not built");
+        return Ok(false);
+    }
+    build(&db, start, FIRST_DAYS..DAYS, &mut words)?;
+    let size = std::fs::metadata(&db)?.len() as f64 / 1e9;
+    println!(
+        "{DAYS} days took {:.0?} and {size:.1} GB",
+        started.elapsed()
+    );
+    let reads = measure_reads(&storage, start, DAYS)?;
+    let inserts = measure_inserts(&storage, start).await?;
+    Ok(reads && inserts)
+}
+
+#[tokio::main]
+async fn main() -> Fallible<()> {
+    if std::env::args_os().len() > 1 {
+        return Err("this program takes no arguments".into());
+    }
+    let temp = std::env::temp_dir();
+    remove_leftovers(&temp)?;
+    let folder = tempfile::Builder::new().prefix(PREFIX).tempdir_in(&temp)?;
+    std::fs::write(folder.path().join(MARKER), "")?;
+    println!("using {}", folder.path().display());
+    let within = run(folder.path()).await;
+    folder.close()?;
+    if !within? {
+        return Err("a target is missed".into());
+    }
+    Ok(())
+}
