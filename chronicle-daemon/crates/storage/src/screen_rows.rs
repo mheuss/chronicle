@@ -322,7 +322,8 @@ pub(crate) fn timeline(
 }
 
 /// The recorded time of a display around `[lo, hi)`, and every picture that
-/// stands anywhere in it with the time it stands for.
+/// stands anywhere in it with the time it stands for. The list can also hold
+/// pictures outside the range, and their times can be wrong.
 fn placed_around(
     conn: &Connection,
     display: &str,
@@ -866,6 +867,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_stood_on_screen_is_what_the_player_shows() {
+        let none = HashSet::new();
+        let now = at(TO, &none);
+        let mut found = 0;
+        for seed in 1..=300 {
+            let mut r = Random(seed);
+            let conn = random_store(&mut r);
+            let mut shown = Vec::new();
+            for display in display_ids(&conn).unwrap() {
+                let whole = frames_in(&conn, &display, FROM, TO, 0, &now).unwrap();
+                assert!(!whole.more);
+                shown.push(whole.frames);
+            }
+            let starts = shown.iter().filter_map(|frames| frames.first());
+            let mut times: Vec<i64> = starts
+                .flat_map(|f| [f.shown_from - 1, f.shown_from])
+                .collect();
+            times.extend((0..20).map(|_| random_range(&mut r, 100_000).0));
+            for t in times {
+                let expected: Vec<i64> = shown
+                    .iter()
+                    .filter_map(|frames| {
+                        frames.iter().find(|f| f.shown_from <= t && t < f.shown_to)
+                    })
+                    .map(|f| f.screenshot_id)
+                    .collect();
+                found += expected.len();
+                assert_eq!(
+                    standing_at(&conn, t, &now).unwrap(),
+                    expected,
+                    "seed {seed} at {t}"
+                );
+            }
+        }
+        assert!(found > 500, "{found}");
     }
 
     #[test]
