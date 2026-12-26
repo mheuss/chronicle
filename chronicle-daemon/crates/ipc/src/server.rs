@@ -2287,4 +2287,28 @@ mod tests {
         assert_eq!(shared.pending.available_permits(), limits.pending);
         let _again = hello_duplex(&shared, &cancel, "a").await;
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_ends_an_ack_the_client_never_reads() {
+        let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), TEST_LIMITS));
+        let cancel = CancellationToken::new();
+        // A one-byte pipe holds the first byte of `ack\n`, so the rest waits.
+        let (mut client, server) = tokio::io::duplex(1);
+        let task = tokio::spawn(serve_connection(
+            server,
+            Arc::clone(&shared),
+            cancel.clone(),
+        ));
+        client.write_all(b"hello a\n").await.unwrap();
+
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!task.is_finished(), "with no send timeout, the ack waits");
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the shutdown ended the waiting ack")
+            .unwrap();
+        assert_eq!(shared.open.total(), 0);
+        assert_eq!(shared.pending.available_permits(), TEST_LIMITS.pending);
+    }
 }
