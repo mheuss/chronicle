@@ -1,0 +1,303 @@
+#![cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
+//! The assistant list in memory.
+
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+
+use chronicle_storage::assistants::AssistantRow;
+use chronicle_storage::{Storage, StorageError};
+
+use super::clock::Clock;
+use super::token::TokenHash;
+
+/// An assistant expires this long after the latest of its add, renewal and last
+/// use.
+pub const EXPIRY_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// The text tokens one assistant may read in a day.
+pub const DAILY_TOKENS: u64 = 500_000;
+/// A read is refused when fewer than this many of the day's tokens are left.
+pub const MIN_TOKENS_LEFT: u64 = 1_000;
+
+/// What an assistant may read: the four limit fields of its row, as one value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// How many days back it may read. `None` is everything Chronicle keeps.
+    pub max_age_days: Option<u32>,
+    /// Whether it may read screen text.
+    pub screen: bool,
+    /// Whether it may read transcripts.
+    pub audio: bool,
+    /// Whether it may read while the screen is locked.
+    pub allow_locked: bool,
+}
+
+/// One assistant in the map: its row and today's use.
+#[derive(Clone)]
+pub struct Entry {
+    pub row: AssistantRow,
+    /// The local midnight that `tokens_today` counts from.
+    pub day_start_ms: i64,
+    /// The read log's tokens since `day_start_ms`.
+    pub tokens_today: u64,
+}
+
+impl Entry {
+    pub fn expires_at_ms(&self) -> i64 {
+        let row = &self.row;
+        let latest = [row.renewed_at_ms, row.last_used_at_ms]
+            .into_iter()
+            .flatten()
+            .fold(row.added_at_ms, i64::max);
+        latest.saturating_add(EXPIRY_MS)
+    }
+
+    pub fn is_expired(&self, now_ms: i64) -> bool {
+        now_ms >= self.expires_at_ms()
+    }
+
+    pub fn on_list(&self) -> bool {
+        self.row.removed_at_ms.is_none()
+    }
+
+    /// Today's use as the map holds it. It is 0 for a day the map hasn't
+    /// counted.
+    pub fn tokens_on(&self, day_start_ms: i64) -> u64 {
+        if self.day_start_ms == day_start_ms {
+            self.tokens_today
+        } else {
+            0
+        }
+    }
+
+    /// The day's tokens left, from the map.
+    pub fn tokens_left(&self, day_start_ms: i64) -> u64 {
+        DAILY_TOKENS.saturating_sub(self.tokens_on(day_start_ms))
+    }
+}
+
+/// The map from token hash to assistant, removed assistants included. Every
+/// change to assistants or the read log runs under [`Registry::write`].
+pub struct Registry {
+    map: RwLock<HashMap<TokenHash, Entry>>,
+    write: tokio::sync::Mutex<()>,
+    storage: Arc<Storage>,
+}
+
+impl Registry {
+    /// Load every stored assistant, and sum today's use of those on the list.
+    pub async fn load(
+        storage: Arc<Storage>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Arc<Self>, StorageError> {
+        let day_start_ms = clock.day_start_ms(clock.now_ms());
+        let mut map = HashMap::new();
+        for row in storage.load_assistants().await? {
+            let tokens_today = if row.removed_at_ms.is_none() {
+                storage.read_tokens_since(row.id, day_start_ms).await?
+            } else {
+                0
+            };
+            map.insert(
+                TokenHash(row.token_hash),
+                Entry {
+                    row,
+                    day_start_ms,
+                    tokens_today,
+                },
+            );
+        }
+        Ok(Arc::new(Self {
+            map: RwLock::new(map),
+            write: tokio::sync::Mutex::new(()),
+            storage,
+        }))
+    }
+
+    pub fn lookup(&self, hash: &TokenHash) -> Option<Entry> {
+        self.read_map().get(hash).cloned()
+    }
+
+    pub fn by_id(&self, id: i64) -> Option<Entry> {
+        self.read_map()
+            .values()
+            .find(|entry| entry.row.id == id)
+            .cloned()
+    }
+
+    /// The assistants that aren't removed.
+    pub fn list_len(&self) -> usize {
+        self.read_map()
+            .values()
+            .filter(|entry| entry.on_list())
+            .count()
+    }
+
+    /// The one write lock: save to the database, publish to the map, then
+    /// release.
+    pub async fn write(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write.lock().await
+    }
+
+    /// Change the map. `guard` must be this registry's write lock.
+    pub fn publish(
+        &self,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+        f: impl FnOnce(&mut HashMap<TokenHash, Entry>),
+    ) {
+        assert!(
+            std::ptr::eq(tokio::sync::MutexGuard::mutex(guard), &self.write),
+            "publish needs this registry's write lock"
+        );
+        f(&mut self.map.write().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    pub fn storage(&self) -> &Arc<Storage> {
+        &self.storage
+    }
+
+    fn read_map(&self) -> RwLockReadGuard<'_, HashMap<TokenHash, Entry>> {
+        self.map.read().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::assist::clock::TestClock;
+    use crate::assist::testing::{self, ALL, DAY_MS, HOUR_MS, MIDNIGHT_MS, NOON_MS, TestToken};
+    use crate::assist::token::hash_presented;
+
+    fn entry(renewed: Option<i64>, used: Option<i64>) -> Entry {
+        Entry {
+            row: AssistantRow {
+                id: 1,
+                name: "A".to_string(),
+                token_hash: [0; 32],
+                added_at_ms: NOON_MS,
+                renewed_at_ms: renewed,
+                last_used_at_ms: used,
+                removed_at_ms: None,
+                max_age_days: ALL.max_age_days,
+                screen: ALL.screen,
+                audio: ALL.audio,
+                allow_locked: ALL.allow_locked,
+            },
+            day_start_ms: MIDNIGHT_MS,
+            tokens_today: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_map_holds_removed_assistants_and_the_list_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let (kept, kept_token) = testing::add(&storage, "Kept", NOON_MS, ALL).await;
+        let (gone, gone_token) = testing::add(&storage, "Gone", NOON_MS, ALL).await;
+        assert!(storage.remove_assistant(gone, NOON_MS + 1).await.unwrap());
+
+        let registry = Registry::load(
+            Arc::clone(&storage),
+            Arc::new(TestClock::new(NOON_MS + 2, 0)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(registry.list_len(), 1);
+        assert!(registry.lookup(&kept_token.hash()).unwrap().on_list());
+        let removed = registry
+            .lookup(&gone_token.hash())
+            .expect("a removed assistant stays in the map");
+        assert!(!removed.on_list());
+        assert_eq!(registry.by_id(kept).unwrap().row.id, kept);
+        assert_eq!(registry.by_id(gone).unwrap().row.id, gone);
+        assert!(registry.lookup(&hash_presented("chra_unknown")).is_none());
+    }
+
+    #[test]
+    fn expiry_counts_30_days_from_the_latest_of_added_renewed_and_used() {
+        assert_eq!(EXPIRY_MS, 30 * DAY_MS);
+        let added = entry(None, None);
+        assert_eq!(added.expires_at_ms(), NOON_MS + EXPIRY_MS);
+        assert!(!added.is_expired(NOON_MS + EXPIRY_MS - 1));
+        assert!(added.is_expired(NOON_MS + EXPIRY_MS));
+        assert_eq!(
+            entry(Some(NOON_MS + DAY_MS), None).expires_at_ms(),
+            NOON_MS + DAY_MS + EXPIRY_MS
+        );
+        assert_eq!(
+            entry(Some(NOON_MS + DAY_MS), Some(NOON_MS + 5 * DAY_MS)).expires_at_ms(),
+            NOON_MS + 5 * DAY_MS + EXPIRY_MS
+        );
+        assert_eq!(
+            entry(Some(NOON_MS + 5 * DAY_MS), Some(NOON_MS + DAY_MS)).expires_at_ms(),
+            NOON_MS + 5 * DAY_MS + EXPIRY_MS
+        );
+    }
+
+    #[test]
+    fn the_cache_counts_only_for_its_own_day() {
+        assert_eq!((DAILY_TOKENS, MIN_TOKENS_LEFT), (500_000, 1_000));
+        let mut cached = entry(None, None);
+        cached.tokens_today = 400_000;
+        assert_eq!(cached.tokens_on(MIDNIGHT_MS), 400_000);
+        assert_eq!(cached.tokens_left(MIDNIGHT_MS), 100_000);
+        assert_eq!(cached.tokens_on(MIDNIGHT_MS + DAY_MS), 0);
+        assert_eq!(cached.tokens_left(MIDNIGHT_MS + DAY_MS), DAILY_TOKENS);
+        cached.tokens_today = 600_000;
+        assert_eq!(cached.tokens_left(MIDNIGHT_MS), 0);
+    }
+
+    #[tokio::test]
+    async fn load_sums_today_from_the_read_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let (id, _) = testing::add(&storage, "A", NOON_MS - 2 * DAY_MS, ALL).await;
+        testing::log_read(&storage, id, MIDNIGHT_MS - HOUR_MS, 300).await;
+        testing::log_read(&storage, id, MIDNIGHT_MS + HOUR_MS, 200).await;
+
+        let registry = Registry::load(Arc::clone(&storage), Arc::new(TestClock::new(NOON_MS, 0)))
+            .await
+            .unwrap();
+
+        let loaded = registry.by_id(id).unwrap();
+        assert_eq!(
+            (loaded.day_start_ms, loaded.tokens_today),
+            (MIDNIGHT_MS, 200)
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_changes_what_lookups_see() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let registry = Registry::load(Arc::clone(&storage), Arc::new(TestClock::new(NOON_MS, 0)))
+            .await
+            .unwrap();
+        assert_eq!(registry.list_len(), 0);
+        let token = TestToken::generate();
+
+        let guard = registry.write().await;
+        registry.publish(&guard, |map| {
+            map.insert(token.hash(), entry(None, None));
+        });
+        drop(guard);
+
+        assert_eq!(registry.list_len(), 1);
+        assert_eq!(registry.lookup(&token.hash()).unwrap().row.id, 1);
+        assert!(std::ptr::eq(registry.storage().as_ref(), storage.as_ref()));
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "publish needs this registry's write lock")]
+    async fn publish_refuses_another_registrys_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let registry = Registry::load(storage, Arc::new(TestClock::new(NOON_MS, 0)))
+            .await
+            .unwrap();
+        let other = tokio::sync::Mutex::new(());
+        let guard = other.lock().await;
+        registry.publish(&guard, |map| map.clear());
+    }
+}

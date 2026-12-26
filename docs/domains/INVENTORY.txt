@@ -46,7 +46,9 @@ chronicle-daemon/crates/storage/src/screen_timeline.rs
 chronicle-daemon/crates/storage/src/screenshots.rs
 chronicle-daemon/crates/storage/src/search.rs
 chronicle-daemon/crates/transcription/src/lib.rs
+chronicle-daemon/src/assist/clock.rs
 chronicle-daemon/src/assist/mod.rs
+chronicle-daemon/src/assist/registry.rs
 chronicle-daemon/src/assist/token.rs
 chronicle-daemon/src/capture_runtime.rs
 chronicle-daemon/src/capture_supervisor.rs
