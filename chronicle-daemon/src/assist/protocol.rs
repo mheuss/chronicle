@@ -137,7 +137,13 @@ impl LineProtocol for AssistProtocol {
             Some(entry) if !entry.on_list() => refuse(AssistErrorCode::Removed, "removed"),
             Some(entry) => {
                 if self.hello_log_allows(entry.row.id, None) {
-                    log::info!("assist.sock: hello accepted for assistant {}", entry.row.id);
+                    #[expect(
+                        clippy::disallowed_macros,
+                        reason = "one a second per assistant, limited by LogLimiter (CHR-261)"
+                    )]
+                    {
+                        log::info!("assist.sock: hello accepted for assistant {}", entry.row.id);
+                    }
                 }
                 HelloVerdict::Accept {
                     peer: entry.row.id,
@@ -220,6 +226,10 @@ pub(super) fn warn_limited(limit: &LogLimiter, line: std::fmt::Arguments<'_>) {
 }
 
 /// [`warn_limited`] at `elapsed` on the limiter's clock. True when it logged.
+#[expect(
+    clippy::disallowed_macros,
+    reason = "logs only when its LogLimiter allows, at most one a second (CHR-261)"
+)]
 fn warn_limited_at(limit: &LogLimiter, elapsed: Duration, line: std::fmt::Arguments<'_>) -> bool {
     let logged = limit.allow(elapsed);
     if logged {

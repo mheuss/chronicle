@@ -131,6 +131,7 @@ impl Registry {
 
     /// Load the list as `load` does. If that fails, log it and return an empty
     /// list that isn't loaded, so the daemon runs on without assistants.
+    #[expect(clippy::disallowed_macros, reason = "once per start")]
     pub async fn open(storage: Arc<Storage>, clock: Arc<dyn Clock>) -> Arc<Self> {
         match Self::load(Arc::clone(&storage), Arc::clone(&clock)).await {
             Ok(registry) => registry,

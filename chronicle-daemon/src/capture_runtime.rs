@@ -27,6 +27,11 @@
 //!   for best-effort cleanup. The engine's own `Drop` impl tears down
 //!   SCStreams. Final state is not guaranteed clean — prefer `stop().await`.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "one line per runtime start or stop"
+)]
+
 use std::sync::Arc;
 
 use chronicle_capture::{CaptureConfig, CaptureEngine, CaptureError};
@@ -95,9 +100,11 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureRuntime<'a, M> {
     }
 
     /// Points every stream's filter at the ChronicleUI processes running now.
-    pub fn refresh_ui_exclusion(&mut self) {
-        if let Some(engine) = self.engine.as_mut() {
-            engine.refresh_ui_exclusion();
+    /// Returns whether a refresh ran, or the engine's first failure.
+    pub fn refresh_ui_exclusion(&mut self) -> std::result::Result<bool, String> {
+        match self.engine.as_mut() {
+            Some(engine) => engine.refresh_ui_exclusion(),
+            None => Ok(false),
         }
     }
 

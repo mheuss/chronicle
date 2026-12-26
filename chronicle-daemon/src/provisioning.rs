@@ -12,6 +12,11 @@
 //! The state machine that sequences them, and the `SetWhisperModel` wiring,
 //! land in Tasks 13–14.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "one line per model command, download step or startup load step"
+)]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

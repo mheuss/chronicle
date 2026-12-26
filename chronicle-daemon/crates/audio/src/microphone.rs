@@ -266,7 +266,9 @@ impl MicrophoneCapture {
             // (`warn,chronicle=info`) admits — so it appears in a normal run
             // with no `RUST_LOG` set. It fires once per tap install, not per
             // callback, which is why a logger is allowed here at all: ADR-013
-            // forbids one on the tap block itself.
+            // forbids one on the tap block itself. A repeat of the last
+            // install's line goes to debug, since a flapping permission
+            // helper restarts the mic on every answered read (ADR-029).
             let message = tap_installed_message(
                 &device,
                 native_channels,
@@ -274,7 +276,11 @@ impl MicrophoneCapture {
                 native_interleaved,
                 &native_format_name,
             );
-            log::info!("{message}");
+            if tap_is_new(&LAST_TAP, &message) {
+                log::info!("{message}");
+            } else {
+                log::debug!("{message}");
+            }
 
             Ok(Self {
                 engine,
@@ -536,6 +542,22 @@ fn convert_uncounted(
     let channel_slice = unsafe { std::slice::from_raw_parts(channel_zero.as_ptr(), output_frames) };
 
     ConversionOutcome::Produced(mono_samples(channel_slice, output_frames))
+}
+
+/// The last tap-install line logged at info.
+static LAST_TAP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Returns whether `message` differs from the last line stored in `last`, and
+/// stores it.
+fn tap_is_new(last: &std::sync::Mutex<Option<String>>, message: &str) -> bool {
+    let mut last = last
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.as_deref() == Some(message) {
+        return false;
+    }
+    *last = Some(message.to_owned());
+    true
 }
 
 /// Builds the tap-install log line.
@@ -1249,6 +1271,15 @@ mod tests {
         assert!(message.contains("44100 Hz"), "{message}");
         assert!(message.contains("interleaved=true"), "{message}");
         assert!(message.contains("format=i16"), "{message}");
+    }
+
+    #[test]
+    fn a_repeat_tap_line_is_not_new() {
+        let last = std::sync::Mutex::new(None);
+        assert!(tap_is_new(&last, "tap a"));
+        assert!(!tap_is_new(&last, "tap a"));
+        assert!(tap_is_new(&last, "tap b"));
+        assert!(tap_is_new(&last, "tap a"));
     }
 
     #[test]
