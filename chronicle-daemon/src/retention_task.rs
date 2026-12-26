@@ -1169,6 +1169,22 @@ mod loop_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_failed_checkpoint_write_still_prunes_the_assistant_read_log() {
+        let mut fake = FakeOps::new();
+        fake.write_fails = true;
+        let ops = Arc::new(fake);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(Duration::from_secs(3 * 60 + 1)).await;
+        assert_eq!(ops.run_count(), 1);
+        assert_eq!(ops.prunes.load(Ordering::SeqCst), 1);
+
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_failed_assistant_prune_keeps_the_schedule() {
         let mut fake = FakeOps::new();
         fake.prune_fails = true;
