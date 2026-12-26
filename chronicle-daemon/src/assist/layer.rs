@@ -1952,6 +1952,22 @@ mod tests {
         assert_eq!(reply_type(&reply), "read", "exactly 1,000 left is enough");
     }
 
+    /// The map counted today, so the check before the slot refuses without
+    /// waiting for a slot another read holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_over_the_cap_is_refused_before_the_slot() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        testing::log_read(&setup.storage, id, NOON_MS - MINUTE_MS, 499_001).await;
+        let h = setup.load().await;
+        let held = Arc::clone(&h.layer.slot).try_acquire_owned().unwrap();
+        let stub = StubRead::new(SearchFilter::All, answer(vec![]));
+        let reply = h.layer.serve(id, stub.clone()).await;
+        assert_eq!(code(&reply).as_deref(), Some("daily_cap_reached"));
+        assert!(stub.seen().is_empty(), "the read never runs");
+        drop(held);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn source_off_takes_no_slot_entry_or_charge() {
         let setup = Setup::new().await;
