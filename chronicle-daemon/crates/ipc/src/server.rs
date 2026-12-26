@@ -3,41 +3,57 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::{ErrorCode, Hello, HelloAck, HelloTag, Request, RequestHandler, Response};
 
-/// Maximum line length for incoming requests (64 KB).
+/// Maximum line length for incoming requests on the app's socket (64 KB).
 const MAX_REQUEST_LINE: u64 = 64 * 1024;
 
 /// A connection has this long to present its hello (design §3).
 const HELLO_DEADLINE: Duration = Duration::from_secs(5);
-/// The hello line may be at most this many bytes.
+/// The hello line may be at most this many bytes, on either socket.
 const MAX_HELLO_LINE: u64 = 256;
 /// At most this many connections may be awaiting a hello at once.
 const MAX_PENDING_HELLO: usize = 8;
 
-/// Logs a rejected connection at most once per second (NFR-4, design §3).
-/// The clock is a monotonic `Instant`, so a wall-clock change cannot silence it.
-struct RejectLog {
+/// Lets at most one log line through per second. The clock is a monotonic
+/// `Instant`, so a wall-clock change cannot silence it.
+pub struct LogLimiter {
     start: std::time::Instant,
     /// `u64::MAX` until the first line is logged.
     last_ms: std::sync::atomic::AtomicU64,
 }
 
-impl RejectLog {
-    fn new() -> Self {
+impl Default for LogLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LogLimiter {
+    pub fn new() -> Self {
         Self {
             start: std::time::Instant::now(),
             last_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 
+    /// The time since `new`, the clock that [`LogLimiter::allow`] reads.
+    pub fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    /// Whether a line may be logged now.
+    pub fn allow_now(&self) -> bool {
+        self.allow(self.elapsed())
+    }
+
     /// The rate-limit decision, with elapsed time passed in so a test drives it.
-    fn allow(&self, elapsed: Duration) -> bool {
+    pub fn allow(&self, elapsed: Duration) -> bool {
         use std::sync::atomic::Ordering;
         let now = elapsed.as_millis() as u64;
         let last = self.last_ms.load(Ordering::Relaxed);
@@ -47,15 +63,133 @@ impl RejectLog {
                 .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
     }
-
-    fn maybe_log(&self, reason: &str) {
-        if self.allow(self.start.elapsed()) {
-            log::warn!("IPC connection rejected: {reason}");
-        }
-    }
 }
 
-/// The outcome of a hello handshake.
+/// A server's log of rejected connections, at most one line per second
+/// (NFR-4, design §3).
+type RejectLog = LogLimiter;
+
+/// The limits that differ between the app's socket and the assistants' socket.
+/// `None` turns a limit off. The server applies only `pending`,
+/// `hello_deadline` and `max_line`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerLimits {
+    /// Connections that may wait for their hello at once.
+    pub pending: usize,
+    /// How long a connection has to send its hello.
+    pub hello_deadline: Duration,
+    /// The longest request line, in bytes.
+    pub max_line: u64,
+    /// Connections that may be open at once after their hello.
+    pub open_total: Option<usize>,
+    /// Connections one peer may have open at once.
+    pub open_per_peer: Option<usize>,
+    /// How long a connection may wait without a complete request line.
+    pub idle: Option<Duration>,
+    /// How long one reply may take to send.
+    pub send_timeout: Option<Duration>,
+}
+
+impl ServerLimits {
+    /// `ipc.sock`, the app's socket.
+    pub const APP: Self = Self {
+        pending: MAX_PENDING_HELLO,
+        hello_deadline: HELLO_DEADLINE,
+        max_line: MAX_REQUEST_LINE,
+        open_total: None,
+        open_per_peer: None,
+        idle: None,
+        send_timeout: None,
+    };
+
+    /// `assist.sock`, the assistants' socket.
+    pub const ASSIST: Self = Self {
+        pending: 8,
+        hello_deadline: Duration::from_secs(5),
+        max_line: 8 * 1024,
+        open_total: Some(8),
+        open_per_peer: Some(4),
+        idle: Some(Duration::from_secs(10 * 60)),
+        send_timeout: Some(Duration::from_secs(10)),
+    };
+}
+
+/// What a protocol makes of a connection's first line.
+pub enum HelloVerdict<P> {
+    /// Serve the connection as `peer`, after sending `ack`.
+    Accept { peer: P, ack: Vec<u8> },
+    /// Send `reply` if there is one, then close. `reason` goes to the
+    /// rate-limited log.
+    Reject {
+        reply: Option<Vec<u8>>,
+        reason: &'static str,
+    },
+}
+
+/// One socket's hello and requests. The server reads and frames the lines.
+/// Each line a method returns is without its newline. An empty line closes
+/// the connection without a write.
+pub trait LineProtocol: Send + Sync + 'static {
+    /// Who a connection is, for each request.
+    type Peer: Clone + Eq + std::hash::Hash + Send + Sync + 'static;
+
+    /// The socket's file name, which the server's log lines name.
+    const SOCKET: &'static str;
+
+    /// Judge a connection's first line.
+    fn hello(&self, line: &[u8]) -> HelloVerdict<Self::Peer>;
+
+    /// Runs once for each accepted connection, before its first request.
+    fn on_connect(&self, _peer: &Self::Peer) {}
+
+    /// Answer one complete request line.
+    fn handle_line(&self, peer: &Self::Peer, line: &[u8]) -> impl Future<Output = Vec<u8>> + Send;
+
+    /// The reply for a full open-connection cap. The server doesn't send it.
+    fn too_many(&self) -> Vec<u8>;
+
+    /// The reply to a line over [`ServerLimits::max_line`].
+    fn too_large(&self) -> Vec<u8>;
+}
+
+/// How reading a connection's first line ended.
+enum HelloRead {
+    Line(Vec<u8>),
+    Failed,
+    TimedOut,
+}
+
+/// Read the first line, at most `max_hello_len` bytes within `deadline`, and
+/// return it without its newline. It reads from the buffered reader the request
+/// loop reuses, and it sets the `Take` limit to `max_line` before it returns, so
+/// a byte after the hello is not lost.
+async fn read_hello<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<tokio::io::Take<R>>,
+    deadline: Duration,
+    max_hello_len: u64,
+    max_line: u64,
+) -> HelloRead {
+    reader.get_mut().set_limit(max_hello_len);
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(deadline, reader.read_until(b'\n', &mut buf)).await;
+    reader.get_mut().set_limit(max_line);
+
+    match read {
+        Err(_) => return HelloRead::TimedOut,
+        Ok(Err(_)) | Ok(Ok(0)) => return HelloRead::Failed,
+        Ok(Ok(_)) => {}
+    }
+    if buf.len() as u64 == max_hello_len && !buf.ends_with(b"\n") {
+        return HelloRead::Failed;
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+    }
+    HelloRead::Line(buf)
+}
+
+/// The outcome of the app's hello handshake.
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HandshakeOutcome {
     Authenticated,
@@ -63,9 +197,9 @@ pub(crate) enum HandshakeOutcome {
     TimedOut,
 }
 
-/// Read the first line as a `Hello`, verify its secret, and acknowledge.
-/// It reads from the same buffered reader the request loop reuses.
-/// It resets the `Take` limit before returning, so a byte after the hello is not lost.
+/// The app's handshake as the server runs it: read the hello, check its
+/// secret, and send the ack.
+#[cfg(test)]
 pub(crate) async fn perform_handshake<R, W>(
     reader: &mut BufReader<tokio::io::Take<R>>,
     writer: &mut W,
@@ -74,44 +208,22 @@ pub(crate) async fn perform_handshake<R, W>(
     max_hello_len: u64,
 ) -> HandshakeOutcome
 where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
 {
-    reader.get_mut().set_limit(max_hello_len);
-    let mut buf = Vec::new();
-    let read = tokio::time::timeout(deadline, reader.read_until(b'\n', &mut buf)).await;
-    reader.get_mut().set_limit(MAX_REQUEST_LINE);
-
-    match read {
-        Err(_) => return HandshakeOutcome::TimedOut,
-        Ok(Err(_)) | Ok(Ok(0)) => return HandshakeOutcome::Rejected,
-        Ok(Ok(_)) => {}
-    }
-    if buf.len() as u64 == max_hello_len && !buf.ends_with(b"\n") {
-        return HandshakeOutcome::Rejected;
-    }
-    let hello: Hello = match std::str::from_utf8(&buf)
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim()).ok())
-    {
-        Some(h) => h,
-        None => return HandshakeOutcome::Rejected,
+    let line = match read_hello(reader, deadline, max_hello_len, MAX_REQUEST_LINE).await {
+        HelloRead::Line(line) => line,
+        HelloRead::Failed => return HandshakeOutcome::Rejected,
+        HelloRead::TimedOut => return HandshakeOutcome::TimedOut,
     };
-    if !authenticator.verify(hello.secret.as_bytes()) {
-        return HandshakeOutcome::Rejected;
-    }
-    let ack = HelloAck {
-        kind: HelloTag::Hello,
-        ok: true,
-    };
-    let Ok(mut json) = serde_json::to_string(&ack) else {
+    let HelloVerdict::Accept { ack, .. } = app_hello(authenticator, &line) else {
         return HandshakeOutcome::Rejected;
     };
-    json.push('\n');
-    if writer.write_all(json.as_bytes()).await.is_err() {
-        return HandshakeOutcome::Rejected;
+    if send(writer, ack).await {
+        HandshakeOutcome::Authenticated
+    } else {
+        HandshakeOutcome::Rejected
     }
-    HandshakeOutcome::Authenticated
 }
 
 /// Errors from the IPC server.
@@ -165,10 +277,221 @@ fn harden_socket_permissions(path: &Path) -> Result<(), ServerError> {
     Ok(())
 }
 
-/// Unix domain socket server for IPC with the Chronicle UI.
-///
-/// Accepts connections on a Unix socket, reads newline-delimited JSON
-/// requests, dispatches to a [`RequestHandler`], and writes JSON responses.
+/// The app's socket: the secret hello, then `Request` lines answered by a
+/// [`RequestHandler`].
+struct AppProtocol<H> {
+    handler: H,
+    authenticator: Arc<dyn PeerAuthenticator>,
+}
+
+impl<H: RequestHandler> AppProtocol<H> {
+    fn reply(&self, line: &[u8]) -> Vec<u8> {
+        let response = match std::str::from_utf8(line) {
+            Err(_) => Response::Error {
+                ok: false,
+                code: ErrorCode::InvalidUtf8,
+                message: "invalid UTF-8".to_string(),
+            },
+            Ok(text) => match serde_json::from_str::<Request>(text.trim()) {
+                Ok(req) => self.handler.handle(req),
+                Err(e) => {
+                    log::warn!("Invalid IPC request: {e}");
+                    Response::Error {
+                        ok: false,
+                        code: ErrorCode::InvalidRequest,
+                        message: "invalid request".to_string(),
+                    }
+                }
+            },
+        };
+        response_line(&response)
+    }
+}
+
+impl<H: RequestHandler> LineProtocol for AppProtocol<H> {
+    type Peer = ();
+
+    const SOCKET: &'static str = "ipc.sock";
+
+    fn hello(&self, line: &[u8]) -> HelloVerdict<()> {
+        app_hello(self.authenticator.as_ref(), line)
+    }
+
+    fn on_connect(&self, _peer: &()) {
+        self.handler.on_connect();
+    }
+
+    fn handle_line(&self, _peer: &(), line: &[u8]) -> impl Future<Output = Vec<u8>> + Send {
+        std::future::ready(self.reply(line))
+    }
+
+    /// Empty, so the server closes the connection without a write.
+    fn too_many(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn too_large(&self) -> Vec<u8> {
+        response_line(&Response::Error {
+            ok: false,
+            code: ErrorCode::RequestTooLarge,
+            message: "request too large".to_string(),
+        })
+    }
+}
+
+/// The app's hello: a `Hello` whose secret the authenticator accepts.
+fn app_hello(authenticator: &dyn PeerAuthenticator, line: &[u8]) -> HelloVerdict<()> {
+    let refused = || HelloVerdict::Reject {
+        reply: None,
+        reason: "handshake failed",
+    };
+    let Some(hello) = std::str::from_utf8(line)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Hello>(s.trim()).ok())
+    else {
+        return refused();
+    };
+    if !authenticator.verify(hello.secret.as_bytes()) {
+        return refused();
+    }
+    match serde_json::to_vec(&HelloAck {
+        kind: HelloTag::Hello,
+        ok: true,
+    }) {
+        Ok(ack) => HelloVerdict::Accept { peer: (), ack },
+        Err(_) => refused(),
+    }
+}
+
+/// A response as one JSON line. A serializing failure gives an empty line,
+/// which closes the connection.
+fn response_line(response: &Response) -> Vec<u8> {
+    serde_json::to_vec(response).unwrap_or_else(|e| {
+        log::error!("Failed to serialize response: {e}");
+        Vec::new()
+    })
+}
+
+/// Write `line` and its newline. An empty line writes nothing and returns false.
+async fn send<W: AsyncWrite + Unpin>(writer: &mut W, mut line: Vec<u8>) -> bool {
+    if line.is_empty() {
+        return false;
+    }
+    line.push(b'\n');
+    writer.write_all(&line).await.is_ok()
+}
+
+/// What every connection of one server shares.
+struct Shared<P: LineProtocol> {
+    protocol: Arc<P>,
+    limits: ServerLimits,
+    pending: tokio::sync::Semaphore,
+    reject_log: RejectLog,
+}
+
+impl<P: LineProtocol> Shared<P> {
+    fn new(protocol: Arc<P>, limits: ServerLimits) -> Self {
+        Self {
+            protocol,
+            limits,
+            pending: tokio::sync::Semaphore::new(limits.pending),
+            reject_log: RejectLog::new(),
+        }
+    }
+
+    /// Log a rejected connection, at most once per second, with the socket's
+    /// name.
+    fn log_reject(&self, reason: &str) {
+        if self.reject_log.allow_now() {
+            log::warn!("{} connection rejected: {reason}", P::SOCKET);
+        }
+    }
+}
+
+/// Serve one connection: hold a pending-hello slot, judge the hello, then answer
+/// each request line until the peer leaves or the server stops.
+async fn serve_connection<P, S>(stream: S, shared: Arc<Shared<P>>, cancel: CancellationToken)
+where
+    P: LineProtocol,
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let limits = shared.limits;
+    // Hold a pre-hello slot; over the cap, close at once.
+    let Ok(permit) = shared.pending.try_acquire() else {
+        shared.log_reject("too many connections awaiting a hello");
+        return;
+    };
+
+    let (reader, mut writer) = tokio::io::split(stream);
+    // Limit reader to the line limit to prevent unbounded allocation
+    let mut buf_reader = BufReader::new(reader.take(limits.max_line));
+
+    // Watch the cancel token so a shutdown mid-hello returns at once.
+    let hello = tokio::select! {
+        _ = cancel.cancelled() => return,
+        hello = read_hello(&mut buf_reader, limits.hello_deadline, MAX_HELLO_LINE, limits.max_line) => hello,
+    };
+    let HelloRead::Line(line) = hello else {
+        shared.log_reject("handshake failed");
+        return;
+    };
+    let (peer, ack) = match shared.protocol.hello(&line) {
+        HelloVerdict::Accept { peer, ack } => (peer, ack),
+        HelloVerdict::Reject { reply, reason } => {
+            if let Some(reply) = reply {
+                send(&mut writer, reply).await;
+            }
+            shared.log_reject(reason);
+            return;
+        }
+    };
+    if !send(&mut writer, ack).await {
+        shared.log_reject("handshake failed");
+        return;
+    }
+    drop(permit);
+    shared.protocol.on_connect(&peer);
+
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        // read_until is cancellation-safe (unlike read_line): partial
+        // reads are appended to `buf` and resumed correctly.
+        let read = tokio::select! {
+            _ = cancel.cancelled() => break,
+            read = buf_reader.read_until(b'\n', &mut buf) => read,
+        };
+        match read {
+            Ok(0) => break, // EOF — client disconnected
+            Ok(_) => {}
+            Err(e) => {
+                log::error!("IPC read error: {e}");
+                break;
+            }
+        }
+        // Count retained bytes too: the hello read can leave buffered request
+        // bytes that the Take limit never counted, so a pipelined line can land
+        // over the limit. Reject at or over the limit.
+        let len = buf.len() as u64;
+        if len > limits.max_line || (len == limits.max_line && !buf.ends_with(b"\n")) {
+            log::warn!("IPC request exceeded max line length");
+            send(&mut writer, shared.protocol.too_large()).await;
+            break; // close connection — framing is desynced
+        }
+        if buf.ends_with(b"\n") {
+            buf.pop();
+        }
+        let reply = shared.protocol.handle_line(&peer, &buf).await;
+        if !send(&mut writer, reply).await {
+            break;
+        }
+        // Reset the take limit for the next request
+        buf_reader.get_mut().set_limit(limits.max_line);
+    }
+}
+
+/// A Unix socket server that frames newline-delimited lines for one
+/// [`LineProtocol`] under one [`ServerLimits`].
 pub struct IpcServer {
     /// Child of the caller's token; cancelling it stops only this server.
     server_token: CancellationToken,
@@ -178,16 +501,41 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Start the IPC server.
-    ///
-    /// Binds to `socket_path`, spawns an accept loop as a tokio task.
-    /// If a stale socket file exists, it is removed before binding.
-    /// The server stops when `cancel` is triggered, and the socket file
-    /// is cleaned up.
+    /// Start the app's server: [`ServerLimits::APP`], the secret hello, and
+    /// `handler` for each request.
     pub async fn start(
         socket_path: &Path,
         handler: impl RequestHandler,
         authenticator: Arc<dyn PeerAuthenticator>,
+        cancel: CancellationToken,
+    ) -> Result<Self, ServerError> {
+        let installer = Arc::clone(&authenticator);
+        let protocol = Arc::new(AppProtocol {
+            handler,
+            authenticator,
+        });
+        Self::start_with(
+            socket_path,
+            ServerLimits::APP,
+            protocol,
+            move || installer.install(),
+            cancel,
+        )
+        .await
+    }
+
+    /// Start a server for `protocol` on `socket_path`.
+    ///
+    /// Binds to `socket_path` and spawns an accept loop as a tokio task. If a
+    /// stale socket file exists, it is removed before binding. `install` runs
+    /// once, after the bind and before the first accept, and its error fails
+    /// the start. The server stops when `cancel` is triggered, and the socket
+    /// file is removed.
+    pub async fn start_with<P: LineProtocol>(
+        socket_path: &Path,
+        limits: ServerLimits,
+        protocol: Arc<P>,
+        install: impl FnOnce() -> std::io::Result<()>,
         cancel: CancellationToken,
     ) -> Result<Self, ServerError> {
         // Clean up stale socket file if present
@@ -219,30 +567,20 @@ impl IpcServer {
 
         harden_socket_permissions(socket_path)?;
 
-        if let Err(source) = authenticator.install() {
+        if let Err(source) = install() {
             remove_socket_file(socket_path);
             return Err(ServerError::SecretInstall { source });
         }
 
         log::info!("IPC server listening on {}", socket_path.display());
 
-        let handler = Arc::new(handler);
+        let shared = Arc::new(Shared::new(protocol, limits));
         let path = socket_path.to_path_buf();
         let server_token = cancel.child_token();
         let task_cancel = server_token.clone();
-        let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HELLO));
-        let reject_log = Arc::new(RejectLog::new());
 
         let accept_handle = tokio::spawn(async move {
-            Self::accept_loop(
-                listener,
-                handler,
-                authenticator,
-                pending,
-                reject_log,
-                task_cancel,
-            )
-            .await;
+            Self::accept_loop(listener, shared, task_cancel).await;
             // Clean up socket file on shutdown
             remove_socket_file(&path);
             log::info!("IPC server stopped");
@@ -269,12 +607,9 @@ impl IpcServer {
         }
     }
 
-    async fn accept_loop(
+    async fn accept_loop<P: LineProtocol>(
         listener: UnixListener,
-        handler: Arc<dyn RequestHandler>,
-        authenticator: Arc<dyn PeerAuthenticator>,
-        pending: Arc<tokio::sync::Semaphore>,
-        reject_log: Arc<RejectLog>,
+        shared: Arc<Shared<P>>,
         cancel: CancellationToken,
     ) {
         loop {
@@ -283,158 +618,10 @@ impl IpcServer {
                 result = listener.accept() => {
                     match result {
                         Ok((stream, _addr)) => {
-                            let conn_handler = Arc::clone(&handler);
-                            let conn_auth = Arc::clone(&authenticator);
-                            let conn_pending = Arc::clone(&pending);
-                            let conn_reject = Arc::clone(&reject_log);
-                            let conn_cancel = cancel.clone();
-                            tokio::spawn(async move {
-                                Self::handle_connection(
-                                    stream,
-                                    conn_handler,
-                                    conn_auth,
-                                    conn_pending,
-                                    conn_reject,
-                                    conn_cancel,
-                                )
-                                .await;
-                            });
+                            tokio::spawn(serve_connection(stream, Arc::clone(&shared), cancel.clone()));
                         }
                         Err(e) => {
                             log::error!("IPC accept error: {e}");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    async fn handle_connection(
-        stream: tokio::net::UnixStream,
-        handler: Arc<dyn RequestHandler>,
-        authenticator: Arc<dyn PeerAuthenticator>,
-        pending: Arc<tokio::sync::Semaphore>,
-        reject_log: Arc<RejectLog>,
-        cancel: CancellationToken,
-    ) {
-        // Hold a pre-hello slot; over the cap, close at once (design §3).
-        let permit = match pending.try_acquire() {
-            Ok(p) => p,
-            Err(_) => {
-                reject_log.maybe_log("too many connections awaiting a hello");
-                return;
-            }
-        };
-
-        let (reader, mut writer) = tokio::io::split(stream);
-        // Limit reader to MAX_REQUEST_LINE to prevent unbounded allocation
-        let mut buf_reader = BufReader::new(reader.take(MAX_REQUEST_LINE));
-
-        // Require a valid hello before anything else (design §3). Watch the
-        // cancel token so a shutdown mid-hello returns at once.
-        let outcome = tokio::select! {
-            _ = cancel.cancelled() => return,
-            outcome = perform_handshake(
-                &mut buf_reader,
-                &mut writer,
-                authenticator.as_ref(),
-                HELLO_DEADLINE,
-                MAX_HELLO_LINE,
-            ) => outcome,
-        };
-        match outcome {
-            HandshakeOutcome::Authenticated => {}
-            HandshakeOutcome::Rejected | HandshakeOutcome::TimedOut => {
-                reject_log.maybe_log("handshake failed");
-                return;
-            }
-        }
-        drop(permit);
-        handler.on_connect();
-
-        let mut buf = Vec::new();
-
-        loop {
-            buf.clear();
-            // read_until is cancellation-safe (unlike read_line): partial
-            // reads are appended to `buf` and resumed correctly.
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                result = buf_reader.read_until(b'\n', &mut buf) => {
-                    match result {
-                        Ok(0) => break, // EOF — client disconnected
-                        Ok(_) => {
-                            // Detect oversized request (hit the Take limit
-                            // without finding a newline delimiter)
-                            // Count retained bytes too: the hello read can
-                            // leave buffered request bytes that the Take limit
-                            // never counted, so a pipelined line can land over
-                            // MAX_REQUEST_LINE. Reject at or over the limit.
-                            let len = buf.len() as u64;
-                            let hit_limit = len > MAX_REQUEST_LINE
-                                || (len == MAX_REQUEST_LINE && !buf.ends_with(b"\n"));
-                            if hit_limit {
-                                log::warn!("IPC request exceeded max line length");
-                                let resp = Response::Error {
-                                    ok: false,
-                                    code: ErrorCode::RequestTooLarge,
-                                    message: "request too large".to_string(),
-                                };
-                                if let Ok(mut json) = serde_json::to_string(&resp) {
-                                    json.push('\n');
-                                    let _ = writer.write_all(json.as_bytes()).await;
-                                }
-                                break; // close connection — framing is desynced
-                            }
-
-                            let line = match std::str::from_utf8(&buf) {
-                                Ok(s) => s.trim(),
-                                Err(_) => {
-                                    let resp = Response::Error {
-                                        ok: false,
-                                        code: ErrorCode::InvalidUtf8,
-                                        message: "invalid UTF-8".to_string(),
-                                    };
-                                    let mut json = serde_json::to_string(&resp).unwrap();
-                                    json.push('\n');
-                                    let _ = writer.write_all(json.as_bytes()).await;
-                                    // Reset the take limit before continuing
-                                    buf_reader.get_mut().set_limit(MAX_REQUEST_LINE);
-                                    continue;
-                                }
-                            };
-
-                            let response = match serde_json::from_str::<Request>(line) {
-                                Ok(req) => handler.handle(req),
-                                Err(e) => {
-                                    log::warn!("Invalid IPC request: {e}");
-                                    Response::Error {
-                                        ok: false,
-                                        code: ErrorCode::InvalidRequest,
-                                        message: "invalid request".to_string(),
-                                    }
-                                }
-                            };
-
-                            let mut resp_json = match serde_json::to_string(&response) {
-                                Ok(json) => json,
-                                Err(e) => {
-                                    log::error!("Failed to serialize response: {e}");
-                                    break;
-                                }
-                            };
-                            resp_json.push('\n');
-
-                            if writer.write_all(resp_json.as_bytes()).await.is_err() {
-                                break; // Write failed — client disconnected
-                            }
-
-                            // Reset the take limit for the next request
-                            buf_reader.get_mut().set_limit(MAX_REQUEST_LINE);
-                        }
-                        Err(e) => {
-                            log::error!("IPC read error: {e}");
-                            break;
                         }
                     }
                 }
@@ -1446,6 +1633,203 @@ mod tests {
         assert!(
             removed,
             "socket file should be removed after the handle is dropped"
+        );
+    }
+
+    /// The reply to `big`, longer than any in-memory test pipe holds.
+    const BIG_REPLY: usize = 64 * 1024;
+
+    /// `ServerLimits::ASSIST` with the open caps, idle time and send timeout off.
+    const TEST_LIMITS: ServerLimits = ServerLimits {
+        open_total: None,
+        open_per_peer: None,
+        idle: None,
+        send_timeout: None,
+        ..ServerLimits::ASSIST
+    };
+
+    /// A line protocol for the core's tests. `hello <name>` makes the connection
+    /// `name`, `hold` waits for `release`, `big` gets `BIG_REPLY` bytes, and any
+    /// other line is echoed.
+    #[derive(Default)]
+    struct TestProtocol {
+        release: tokio::sync::Notify,
+    }
+
+    impl LineProtocol for TestProtocol {
+        type Peer = String;
+
+        const SOCKET: &'static str = "test.sock";
+
+        fn hello(&self, line: &[u8]) -> HelloVerdict<Self::Peer> {
+            match line.strip_prefix(b"hello ") {
+                Some(name) => HelloVerdict::Accept {
+                    peer: String::from_utf8_lossy(name).into_owned(),
+                    ack: b"ack".to_vec(),
+                },
+                None => HelloVerdict::Reject {
+                    reply: Some(b"no".to_vec()),
+                    reason: "test refusal",
+                },
+            }
+        }
+
+        fn handle_line(
+            &self,
+            _peer: &Self::Peer,
+            line: &[u8],
+        ) -> impl Future<Output = Vec<u8>> + Send {
+            let line = line.to_vec();
+            async move {
+                if line == b"hold" {
+                    self.release.notified().await;
+                    return b"held".to_vec();
+                }
+                if line == b"big" {
+                    return vec![b'x'; BIG_REPLY];
+                }
+                line
+            }
+        }
+
+        fn too_many(&self) -> Vec<u8> {
+            b"too many".to_vec()
+        }
+
+        fn too_large(&self) -> Vec<u8> {
+            b"too large".to_vec()
+        }
+    }
+
+    type Client = (
+        BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    );
+
+    /// Serve one in-memory connection. Each direction holds 256 bytes before a
+    /// write waits.
+    fn serve_duplex(shared: &Arc<Shared<TestProtocol>>, cancel: &CancellationToken) -> Client {
+        let (client, server) = tokio::io::duplex(256);
+        tokio::spawn(serve_connection(server, Arc::clone(shared), cancel.clone()));
+        let (reader, writer) = tokio::io::split(client);
+        (BufReader::new(reader), writer)
+    }
+
+    /// `serve_duplex`, then the hello for `name` and its ack.
+    async fn hello_duplex(
+        shared: &Arc<Shared<TestProtocol>>,
+        cancel: &CancellationToken,
+        name: &str,
+    ) -> Client {
+        let (mut reader, mut writer) = serve_duplex(shared, cancel);
+        writer
+            .write_all(format!("hello {name}\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(line_of(&mut reader).await, "ack\n");
+        (reader, writer)
+    }
+
+    async fn line_of(
+        reader: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    ) -> String {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        line
+    }
+
+    #[test]
+    fn server_limits_match_the_design_table() {
+        assert_eq!(
+            ServerLimits::APP,
+            ServerLimits {
+                pending: 8,
+                hello_deadline: Duration::from_secs(5),
+                max_line: 64 * 1024,
+                open_total: None,
+                open_per_peer: None,
+                idle: None,
+                send_timeout: None,
+            }
+        );
+        assert_eq!(
+            ServerLimits::ASSIST,
+            ServerLimits {
+                pending: 8,
+                hello_deadline: Duration::from_secs(5),
+                max_line: 8 * 1024,
+                open_total: Some(8),
+                open_per_peer: Some(4),
+                idle: Some(Duration::from_secs(10 * 60)),
+                send_timeout: Some(Duration::from_secs(10)),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn start_with_serves_a_line_protocol_on_its_own_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("line.sock");
+        let cancel = CancellationToken::new();
+        let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&installed);
+        let _server = IpcServer::start_with(
+            &sock,
+            TEST_LIMITS,
+            Arc::new(TestProtocol::default()),
+            move || {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(installed.load(std::sync::atomic::Ordering::SeqCst));
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        stream.write_all(b"hello a\nping\n").await.unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut ack = String::new();
+        reader.read_line(&mut ack).await.unwrap();
+        assert_eq!(ack, "ack\n");
+        let mut echo = String::new();
+        reader.read_line(&mut echo).await.unwrap();
+        assert_eq!(echo, "ping\n");
+
+        let mut refused = UnixStream::connect(&sock).await.unwrap();
+        refused.write_all(b"nope\n").await.unwrap();
+        let mut rest = Vec::new();
+        refused.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"no\n", "a refusal sends its reply, then closes");
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_holds_its_lines_to_its_own_limit() {
+        let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), TEST_LIMITS));
+        let cancel = CancellationToken::new();
+        let (mut reader, mut writer) = hello_duplex(&shared, &cancel, "a").await;
+        let max = TEST_LIMITS.max_line as usize;
+
+        let mut fits = vec![b'y'; max - 1];
+        fits.push(b'\n');
+        writer.write_all(&fits).await.unwrap();
+        assert_eq!(
+            line_of(&mut reader).await.len(),
+            max,
+            "a line of exactly the limit is served"
+        );
+
+        writer.write_all(&vec![b'x'; max]).await.unwrap();
+        assert_eq!(line_of(&mut reader).await, "too large\n");
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert!(
+            rest.is_empty(),
+            "the connection closes after a line over the limit"
         );
     }
 }
