@@ -12,6 +12,7 @@ use r2d2_sqlite::SqliteConnectionManager;
 
 use crate::media::{MediaManager, MediaTotal, StaleOnDrop};
 
+pub(crate) mod assist_reader;
 pub(crate) mod audio;
 pub(crate) mod capture_spans;
 /// Error types for storage operations.
@@ -30,6 +31,10 @@ pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
 
+pub use assist_reader::{
+    AssistError, AssistItem, AssistRead, AssistReader, AssistScope, AssistSearch, AssistSource,
+    Rest,
+};
 pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
 pub use models::{
@@ -68,6 +73,7 @@ pub struct Storage {
     /// Rows of `capture_spans` this process has open. A row a crash left open
     /// is not one of them.
     open_spans: Arc<Mutex<HashSet<i64>>>,
+    assist: AssistReader,
 }
 
 impl Storage {
@@ -117,6 +123,7 @@ impl Storage {
         let base_dir = config.base_dir;
         let media_mgr = MediaManager::new(base_dir.clone())?;
         let playback = Arc::new(playback_cache::PlaybackCache::new(media_mgr.clone()));
+        let assist = AssistReader::new(base_dir.join("chronicle.db"));
         Ok(Self {
             pool,
             base_dir,
@@ -124,6 +131,7 @@ impl Storage {
             media_total: Arc::default(),
             playback,
             open_spans: Arc::default(),
+            assist,
         })
     }
 
@@ -560,6 +568,11 @@ impl Storage {
             search::search(&conn, &query, &filter, limit, offset)
         })
         .await?
+    }
+
+    /// Reads for assistants. They use none of the pool's connections.
+    pub fn assist_reader(&self) -> &AssistReader {
+        &self.assist
     }
 
     // --- Playback operations ---

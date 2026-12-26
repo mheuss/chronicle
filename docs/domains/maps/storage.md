@@ -21,6 +21,7 @@
 - inside: writing when each display was being captured — `chronicle-daemon/crates/storage/src/capture_spans.rs` — `SpanWrite`
 - inside: loading the rows the screen timeline's rules need — `chronicle-daemon/crates/storage/src/screen_rows.rs` — `frames_in`
 - inside: the rules for which screen lines repeat what was already given — `chronicle-daemon/crates/storage/src/line_repeats.rs` — `same_line`
+- inside: reads for assistants, on a read-only connection of their own — `chronicle-daemon/crates/storage/src/assist_reader.rs` — `AssistReader`
 - outside: rendering results and turning FTS5's snippet markup into styled text — `chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift` — `snippetAttributedString`
 - outside: deciding when cleanup runs and whether it is due after a restart — `chronicle-daemon/src/retention_task.rs` — `run_cleanup_loop`
 - outside: what a configured retention value means — `chronicle-daemon/crates/ipc/src/retention.rs` — `Retention`
@@ -31,6 +32,7 @@
 
 ## Owned Files
 
+- chronicle-daemon/crates/storage/src/assist_reader.rs
 - chronicle-daemon/crates/storage/src/audio.rs
 - chronicle-daemon/crates/storage/src/capture_spans.rs
 - chronicle-daemon/crates/storage/src/error.rs
