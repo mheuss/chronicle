@@ -308,7 +308,8 @@ pub(crate) fn read(
                 taken.truncate(first);
                 stopped = Some((side, time));
             } else {
-                return Err(AssistError::BudgetTooSmall);
+                let items = taken[first..].iter_mut().filter(|t| t.size > 0);
+                cut(items.map(|t| &mut t.item).collect(), limits)?;
             }
             break;
         }
@@ -344,6 +345,43 @@ pub(crate) fn read(
             after: left_after.is_some(),
         },
     })
+}
+
+/// Shorten the longest text, again and again, until the items fit the budget.
+fn cut(
+    mut items: Vec<&mut AssistItem>,
+    limits: &Limits<'_>,
+) -> std::result::Result<(), AssistError> {
+    let mut sizes: Vec<usize> = items.iter().map(|i| (limits.item_size)(i)).collect();
+    loop {
+        limits.check_time()?;
+        let total: usize = sizes.iter().sum();
+        if total <= limits.budget {
+            return Ok(());
+        }
+        let longest = (0..items.len())
+            .filter(|&i| items[i].text.chars().nth(1).is_some())
+            .max_by_key(|&i| (items[i].text.len(), std::cmp::Reverse(i)));
+        let Some(i) = longest else {
+            return Err(AssistError::BudgetTooSmall);
+        };
+        let item = &mut *items[i];
+        item.text_cut = true;
+        if let Some(end) = item.text.rfind('\n') {
+            item.text.truncate(end);
+        } else {
+            // The most characters that fit, and at least one.
+            let room = limits.budget.saturating_sub(total - sizes[i]);
+            let whole = item.text.clone();
+            let ends: Vec<usize> = whole.char_indices().skip(1).map(|c| c.0).collect();
+            let fits = ends.partition_point(|&end| {
+                item.text = whole[..end].to_owned();
+                (limits.item_size)(item) <= room
+            });
+            item.text = whole[..ends[fits.saturating_sub(1)]].to_owned();
+        }
+        sizes[i] = (limits.item_size)(item);
+    }
 }
 
 #[cfg(test)]
@@ -700,7 +738,8 @@ mod tests {
         let s = Store::new();
         s.shot("1", T0, "w", Some("a page"));
         s.shot("1", T0 + 9 * MINUTE, "w", Some("the next page"));
-        for budget in [14, 30] {
+        // A budget of 2 holds one letter.
+        for budget in [2, 3, 7, 14] {
             for at in [0, 5 * MINUTE, 8 * MINUTE, 10 * MINUTE] {
                 let covered = all_moments(&s, around(0, 10 * MINUTE, at), budget);
                 // The two captures, and the screen at the asked time.
@@ -749,7 +788,7 @@ mod tests {
             times.extend([T0 + at, T0 + at + 1]);
         }
         let request = around(0, 5 * MINUTE, 2 * MINUTE);
-        for budget in [40, 60, 200, PLENTY] {
+        for budget in [30, 60, 200, PLENTY] {
             let covered = all_moments(&s, request, budget);
             for t in &times {
                 let holds = covered.iter().filter(|c| c.0 <= *t && *t < c.1);
@@ -779,5 +818,35 @@ mod tests {
             (read.covered, left(&read)),
             ((T0, T0 + SECOND), (false, true))
         );
+    }
+
+    #[test]
+    fn a_moment_that_is_too_large_loses_its_last_lines() {
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("first line\nsecond line\nthird line"));
+        s.sound("mic", T0, Some("short"));
+        let request = around(0, MINUTE, 0);
+        let cut = |budget| s.reader.read_text_at(&request, &scope(budget), NOW);
+        let read = cut(30).unwrap();
+        assert_eq!(
+            items(&read),
+            [(0, None, "first line\nsecond line"), (0, None, "short")]
+        );
+        let marks: Vec<_> = read.items.iter().map(|i| i.text_cut).collect();
+        assert_eq!(marks, [true, false]);
+        // One line alone loses its end.
+        let read = cut(10).unwrap();
+        assert_eq!(items(&read), [(0, None, "fir"), (0, None, "short")]);
+        assert_eq!(items(&cut(4).unwrap()), [(0, None, "f"), (0, None, "s")]);
+        assert!(matches!(cut(3), Err(AssistError::BudgetTooSmall)));
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_character() {
+        let s = Store::new();
+        s.sound("mic", T0, Some("語語語"));
+        let request = around(0, MINUTE, 0);
+        let read = s.reader.read_text_at(&request, &scope(9), NOW).unwrap();
+        assert_eq!(items(&read), [(0, None, "語語")]);
     }
 }

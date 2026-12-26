@@ -37,7 +37,8 @@ pub enum AssistError {
     BadRequest(&'static str),
     #[error("the read took too long; narrow the request")]
     TooSlow,
-    /// Not even the first match of the page fits, or the first moment with text.
+    /// Not even the first match of the page fits, or the first moment with text,
+    /// even when cut.
     #[error("the budget is too small")]
     BudgetTooSmall,
     #[error(transparent)]
@@ -92,6 +93,8 @@ pub struct AssistItem {
     pub text: String,
     pub app: Option<String>,
     pub window_title: Option<String>,
+    /// Whether the end of `text` was cut off to fit the budget.
+    pub text_cut: bool,
 }
 
 fn first_chars(mut text: String, count: usize) -> String {
@@ -110,6 +113,7 @@ impl AssistItem {
             text,
             app: None,
             window_title: None,
+            text_cut: false,
         }
     }
 
@@ -127,6 +131,7 @@ impl AssistItem {
             text: String::new(),
             app: app.map(|a| first_chars(a, MAX_NAME_CHARS)),
             window_title: title.map(|t| first_chars(t, MAX_NAME_CHARS)),
+            text_cut: false,
         }
     }
 
