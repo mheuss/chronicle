@@ -1,3 +1,5 @@
+import Observation
+
 /// Whether search waits for a second letter or digit. This copies two things
 /// from the daemon's `search.rs`: the rule in `held()` and the term split in
 /// `sanitize_fts5_query`. The UI and daemon tests both read
@@ -87,5 +89,30 @@ enum SearchHold: Equatable {
         guard found.count == 1, let one = found.first else { return nil }
         let p = one.properties
         return p.isUppercase || p.isLowercase || isNumber(one) ? one : nil
+    }
+}
+
+/// The letter the hint line names. It shows after a pause in typing, and goes
+/// at once when the text changes.
+@MainActor
+@Observable
+final class HeldHint {
+    /// How long typing must pause before the hint shows.
+    static let delay: Duration = .milliseconds(500)
+
+    private(set) var letter: String?
+    @ObservationIgnored private let sleep: @MainActor (Duration) async -> Void
+
+    init(sleep: @escaping @MainActor (Duration) async -> Void = { try? await Task.sleep(for: $0) }) {
+        self.sleep = sleep
+    }
+
+    /// Run from `.task(id:)`, which cancels the wait when the text changes.
+    func wait(for query: String) async {
+        letter = nil
+        guard case .after(let held) = SearchHold.of(query) else { return }
+        await sleep(Self.delay)
+        guard !Task.isCancelled else { return }
+        letter = held
     }
 }

@@ -21,6 +21,7 @@ struct SearchPanel: View {
     /// Goes up when something other than a reload or a header change must start
     /// the list over.
     @State private var restarts = 0
+    @State private var hint = HeldHint()
 
     enum SearchFocus: Hashable { case field, results }
 
@@ -246,12 +247,16 @@ struct SearchPanel: View {
         .task(id: searchKey) { [searchKey] in
             await runSearch(searchKey)
         }
+        .task(id: query) { [query] in
+            await hint.wait(for: query)
+        }
     }
 
     @ViewBuilder
     private var connectionRowOrSearchField: some View {
         if connection.isConnected {
             VStack(spacing: 6) {
+                if resultsAbove { hintLine }
                 HStack {
                     if resultsAbove {
                         Button("Search") { focus = .field }
@@ -290,6 +295,7 @@ struct SearchPanel: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                if !resultsAbove { hintLine }
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
         } else {
@@ -300,6 +306,24 @@ struct SearchPanel: View {
                 .foregroundStyle(a.tint.color)
                 .padding()
         }
+    }
+
+    /// Keeps its height while there is a query, so the list doesn't move when
+    /// the hint comes and goes.
+    @ViewBuilder
+    private var hintLine: some View {
+        if !searchKey.query.isEmpty {
+            Text(hint.letter.map(Self.hintText) ?? " ")
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityHidden(hint.letter == nil)
+        }
+    }
+
+    nonisolated static func hintText(_ held: String) -> String {
+        "Keep typing, or put \"\(held)\" in quotes to search for it."
     }
 
     /// What stands in the field's place while the daemon isn't connected.
