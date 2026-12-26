@@ -402,6 +402,61 @@ mod tests {
     }
 
     #[test]
+    fn a_search_gives_only_the_sources_it_asks_for() {
+        use AssistSource::{Mic, Screen};
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("kettle"));
+        s.sound("mic", T0 + 1, Some("kettle"));
+        for (filter, sources) in [
+            (SearchFilter::All, vec![Mic, Screen]),
+            (SearchFilter::ScreenOnly, vec![Screen]),
+            (SearchFilter::AudioOnly, vec![Mic]),
+        ] {
+            let request = AssistSearch {
+                filter,
+                ..find("kettle", T0, T0 + MINUTE)
+            };
+            let found = s.reader.search(&request, &scope(PLENTY)).unwrap();
+            let given: Vec<_> = found.items.iter().map(|i| i.source).collect();
+            assert_eq!((given, found.sources), (sources, filter));
+        }
+    }
+
+    #[test]
+    fn a_block_gives_its_newest_match_in_the_range() {
+        let s = Store::new();
+        for (minute, title) in [
+            (2, "w"),
+            (4, "w"),
+            (5, "w"),
+            (7, "w"),
+            (1, "w"),
+            (6, "other"),
+        ] {
+            s.shot("1", T0 + minute * MINUTE, title, Some("kettle"));
+        }
+        let range = (T0 + 3 * MINUTE, T0 + 7 * MINUTE);
+        let found = s
+            .reader
+            .search(&find("kettle", range.0, range.1), &scope(PLENTY))
+            .unwrap();
+        assert_eq!(times(&found), [6 * MINUTE, 5 * MINUTE]);
+    }
+
+    #[test]
+    fn a_search_reads_only_the_index_of_its_range() {
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("kettle"));
+        let plans = s.plans_of(|r| {
+            r.search(&find("kettle", T0, T0 + MINUTE), &scope(PLENTY))
+                .unwrap();
+        });
+        // "><" stands for the lowest and the highest row id.
+        let limited = "SCAN screenshots_fts VIRTUAL TABLE INDEX 192:M3><";
+        assert!(plans.iter().any(|p| p == limited), "{plans:#?}");
+    }
+
+    #[test]
     fn pages_of_any_size_join_into_the_full_list() {
         let s = Store::new();
         for i in 0..7 {
@@ -422,6 +477,7 @@ mod tests {
         let (full, next) = page(50, 0, PLENTY);
         assert_eq!((full.len(), next), (14, None));
         // A budget of 21 holds three items of 7.
+        assert_eq!(page(50, 0, 21).0.len(), 3);
         for (limit, budget) in (1..=15).map(|l| (l, PLENTY)).chain([(50, 21), (2, 21)]) {
             let mut joined = Vec::new();
             let mut offset = Some(0);
@@ -527,6 +583,25 @@ mod tests {
                 .is_ok()
         );
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_used_reader_leaves_no_write_log_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::Storage::open(StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 4,
+        })
+        .await
+        .unwrap();
+        let log = dir.path().join("chronicle.db-wal");
+        storage
+            .assist_reader()
+            .search(&find("kettle", T0, T0 + 1), &scope(9))
+            .unwrap();
+        assert!(log.exists());
+        drop(storage);
+        assert!(!log.exists());
     }
 
     #[test]

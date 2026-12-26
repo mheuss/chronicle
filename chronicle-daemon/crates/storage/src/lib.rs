@@ -65,6 +65,9 @@ const MEDIA_BYTES_KEY: &str = "media_bytes";
 
 /// SQLite-backed storage engine for screenshots, audio, and full-text search.
 pub struct Storage {
+    /// Before the pool, so that it closes first. SQLite clears the write log
+    /// only when the last connection to close can write.
+    assist: AssistReader,
     pub(crate) pool: Pool<SqliteConnectionManager>,
     pub(crate) base_dir: PathBuf,
     media_mgr: MediaManager,
@@ -73,7 +76,6 @@ pub struct Storage {
     /// Rows of `capture_spans` this process has open. A row a crash left open
     /// is not one of them.
     open_spans: Arc<Mutex<HashSet<i64>>>,
-    assist: AssistReader,
 }
 
 impl Storage {
