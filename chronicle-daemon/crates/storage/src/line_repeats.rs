@@ -276,6 +276,12 @@ impl Pictures {
         let mut start = 0;
         let mut after_run = false;
         while start < ids.len() {
+            // The line after a run is given, because the two parts were not found
+            // together in one picture.
+            if std::mem::take(&mut after_run) {
+                start += 1;
+                continue;
+            }
             let mut end = start;
             if seen
                 .get(&ids[start])
@@ -294,10 +300,7 @@ impl Pictures {
                     }
                 }
             }
-            // The line after a run is given, because the two parts were not found
-            // together in one picture.
-            if after_run || end == start {
-                after_run = false;
+            if end == start {
                 start += 1;
             } else {
                 new[start..end].fill(false);
@@ -781,6 +784,7 @@ mod tests {
             let mut list = shots(&[(0, first), (2, second), (300, first)]);
             list[1].title = "Other";
             assert_eq!(texts(&forward(&list))[2], given, "{second:?}");
+            assert_eq!(texts(&give(&list, Side::Before))[0], given, "{second:?}");
         }
     }
 
@@ -803,6 +807,12 @@ mod tests {
             let list = shots(&[(0, first), (2, second), (4, third)]);
             assert_eq!(texts(&forward(&list))[2], given);
         }
+    }
+
+    #[test]
+    fn a_shorter_run_does_not_replace_a_longer_one() {
+        let list = shots(&[(0, "b\nc"), (2, "a\nb"), (4, "a\nb\nc")]);
+        assert_eq!(texts(&forward(&list))[2], "b\nc");
     }
 
     #[test]
