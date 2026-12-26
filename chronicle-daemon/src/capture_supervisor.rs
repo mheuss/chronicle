@@ -347,6 +347,8 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// Reset on every successful start and cleared when the runtime stops.
     stall: StallWatch,
     spans: SpanRecorder,
+    /// Limits the exclusion refresh's failure line (ADR-029).
+    exclusion_log: crate::limited_log::LimitedLog,
 }
 
 impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
@@ -400,6 +402,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             stall: StallWatch::new(stall_after),
             // Closed until `with_span_updates`, so an update sent here is dropped.
             spans: SpanRecorder::new(mpsc::unbounded_channel().0, heartbeat),
+            exclusion_log: crate::limited_log::LimitedLog::new(module_path!()),
         }
     }
 
@@ -592,8 +595,23 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// Refreshes the running engine's ChronicleUI exclusion. Returns at once
     /// when no capture runtime exists.
     pub async fn refresh_ui_exclusion(&mut self) {
-        if let Some(runtime) = self.runtime.as_mut() {
-            runtime.refresh_ui_exclusion();
+        let result = match self.runtime.as_mut() {
+            Some(runtime) => runtime.refresh_ui_exclusion(),
+            None => return,
+        };
+        self.note_exclusion_refresh(result);
+    }
+
+    /// Logs one exclusion refresh through its limiter.
+    fn note_exclusion_refresh(&self, result: std::result::Result<(), String>) {
+        match result {
+            Ok(()) => self
+                .exclusion_log
+                .recovered(format_args!("ChronicleUI exclusion refresh works again")),
+            Err(why) => self.exclusion_log.failed(
+                log::Level::Warn,
+                format_args!("ChronicleUI exclusion refresh failed: {why}"),
+            ),
         }
     }
 
@@ -935,6 +953,44 @@ mod tests {
     use crate::pipeline::counters::PipelineCounters;
     use crate::pipeline::metadata::CachingAppMetadataProvider;
     use crate::pipeline::sinks::{LiveOcr, TokioOcrSink};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_exclusion_failure_logs_once_then_its_recovery() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let supervisor = CaptureSupervisor::new(
+            true,
+            storage,
+            metadata,
+            counters,
+            no_ocr(),
+            probe_holder,
+            capture_paused,
+            mic_atom,
+            dir.path().to_path_buf(),
+            Arc::new(chronicle_capture::CaptureDropCounters::default()),
+        );
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            supervisor.note_exclusion_refresh(Err("display 2 not listed".into()));
+        }
+        supervisor.note_exclusion_refresh(Ok(()));
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "exclusion refresh failed");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            "ChronicleUI exclusion refresh failed: display 2 not listed"
+        );
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "exclusion refresh works again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "ChronicleUI exclusion refresh works again after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
 
     fn no_ocr() -> Arc<dyn OcrSink> {
         Arc::new(TokioOcrSink::new(
