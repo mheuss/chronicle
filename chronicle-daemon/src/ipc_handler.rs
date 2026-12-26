@@ -3212,8 +3212,8 @@ mod tests {
         crate::test_log::assert_no_path(&lines);
     }
 
-    /// Storage failures, then one invalid request of the same kind, then a
-    /// success. One recovery line counts all 201, so both arms share a limiter.
+    /// One recovery line counts the invalid request with the storage failures,
+    /// so both arms share a limiter.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_lasting_playback_range_failure_shares_a_limiter_with_invalid_ranges() {
         let (handler, dir) = handler_with_a_picture().await;
@@ -3248,7 +3248,6 @@ mod tests {
         crate::test_log::assert_no_path(&lines);
     }
 
-    /// The same shape for frames.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_lasting_frames_failure_shares_a_limiter_with_invalid_frames() {
         let (handler, dir) = handler_with_a_picture().await;

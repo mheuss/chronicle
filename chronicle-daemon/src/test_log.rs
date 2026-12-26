@@ -3,7 +3,6 @@
 use std::cell::RefCell;
 use std::sync::Once;
 
-/// One captured line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Line {
     pub level: log::Level,
@@ -83,7 +82,6 @@ pub(crate) fn assert_no_path(lines: &[Line]) {
     }
 }
 
-/// The lines at `level` whose text holds `needle`.
 pub(crate) fn matching<'a>(lines: &'a [Line], level: log::Level, needle: &str) -> Vec<&'a Line> {
     lines
         .iter()

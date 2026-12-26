@@ -30,7 +30,6 @@ pub struct PipelineCounters {
     /// apart from a real fault within one lifetime; compare across restarts.
     /// It counts serve events, not distinct rows. See CHR-34.
     pub media_absent: AtomicU64,
-    /// Limiters for the capture path's log lines.
     pub logs: crate::pipeline::PipelineLogs,
 }
 

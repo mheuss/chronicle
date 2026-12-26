@@ -140,7 +140,7 @@ impl SegmentAccumulator {
             end_timestamp: end_ms,
         };
 
-        // Best-effort send. Log once if the receiver dropped — the file is now orphaned.
+        // Best-effort send. A dropped receiver leaves the file orphaned.
         if self.sender.send(segment).is_err() {
             note_orphan(&mut self.orphan_logged, self.source);
         }

@@ -2120,11 +2120,9 @@ fn fresh_process_reason(poisoned: bool, stopped: Option<&'static str>) -> Option
 
 const OCR_STOPPED: &str = "OCR loop stopped";
 
-/// Logs a permission tick that changed the mic. An `Unavailable` read that
-/// turns the mic off is a failure, and the `Authorized` restart after it is
-/// the recovery, so a flapping helper logs about two lines a minute (ADR-029).
-/// Any other change logs its own line. `dropped_unavailable` remembers whether
-/// the last drop came from an `Unavailable` read.
+/// An `Unavailable` drop and the `Authorized` restart after it go through
+/// `limit`, so a flapping helper can't flood the log (ADR-029). Any other
+/// change logs its own line.
 #[expect(
     clippy::disallowed_macros,
     reason = "one line per real mic permission change; an unavailable flap goes through the limiter"

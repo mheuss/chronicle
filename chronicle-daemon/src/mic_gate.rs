@@ -97,10 +97,8 @@ fn apply_mic_intent(
             if read != PermissionRead::Unavailable {
                 settings::write_mic_setting(base_dir, false);
             }
-            // An unavailable read repeats every tick while the helper fails,
-            // and the helper's own limited line covers it (ADR-029).
-            // A real refusal repeats on every tick while the cleared setting
-            // can't be saved, so it goes through a limiter (ADR-029).
+            // The helper's own limited line covers an unavailable read. A real refusal
+            // repeats each tick while the cleared setting can't be saved (ADR-029).
             if read == PermissionRead::Unavailable {
                 log::debug!("mic gate: refused start, permission={read:?}");
             } else {

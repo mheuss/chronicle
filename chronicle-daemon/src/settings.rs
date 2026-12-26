@@ -51,7 +51,6 @@ fn write_all(base_dir: &Path, map: &BTreeMap<String, String>) -> std::io::Result
 /// repeat on every permission tick, which writes the mic setting again.
 static WRITE_LOG: LimitedLog = LimitedLog::new(module_path!());
 
-/// [`write_all`] with its limiter passed in.
 fn write_all_with(
     base_dir: &Path,
     map: &BTreeMap<String, String>,

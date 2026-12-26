@@ -1010,7 +1010,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn transcription_shedding_logs_its_first_drop() {
         use crate::pipeline::counters::PipelineCounters;
-        // A sink that is full for its first 200 jobs.
         struct FullFor(std::sync::atomic::AtomicUsize);
         impl sinks::TranscriptionSink for FullFor {
             fn try_enqueue(&self, _: sinks::TranscriptionJob) -> sinks::TranscriptionEnqueueResult {
