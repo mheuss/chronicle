@@ -375,9 +375,10 @@ fn lock_allows(reading: LockReading, limits: &Limits) -> bool {
     limits.allow_locked || reading == LockReading::Unlocked
 }
 
-/// True when the stored limits are now tighter than the ones the scope was
-/// built from. It compares stored values, so time passing alone never trips
-/// it.
+/// True when the stored age limit is now shorter than the one the scope was
+/// built from, or a source in the scope is now switched off. The lock setting
+/// is `lock_allows`'s check. It compares stored values, so time passing alone
+/// never trips it.
 fn tightened(then: &Limits, now: &Limits, sources: SearchFilter) -> bool {
     let shorter = match (then.max_age_days, now.max_age_days) {
         (_, None) => false,
@@ -507,7 +508,7 @@ impl Layer {
     }
 
     /// The read that holds the slot now, or else the last read that ran. None
-    /// until a read takes the slot.
+    /// while no read holds the slot and none has run.
     pub fn last_reader(&self) -> Option<LastReader> {
         let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
         let ended_at_ms = readers.last.map(|(_, ended_at_ms)| ended_at_ms);
