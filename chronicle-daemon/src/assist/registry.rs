@@ -81,6 +81,7 @@ pub struct Registry {
     map: RwLock<HashMap<TokenHash, Entry>>,
     write: tokio::sync::Mutex<()>,
     storage: Arc<Storage>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Registry {
@@ -110,6 +111,7 @@ impl Registry {
             map: RwLock::new(map),
             write: tokio::sync::Mutex::new(()),
             storage,
+            clock,
         }))
     }
 
@@ -150,6 +152,10 @@ impl Registry {
             "publish needs this registry's write lock"
         );
         f(&mut self.map.write().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    pub fn clock(&self) -> &dyn Clock {
+        self.clock.as_ref()
     }
 
     pub fn storage(&self) -> &Arc<Storage> {

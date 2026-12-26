@@ -13,12 +13,16 @@
 //! and every restart re-derives the deadline from the wall clock and resets
 //! the drift.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chronicle_ipc::CancellationToken;
+use chronicle_storage::assistants::AssistPruneStats;
 use chronicle_storage::{CleanupOutcome, CleanupStats, StopSignal, Storage, StorageError};
+
+use crate::assist::registry::Registry;
 
 /// How long after startup the first run may fire.
 ///
@@ -87,17 +91,31 @@ pub(crate) trait CleanupOps: Send + Sync {
     async fn read_last_cleanup(&self) -> Result<Option<String>, StorageError>;
     /// Record a completed run's finish time.
     async fn write_last_cleanup(&self, value_ms: i64) -> Result<(), StorageError>;
+    /// Prune the assistants' read log under the assistant list's write lock.
+    async fn prune_assist(&self) -> Result<AssistPruneStats, StorageError>;
 }
 
 /// The production implementation, over the real [`Storage`].
 pub(crate) struct StorageCleanupOps {
     storage: Arc<Storage>,
     stop: StopSignal,
+    assist: Option<Arc<Registry>>,
 }
 
 impl StorageCleanupOps {
     pub(crate) fn new(storage: Arc<Storage>, stop: StopSignal) -> Self {
-        Self { storage, stop }
+        Self {
+            storage,
+            stop,
+            assist: None,
+        }
+    }
+
+    /// Prune the assistants' read log after each completed run.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
+    pub(crate) fn with_assist(mut self, registry: Arc<Registry>) -> Self {
+        self.assist = Some(registry);
+        self
     }
 }
 
@@ -121,6 +139,26 @@ impl CleanupOps for StorageCleanupOps {
         self.storage
             .set_config(LAST_CLEANUP_KEY, &value_ms.to_string())
             .await
+    }
+
+    async fn prune_assist(&self) -> Result<AssistPruneStats, StorageError> {
+        let Some(registry) = &self.assist else {
+            return Ok(AssistPruneStats::default());
+        };
+        let guard = registry.write().await;
+        let now_ms = registry.clock().now_ms();
+        let day_start_ms = registry.clock().day_start_ms(now_ms);
+        let stats = registry
+            .storage()
+            .prune_assist(now_ms, day_start_ms)
+            .await?;
+        if !stats.assistant_ids.is_empty() {
+            let pruned: HashSet<i64> = stats.assistant_ids.iter().copied().collect();
+            registry.publish(&guard, |map| {
+                map.retain(|_, entry| !pruned.contains(&entry.row.id))
+            });
+        }
+        Ok(stats)
     }
 }
 
@@ -257,6 +295,19 @@ where
                             Err(e) => log::warn!(
                                 "retention cleanup finished: {stats:?}; {LAST_CLEANUP_KEY} not recorded: {e}"
                             ),
+                        }
+                        match ops.prune_assist().await {
+                            Ok(pruned) => log::info!("assistant read log pruned: {pruned:?}"),
+                            Err(e) if is_worker_panic(&e) => {
+                                log::error!(
+                                    "assistant read log prune panicked; stopping the scheduler: {}",
+                                    e.for_log()
+                                );
+                                return Err(e);
+                            }
+                            Err(e) => {
+                                log::warn!("assistant read log prune failed: {}", e.for_log())
+                            }
                         }
                     }
                     // Reports what the run did, not what it implies about the
@@ -452,6 +503,12 @@ mod loop_tests {
         /// `run_duration + CLEANUP_PERIOD`, so a test wanting a bare period
         /// must leave `run_duration` at zero.
         run_times: Mutex<Vec<Duration>>,
+        /// Calls to `prune_assist`.
+        prunes: AtomicUsize,
+        /// Return an ordinary error from the prune — the loop must keep going.
+        prune_fails: bool,
+        /// Panic the prune — fatal.
+        prune_panics: bool,
     }
 
     impl FakeOps {
@@ -472,6 +529,9 @@ mod loop_tests {
                 clock_offset_ms: AtomicI64::new(0),
                 step_back_on_write_ms: AtomicI64::new(0),
                 run_times: Mutex::new(Vec::new()),
+                prunes: AtomicUsize::new(0),
+                prune_fails: false,
+                prune_panics: false,
             }
         }
         fn run_count(&self) -> usize {
@@ -531,6 +591,16 @@ mod loop_tests {
                 self.clock_offset_ms.fetch_sub(step, Ordering::SeqCst);
             }
             Ok(())
+        }
+        async fn prune_assist(&self) -> Result<AssistPruneStats, StorageError> {
+            self.prunes.fetch_add(1, Ordering::SeqCst);
+            if self.prune_panics {
+                return Err(StorageError::Join(join_error_from_panic().await));
+            }
+            if self.prune_fails {
+                return Err(StorageError::Other("db busy".into()));
+            }
+            Ok(AssistPruneStats::default())
         }
     }
 
@@ -1059,6 +1129,208 @@ mod loop_tests {
             stats.outcome,
             CleanupOutcome::StopObserved,
             "an always-true predicate must reach the batch loop"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_completed_run_prunes_the_assistant_read_log() {
+        let ops = Arc::new(FakeOps::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(Duration::from_secs(3 * 60 + 1)).await;
+        assert_eq!(ops.run_count(), 1);
+        assert_eq!(ops.prunes.load(Ordering::SeqCst), 1);
+
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_completed_run_prunes_the_assistant_read_log() {
+        for outcome in [
+            CleanupOutcome::StopObserved,
+            CleanupOutcome::Disabled,
+            CleanupOutcome::ConfigInvalid,
+        ] {
+            let mut fake = FakeOps::new();
+            fake.outcome = outcome;
+            let ops = Arc::new(fake);
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+            tokio::time::sleep(Duration::from_secs(3 * 60 + 1)).await;
+            assert_eq!(ops.run_count(), 1, "{outcome:?}");
+            assert_eq!(ops.prunes.load(Ordering::SeqCst), 0, "{outcome:?}");
+
+            cancel.cancel();
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_assistant_prune_keeps_the_schedule() {
+        let mut fake = FakeOps::new();
+        fake.prune_fails = true;
+        let ops = Arc::new(fake);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(Duration::from_secs(3 * 60 + 1)).await;
+        tokio::time::sleep(CLEANUP_PERIOD).await;
+        assert_eq!(ops.run_count(), 2);
+        assert_eq!(ops.prunes.load(Ordering::SeqCst), 2);
+
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panicking_assistant_prune_stops_the_loop() {
+        let mut fake = FakeOps::new();
+        fake.prune_panics = true;
+        let ops = Arc::new(fake);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+        let outcome = tokio::time::timeout(Duration::from_secs(4 * 60), task)
+            .await
+            .expect("a panicked prune must stop the loop")
+            .unwrap();
+        assert!(
+            matches!(outcome, Err(StorageError::Join(ref j)) if j.is_panic()),
+            "must leave the task failed, got: {outcome:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_production_prune_runs_under_the_registry_lock() {
+        use crate::assist::clock::TestClock;
+        use crate::assist::registry::Registry;
+        use crate::assist::testing::{self, ALL, DAY_MS, HOUR_MS, NOON_MS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        storage.set_config("retention_days", "1").await.unwrap();
+        let (gone, gone_token) = testing::add(&storage, "Gone", NOON_MS - 10 * DAY_MS, ALL).await;
+        let (kept, kept_token) = testing::add(&storage, "Kept", NOON_MS - 10 * DAY_MS, ALL).await;
+        testing::log_read(&storage, gone, NOON_MS - 3 * DAY_MS, 10).await;
+        testing::log_read(&storage, kept, NOON_MS - 3 * DAY_MS, 20).await;
+        testing::log_read(&storage, kept, NOON_MS - HOUR_MS, 30).await;
+        assert!(
+            storage
+                .remove_assistant(gone, NOON_MS - 2 * DAY_MS)
+                .await
+                .unwrap()
+        );
+        let registry = Registry::load(Arc::clone(&storage), Arc::new(TestClock::new(NOON_MS, 0)))
+            .await
+            .unwrap();
+        let ops = Arc::new(
+            StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false))
+                .with_assist(Arc::clone(&registry)),
+        );
+
+        let held = registry.write().await;
+        let prune = tokio::spawn({
+            let ops = Arc::clone(&ops);
+            async move { ops.prune_assist().await }
+        });
+        // A database call holds the paused clock still, so a prune that skipped
+        // the lock would finish before this sleep ends.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!prune.is_finished(), "the prune waits for the write lock");
+        assert!(registry.lookup(&gone_token.hash()).is_some());
+        assert_eq!(
+            storage.read_tokens_since(kept, 0).await.unwrap(),
+            50,
+            "the database prune waits for the write lock too"
+        );
+        drop(held);
+
+        let stats = prune.await.unwrap().unwrap();
+        assert_eq!(
+            stats,
+            AssistPruneStats {
+                entries: 2,
+                assistant_ids: vec![gone]
+            }
+        );
+        assert!(
+            registry.lookup(&gone_token.hash()).is_none(),
+            "a pruned assistant leaves the map"
+        );
+        assert!(registry.lookup(&kept_token.hash()).is_some());
+        assert_eq!(
+            storage.read_tokens_since(kept, 0).await.unwrap(),
+            30,
+            "today's entry stays"
+        );
+    }
+
+    /// The map entry with id 999 has no row in the database. A prune that
+    /// rebuilt the map from a fresh load would drop it.
+    #[tokio::test]
+    async fn the_production_prune_drops_exactly_the_pruned_ids_from_the_map() {
+        use crate::assist::clock::TestClock;
+        use crate::assist::registry::{Entry, Registry};
+        use crate::assist::testing::{self, ALL, DAY_MS, MIDNIGHT_MS, NOON_MS, TestToken};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let (first, first_token) =
+            testing::add(&storage, "First", NOON_MS - 10 * DAY_MS, ALL).await;
+        let (used, used_token) = testing::add(&storage, "Used", NOON_MS - 10 * DAY_MS, ALL).await;
+        let (last, last_token) = testing::add(&storage, "Last", NOON_MS - 10 * DAY_MS, ALL).await;
+        let (listed, listed_token) =
+            testing::add(&storage, "Listed", NOON_MS - 10 * DAY_MS, ALL).await;
+        testing::log_read(&storage, used, NOON_MS - 2 * DAY_MS, 10).await;
+        for id in [first, used, last] {
+            assert!(
+                storage
+                    .remove_assistant(id, NOON_MS - DAY_MS)
+                    .await
+                    .unwrap()
+            );
+        }
+        let registry = Registry::load(Arc::clone(&storage), Arc::new(TestClock::new(NOON_MS, 0)))
+            .await
+            .unwrap();
+        let memory_only = TestToken::generate();
+        let mut row = registry.by_id(listed).unwrap().row;
+        row.id = 999;
+        row.token_hash = memory_only.hash().0;
+        let guard = registry.write().await;
+        registry.publish(&guard, |map| {
+            map.insert(
+                memory_only.hash(),
+                Entry {
+                    row,
+                    day_start_ms: MIDNIGHT_MS,
+                    tokens_today: 0,
+                },
+            );
+        });
+        drop(guard);
+        let ops = StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false))
+            .with_assist(Arc::clone(&registry));
+
+        let stats = ops.prune_assist().await.unwrap();
+
+        assert_eq!(stats.assistant_ids, [first, last]);
+        assert!(registry.lookup(&first_token.hash()).is_none(), "pruned");
+        assert!(registry.lookup(&last_token.hash()).is_none(), "pruned");
+        assert!(
+            registry.lookup(&used_token.hash()).is_some(),
+            "removed, but its entry keeps it"
+        );
+        assert!(
+            registry.lookup(&listed_token.hash()).is_some(),
+            "on the list"
+        );
+        assert!(
+            registry.lookup(&memory_only.hash()).is_some(),
+            "the map drops only the ids the prune returned"
         );
     }
 }
