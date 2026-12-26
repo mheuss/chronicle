@@ -77,39 +77,41 @@ impl OggOpusEncoder {
         pw.write_packet(opus_tags, STREAM_SERIAL, PacketWriteEndInfo::EndPage, 0)
             .map_err(|e| AudioError::Encoding(format!("write opus tags: {e}")))?;
 
-        // Encode audio frames.
+        if samples.is_empty() {
+            return Ok(());
+        }
+
+        // Encode audio frames. The input ends with at least one lookahead of
+        // zeros. This lets the encoder's delayed tail come out.
         let total_samples = samples.len();
-        let num_full_frames = total_samples / FRAME_SIZE;
-        let remaining = total_samples % FRAME_SIZE;
-        let total_frames = if remaining > 0 {
-            num_full_frames + 1
-        } else {
-            num_full_frames
-        };
+        let pre_skip = usize::from(pre_skip);
+        let total_frames = (total_samples + pre_skip).div_ceil(FRAME_SIZE);
 
         let mut encoded_buf = vec![0u8; MAX_PACKET_SIZE];
-        // RFC 7845 Section 4: initial granule position includes pre-skip.
-        let mut granule_pos: u64 = pre_skip as u64;
+        let mut frame = vec![0.0f32; FRAME_SIZE];
 
         for frame_idx in 0..total_frames {
             let is_last = frame_idx + 1 == total_frames;
             let offset = frame_idx * FRAME_SIZE;
 
-            // Build the frame, padding the last one with silence if needed.
-            let frame: Vec<f32> = if offset + FRAME_SIZE <= total_samples {
-                samples[offset..offset + FRAME_SIZE].to_vec()
-            } else {
-                let mut padded = vec![0.0f32; FRAME_SIZE];
-                let available = total_samples - offset;
-                padded[..available].copy_from_slice(&samples[offset..]);
-                padded
-            };
+            frame.fill(0.0);
+            if offset < total_samples {
+                let end = (offset + FRAME_SIZE).min(total_samples);
+                frame[..end - offset].copy_from_slice(&samples[offset..end]);
+            }
 
             let encoded_len = opus_enc
                 .encode_float(&frame, &mut encoded_buf)
                 .map_err(|e| AudioError::Encoding(format!("encode frame {frame_idx}: {e}")))?;
 
-            granule_pos += FRAME_SIZE as u64;
+            // RFC 7845 section 4: a granule position counts every decoded
+            // sample, the pre-skip included. The last one counts only the
+            // pre-skip and the real samples. That trims the padding.
+            let granule_pos = if is_last {
+                (pre_skip + total_samples) as u64
+            } else {
+                ((frame_idx + 1) * FRAME_SIZE) as u64
+            };
 
             let end_info = if is_last {
                 PacketWriteEndInfo::EndStream
@@ -248,10 +250,11 @@ mod tests {
             packet_count += 1;
         }
 
-        // 2 header packets (OpusHead + OpusTags) + 50 audio packets
+        // 2 header packets (OpusHead + OpusTags) + 51 audio packets: 50 frames
+        // of audio and one more for the encoder's 312-sample tail.
         assert_eq!(
-            packet_count, 52,
-            "expected 2 header packets + 50 audio packets, got {packet_count}"
+            packet_count, 53,
+            "expected 2 header packets + 51 audio packets, got {packet_count}"
         );
     }
 
