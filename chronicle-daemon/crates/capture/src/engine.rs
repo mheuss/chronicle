@@ -485,11 +485,12 @@ impl<'a> CaptureEngine<'a> {
 
     /// Points every running stream's filter at the ChronicleUI processes
     /// running now. Skips the update when they are the ones already excluded.
-    /// Blocks for at most 1 s for the lookup plus 1 s per stream. Returns the
-    /// first failure, for the caller to log.
-    pub fn refresh_ui_exclusion(&mut self) -> std::result::Result<(), String> {
+    /// Blocks for at most 1 s for the lookup plus 1 s per stream. Returns
+    /// `Ok(false)` when the engine isn't running, so nothing ran, and the
+    /// first failure for the caller to log.
+    pub fn refresh_ui_exclusion(&mut self) -> std::result::Result<bool, String> {
         if self.state() != EngineState::Running {
-            return Ok(());
+            return Ok(false);
         }
         let shareable = match (self.deps.refresh_shareable)() {
             Ok(shareable) => shareable,
@@ -503,7 +504,7 @@ impl<'a> CaptureEngine<'a> {
         if self.excluded_pids.as_ref() == Some(&pids) {
             self.ui_exclusion_known
                 .store(!pids.is_empty(), Ordering::Release);
-            return Ok(());
+            return Ok(true);
         }
         let mut failure = None;
         for (stream, display_id) in self.streams.iter().zip(&self.display_ids) {
@@ -529,7 +530,7 @@ impl<'a> CaptureEngine<'a> {
                 self.ui_exclusion_known
                     .store(!pids.is_empty(), Ordering::Release);
                 self.excluded_pids = Some(pids);
-                Ok(())
+                Ok(true)
             }
             Some(why) => {
                 self.ui_exclusion_known.store(false, Ordering::Release);
@@ -1293,14 +1294,14 @@ mod tests {
     #[test]
     fn refresh_ui_exclusion_on_a_stopped_engine_does_nothing() {
         let mut engine = engine_with_refresh_lookup(EngineState::Idle, lookup_must_not_run);
-        assert_eq!(engine.refresh_ui_exclusion(), Ok(()));
+        assert_eq!(engine.refresh_ui_exclusion(), Ok(false));
         assert_eq!(engine.excluded_pids, Some(vec![42]));
     }
 
     #[test]
     fn refresh_ui_exclusion_records_the_processes_it_now_excludes() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
-        assert_eq!(engine.refresh_ui_exclusion(), Ok(()));
+        assert_eq!(engine.refresh_ui_exclusion(), Ok(true));
         assert_eq!(engine.excluded_pids, Some(Vec::new()));
         assert!(!engine.status_probe().ui_exclusion_known());
     }
@@ -1320,7 +1321,7 @@ mod tests {
     fn an_unchanged_refresh_sets_the_known_flag_from_the_processes() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
         engine.excluded_pids = Some(Vec::new());
-        assert_eq!(engine.refresh_ui_exclusion(), Ok(()));
+        assert_eq!(engine.refresh_ui_exclusion(), Ok(true));
         assert_eq!(engine.excluded_pids, Some(Vec::new()));
         assert!(!engine.status_probe().ui_exclusion_known());
     }

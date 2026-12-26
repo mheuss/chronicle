@@ -95,11 +95,11 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureRuntime<'a, M> {
     }
 
     /// Points every stream's filter at the ChronicleUI processes running now.
-    /// Returns the engine's first failure.
-    pub fn refresh_ui_exclusion(&mut self) -> std::result::Result<(), String> {
+    /// Returns whether a refresh ran, or the engine's first failure.
+    pub fn refresh_ui_exclusion(&mut self) -> std::result::Result<bool, String> {
         match self.engine.as_mut() {
             Some(engine) => engine.refresh_ui_exclusion(),
-            None => Ok(()),
+            None => Ok(false),
         }
     }
 

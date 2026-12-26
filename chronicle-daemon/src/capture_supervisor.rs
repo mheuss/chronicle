@@ -602,10 +602,12 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self.note_exclusion_refresh(result);
     }
 
-    /// Logs one exclusion refresh through its limiter.
-    fn note_exclusion_refresh(&self, result: std::result::Result<(), String>) {
+    /// Logs one exclusion refresh through its limiter. A refresh that didn't
+    /// run is not a recovery.
+    fn note_exclusion_refresh(&self, result: std::result::Result<bool, String>) {
         match result {
-            Ok(()) => self
+            Ok(false) => {}
+            Ok(true) => self
                 .exclusion_log
                 .recovered(format_args!("ChronicleUI exclusion refresh works again")),
             Err(why) => self.exclusion_log.failed(
@@ -974,8 +976,15 @@ mod tests {
         for _ in 0..200 {
             supervisor.note_exclusion_refresh(Err("display 2 not listed".into()));
         }
-        supervisor.note_exclusion_refresh(Ok(()));
-        let lines = log.take();
+        supervisor.note_exclusion_refresh(Ok(false));
+        let skipped = log.take();
+        assert!(
+            crate::test_log::matching(&skipped, log::Level::Info, "works again").is_empty(),
+            "{skipped:#?}"
+        );
+        supervisor.note_exclusion_refresh(Ok(true));
+        let mut lines = skipped;
+        lines.extend(log.take());
         let warns = crate::test_log::matching(&lines, log::Level::Warn, "exclusion refresh failed");
         assert_eq!(warns.len(), 1, "{lines:#?}");
         assert_eq!(
