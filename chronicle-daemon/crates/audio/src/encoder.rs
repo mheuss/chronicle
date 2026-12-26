@@ -59,7 +59,7 @@ impl OggOpusEncoder {
             .map_err(|e| AudioError::Encoding(format!("opus encoder create: {e}")))?;
 
         // Query the encoder's lookahead for RFC 7845 pre-skip.
-        let pre_skip = opus_enc.get_lookahead().map(|v| v as u16).unwrap_or(0);
+        let pre_skip = pre_skip_from(opus_enc.get_lookahead())?;
 
         opus_enc
             .set_bitrate(opus::Bitrate::Bits(self.bitrate as i32))
@@ -154,12 +154,30 @@ impl OggOpusEncoder {
     }
 }
 
+/// The encoder's lookahead as an RFC 7845 pre-skip.
+fn pre_skip_from<E: std::fmt::Display>(lookahead: std::result::Result<i32, E>) -> Result<u16> {
+    let value = lookahead.map_err(|e| AudioError::Encoding(format!("get lookahead: {e}")))?;
+    u16::try_from(value)
+        .map_err(|_| AudioError::Encoding(format!("lookahead out of range: {value}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn make_silence(num_samples: usize) -> Vec<f32> {
         vec![0.0_f32; num_samples]
+    }
+
+    #[test]
+    fn a_failed_or_out_of_range_lookahead_is_an_encoding_error() {
+        assert_eq!(pre_skip_from::<&str>(Ok(312)).unwrap(), 312);
+        for bad in [Err("no lookahead"), Ok(-1), Ok(i32::from(u16::MAX) + 1)] {
+            assert!(
+                matches!(pre_skip_from(bad), Err(AudioError::Encoding(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     fn make_tone(num_samples: usize, freq_hz: f32, sample_rate: f32) -> Vec<f32> {
