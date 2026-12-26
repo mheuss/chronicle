@@ -14,12 +14,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{ErrorCode, Hello, HelloAck, HelloTag, Request, RequestHandler, Response};
 
-/// Maximum line length for incoming requests on the app's socket (64 KB).
+/// Maximum request line length in `ServerLimits::APP` (64 KB).
 const MAX_REQUEST_LINE: u64 = 64 * 1024;
 
 /// A connection has this long to present its hello (design §3).
 const HELLO_DEADLINE: Duration = Duration::from_secs(5);
-/// The hello line may be at most this many bytes, on either socket.
+/// The hello line may be at most this many bytes.
 const MAX_HELLO_LINE: u64 = 256;
 /// At most this many connections may be awaiting a hello at once.
 const MAX_PENDING_HELLO: usize = 8;
@@ -74,7 +74,7 @@ impl LogLimiter {
 /// (NFR-4, design §3).
 type RejectLog = LogLimiter;
 
-/// The limits that differ between the app's socket and the assistants' socket.
+/// The limits a server applies to its connections.
 /// `None` turns a limit off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerLimits {
@@ -347,7 +347,7 @@ impl<H: RequestHandler> LineProtocol for AppProtocol<H> {
         std::future::ready(self.reply(line))
     }
 
-    /// Empty. `ipc.sock` has no open-connection cap.
+    /// Empty. This protocol's server never sends it.
     fn too_many(&self) -> Vec<u8> {
         Vec::new()
     }
@@ -2243,7 +2243,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_app_limits_never_cut_an_idle_connection() {
+    async fn a_server_with_no_idle_time_keeps_an_idle_connection() {
         let shared = Arc::new(Shared::new(
             Arc::new(TestProtocol::default()),
             ServerLimits::APP,

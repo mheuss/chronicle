@@ -34,6 +34,7 @@
 - pipeline — `chronicle-daemon/src/main.rs` — `spawn_power_observer`
 - pipeline — `chronicle-daemon/src/pipeline/ocr_backfill.rs` — `on_external_power`
 - capture — `chronicle-daemon/src/capture_supervisor.rs` — `LockReading`
+- ipc — `chronicle-daemon/src/assist/protocol.rs` — `LockReading`
 - pipeline — `chronicle-daemon/src/main.rs` — `SessionLockWatcher`
 
 ## Seams

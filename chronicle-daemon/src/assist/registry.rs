@@ -15,7 +15,7 @@ use super::token::TokenHash;
 pub const EXPIRY_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// The text tokens one assistant may read in a day.
 pub const DAILY_TOKENS: u64 = 500_000;
-/// A read is refused when fewer than this many of the day's tokens are left.
+/// Reads aren't allowed when fewer than this many of the day's tokens are left.
 pub const MIN_TOKENS_LEFT: u64 = 1_000;
 
 /// What an assistant may read: the four limit fields of its row, as one value.

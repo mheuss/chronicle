@@ -60,6 +60,7 @@
 - capture — `chronicle-daemon/src/ipc_handler.rs` — `EngineState`
 - audio — `chronicle-daemon/src/ipc_handler.rs` — `MicToggleOutcome`
 - permissions — `chronicle-daemon/src/ipc_handler.rs` — `PermissionRead`
+- power — `chronicle-daemon/src/assist/protocol.rs` — `LockReading`
 
 ## Depended On By
 
