@@ -12,7 +12,6 @@ use r2d2_sqlite::SqliteConnectionManager;
 
 use crate::media::{MediaManager, MediaTotal, StaleOnDrop};
 
-/// Rows of the assistant tables of migration 007.
 pub mod assistants;
 pub(crate) mod audio;
 pub(crate) mod capture_spans;

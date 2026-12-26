@@ -129,7 +129,7 @@ The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`,
 `schema`, `playback_cache`, `capture_spans`, `screen_rows`) are all `pub(crate)`.
 Callers interact through the `Storage` struct. Beside `error`, `media`, and
 `models`, three more modules are public. `playback_timeline` and
-`screen_timeline` hold pure rules and no I/O, and the daemon reads their types
+`screen_timeline` hold pure rules and no I/O. The daemon reads their types
 for wire replies. `assistants` holds the assistant tables and their queries.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs

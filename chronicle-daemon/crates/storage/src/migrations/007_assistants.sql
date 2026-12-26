@@ -1,10 +1,8 @@
 -- Approved assistants and the log of what each one read (CHR-261). Times are
--- clock milliseconds. `token_hash` is the SHA-256 of the token. `screen`,
--- `audio` and `allow_locked` hold 0 or 1. `max_age_days` is NULL when the
--- assistant may read everything Chronicle keeps, and at least 1 otherwise. The
--- table sets no upper bound, so the daemon's limit can change without a
--- rebuild. `assistants.id` uses `AUTOINCREMENT`, so an assistant's id is never
--- given out again, even if its row is deleted.
+-- clock milliseconds. `token_hash` is the SHA-256 of the token. A NULL
+-- `max_age_days` means everything Chronicle keeps. The table sets no upper
+-- bound on it, so the daemon's limit can change without a rebuild.
+-- `AUTOINCREMENT` keeps a deleted assistant's id from being given out again.
 CREATE TABLE assistants (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     name           TEXT    NOT NULL,
