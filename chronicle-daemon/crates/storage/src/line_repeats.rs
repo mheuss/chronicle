@@ -43,7 +43,8 @@ impl Key {
             }
         }
         if key.is_empty() {
-            // Only dropped marks. `\n` keeps it apart from every other key.
+            // Nothing was kept: the line is blank, or holds only dropped marks. `\n`
+            // sets it apart from every other key.
             key = format!("\n{}", text.trim());
         }
         Self { key }
