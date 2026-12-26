@@ -1,14 +1,22 @@
 //! Reads for assistants, on a read-only connection of their own.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use crate::error::StorageError;
 use crate::models::{SearchFilter, SearchResult, SearchSource};
 use crate::search;
 
+/// How long one read may take.
+const READ_LIMIT: Duration = Duration::from_secs(5);
+/// How many SQLite steps pass between two looks at the clock.
+const STEPS_PER_CHECK: i32 = 1_000;
+/// Times a request may name: from 1970 to the year 9999.
+const CLOCK_MS: Range<i64> = 0..253_402_300_800_000;
 const MAX_RESULTS: u32 = 50;
 const MAX_SNIPPET_CHARS: usize = 500;
 /// Longest app name and window title.
@@ -16,11 +24,29 @@ const MAX_NAME_CHARS: usize = 200;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AssistError {
+    /// The request breaks a rule. The text says which one.
+    #[error("bad request: {0}")]
+    BadRequest(&'static str),
+    #[error("the read took too long; narrow the request")]
+    TooSlow,
     /// Not even the first match of the page fits.
     #[error("the budget is too small")]
     BudgetTooSmall,
     #[error(transparent)]
-    Storage(#[from] StorageError),
+    Storage(StorageError),
+}
+
+impl From<StorageError> for AssistError {
+    fn from(e: StorageError) -> Self {
+        match e {
+            StorageError::Database(e)
+                if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) =>
+            {
+                Self::TooSlow
+            }
+            e => Self::Storage(e),
+        }
+    }
 }
 
 impl From<rusqlite::Error> for AssistError {
@@ -142,6 +168,8 @@ pub struct AssistSearch<'a> {
 /// What the caller allows and knows.
 #[derive(Clone, Copy)]
 pub struct AssistScope<'a> {
+    /// A read skips everything captured before this time.
+    pub earliest_ms: Option<i64>,
     /// The most that `item_size` of all items may add up to.
     pub budget: usize,
     pub item_size: &'a dyn Fn(&AssistItem) -> usize,
@@ -151,6 +179,35 @@ pub struct AssistScope<'a> {
 pub(crate) struct Limits<'a> {
     pub budget: usize,
     pub item_size: &'a dyn Fn(&AssistItem) -> usize,
+    deadline: Instant,
+}
+
+impl Limits<'_> {
+    pub(crate) fn check_time(&self) -> Result<(), AssistError> {
+        if Instant::now() >= self.deadline {
+            return Err(AssistError::TooSlow);
+        }
+        Ok(())
+    }
+}
+
+fn check_range(from: i64, to: i64) -> Result<(), AssistError> {
+    if !CLOCK_MS.contains(&from) || !CLOCK_MS.contains(&to) {
+        return Err(AssistError::BadRequest("a time is out of range"));
+    }
+    if from >= to {
+        return Err(AssistError::BadRequest(
+            "the range has to end after it starts",
+        ));
+    }
+    Ok(())
+}
+
+/// The part of `[from, to)` that may be read at `now`. It is empty when all of
+/// the range is before `earliest` or after the present.
+fn allowed(from: i64, to: i64, earliest: Option<i64>, now: i64) -> (i64, i64) {
+    let from = from.max(earliest.unwrap_or(from));
+    (from, to.min(now.saturating_add(1)).max(from))
 }
 
 /// Runs one read at a time. The calls block.
@@ -158,6 +215,7 @@ pub struct AssistReader {
     db: PathBuf,
     /// `None` until the first read, and after a failed open.
     conn: Mutex<Option<Connection>>,
+    limit: Duration,
 }
 
 impl AssistReader {
@@ -165,6 +223,7 @@ impl AssistReader {
         Self {
             db,
             conn: Mutex::new(None),
+            limit: READ_LIMIT,
         }
     }
 
@@ -173,7 +232,23 @@ impl AssistReader {
         request: &AssistSearch<'_>,
         scope: &AssistScope<'_>,
     ) -> Result<AssistRead, AssistError> {
-        let covered = (request.from_ms, request.to_ms);
+        self.search_at(request, scope, chrono::Utc::now().timestamp_millis())
+    }
+
+    pub(crate) fn search_at(
+        &self,
+        request: &AssistSearch<'_>,
+        scope: &AssistScope<'_>,
+        now: i64,
+    ) -> Result<AssistRead, AssistError> {
+        check_range(request.from_ms, request.to_ms)?;
+        if request.limit == 0 {
+            return Err(AssistError::BadRequest("the limit is 0"));
+        }
+        if !request.query.chars().any(char::is_alphanumeric) {
+            return Err(AssistError::BadRequest("the query has no letter or digit"));
+        }
+        let covered = allowed(request.from_ms, request.to_ms, scope.earliest_ms, now);
         let limit = request.limit.min(MAX_RESULTS) as usize;
         self.run(scope, |conn, limits| {
             // One more than asked for, to know whether there are more.
@@ -212,7 +287,7 @@ impl AssistReader {
         })
     }
 
-    /// Run `read` in one transaction.
+    /// Run `read` in one transaction, and stop it when the time is up.
     fn run<T>(
         &self,
         scope: &AssistScope<'_>,
@@ -223,12 +298,17 @@ impl AssistReader {
             Some(conn) => conn,
             none => none.insert(open(&self.db)?),
         };
+        let deadline = Instant::now() + self.limit;
+        conn.progress_handler(STEPS_PER_CHECK, Some(move || Instant::now() >= deadline))?;
         let limits = Limits {
             budget: scope.budget,
             item_size: scope.item_size,
+            deadline,
         };
         let snapshot = conn.unchecked_transaction()?;
-        read(&snapshot, &limits)
+        let result = read(&snapshot, &limits)?;
+        limits.check_time()?;
+        Ok(result)
     }
 }
 
@@ -252,7 +332,7 @@ pub(crate) mod testing {
     pub const T0: i64 = 1_700_000_400_000;
     pub const SECOND: i64 = 1_000;
     pub const MINUTE: i64 = 60_000;
-    /// After everything in a store.
+    /// The present in the tests that pass one and don't name another.
     pub const NOW: i64 = T0 + 40 * 24 * 60 * MINUTE;
 
     pub struct Store {
@@ -267,6 +347,7 @@ pub(crate) mod testing {
 
     pub fn scope(budget: usize) -> AssistScope<'static> {
         AssistScope {
+            earliest_ms: None,
             budget,
             item_size: &text_size,
         }
@@ -293,6 +374,11 @@ pub(crate) mod testing {
             .unwrap();
             let reader = AssistReader::new(path);
             Self { dir, db, reader }
+        }
+
+        pub fn with_limit(mut self, limit: Duration) -> Self {
+            self.reader.limit = limit;
+            self
         }
 
         /// The query plans of the statements that `read` runs.
@@ -347,7 +433,6 @@ mod tests {
     use super::testing::*;
     use super::*;
     use crate::models::StorageConfig;
-    use rusqlite::ErrorCode;
 
     fn find(query: &str, from_ms: i64, to_ms: i64) -> AssistSearch<'_> {
         AssistSearch {
@@ -379,7 +464,7 @@ mod tests {
         s.shot("1", from + 5, "set back in", Some("kettle"));
         let found = s
             .reader
-            .search(&find("kettle", from, to), &scope(PLENTY))
+            .search_at(&find("kettle", from, to), &scope(PLENTY), NOW)
             .unwrap();
         assert!(found.items.iter().all(|i| (from..to).contains(&i.at_ms)));
         assert_eq!(found.items.len(), 5);
@@ -394,7 +479,7 @@ mod tests {
         s.sound("mic", T0 + 1, Some("kettle"));
         let found = s
             .reader
-            .search(&find("kettle", T0, T0 + MINUTE), &scope(PLENTY))
+            .search_at(&find("kettle", T0, T0 + MINUTE), &scope(PLENTY), NOW)
             .unwrap();
         let sources: Vec<_> = found.items.iter().map(|i| i.source).collect();
         use AssistSource::*;
@@ -416,7 +501,7 @@ mod tests {
                 filter,
                 ..find("kettle", T0, T0 + MINUTE)
             };
-            let found = s.reader.search(&request, &scope(PLENTY)).unwrap();
+            let found = s.reader.search_at(&request, &scope(PLENTY), NOW).unwrap();
             let given: Vec<_> = found.items.iter().map(|i| i.source).collect();
             assert_eq!((given, found.sources), (sources, filter));
         }
@@ -438,7 +523,7 @@ mod tests {
         let range = (T0 + 3 * MINUTE, T0 + 7 * MINUTE);
         let found = s
             .reader
-            .search(&find("kettle", range.0, range.1), &scope(PLENTY))
+            .search_at(&find("kettle", range.0, range.1), &scope(PLENTY), NOW)
             .unwrap();
         assert_eq!(times(&found), [6 * MINUTE, 5 * MINUTE]);
     }
@@ -448,7 +533,7 @@ mod tests {
         let s = Store::new();
         s.shot("1", T0, "w", Some("kettle"));
         let plans = s.plans_of(|r| {
-            r.search(&find("kettle", T0, T0 + MINUTE), &scope(PLENTY))
+            r.search_at(&find("kettle", T0, T0 + MINUTE), &scope(PLENTY), NOW)
                 .unwrap();
         });
         // "><" stands for the lowest and the highest row id.
@@ -470,7 +555,7 @@ mod tests {
                 offset,
                 ..find("kettle", range.0, range.1)
             };
-            let read = s.reader.search(&request, &scope(budget)).unwrap();
+            let read = s.reader.search_at(&request, &scope(budget), NOW).unwrap();
             let Rest::Search { next_offset } = read.rest;
             (times(&read), next_offset)
         };
@@ -503,7 +588,7 @@ mod tests {
         let range = (T0, T0 + 60 * MINUTE);
         let found = s
             .reader
-            .search(&find(&word, range.0, range.1), &scope(PLENTY))
+            .search_at(&find(&word, range.0, range.1), &scope(PLENTY), NOW)
             .unwrap();
         assert_eq!(found.items[0].text.chars().count(), 500);
         assert_eq!(found.items[0].window_title.as_ref().unwrap().len(), 200);
@@ -511,7 +596,7 @@ mod tests {
             limit: 80,
             ..find("kettle", range.0, range.1)
         };
-        let found = s.reader.search(&request, &scope(PLENTY)).unwrap();
+        let found = s.reader.search_at(&request, &scope(PLENTY), NOW).unwrap();
         assert_eq!(found.items.len(), 50);
     }
 
@@ -522,7 +607,7 @@ mod tests {
         s.sound("mic", T0, Some("a kettle again"));
         let found = s
             .reader
-            .search(&find("kettle", T0, T0 + 1), &scope(PLENTY))
+            .search_at(&find("kettle", T0, T0 + 1), &scope(PLENTY), NOW)
             .unwrap();
         let texts: Vec<_> = found.items.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(texts, ["the kettle is on", "a kettle again"]);
@@ -534,9 +619,64 @@ mod tests {
         s.shot("1", T0, "w", Some("kettle"));
         let e = s
             .reader
-            .search(&find("kettle", T0, T0 + 1), &scope(6))
+            .search_at(&find("kettle", T0, T0 + 1), &scope(6), NOW)
             .unwrap_err();
         assert!(matches!(e, AssistError::BudgetTooSmall));
+    }
+
+    #[test]
+    fn a_bad_request_is_refused() {
+        let s = Store::new();
+        let end = 253_402_300_800_000;
+        let searches = [
+            find("kettle", -1, T0),
+            find("kettle", T0, end),
+            find("kettle", T0, T0),
+            find("--", T0, T0 + 1),
+            AssistSearch {
+                limit: 0,
+                ..find("kettle", T0, T0 + 1)
+            },
+        ];
+        for r in &searches {
+            let e = s.reader.search_at(r, &scope(PLENTY), NOW).unwrap_err();
+            assert!(matches!(e, AssistError::BadRequest(_)), "{r:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_range_before_the_earliest_time_is_empty_and_no_error() {
+        let s = Store::new();
+        s.shot("1", T0, "w", Some("kettle"));
+        for earliest in [T0 + MINUTE, T0 + 5 * MINUTE] {
+            let scope = AssistScope {
+                earliest_ms: Some(earliest),
+                ..scope(PLENTY)
+            };
+            let to = T0 + MINUTE;
+            let found = s.reader.search_at(&find("kettle", T0, to), &scope, NOW);
+            let r = found.unwrap();
+            assert_eq!(r.items, []);
+            assert_eq!(r.covered, (earliest, earliest));
+        }
+    }
+
+    #[test]
+    fn a_range_stops_at_the_present() {
+        let s = Store::new();
+        let now = T0 + MINUTE;
+        for at in [now, now + 1] {
+            s.shot("1", at, &format!("{at}"), Some("kettle"));
+        }
+        let (scope, to) = (scope(PLENTY), T0 + 5 * MINUTE);
+        let found = s.reader.search_at(&find("kettle", T0, to), &scope, now);
+        let r = found.unwrap();
+        assert_eq!(times(&r), [MINUTE]);
+        assert_eq!(r.covered, (T0, now + 1));
+        let later = now + MINUTE;
+        let found = s.reader.search_at(&find("kettle", later, to), &scope, now);
+        let r = found.unwrap();
+        assert_eq!((r.items.len(), r.covered), (0, (later, later)));
     }
 
     #[test]
@@ -560,9 +700,9 @@ mod tests {
         let (db, hidden) = (s.dir.path().join("chronicle.db"), s.dir.path().join("x"));
         std::fs::rename(&db, &hidden).unwrap();
         let request = find("kettle", T0, T0 + 1);
-        assert!(s.reader.search(&request, &scope(PLENTY)).is_err());
+        assert!(s.reader.search_at(&request, &scope(PLENTY), NOW).is_err());
         std::fs::rename(&hidden, &db).unwrap();
-        assert!(s.reader.search(&request, &scope(PLENTY)).is_ok());
+        assert!(s.reader.search_at(&request, &scope(PLENTY), NOW).is_ok());
     }
 
     #[tokio::test]
@@ -605,13 +745,45 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_read_is_stopped_and_the_next_one_works() {
+        let s = Store::new().with_limit(Duration::from_millis(50));
+        let words: Vec<String> = ('a'..='z')
+            .flat_map(|a| ('a'..='z').map(move |b| format!("{a}{b}")))
+            .collect();
+        let text = words.join(" ");
+        s.db.execute_batch("BEGIN").unwrap();
+        for i in 0..4_000 {
+            s.shot("1", T0 + i * SECOND, "w", Some(&text));
+        }
+        s.db.execute_batch("COMMIT").unwrap();
+        let query = words[..100].join(" ");
+        let started = Instant::now();
+        let e = s
+            .reader
+            .search_at(&find(&query, T0, NOW), &scope(PLENTY), NOW)
+            .unwrap_err();
+        assert!(matches!(e, AssistError::TooSlow), "{e}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let s = s.with_limit(READ_LIMIT);
+        s.sound("mic", T0 + MINUTE, Some("later"));
+        let quick = AssistSearch {
+            limit: 1,
+            ..find("later", T0, NOW)
+        };
+        let found = s.reader.search_at(&quick, &scope(PLENTY), NOW).unwrap();
+        assert_eq!(found.items.len(), 1);
+    }
+
+    #[test]
     fn no_plan_reads_a_whole_table() {
         let s = Store::new();
         s.shot("1", T0, "w", Some("kettle"));
         s.sound("mic", T0, Some("kettle"));
         let to = T0 + MINUTE;
         let plans = s.plans_of(|r| {
-            r.search(&find("kettle", T0, to), &scope(PLENTY)).unwrap();
+            r.search_at(&find("kettle", T0, to), &scope(PLENTY), NOW)
+                .unwrap();
         });
         assert!(plans.len() > 5, "{plans:#?}");
         for plan in &plans {
@@ -622,5 +794,37 @@ mod tests {
                     .is_some_and(|t| ["screenshots", "audio_segments", "s", "a"].contains(&t));
             assert!(!whole, "{plans:#?}");
         }
+    }
+
+    #[test]
+    fn sqlite_stops_a_statement_when_the_time_is_up() {
+        let s = Store::new().with_limit(Duration::from_millis(50));
+        let stopped = std::cell::Cell::new(false);
+        let count = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 5000000)
+                     SELECT COUNT(*) FROM n";
+        let result = s.reader.run(&scope(PLENTY), |conn, _| {
+            let result = conn.query_row(count, [], |r| r.get::<_, i64>(0));
+            stopped.set(result.is_err());
+            Ok(result?)
+        });
+        assert!(matches!(result, Err(AssistError::TooSlow)));
+        assert!(stopped.get(), "the statement ran to its end");
+    }
+
+    #[test]
+    fn a_search_that_ends_late_is_not_given() {
+        let s = Store::new().with_limit(Duration::from_millis(50));
+        s.sound("mic", T0, Some("words"));
+        let slow = |_: &AssistItem| {
+            std::thread::sleep(Duration::from_millis(60));
+            1
+        };
+        let slow = AssistScope {
+            item_size: &slow,
+            ..scope(PLENTY)
+        };
+        let request = find("words", T0, T0 + 1);
+        let e = s.reader.search_at(&request, &slow, NOW).unwrap_err();
+        assert!(matches!(e, AssistError::TooSlow), "{e}");
     }
 }
