@@ -6,7 +6,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-/// A line that was gone for longer than this is given again.
+/// A line that was gone for longer than this is given again, unless the
+/// neighboring picture of its display has it.
 const GONE_MS: i64 = 60_000;
 /// Stands between two parts of one picture that are not next to each other.
 const JUMP: &str = "…";
@@ -279,7 +280,8 @@ impl LineRepeats {
         number
     }
 
-    /// The new lines of a picture, or `None` when it has none.
+    /// The new lines of a picture, each run with the line above it, and `JUMP`
+    /// where lines are left out. `None` when it has no new line.
     pub fn text(&self, picture: usize) -> Option<String> {
         given_text(&self.taken[picture])
     }
