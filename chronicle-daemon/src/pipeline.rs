@@ -1109,11 +1109,9 @@ done"#,
             crate::test_log::matching(&lines, log::Level::Warn, "OCR failed for screenshot");
         assert_eq!(warns.len(), 1, "{lines:#?}");
         assert!(!warns[0].text.contains('/'), "{}", warns[0].text);
-        assert_eq!(
-            crate::test_log::matching(&lines, log::Level::Info, "OCR works again").len(),
-            1,
-            "{lines:#?}"
-        );
+        let infos = crate::test_log::matching(&lines, log::Level::Info, "OCR works again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(infos[0].text, "OCR works again after 200 failures");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1158,10 +1156,15 @@ done"#,
             crate::test_log::matching(&lines, log::Level::Error, "Failed to store the OCR outcome");
         assert_eq!(errors.len(), 1, "{lines:#?}");
         assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "OCR outcomes are stored again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
         assert_eq!(
-            crate::test_log::matching(&lines, log::Level::Info, "OCR outcomes are stored again")
-                .len(),
-            1,
+            infos[0].text,
+            "OCR outcomes are stored again after 200 failures"
+        );
+        assert!(
+            crate::test_log::matching(&lines, log::Level::Info, "OCR works again").is_empty(),
             "{lines:#?}"
         );
     }
@@ -1952,6 +1955,7 @@ done"#,
         assert_eq!(errors[0].target, "chronicle_daemon::pipeline");
         let infos = crate::test_log::matching(&lines, log::Level::Info, "frames are stored again");
         assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(infos[0].text, "frames are stored again after 200 failures");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1984,14 +1988,15 @@ done"#,
         let warns = crate::test_log::matching(&lines, log::Level::Warn, "staged screenshot");
         assert_eq!(warns.len(), 1, "{lines:#?}");
         assert!(!warns[0].text.contains('/'), "{}", warns[0].text);
+        let infos = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "staged screenshots are deleted again",
+        );
+        assert_eq!(infos.len(), 1, "{lines:#?}");
         assert_eq!(
-            crate::test_log::matching(
-                &lines,
-                log::Level::Info,
-                "staged screenshots are deleted again"
-            )
-            .len(),
-            1
+            infos[0].text,
+            "staged screenshots are deleted again after 200 failures"
         );
     }
 
@@ -2046,10 +2051,12 @@ done"#,
             "{}",
             warns[1].text
         );
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "the OCR queue takes jobs again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
         assert_eq!(
-            crate::test_log::matching(&lines, log::Level::Info, "the OCR queue takes jobs again")
-                .len(),
-            1
+            infos[0].text,
+            "the OCR queue takes jobs again after 251 failures"
         );
         crate::test_log::assert_no_path(&lines);
     }

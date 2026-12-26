@@ -1073,7 +1073,6 @@ done"#;
                 source.load(Ordering::SeqCst)
             }),
             power_recheck: Duration::from_millis(50),
-            logs: OcrLogs::default(),
             ..backfill(&storage, &with_pids(&pids))
         };
         let pass = tokio::spawn(async move { backfill.pass().await });
@@ -1148,7 +1147,6 @@ done"#;
                 source.load(Ordering::SeqCst) || !ocr_state(&db, newest).0
             }),
             power_recheck: Duration::from_millis(50),
-            logs: OcrLogs::default(),
             ..backfill(&storage, &with_pids(&pids))
         };
         let pass = tokio::spawn(async move { backfill.pass().await });
@@ -1187,7 +1185,6 @@ done"#;
         let mut backfill = OcrBackfill {
             on_external_power: Box::new(move || source.load(Ordering::SeqCst)),
             power_recheck: Duration::from_millis(50),
-            logs: OcrLogs::default(),
             ..backfill(&storage, &script)
         };
         let pass = tokio::spawn(async move { backfill.pass().await });
@@ -1238,7 +1235,6 @@ done"#;
                 source.load(Ordering::SeqCst)
             }),
             power_recheck: Duration::from_millis(50),
-            logs: OcrLogs::default(),
             ..backfill(&storage, &with_pids(&pids))
         };
         let pass = tokio::spawn(async move { backfill.pass().await });
