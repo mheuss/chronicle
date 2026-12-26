@@ -260,7 +260,8 @@ fn note_not_deleted(count: &mut usize, e: &StorageError) -> bool {
     let first = *count == 1;
     if first {
         log::warn!(
-            "cleanup: an expired file could not be deleted ({}); the run's summary counts the rest",
+            "cleanup: an expired file could not be deleted ({}); later ones are counted, not logged, \
+             and a run that finishes reports the count",
             e.for_log()
         );
     }

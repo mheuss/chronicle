@@ -71,7 +71,8 @@ pub struct Storage {
     /// Rows of `capture_spans` this process has open. A row a crash left open
     /// is not one of them.
     open_spans: Arc<Mutex<HashSet<i64>>>,
-    /// A db, WAL or SHM metadata failure was logged, and no read has worked since.
+    /// A db, WAL or SHM metadata failure was logged, and no `status` call has
+    /// read all three since.
     metadata_failure_logged: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -84,7 +85,8 @@ fn note_metadata(logged: &std::sync::atomic::AtomicBool, failure: Option<&std::i
             let first = !logged.swap(true, Ordering::Relaxed);
             if first {
                 log::warn!(
-                    "failed to read database file metadata: {e}; later failures aren't logged until a read works"
+                    "failed to read database file metadata: {e}; later failures aren't logged \
+                     until every read works"
                 );
             }
             first
