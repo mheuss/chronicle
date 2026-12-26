@@ -81,12 +81,28 @@ enum TranscriptBody: Equatable {
 
 /// Text for the player bar's time labels.
 enum PlaybackTime {
-    /// The time of day at a clock time in ms, such as "2:14:05 PM".
+    /// The time of day at a clock time in ms, such as "2:14:05 PM", with
+    /// its date in front when `withDate` is set.
     static func clockTime(
-        _ ms: Int64, timeZone: TimeZone = .current, locale: Locale = .current
+        _ ms: Int64, withDate: Bool = false, timeZone: TimeZone = .current, locale: Locale = .current
     ) -> String {
+        if withDate { return LookbackCopy.dateText(ms, timeZone: timeZone, locale: locale) }
         let style = Date.FormatStyle(date: .omitted, time: .standard, locale: locale, timeZone: timeZone)
         return Date(timeIntervalSince1970: TimeInterval(ms) / 1000).formatted(style)
+    }
+
+    /// Whether the scrubber's labels need a date: the span covers more than
+    /// one day, or the play head is on another day than the matched segment.
+    static func showsDate(
+        span: ClosedRange<Int64>, positionMs: Int64, segmentStartMs: Int64, timeZone: TimeZone = .current
+    ) -> Bool {
+        var calendar = Calendar.current
+        calendar.timeZone = timeZone
+        func sameDay(_ a: Int64, _ b: Int64) -> Bool {
+            calendar.isDate(
+                Date(timeIntervalSince1970: Double(a) / 1000), inSameDayAs: Date(timeIntervalSince1970: Double(b) / 1000))
+        }
+        return !sameDay(span.lowerBound, span.upperBound) || !sameDay(positionMs, segmentStartMs)
     }
 
     /// The scrubber's span: the run, widened to hold the play head when it
@@ -117,9 +133,10 @@ enum StopNotice {
     }
 
     /// The resume button's title, or nil when the stop has no resume time,
-    /// as at an end stop. Play then asks again.
+    /// as at an end stop. Play then asks again. The title dates the resume
+    /// time when it is on another day than the play head at `fromMs`.
     static func action(
-        _ stop: PlaybackStop, clockTime: (Int64) -> String = { PlaybackTime.clockTime($0) }
+        _ stop: PlaybackStop, fromMs: Int64, timeZone: TimeZone = .current, locale: Locale = .current
     ) -> String? {
         switch stop.kind {
         case .end:
@@ -127,7 +144,9 @@ enum StopNotice {
         case .silence where !stop.resumeFound:
             stop.resumeAtMs.map { _ in "Skip ahead" }
         case .gap, .silence:
-            stop.resumeAtMs.map { "Continue at \(clockTime($0))" }
+            stop.resumeAtMs.map {
+                LookbackCopy.continueTitle(atMs: $0, fromMs: fromMs, timeZone: timeZone, locale: locale)
+            }
         }
     }
 }
