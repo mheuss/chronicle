@@ -223,7 +223,7 @@ impl Limits<'_> {
         Ok(())
     }
 
-    /// Whether a text read that has something to give stops here.
+    /// Whether a text read that has taken a moment stops here.
     pub(crate) fn walk_is_over(&self) -> bool {
         Instant::now() >= self.walk_deadline
     }

@@ -557,7 +557,7 @@ mod tests {
         assert_eq!(parts, ["part 4", "part 5"]);
     }
 
-    /// Every moment of `request`, by asking again from each edge.
+    /// The `covered` of every read of `request`, asking again from each edge.
     fn all_moments(s: &Store, request: AssistText, budget: usize) -> Vec<(i64, i64)> {
         let mut covered = Vec::new();
         let mut open = vec![request];
