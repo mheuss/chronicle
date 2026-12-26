@@ -9,7 +9,7 @@
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "a library crate's per-item lines use inline latches (ADR-029)"
+    reason = "the guard covers the daemon only; a library crate limits its own per-item lines (ADR-029)"
 )]
 
 mod accumulator;

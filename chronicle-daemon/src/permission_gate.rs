@@ -4,7 +4,7 @@
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "limited per unavailable streak, or one line per state change"
+    reason = "limited per unavailable streak, or one line per held resume reply"
 )]
 
 use std::future::Future;
