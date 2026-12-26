@@ -1,6 +1,7 @@
 //! The daemon's code for the assistant socket.
 
 pub mod clock;
+pub mod protocol;
 pub mod registry;
 pub mod token;
 
@@ -37,6 +38,10 @@ pub(crate) mod testing {
         pub(crate) fn generate() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             Self(format!("chra_{:043}", NEXT.fetch_add(1, Ordering::Relaxed)))
+        }
+
+        pub(crate) fn as_str(&self) -> &str {
+            &self.0
         }
 
         pub(crate) fn hash(&self) -> TokenHash {

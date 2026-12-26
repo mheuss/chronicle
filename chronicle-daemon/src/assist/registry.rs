@@ -31,6 +31,17 @@ pub struct Limits {
     pub allow_locked: bool,
 }
 
+impl Limits {
+    pub fn of(row: &AssistantRow) -> Self {
+        Self {
+            max_age_days: row.max_age_days,
+            screen: row.screen,
+            audio: row.audio,
+            allow_locked: row.allow_locked,
+        }
+    }
+}
+
 /// One assistant in the map: its row and today's use.
 #[derive(Clone)]
 pub struct Entry {
