@@ -32,7 +32,7 @@ const INTERVAL: i64 = 2_000;
 const SOUNDS_A_DAY: i64 = 3_334;
 /// Lines in a picture. Each is about 60 characters long.
 const LINES: usize = 55;
-/// A word in every picture.
+/// A word in every picture of the made-up days.
 const EVERYWHERE: &str = "harbor";
 /// A word in about 1 of 2,000 pictures.
 const RARE: &str = "zyzzyva";
@@ -50,8 +50,8 @@ impl Random {
     }
 }
 
-/// 100 words of two letters. Every picture has all of them, so a search for them
-/// is slow.
+/// 100 words of two letters. Every picture of the made-up days has all of them,
+/// so a search for them is slow.
 fn short_words() -> String {
     let words: Vec<String> = ('a'..='z')
         .flat_map(|a| ('a'..='d').map(move |b| format!("{a}{b}")))
@@ -451,8 +451,9 @@ fn remove_leftovers(temp: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(temp)? {
         let entry = entry?;
         let ours = entry.file_name().to_string_lossy().starts_with(PREFIX);
-        // Not through a link: `file_type` doesn't follow one.
-        if ours && entry.file_type()?.is_dir() && entry.path().join(MARKER).is_file() {
+        // Neither `file_type` nor `symlink_metadata` follows a link.
+        let marker = entry.path().join(MARKER).symlink_metadata();
+        if ours && entry.file_type()?.is_dir() && marker.is_ok_and(|m| m.is_file()) {
             println!("removing {}", entry.path().display());
             std::fs::remove_dir_all(entry.path())?;
         }
@@ -483,10 +484,12 @@ async fn run(folder: &Path) -> Fallible<bool> {
         println!("a target is missed on {FIRST_DAYS} days, so the rest is not built");
         return Ok(false);
     }
+    let started = Instant::now();
     build(&db, start, FIRST_DAYS..DAYS, &mut words)?;
     let size = std::fs::metadata(&db)?.len() as f64 / 1e9;
     println!(
-        "{DAYS} days took {:.0?} and {size:.1} GB",
+        "the other {} days took {:.0?}, and the store has {size:.1} GB",
+        DAYS - FIRST_DAYS,
         started.elapsed()
     );
     let reads = measure_reads(&storage, start, DAYS)?;
