@@ -29,9 +29,10 @@ pub struct AssistProtocol {
     /// Holds each assistant's accepted-hello line to one a second, so one
     /// assistant's hellos never hide another's.
     hello_log: std::sync::Mutex<HashMap<i64, LogLimiter>>,
+    /// Runs the reads, one at a time.
     layer: Arc<Layer>,
     #[cfg(test)]
-    test_reads: std::sync::Mutex<std::collections::HashMap<i64, Arc<dyn AssistRead>>>,
+    test_reads: std::sync::Mutex<HashMap<i64, Arc<dyn AssistRead>>>,
 }
 
 impl AssistProtocol {
@@ -52,7 +53,11 @@ impl AssistProtocol {
         if line != TEST_READ_LINE {
             return None;
         }
-        self.test_reads.lock().unwrap().get(&peer).cloned()
+        let reads = self
+            .test_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reads.get(&peer).cloned()
     }
 
     /// Whether assistant `id`'s accepted hello may be logged, at `elapsed` on
@@ -282,8 +287,11 @@ mod read_tests {
         assert_eq!(reply_type(&reply), "read");
         assert_eq!(stub.seen().len(), 1);
         assert_eq!(h.log(id).await.len(), 1);
+        let reader = h.layer.last_reader();
         let whoami = protocol.handle_line(&id, br#"{"type":"whoami"}"#).await;
         assert_eq!(reply_type(&whoami), "whoami", "whoami still answers itself");
+        assert_eq!(h.log(id).await.len(), 1, "whoami logs no read");
+        assert_eq!(h.layer.last_reader(), reader, "whoami takes no slot");
     }
 
     #[tokio::test]
@@ -352,7 +360,7 @@ mod read_tests {
             .unwrap();
         let committed = tokio::time::timeout(Duration::from_secs(1), async {
             while h.log(slow).await.is_empty() || h.layer.reading_now() {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         });
         committed
