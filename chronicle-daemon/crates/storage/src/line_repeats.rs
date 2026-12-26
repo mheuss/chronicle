@@ -31,7 +31,8 @@ pub struct PictureText<'a> {
 }
 
 /// A line as it is compared. `ends` holds, for each character of `key`, the byte
-/// where it ends in the line.
+/// where it ends in the line. For a line without a letter, digit or kept mark,
+/// that is always the end of the line.
 struct Key {
     key: String,
     ends: Vec<usize>,
@@ -298,7 +299,7 @@ impl Pictures {
         let mut start = 0;
         let mut after_run = false;
         while start < ids.len() {
-            // The line after a run is given, because the two parts were not found
+            // The line after a run is new, because the two parts were not found
             // together in one picture.
             if std::mem::take(&mut after_run) {
                 start += 1;
@@ -404,7 +405,8 @@ pub struct Change {
 }
 
 impl Change {
-    /// The earlier pictures whose text changed.
+    /// The earlier pictures that had a line taken back, once for each line. Their
+    /// text may have changed.
     pub fn changed(&self) -> impl Iterator<Item = usize> + '_ {
         self.removed.iter().map(|r| r.0)
     }
@@ -1163,7 +1165,7 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_that_gives_nothing_keeps_no_text() {
+    fn a_picture_taken_without_a_new_line_keeps_no_text() {
         let list = shots(&[(0, "a"), (2, "a")]);
         let mut lines = LineRepeats::new();
         lines.take(list[0], Side::After);
