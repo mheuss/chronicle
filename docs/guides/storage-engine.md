@@ -113,13 +113,15 @@ chronicle-daemon/crates/storage/src/
 ├── retention.rs       Batch cleanup, orphan file sweep
 ├── playback_cache.rs  Decoded WAV cache for playback: segments and mixed ranges, a 64 MB cap, wipe, reconcile
 ├── playback_timeline.rs  Pure playback rules: runs, range plans, silence, mixing, fingerprints (ADR-026)
+├── assistants.rs      Rows of the assistant and read-log tables (migration 007)
 └── migrations/
     ├── 001_initial_schema.sql
     ├── 002_path_indexes.sql
     ├── 003_null_marker_transcripts.sql
     ├── 004_transcribe_attempts.sql
     ├── 005_ocr_completion.sql
-    └── 006_capture_spans.sql
+    ├── 006_capture_spans.sql
+    └── 007_assistants.sql
 ```
 
 `lib.rs` is the public API surface. Every method that reads or writes the database is
@@ -130,10 +132,10 @@ the caller.
 The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`,
 `schema`, `playback_cache`, `capture_spans`, `screen_rows`, `assist_reader`,
 `read_text`) are all `pub(crate)`. Callers interact through the `Storage` struct.
-Beside `error`, `media`, and `models`, three more modules are public.
+Beside `error`, `media`, and `models`, four more modules are public.
 `playback_timeline`, `screen_timeline` and `line_repeats` hold pure rules and no
 I/O. The daemon reads the types of the first two when it converts a result to a
-wire reply.
+wire reply. `assistants` holds the assistant tables' types and queries.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs
 `setup_connection()` on every new pool connection to set PRAGMAs: `journal_mode=WAL`,
@@ -601,6 +603,15 @@ the old files would go at a later start.
 
 A cleanup can run at the same time. It only removes files and rows, and no row is
 ever added for an old file. So an old file with no row never gets one.
+
+### Assistant read log (`prune_assist`)
+
+`Storage::prune_assist` deletes read-log entries older than the cleanup cutoff.
+It never deletes an entry from the current local day, even when the cutoff is
+later than the day's start. The caller passes that start in `day_start_ms`.
+Then it deletes each removed assistant that has no entries left, with its token
+hash. It returns those assistants' ids. With retention set to keep everything,
+or to a value that isn't valid, it deletes nothing.
 
 ## How disk use is counted
 
