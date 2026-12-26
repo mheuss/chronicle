@@ -42,7 +42,8 @@ impl LogLimiter {
         }
     }
 
-    /// The time since `new`, the clock that [`LogLimiter::allow`] reads.
+    /// The time since `new`, which [`LogLimiter::allow_now`] passes to
+    /// [`LogLimiter::allow`].
     pub fn elapsed(&self) -> Duration {
         self.start.elapsed()
     }
@@ -133,7 +134,7 @@ pub trait LineProtocol: Send + Sync + 'static {
     /// Who a connection is, for each request.
     type Peer: Clone + Eq + std::hash::Hash + Send + Sync + 'static;
 
-    /// The socket's file name, which the server's log lines name.
+    /// The socket's file name, which the rejected-connection log line names.
     const SOCKET: &'static str;
 
     /// Judge a connection's first line.
@@ -325,7 +326,7 @@ impl<H: RequestHandler> LineProtocol for AppProtocol<H> {
         std::future::ready(self.reply(line))
     }
 
-    /// Empty, so the server closes the connection without a write.
+    /// Empty. `ipc.sock` has no open-connection cap.
     fn too_many(&self) -> Vec<u8> {
         Vec::new()
     }
