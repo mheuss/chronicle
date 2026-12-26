@@ -859,7 +859,7 @@ fn run_main() -> Result<u8> {
 
 #[allow(
     clippy::disallowed_macros,
-    reason = "startup, shutdown, and one line per main-loop event, paced by the death budget and the retry back-off; a new per-tick line here needs LimitedLog"
+    reason = "startup, shutdown, and one line per main-loop event, paced by the death budget and the retry back-off; the mic tick logs through note_mic_tick, and a new per-tick line here needs LimitedLog"
 )]
 async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> Result<u8> {
     // --- Permission preflight ---
@@ -1373,6 +1373,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     capture_ready.store(true, Ordering::Release);
     // Adds 1 after each mic command and each capture start (design §3, AD20).
     let mut mic_generation: u64 = 0;
+    let mic_tick_log = crate::limited_log::LimitedLog::new(module_path!());
+    let mut mic_dropped_unavailable = false;
     // Permission monitor (design §2). Started after the readiness flags are set.
     // The first read then lands on a loop that drains it. The two arms below are the
     // only code that acts on its reads (N5).
@@ -1532,18 +1534,19 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let atom = chronicle_ipc::MicState::from_u8(mic_state_atom.load(Ordering::Acquire));
                 let intent_on = settings::read_mic_setting(storage.base_dir());
                 let capture_running = supervisor.is_running() && !supervisor.gates().sr_denied;
-                if permission_gate::mic_tick_calls_gate(t.read, atom, intent_on, capture_running) {
-                    let state = mic_gate::reapply_mic_gate(
-                        &audio_pipeline,
-                        storage.base_dir(),
-                        || t.read,
-                        capture_running,
-                        &mic_state_atom,
-                    );
-                    if state != atom {
-                        log::info!("permission tick: mic read={:?}, result={state:?}", t.read);
-                    }
-                }
+                let state =
+                    if permission_gate::mic_tick_calls_gate(t.read, atom, intent_on, capture_running) {
+                        mic_gate::reapply_mic_gate(
+                            &audio_pipeline,
+                            storage.base_dir(),
+                            || t.read,
+                            capture_running,
+                            &mic_state_atom,
+                        )
+                    } else {
+                        atom
+                    };
+                note_mic_tick(&mic_tick_log, &mut mic_dropped_unavailable, t.read, atom, state);
                 let mut next = (**permissions_snapshot.load()).clone();
                 next.microphone = ipc_handler::wire_permission(t.read);
                 next.microphone_checked_at_ms = Some(t.at_ms);
@@ -2117,6 +2120,51 @@ fn fresh_process_reason(poisoned: bool, stopped: Option<&'static str>) -> Option
 
 const OCR_STOPPED: &str = "OCR loop stopped";
 
+/// Logs a permission tick that changed the mic. An `Unavailable` read that
+/// turns the mic off is a failure, and the `Authorized` restart after it is
+/// the recovery, so a flapping helper logs about two lines a minute (ADR-029).
+/// Any other change logs its own line. `dropped_unavailable` remembers whether
+/// the last drop came from an `Unavailable` read.
+#[expect(
+    clippy::disallowed_macros,
+    reason = "one line per real mic permission change; an unavailable flap goes through the limiter"
+)]
+fn note_mic_tick(
+    limit: &crate::limited_log::LimitedLog,
+    dropped_unavailable: &mut bool,
+    read: permissions::PermissionRead,
+    before: chronicle_ipc::MicState,
+    state: chronicle_ipc::MicState,
+) {
+    use permissions::PermissionRead;
+    let changed = state != before;
+    match read {
+        PermissionRead::Unavailable => {
+            if changed {
+                *dropped_unavailable = true;
+                limit.failed(
+                    log::Level::Info,
+                    format_args!("permission tick: mic read={read:?}, result={state:?}"),
+                );
+            }
+        }
+        PermissionRead::Authorized if *dropped_unavailable => {
+            if changed {
+                *dropped_unavailable = false;
+                limit.recovered(format_args!(
+                    "permission tick: mic read={read:?}, result={state:?}"
+                ));
+            }
+        }
+        _ => {
+            *dropped_unavailable = false;
+            if changed {
+                log::info!("permission tick: mic read={read:?}, result={state:?}");
+            }
+        }
+    }
+}
+
 /// Waits for `ocr_loop` to end. The supervisor holds the queue's sender until
 /// shutdown, so ending while the event loop runs means it panicked.
 #[allow(clippy::disallowed_macros, reason = "once, before the process exits")]
@@ -2158,6 +2206,80 @@ fn after_drain(loop_exit: Option<u8>, shutdown_failed: bool) -> Result<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_flapping_mic_helper_stores_at_most_two_lines_a_period() {
+        use crate::permissions::PermissionRead as R;
+        use chronicle_ipc::MicState as S;
+        let limit = crate::limited_log::LimitedLog::new(module_path!());
+        let mut dropped = false;
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            super::note_mic_tick(&limit, &mut dropped, R::Unavailable, S::On, S::Off);
+            super::note_mic_tick(&limit, &mut dropped, R::Authorized, S::Off, S::On);
+        }
+        let lines = log.take();
+        let stored: Vec<_> = lines
+            .iter()
+            .filter(|l| l.level <= log::Level::Info && l.text.starts_with("permission tick"))
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                "permission tick: mic read=Unavailable, result=Off",
+                "permission tick: mic read=Authorized, result=On after 1 failures",
+            ],
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn real_mic_permission_changes_each_log_their_own_line() {
+        use crate::permissions::PermissionRead as R;
+        use chronicle_ipc::MicState as S;
+        let limit = crate::limited_log::LimitedLog::new(module_path!());
+        let mut dropped = false;
+        let log = crate::test_log::start();
+        for _ in 0..2 {
+            super::note_mic_tick(&limit, &mut dropped, R::Denied, S::On, S::Off);
+            super::note_mic_tick(&limit, &mut dropped, R::Authorized, S::Off, S::On);
+        }
+        let lines = log.take();
+        let infos = crate::test_log::matching(&lines, log::Level::Info, "permission tick");
+        let texts: Vec<_> = infos.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "permission tick: mic read=Denied, result=Off",
+                "permission tick: mic read=Authorized, result=On",
+                "permission tick: mic read=Denied, result=Off",
+                "permission tick: mic read=Authorized, result=On",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_denied_read_after_an_unavailable_drop_makes_the_restart_a_real_change() {
+        use crate::permissions::PermissionRead as R;
+        use chronicle_ipc::MicState as S;
+        let limit = crate::limited_log::LimitedLog::new(module_path!());
+        let mut dropped = false;
+        let log = crate::test_log::start();
+        super::note_mic_tick(&limit, &mut dropped, R::Unavailable, S::On, S::Off);
+        super::note_mic_tick(&limit, &mut dropped, R::Denied, S::Off, S::Off);
+        super::note_mic_tick(&limit, &mut dropped, R::Authorized, S::Off, S::On);
+        let lines = log.take();
+        let infos = crate::test_log::matching(&lines, log::Level::Info, "permission tick");
+        let texts: Vec<_> = infos.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "permission tick: mic read=Unavailable, result=Off",
+                "permission tick: mic read=Authorized, result=On",
+            ]
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_stuck_span_writer_costs_the_grace_and_no_more() {
         let started = tokio::time::Instant::now();

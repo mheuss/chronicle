@@ -180,6 +180,9 @@ pub fn write_whisper_model(base_dir: &Path, variant: ModelVariant) -> std::io::R
 mod tests {
     use super::*;
 
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::tempdir;
+
     #[test]
     fn a_lasting_write_failure_logs_once_then_its_recovery() {
         let dir = tempfile::tempdir().unwrap();
@@ -208,8 +211,6 @@ mod tests {
         );
         crate::test_log::assert_no_path(&lines);
     }
-    use std::os::unix::fs::PermissionsExt;
-    use tempfile::tempdir;
 
     #[test]
     fn read_missing_file_is_false() {

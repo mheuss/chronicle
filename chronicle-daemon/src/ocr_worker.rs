@@ -233,8 +233,9 @@ impl Worker {
             Ok(Ok(status)) => log::warn!("the OCR worker ended: {status}"),
             Ok(Err(e)) => log::error!("the OCR worker could not be reaped: {e}"),
             Err(_) => {
-                let (_, how) = kill(child).await;
-                log::warn!(
+                let (level, how) = kill(child).await;
+                log::log!(
+                    level,
                     "the OCR worker was still running {REAP_LIMIT:?} after end of file, \
                      so it was killed; it {how}"
                 );
@@ -461,7 +462,7 @@ impl OcrClient {
         let wait = backoff(self.barren);
         #[expect(
             clippy::disallowed_macros,
-            reason = "one per barren worker end, paced by the back-off it sets"
+            reason = "one per barren worker end or failed launch, paced by the back-off it sets"
         )]
         {
             log::warn!("OCR is paused for {wait:?} before the next worker launches");
@@ -949,6 +950,65 @@ done"#;
     }
 
     #[tokio::test]
+    async fn a_worker_replaced_for_errors_logs_once_per_period() {
+        let mut client = scripted(ERRS_ON_BAD, LONG, LONG);
+        let (_bad, bad) = temp_image(b"bad");
+        let (_good, good) = temp_image(b"good");
+        let log = crate::test_log::start();
+        for _ in 0..10 {
+            text(client.extract(&good).await);
+            for _ in 0..MAX_ERRORS {
+                client.extract(&bad).await.unwrap();
+            }
+        }
+        let lines = log.take();
+        let replaced = crate::test_log::matching(&lines, log::Level::Warn, "the OCR worker");
+        assert_eq!(replaced.len(), 1, "{lines:#?}");
+        assert_eq!(
+            replaced[0].text,
+            "the OCR worker answered 3 images in a row with errors and was replaced; \
+             it ended: signal: 9 (SIGKILL)"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test]
+    async fn a_planned_end_is_no_failure_and_an_error_reply_is_no_recovery() {
+        let mut client = scripted(ERRS_ON_BAD, LONG, LONG);
+        let (_bad, bad) = temp_image(b"bad");
+        let (_good, good) = temp_image(b"good");
+        let log = crate::test_log::start();
+        for _ in 0..3 {
+            text(client.extract(&good).await);
+            client.end().await;
+        }
+        let planned = log.take();
+        assert!(
+            crate::test_log::matching(&planned, log::Level::Warn, "the OCR worker").is_empty(),
+            "{planned:#?}"
+        );
+        text(client.extract(&good).await);
+        for _ in 0..MAX_ERRORS {
+            client.extract(&bad).await.unwrap();
+        }
+        client.extract(&bad).await.unwrap();
+        let after_error = log.take();
+        assert!(
+            crate::test_log::matching(&after_error, log::Level::Info, "OCR workers answer")
+                .is_empty(),
+            "{after_error:#?}"
+        );
+        text(client.extract(&good).await);
+        let lines = log.take();
+        let answered = crate::test_log::matching(&lines, log::Level::Info, "OCR workers answer");
+        assert_eq!(answered.len(), 1, "{lines:#?}");
+        assert_eq!(
+            answered[0].text,
+            "OCR workers answer again after 1 failures"
+        );
+    }
+
+    #[tokio::test]
     async fn a_worker_that_keeps_ending_logs_once_per_period() {
         let script = r#"read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"text":"one"}\n'; read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#;
         let mut client = scripted(script, LONG, LONG);
@@ -961,10 +1021,14 @@ done"#;
         let lines = log.take();
         let ended = crate::test_log::matching(&lines, log::Level::Warn, "the OCR worker");
         assert_eq!(ended.len(), 1, "{lines:#?}");
+        // The worker exits by itself, and the kill can land before or after.
+        let prefix = "the OCR worker was stopped after a failed job; it ended: ";
         assert!(
-            ended[0]
-                .text
-                .starts_with("the OCR worker was stopped after a failed job; it ended: "),
+            [
+                format!("{prefix}exit status: 0"),
+                format!("{prefix}signal: 9 (SIGKILL)")
+            ]
+            .contains(&ended[0].text),
             "{}",
             ended[0].text
         );
