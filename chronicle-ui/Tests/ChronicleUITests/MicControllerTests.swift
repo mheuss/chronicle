@@ -87,13 +87,14 @@ private func eventually(_ condition: () -> Bool) async -> Bool {
 }
 
 /// Starts `body` in a main-actor task and returns once that task has begun.
-/// Every call it makes on the controller stays on the main actor, so by then
-/// the task has run up to its first real suspension, such as its enqueue.
+/// When `body` does not leave the main actor before its first suspension, it
+/// has by then run up to that suspension, such as the controller's enqueue.
 @MainActor
-private func started(_ body: @escaping @MainActor () async -> Void) async -> Task<Void, Never> {
+private func started(sourceLocation: SourceLocation = #_sourceLocation,
+                     _ body: @escaping @MainActor () async -> Void) async -> Task<Void, Never> {
     var running = false
     let task = Task { running = true; await body() }
-    #expect(await waitUntil { running })
+    #expect(await waitUntil { running }, sourceLocation: sourceLocation)
     return task
 }
 
