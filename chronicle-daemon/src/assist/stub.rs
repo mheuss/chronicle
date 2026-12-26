@@ -276,3 +276,74 @@ impl Harness {
         });
     }
 }
+
+/// A reply of exactly `wanted` tokens: one item of a source the scope allows,
+/// padded with ASCII text.
+pub fn sized(store: &ScopedStore, wanted: u32) -> ReadOutput {
+    let source = match store.sources() {
+        SearchFilter::AudioOnly => Source::Mic,
+        SearchFilter::All | SearchFilter::ScreenOnly => Source::Screen,
+    };
+    let mut output = output_for(store, vec![item(source, NOON_MS, "")]);
+    let padding = (wanted as usize * 4).saturating_sub(encode(&output).len());
+    output.items[0].text = "a".repeat(padding);
+    assert_eq!(
+        tokens(&encode(&output)),
+        wanted,
+        "the padding reaches {wanted} tokens"
+    );
+    output
+}
+
+impl Harness {
+    /// Changes an assistant's limits: saves them, then publishes them, under
+    /// the write lock.
+    pub async fn set_limits(&self, assistant_id: i64, limits: Limits) {
+        let guard = self.registry.write().await;
+        let Limits {
+            max_age_days,
+            screen,
+            audio,
+            allow_locked,
+        } = limits;
+        let saved = self
+            .storage
+            .set_assistant_limits(assistant_id, max_age_days, screen, audio, allow_locked)
+            .await
+            .unwrap();
+        assert!(saved, "the assistant was on the list");
+        self.registry.publish(&guard, |map| {
+            for entry in map.values_mut().filter(|e| e.row.id == assistant_id) {
+                entry.row.max_age_days = max_age_days;
+                entry.row.screen = screen;
+                entry.row.audio = audio;
+                entry.row.allow_locked = allow_locked;
+            }
+        });
+    }
+
+    /// The read-log entries of an assistant, newest first.
+    pub async fn log(&self, assistant_id: i64) -> Vec<chronicle_storage::assistants::ReadLogEntry> {
+        let page = self.storage.read_log_page(Some(assistant_id), None, 200);
+        page.await.unwrap()
+    }
+
+    /// Today's use of an assistant, as the map holds it.
+    pub fn used_today(&self, assistant_id: i64) -> u64 {
+        self.registry
+            .by_id(assistant_id)
+            .expect("on the map")
+            .tokens_today
+    }
+
+    /// Makes every read-log insert fail, through a second connection.
+    pub fn fail_commits(&self) {
+        let path = self.storage.base_dir().join("chronicle.db");
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_reads BEFORE INSERT ON assist_reads
+             BEGIN SELECT RAISE(ABORT, 'stub'); END;",
+        )
+        .unwrap();
+    }
+}

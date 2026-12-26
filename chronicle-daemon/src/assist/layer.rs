@@ -2,11 +2,12 @@
 //! The scope layer of `assist.sock`. It stands between an assistant's read
 //! and storage.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chronicle_ipc::assist::{AssistErrorCode, AssistReply};
 use chronicle_ipc::{LogLimiter, SearchFilter};
+use chronicle_storage::assistants::{CommitOutcome, NewReadLogEntry};
 use chronicle_storage::{Storage, StorageError};
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -374,6 +375,82 @@ fn lock_allows(reading: LockReading, limits: &Limits) -> bool {
     limits.allow_locked || reading == LockReading::Unlocked
 }
 
+/// True when the stored limits are now tighter than the ones the scope was
+/// built from. It compares stored values, so time passing alone never trips
+/// it.
+fn tightened(then: &Limits, now: &Limits, sources: SearchFilter) -> bool {
+    let shorter = match (then.max_age_days, now.max_age_days) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(before), Some(after)) => after < before,
+    };
+    let screen_off = has_screen(sources) && !now.screen;
+    let audio_off = has_audio(sources) && !now.audio;
+    shorter || screen_off || audio_off
+}
+
+/// The slot while an assistant holds it. Dropping it clears the holder, and
+/// records the read's end if the read ran. Then the permit frees the slot.
+struct SlotHold {
+    _permit: OwnedSemaphorePermit,
+    assistant_id: i64,
+    /// Set when the read starts to run.
+    ran: bool,
+    readers: Arc<Mutex<Readers>>,
+    registry: Arc<Registry>,
+}
+
+impl Drop for SlotHold {
+    fn drop(&mut self) {
+        let mut readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        readers.current = None;
+        if self.ran {
+            readers.last = Some((self.assistant_id, self.registry.clock().now_ms()));
+        }
+    }
+}
+
+/// A read that passed its checks and waits for its commit. It holds the slot.
+struct Finished {
+    assistant_id: i64,
+    read: Arc<dyn AssistRead>,
+    output: ReadOutput,
+    reply: Vec<u8>,
+    built_from: Limits,
+    sources: SearchFilter,
+    slot: SlotHold,
+}
+
+/// The read that holds the slot now, or else the last read that ran, from one
+/// snapshot of the layer's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastReader {
+    /// The assistant that holds the slot now, or whose read ran last.
+    pub id: i64,
+    /// When the last read that ran ended. None until one has.
+    pub ended_at_ms: Option<i64>,
+    /// True while `id` holds the slot.
+    pub reading: bool,
+}
+
+/// Who holds the slot, and the last read that ran. One mutex guards both, so a
+/// snapshot never mixes two holders.
+#[derive(Default)]
+struct Readers {
+    /// The assistant that holds the slot now.
+    current: Option<i64>,
+    /// The assistant whose read ran last, and when that read ended.
+    last: Option<(i64, i64)>,
+}
+
+/// A test's hold on the next commit. The commit sends on the first half when
+/// it stops. Then it waits for the second.
+#[cfg(test)]
+type CommitHold = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 /// Runs assistant reads one at a time, each inside its scope.
 pub struct Layer {
     registry: Arc<Registry>,
@@ -381,6 +458,11 @@ pub struct Layer {
     /// Holds the per-read warnings to one line a second, across reads.
     warn_log: LogLimiter,
     slot: Arc<Semaphore>,
+    readers: Arc<Mutex<Readers>>,
+    /// Set by a test to stop the next commit between its database write and
+    /// its publish.
+    #[cfg(test)]
+    commit_hold: Mutex<Option<CommitHold>>,
 }
 
 impl Layer {
@@ -390,11 +472,14 @@ impl Layer {
             lock_probe,
             warn_log: LogLimiter::new(),
             slot: Arc::new(Semaphore::new(1)),
+            readers: Arc::new(Mutex::new(Readers::default())),
+            #[cfg(test)]
+            commit_hold: Mutex::new(None),
         }
     }
 
     /// Serves one read and returns the reply line for the server to send.
-    pub async fn serve(&self, assistant_id: i64, read: Arc<dyn AssistRead>) -> Vec<u8> {
+    pub async fn serve(self: &Arc<Self>, assistant_id: i64, read: Arc<dyn AssistRead>) -> Vec<u8> {
         match self.try_serve(assistant_id, read).await {
             Ok(reply) => reply,
             Err(code) => AssistReply::error(code).to_line(),
@@ -407,9 +492,43 @@ impl Layer {
         self.slot.available_permits() == 0
     }
 
+    #[cfg(test)]
+    fn hold_next_commit(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (stopped_tx, stopped) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        let mut hold = self.commit_hold.lock().unwrap_or_else(|e| e.into_inner());
+        *hold = Some((stopped_tx, release_rx));
+        (stopped, release)
+    }
+
+    /// The read that holds the slot now, or else the last read that ran. None
+    /// until a read takes the slot.
+    pub fn last_reader(&self) -> Option<LastReader> {
+        let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        let ended_at_ms = readers.last.map(|(_, ended_at_ms)| ended_at_ms);
+        match (readers.current, readers.last) {
+            (Some(id), _) => Some(LastReader {
+                id,
+                ended_at_ms,
+                reading: true,
+            }),
+            (None, Some((id, _))) => Some(LastReader {
+                id,
+                ended_at_ms,
+                reading: false,
+            }),
+            (None, None) => None,
+        }
+    }
+
     /// Everything `serve` does, with a refusal as the error.
     async fn try_serve(
-        &self,
+        self: &Arc<Self>,
         assistant_id: i64,
         read: Arc<dyn AssistRead>,
     ) -> Result<Vec<u8>, AssistErrorCode> {
@@ -430,6 +549,7 @@ impl Layer {
             return Err(AssistErrorCode::DailyCapReached);
         }
         let permit = self.take_slot().await?;
+        let mut slot = self.hold_slot(assistant_id, permit);
         let left = self.left_today(assistant_id).await?;
         if left < MIN_TOKENS_LEFT {
             return Err(AssistErrorCode::DailyCapReached);
@@ -439,9 +559,10 @@ impl Layer {
         let store = ScopedStore::new(Arc::clone(self.registry.storage()), scope);
         let task_read = Arc::clone(&read);
         let task = tokio::task::spawn_blocking(move || {
-            crate::qos::at_utility(|| (task_read.run(&store), permit))
+            slot.ran = true;
+            crate::qos::at_utility(|| (task_read.run(&store), slot))
         });
-        let Ok((result, permit)) = task.await else {
+        let Ok((result, slot)) = task.await else {
             warn_limited(
                 &self.warn_log,
                 format_args!("assistant {assistant_id}: read task failed"),
@@ -466,8 +587,108 @@ impl Layer {
                 return Err(AssistErrorCode::Internal);
             }
         };
-        drop(permit);
-        Ok(reply)
+        let finished = Finished {
+            assistant_id,
+            read,
+            output,
+            reply,
+            built_from: limits,
+            sources,
+            slot,
+        };
+        // The commit runs on a task of its own. A request dropped mid-commit
+        // then can't leave the read log and the map apart.
+        let layer = Arc::clone(self);
+        let commit = tokio::spawn(async move { layer.commit(finished).await });
+        let Ok(result) = commit.await else {
+            warn_limited(
+                &self.warn_log,
+                format_args!("assistant {assistant_id}: commit task failed"),
+            );
+            return Err(AssistErrorCode::Internal);
+        };
+        result
+    }
+
+    /// Rechecks the assistant, logs the read and its use in one transaction,
+    /// publishes them, then frees the slot.
+    async fn commit(&self, finished: Finished) -> Result<Vec<u8>, AssistErrorCode> {
+        let assistant_id = finished.assistant_id;
+        let guard = self.registry.write().await;
+        let commit_ms = self.registry.clock().now_ms();
+        let entry = self.listed(assistant_id)?;
+        if entry.is_expired(commit_ms) {
+            return Err(AssistErrorCode::Expired);
+        }
+        let limits_now = Limits::of(&entry.row);
+        if tightened(&finished.built_from, &limits_now, finished.sources) {
+            return Err(AssistErrorCode::LimitsChanged);
+        }
+        if !lock_allows((self.lock_probe)(), &limits_now) {
+            return Err(AssistErrorCode::Locked);
+        }
+        let reply_tokens = tokens(&finished.reply);
+        let count = finished.output.items.len();
+        let log_entry = NewReadLogEntry {
+            assistant_id,
+            at_ms: commit_ms,
+            tool: finished.read.tool().to_owned(),
+            query: finished.read.query_for_log().map(str::to_owned),
+            result_count: u32::try_from(count).unwrap_or(u32::MAX),
+            from_ms: Some(finished.output.covered.0),
+            to_ms: Some(finished.output.covered.1),
+            tokens: reply_tokens,
+        };
+        match self.registry.storage().commit_read(log_entry).await {
+            Ok(CommitOutcome::Committed) => {}
+            Ok(CommitOutcome::Gone) => return Err(AssistErrorCode::Removed),
+            Err(e) => {
+                warn_limited(
+                    &self.warn_log,
+                    format_args!("assistant {assistant_id}: not logged: {}", e.for_log()),
+                );
+                return Err(AssistErrorCode::Internal);
+            }
+        }
+        #[cfg(test)]
+        self.wait_if_held().await;
+        let today_ms = self.registry.clock().day_start_ms(commit_ms);
+        // The day start can move during the read, at midnight or with a time
+        // zone change. Then sum the day again. The sum holds this read's entry.
+        let summed = if entry.day_start_ms == today_ms {
+            None
+        } else {
+            let since = self
+                .registry
+                .storage()
+                .read_tokens_since(assistant_id, today_ms);
+            match since.await {
+                Ok(tokens) => Some(tokens),
+                Err(e) => {
+                    warn_limited(
+                        &self.warn_log,
+                        format_args!("assistant {assistant_id}: use not summed: {}", e.for_log()),
+                    );
+                    None
+                }
+            }
+        };
+        self.registry.publish(&guard, |map| {
+            if let Some(entry) = map.values_mut().find(|e| e.row.id == assistant_id) {
+                entry.row.last_used_at_ms = Some(commit_ms);
+                if entry.day_start_ms == today_ms {
+                    entry.tokens_today += u64::from(reply_tokens);
+                } else if let Some(tokens) = summed {
+                    entry.day_start_ms = today_ms;
+                    entry.tokens_today = tokens;
+                }
+                // A failed sum keeps the old day start, so the next read's
+                // check inside the slot sums the day again.
+            }
+        });
+        drop(finished.slot);
+        drop(guard);
+        Ok(finished.reply)
     }
 
     /// The assistant's entry, while it is on the list.
@@ -484,6 +705,35 @@ impl Layer {
             Ok(Ok(permit)) => Ok(permit),
             Ok(Err(_)) => Err(AssistErrorCode::Internal),
             Err(_) => Err(AssistErrorCode::Busy),
+        }
+    }
+
+    /// Records `assistant_id` as the slot's holder and wraps the slot, so that
+    /// giving the slot back clears the holder.
+    fn hold_slot(&self, assistant_id: i64, permit: OwnedSemaphorePermit) -> SlotHold {
+        let mut readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        readers.current = Some(assistant_id);
+        drop(readers);
+        SlotHold {
+            _permit: permit,
+            assistant_id,
+            ran: false,
+            readers: Arc::clone(&self.readers),
+            registry: Arc::clone(&self.registry),
+        }
+    }
+
+    /// Waits here when a test has set a hold on this commit.
+    #[cfg(test)]
+    async fn wait_if_held(&self) {
+        let hold = self
+            .commit_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((stopped, release)) = hold {
+            let _ = stopped.send(());
+            let _ = release.await;
         }
     }
 
@@ -504,8 +754,9 @@ impl Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assist::registry::EXPIRY_MS;
     use crate::assist::stub::*;
-    use crate::assist::testing::{self, ALL, NOON_MS};
+    use crate::assist::testing::{self, ALL, HOUR_MS, MIDNIGHT_MS, NOON_MS};
 
     fn full_output() -> ReadOutput {
         let first = TextItem {
@@ -987,5 +1238,493 @@ mod tests {
             vec![item(Source::Mic, earliest, WORDS)],
         );
         assert_eq!(checked_reply(&all, &fine).ok(), Some(encode(&fine)));
+    }
+    /// Asserts that `id` has no read-log entry, no use today and no last use,
+    /// and that the slot is free.
+    async fn assert_nothing_charged(h: &Harness, id: i64) {
+        assert!(h.log(id).await.is_empty(), "no read-log entry");
+        let entry = h.registry.by_id(id).expect("on the map");
+        assert_eq!(entry.tokens_today, 0, "no use today");
+        assert_eq!(entry.row.last_used_at_ms, None, "no last use");
+        assert!(!h.layer.reading_now(), "the slot is free");
+    }
+
+    #[tokio::test]
+    async fn a_served_read_logs_one_entry_without_captured_text() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let items = vec![
+            item(Source::Screen, NOON_MS - MINUTE_MS, "SCREEN-WORDS"),
+            item(Source::Mic, NOON_MS - 2 * MINUTE_MS, "SPOKEN-WORDS"),
+        ];
+        let reply = h
+            .layer
+            .serve(id, StubRead::new(SearchFilter::All, answer(items)))
+            .await;
+        assert_eq!(reply_type(&reply), "read");
+        let log = h.log(id).await;
+        assert_eq!(log.len(), 1);
+        let entry = &log[0];
+        assert_eq!(entry.assistant_id, id);
+        assert_eq!(entry.at_ms, NOON_MS);
+        assert_eq!(entry.tool, STUB_TOOL);
+        assert_eq!(entry.query.as_deref(), Some(STUB_QUERY));
+        assert_eq!(entry.result_count, 2);
+        assert_eq!((entry.from_ms, entry.to_ms), (Some(FROM_MS), Some(NOON_MS)));
+        assert_eq!(entry.tokens, tokens(&reply));
+        let logged = format!("{} {:?}", entry.tool, entry.query);
+        assert!(!logged.contains("WORDS"), "no captured text in the entry");
+        assert_eq!(h.used_today(id), u64::from(tokens(&reply)));
+    }
+
+    #[tokio::test]
+    async fn a_served_read_updates_last_used_at_so_it_does_not_expire() {
+        let setup = Setup::new().await;
+        let id = setup.add_at(ALL, NOON_MS - EXPIRY_MS + MINUTE_MS).await;
+        let h = setup.load().await;
+        let reply = h
+            .layer
+            .serve(id, StubRead::new(SearchFilter::All, answer(vec![])))
+            .await;
+        assert_eq!(reply_type(&reply), "read");
+        let entry = h.registry.by_id(id).unwrap();
+        assert_eq!(entry.row.last_used_at_ms, Some(NOON_MS));
+        assert_eq!(entry.expires_at_ms(), NOON_MS + EXPIRY_MS);
+        h.clock.set_now_ms(NOON_MS + 2 * MINUTE_MS);
+        let reply = h
+            .layer
+            .serve(id, StubRead::new(SearchFilter::All, answer(vec![])))
+            .await;
+        assert_eq!(
+            reply_type(&reply),
+            "read",
+            "past the old expiry, still served"
+        );
+        let rows = h.storage.load_assistants().await.unwrap();
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.last_used_at_ms, Some(NOON_MS + 2 * MINUTE_MS));
+    }
+
+    #[tokio::test]
+    async fn a_commit_whose_row_is_gone_sends_no_results() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let items = vec![item(Source::Screen, NOON_MS, "SCREEN-WORDS")];
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(items));
+        let serving = h.spawn_serve(id, stub);
+        gate.entered().await;
+        assert!(h.storage.remove_assistant(id, NOON_MS).await.unwrap());
+        gate.release();
+        let reply = serving.await.unwrap();
+        assert_eq!(code(&reply).as_deref(), Some("removed"));
+        assert!(!String::from_utf8_lossy(&reply).contains("WORDS"));
+        assert_nothing_charged(&h, id).await;
+    }
+
+    #[tokio::test]
+    async fn a_commit_that_fails_sends_internal_and_no_results() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        h.fail_commits();
+        let items = vec![item(Source::Screen, NOON_MS, "SCREEN-WORDS")];
+        let reply = h
+            .layer
+            .serve(id, StubRead::new(SearchFilter::All, answer(items)))
+            .await;
+        assert_eq!(code(&reply).as_deref(), Some("internal"));
+        assert!(!String::from_utf8_lossy(&reply).contains("WORDS"));
+        assert_nothing_charged(&h, id).await;
+        let rows = h.storage.load_assistants().await.unwrap();
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.last_used_at_ms, None, "the transaction rolled back");
+    }
+
+    #[tokio::test]
+    async fn a_removal_during_the_read_drops_its_reply() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let items = vec![item(Source::Screen, NOON_MS, "SCREEN-WORDS")];
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(items));
+        let serving = h.spawn_serve(id, stub);
+        gate.entered().await;
+        h.remove(id).await;
+        gate.release();
+        let reply = serving.await.unwrap();
+        assert_eq!(code(&reply).as_deref(), Some("removed"));
+        assert_nothing_charged(&h, id).await;
+    }
+
+    #[tokio::test]
+    async fn a_tighter_limit_during_the_read_drops_its_reply() {
+        let month = Limits {
+            max_age_days: Some(30),
+            ..ALL
+        };
+        let tighter = [
+            Limits {
+                max_age_days: Some(7),
+                ..month
+            },
+            Limits {
+                screen: false,
+                ..month
+            },
+            Limits {
+                audio: false,
+                ..month
+            },
+        ];
+        for limits in tighter {
+            let setup = Setup::new().await;
+            let id = setup.add(month).await;
+            let h = setup.load().await;
+            let items = vec![item(Source::Mic, NOON_MS, "heard")];
+            let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(items));
+            let serving = h.spawn_serve(id, stub);
+            gate.entered().await;
+            h.set_limits(id, limits).await;
+            gate.release();
+            let reply = serving.await.unwrap();
+            assert_eq!(code(&reply).as_deref(), Some("limits_changed"));
+            assert_nothing_charged(&h, id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_looser_limit_during_the_read_still_commits() {
+        let week = Limits {
+            max_age_days: Some(7),
+            screen: false,
+            ..ALL
+        };
+        let looser = [
+            Limits {
+                max_age_days: Some(30),
+                ..week
+            },
+            Limits {
+                max_age_days: None,
+                ..week
+            },
+            Limits {
+                screen: true,
+                ..week
+            },
+        ];
+        for limits in looser {
+            let setup = Setup::new().await;
+            let id = setup.add(week).await;
+            let h = setup.load().await;
+            let items = vec![item(Source::Mic, NOON_MS, "heard")];
+            let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(items));
+            let serving = h.spawn_serve(id, stub);
+            gate.entered().await;
+            h.set_limits(id, limits).await;
+            gate.release();
+            assert_eq!(reply_type(&serving.await.unwrap()), "read");
+            assert_eq!(h.log(id).await.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lock_during_the_read_drops_its_reply() {
+        for reading in [LockReading::Locked, LockReading::Unavailable] {
+            let setup = Setup::new().await;
+            let id = setup.add(ALL).await;
+            let h = setup.load().await;
+            let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(vec![]));
+            let serving = h.spawn_serve(id, stub);
+            gate.entered().await;
+            h.lock.set(reading);
+            gate.release();
+            let reply = serving.await.unwrap();
+            assert_eq!(code(&reply).as_deref(), Some("locked"), "{reading:?}");
+            assert_nothing_charged(&h, id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expiry_during_the_read_drops_its_reply() {
+        let setup = Setup::new().await;
+        let id = setup.add_at(ALL, NOON_MS - EXPIRY_MS + MINUTE_MS).await;
+        let h = setup.load().await;
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(vec![]));
+        let serving = h.spawn_serve(id, stub);
+        gate.entered().await;
+        h.clock.set_now_ms(NOON_MS + 2 * MINUTE_MS);
+        gate.release();
+        let reply = serving.await.unwrap();
+        assert_eq!(code(&reply).as_deref(), Some("expired"));
+        assert_nothing_charged(&h, id).await;
+    }
+
+    #[tokio::test]
+    async fn time_passing_during_a_read_with_an_age_limit_still_commits() {
+        let day = Limits {
+            max_age_days: Some(1),
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let id = setup.add(day).await;
+        let h = setup.load().await;
+        let items = vec![item(Source::Screen, NOON_MS - MINUTE_MS, "on screen")];
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(items));
+        let serving = h.spawn_serve(id, Arc::clone(&stub));
+        gate.entered().await;
+        h.clock.set_now_ms(NOON_MS + 60 * MINUTE_MS);
+        gate.release();
+        assert_eq!(reply_type(&serving.await.unwrap()), "read");
+        assert_eq!(stub.seen()[0].scope.earliest_ms(), Some(NOON_MS - DAY_MS));
+        assert_eq!(h.log(id).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_reads_of_one_assistant_at_the_cap_edge_serve_one() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        testing::log_read(&setup.storage, id, NOON_MS - MINUTE_MS, 498_500).await;
+        let h = setup.load().await;
+        let (first, mut gate) = StubRead::held(SearchFilter::All, |store| Ok(sized(store, 600)));
+        let second = StubRead::new(SearchFilter::All, |store| Ok(sized(store, 600)));
+        let first_serving = h.spawn_serve(id, first);
+        gate.entered().await;
+        let second_serving = h.spawn_serve(id, Arc::clone(&second));
+        tokio::task::yield_now().await;
+        assert!(
+            !second_serving.is_finished(),
+            "the second read waits for the slot"
+        );
+        gate.release();
+        assert_eq!(reply_type(&first_serving.await.unwrap()), "read");
+        let refused = second_serving.await.unwrap();
+        assert_eq!(code(&refused).as_deref(), Some("daily_cap_reached"));
+        assert!(second.seen().is_empty(), "the second read never runs");
+        assert_eq!(h.log(id).await.len(), 2, "the seed and the first read");
+        assert_eq!(h.used_today(id), 499_100);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_ends_after_midnight_counts_for_the_new_day() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        testing::log_read(&setup.storage, id, NOON_MS - MINUTE_MS, 7_000).await;
+        let h = setup.load().await;
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, |store| Ok(sized(store, 600)));
+        let serving = h.spawn_serve(id, stub);
+        gate.entered().await;
+        h.clock.set_now_ms(NOON_MS + DAY_MS);
+        gate.release();
+        assert_eq!(reply_type(&serving.await.unwrap()), "read");
+        let entry = h.registry.by_id(id).unwrap();
+        assert_eq!(entry.day_start_ms, MIDNIGHT_MS + DAY_MS);
+        assert_eq!(
+            entry.tokens_today, 600,
+            "only this read counts for the new day"
+        );
+        assert_eq!(h.registry.tokens_today(id).await.unwrap(), 600);
+    }
+
+    #[tokio::test]
+    async fn a_time_zone_change_during_a_read_sums_the_new_day_again() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        testing::log_read(&setup.storage, id, MIDNIGHT_MS - HOUR_MS, 300).await;
+        let h = setup.load().await;
+        assert_eq!(
+            h.used_today(id),
+            0,
+            "at UTC, the 300 fall on the day before"
+        );
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, |store| Ok(sized(store, 600)));
+        let serving = h.spawn_serve(id, stub);
+        gate.entered().await;
+        // 12:00 UTC is 21:00 at UTC+9, whose day began at 15:00 UTC the day before.
+        h.clock.set_utc_offset_secs(9 * 3600);
+        gate.release();
+        assert_eq!(reply_type(&serving.await.unwrap()), "read");
+        let entry = h.registry.by_id(id).unwrap();
+        assert_eq!(entry.day_start_ms, MIDNIGHT_MS - 9 * HOUR_MS);
+        assert_eq!(
+            entry.tokens_today, 900,
+            "the earlier read falls inside the new day"
+        );
+        assert_eq!(h.registry.tokens_today(id).await.unwrap(), 900);
+    }
+
+    #[tokio::test]
+    async fn the_last_reader_is_set_when_a_read_starts_and_when_it_ends() {
+        let setup = Setup::new().await;
+        let first = setup.add(ALL).await;
+        let second = setup.add(ALL).await;
+        let capped = setup.add(ALL).await;
+        let h = setup.load().await;
+        let reader = |id, ended_at_ms, reading| {
+            Some(LastReader {
+                id,
+                ended_at_ms,
+                reading,
+            })
+        };
+        assert_eq!(h.layer.last_reader(), None);
+
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(vec![]));
+        let serving = h.spawn_serve(first, stub);
+        gate.entered().await;
+        assert!(h.layer.reading_now());
+        assert_eq!(
+            h.layer.last_reader(),
+            reader(first, None, true),
+            "a first read has no end yet"
+        );
+        gate.release();
+        assert_eq!(reply_type(&serving.await.unwrap()), "read");
+        assert!(
+            !h.layer.reading_now(),
+            "the slot is free before the reply goes out"
+        );
+        assert_eq!(h.layer.last_reader(), reader(first, Some(NOON_MS), false));
+
+        h.clock.set_now_ms(NOON_MS + MINUTE_MS);
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, |_| Err(ReadError::BadRequest));
+        let serving = h.spawn_serve(second, stub);
+        gate.entered().await;
+        assert!(h.layer.reading_now());
+        assert_eq!(
+            h.layer.last_reader(),
+            reader(second, Some(NOON_MS), true),
+            "the reader now, with the end of the last read"
+        );
+        gate.release();
+        assert_eq!(
+            code(&serving.await.unwrap()).as_deref(),
+            Some("bad_request")
+        );
+        assert!(!h.layer.reading_now());
+        assert_eq!(
+            h.layer.last_reader(),
+            reader(second, Some(NOON_MS + MINUTE_MS), false),
+            "a read that fails still ends"
+        );
+
+        h.lock.set(LockReading::Locked);
+        let refused = h
+            .layer
+            .serve(first, StubRead::new(SearchFilter::All, answer(vec![])))
+            .await;
+        assert_eq!(code(&refused).as_deref(), Some("locked"));
+        assert_eq!(
+            h.layer.last_reader(),
+            reader(second, Some(NOON_MS + MINUTE_MS), false),
+            "a refusal before the slot is not a read"
+        );
+
+        // The map counted the day before, so only the check inside the slot
+        // sees the direct write and refuses.
+        h.lock.set(LockReading::Unlocked);
+        h.clock.set_now_ms(NOON_MS + DAY_MS);
+        testing::log_read(&h.storage, capped, NOON_MS + DAY_MS - MINUTE_MS, 499_500).await;
+        let stub = StubRead::new(SearchFilter::All, answer(vec![]));
+        let refused = h.layer.serve(capped, stub.clone()).await;
+        assert_eq!(code(&refused).as_deref(), Some("daily_cap_reached"));
+        assert!(stub.seen().is_empty(), "the read never runs");
+        let counted = h.registry.by_id(capped).unwrap().day_start_ms;
+        assert_eq!(
+            counted,
+            MIDNIGHT_MS + DAY_MS,
+            "the check inside the slot counted the day"
+        );
+        assert_eq!(
+            h.layer.last_reader(),
+            reader(second, Some(NOON_MS + MINUTE_MS), false),
+            "a refusal inside the slot frees it and is not a read"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_holder_reads_from_the_moment_it_takes_the_slot() {
+        let setup = Setup::new().await;
+        let first = setup.add(ALL).await;
+        let second = setup.add(ALL).await;
+        let h = setup.load().await;
+        let reply = h
+            .layer
+            .serve(first, StubRead::new(SearchFilter::All, answer(vec![])))
+            .await;
+        assert_eq!(reply_type(&reply), "read");
+
+        // On a new day, the check inside the slot sums the day again under the
+        // write lock. Holding the lock holds the second read there.
+        h.clock.set_now_ms(NOON_MS + DAY_MS);
+        let held = h.registry.write().await;
+        let stub = StubRead::new(SearchFilter::All, answer(vec![]));
+        let serving = h.spawn_serve(second, stub.clone());
+        let took = tokio::time::timeout(Duration::from_secs(5), async {
+            while !h.layer.reading_now() {
+                tokio::task::yield_now().await;
+            }
+        });
+        took.await.expect("the second read takes the slot");
+        assert!(stub.seen().is_empty(), "the read waits for its day's use");
+        let during = LastReader {
+            id: second,
+            ended_at_ms: Some(NOON_MS),
+            reading: true,
+        };
+        assert_eq!(
+            h.layer.last_reader(),
+            Some(during),
+            "the holder reads, with the end of the last read"
+        );
+        drop(held);
+        assert_eq!(reply_type(&serving.await.unwrap()), "read");
+        let after = LastReader {
+            id: second,
+            ended_at_ms: Some(NOON_MS + DAY_MS),
+            reading: false,
+        };
+        assert_eq!(h.layer.last_reader(), Some(after));
+    }
+
+    /// Aborting the task stands for a helper that disconnects between the
+    /// commit's database write and its publish.
+    #[tokio::test]
+    async fn a_request_dropped_mid_commit_still_publishes_its_use() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let (stopped, release) = h.layer.hold_next_commit();
+        let stub = StubRead::new(SearchFilter::All, |store| Ok(sized(store, 600)));
+        let serving = h.spawn_serve(id, stub);
+        let reached = tokio::time::timeout(Duration::from_secs(5), stopped).await;
+        assert!(
+            matches!(reached, Ok(Ok(()))),
+            "the commit stops after its database write"
+        );
+        serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
+        assert_eq!(h.log(id).await.len(), 1, "the database holds the entry");
+        let _ = release.send(());
+        let slot = Arc::clone(&h.layer.slot);
+        let back = tokio::time::timeout(Duration::from_secs(5), slot.acquire_owned()).await;
+        assert!(back.is_ok(), "the slot comes back");
+        let at_ms = h.log(id).await[0].at_ms;
+        let entry = h.registry.by_id(id).unwrap();
+        assert_eq!(entry.tokens_today, 600, "the map counts the read");
+        let summed = h.storage.read_tokens_since(id, MIDNIGHT_MS).await.unwrap();
+        assert_eq!(
+            entry.tokens_today, summed,
+            "the map's use matches the read log"
+        );
+        assert_eq!(entry.row.last_used_at_ms, Some(at_ms));
+        let rows = h.storage.load_assistants().await.unwrap();
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(
+            entry.row.last_used_at_ms, row.last_used_at_ms,
+            "the map matches the row"
+        );
     }
 }
