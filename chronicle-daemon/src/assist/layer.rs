@@ -3,20 +3,25 @@
 //! and storage.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use chronicle_ipc::assist::AssistErrorCode;
+use chronicle_ipc::assist::{AssistErrorCode, AssistReply};
 use chronicle_ipc::{LogLimiter, SearchFilter};
 use chronicle_storage::{Storage, StorageError};
 use serde::Serialize;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::protocol::warn_limited;
-use super::registry::Limits;
+use super::protocol::{LockProbe, warn_limited};
+use super::registry::{DAILY_TOKENS, Entry, Limits, MIN_TOKENS_LEFT, Registry};
+use crate::session_lock::LockReading;
 
 /// The most text tokens one reply may hold.
 pub const REPLY_TOKENS: u32 = 20_000;
 /// The most bytes a reply can need outside `items`. A read's byte budget
 /// holds it back.
 pub const ENVELOPE_ALLOWANCE_BYTES: usize = 1_024;
+/// How long a read waits for the slot before it gets `busy`.
+pub const SLOT_WAIT: Duration = Duration::from_secs(5);
 pub(super) const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Where an item's text came from. Both audio sources are transcripts.
@@ -26,6 +31,15 @@ pub enum Source {
     Screen,
     Mic,
     System,
+}
+
+impl Source {
+    fn allowed_by(self, sources: SearchFilter) -> bool {
+        match self {
+            Source::Screen => has_screen(sources),
+            Source::Mic | Source::System => has_audio(sources),
+        }
+    }
 }
 
 /// A query an assistant sent. Its `Debug` hides the text.
@@ -301,11 +315,197 @@ pub fn tokens(json: &[u8]) -> u32 {
     u32::try_from(json.len().div_ceil(4)).unwrap_or(u32::MAX)
 }
 
+/// Why a finished read's reply was dropped. Its text is fixed, so a warn line
+/// that names it holds no content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropReason {
+    Sources,
+    Covered,
+    ItemSource,
+    ItemTime,
+    CapturedTime,
+    TooLarge,
+}
+
+impl std::fmt::Display for DropReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DropReason::Sources => "the sources differ from the scope",
+            DropReason::Covered => "covered starts before the earliest time",
+            DropReason::ItemSource => "an item's source is switched off",
+            DropReason::ItemTime => "an item is from before the earliest time",
+            DropReason::CapturedTime => "a capture time is before the earliest time",
+            DropReason::TooLarge => "the reply is over its token limit",
+        })
+    }
+}
+
+/// Checks a finished read against its scope, then encodes it and checks its
+/// size.
+fn checked_reply(scope: &ReadScope, output: &ReadOutput) -> Result<Vec<u8>, DropReason> {
+    if output.sources != scope.sources {
+        return Err(DropReason::Sources);
+    }
+    let before_earliest = |ms: i64| scope.earliest_ms.is_some_and(|earliest| ms < earliest);
+    if before_earliest(output.covered.0) {
+        return Err(DropReason::Covered);
+    }
+    for item in &output.items {
+        if !item.source.allowed_by(scope.sources) {
+            return Err(DropReason::ItemSource);
+        }
+        if before_earliest(item.at_ms) {
+            return Err(DropReason::ItemTime);
+        }
+        if item.captured_ms.is_some_and(before_earliest) {
+            return Err(DropReason::CapturedTime);
+        }
+    }
+    let reply = encode(output);
+    if tokens(&reply) > scope.reply_tokens {
+        return Err(DropReason::TooLarge);
+    }
+    Ok(reply)
+}
+
+/// A locked screen, or one whose state can't be read, allows a read only when
+/// the assistant may read while the screen is locked.
+fn lock_allows(reading: LockReading, limits: &Limits) -> bool {
+    limits.allow_locked || reading == LockReading::Unlocked
+}
+
+/// Runs assistant reads one at a time, each inside its scope.
+pub struct Layer {
+    registry: Arc<Registry>,
+    lock_probe: LockProbe,
+    /// Holds the per-read warnings to one line a second, across reads.
+    warn_log: LogLimiter,
+    slot: Arc<Semaphore>,
+}
+
+impl Layer {
+    pub fn new(registry: Arc<Registry>, lock_probe: LockProbe) -> Self {
+        Self {
+            registry,
+            lock_probe,
+            warn_log: LogLimiter::new(),
+            slot: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// Serves one read and returns the reply line for the server to send.
+    pub async fn serve(&self, assistant_id: i64, read: Arc<dyn AssistRead>) -> Vec<u8> {
+        match self.try_serve(assistant_id, read).await {
+            Ok(reply) => reply,
+            Err(code) => AssistReply::error(code).to_line(),
+        }
+    }
+
+    /// True while a read holds the slot.
+    #[cfg(test)]
+    pub fn reading_now(&self) -> bool {
+        self.slot.available_permits() == 0
+    }
+
+    /// Everything `serve` does, with a refusal as the error.
+    async fn try_serve(
+        &self,
+        assistant_id: i64,
+        read: Arc<dyn AssistRead>,
+    ) -> Result<Vec<u8>, AssistErrorCode> {
+        let clock = self.registry.clock();
+        let now_ms = clock.now_ms();
+        let entry = self.listed(assistant_id)?;
+        if entry.is_expired(now_ms) {
+            return Err(AssistErrorCode::Expired);
+        }
+        let limits = Limits::of(&entry.row);
+        let Some(sources) = narrow(read.wanted(), &limits) else {
+            return Err(AssistErrorCode::SourceOff);
+        };
+        if !lock_allows((self.lock_probe)(), &limits) {
+            return Err(AssistErrorCode::Locked);
+        }
+        if entry.tokens_left(clock.day_start_ms(now_ms)) < MIN_TOKENS_LEFT {
+            return Err(AssistErrorCode::DailyCapReached);
+        }
+        let permit = self.take_slot().await?;
+        let left = self.left_today(assistant_id).await?;
+        if left < MIN_TOKENS_LEFT {
+            return Err(AssistErrorCode::DailyCapReached);
+        }
+        let earliest_ms = scope_earliest_ms(clock.now_ms(), limits.max_age_days);
+        let scope = ReadScope::new(earliest_ms, sources, reply_limit(left));
+        let store = ScopedStore::new(Arc::clone(self.registry.storage()), scope);
+        let task_read = Arc::clone(&read);
+        let task = tokio::task::spawn_blocking(move || {
+            crate::qos::at_utility(|| (task_read.run(&store), permit))
+        });
+        let Ok((result, permit)) = task.await else {
+            warn_limited(
+                &self.warn_log,
+                format_args!("assistant {assistant_id}: read task failed"),
+            );
+            return Err(AssistErrorCode::Internal);
+        };
+        let cap_set_budget = scope.reply_tokens < REPLY_TOKENS;
+        let output = match result {
+            Ok(output) => output,
+            Err(e) => {
+                let code = read_error_code(assistant_id, &e, cap_set_budget, &self.warn_log);
+                return Err(code);
+            }
+        };
+        let reply = match checked_reply(&scope, &output) {
+            Ok(reply) => reply,
+            Err(reason) => {
+                warn_limited(
+                    &self.warn_log,
+                    format_args!("assistant {assistant_id}: reply dropped: {reason}"),
+                );
+                return Err(AssistErrorCode::Internal);
+            }
+        };
+        drop(permit);
+        Ok(reply)
+    }
+
+    /// The assistant's entry, while it is on the list.
+    fn listed(&self, assistant_id: i64) -> Result<Entry, AssistErrorCode> {
+        match self.registry.by_id(assistant_id) {
+            Some(entry) if entry.on_list() => Ok(entry),
+            _ => Err(AssistErrorCode::Removed),
+        }
+    }
+
+    async fn take_slot(&self) -> Result<OwnedSemaphorePermit, AssistErrorCode> {
+        let acquire = Arc::clone(&self.slot).acquire_owned();
+        match tokio::time::timeout(SLOT_WAIT, acquire).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(AssistErrorCode::Internal),
+            Err(_) => Err(AssistErrorCode::Busy),
+        }
+    }
+
+    async fn left_today(&self, assistant_id: i64) -> Result<u64, AssistErrorCode> {
+        match self.registry.tokens_today(assistant_id).await {
+            Ok(used) => Ok(DAILY_TOKENS.saturating_sub(used)),
+            Err(e) => {
+                warn_limited(
+                    &self.warn_log,
+                    format_args!("assistant {assistant_id}: use unread: {}", e.for_log()),
+                );
+                Err(AssistErrorCode::Internal)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::assist::stub::*;
-    use crate::assist::testing::{self, NOON_MS};
+    use crate::assist::testing::{self, ALL, NOON_MS};
 
     fn full_output() -> ReadOutput {
         let first = TextItem {
@@ -566,5 +766,223 @@ mod tests {
             item_budget_bytes: 176,
         };
         assert_eq!(stub.seen(), [seen]);
+    }
+    #[tokio::test]
+    async fn a_read_is_served_inside_its_scope() {
+        let limits = Limits {
+            max_age_days: Some(7),
+            allow_locked: true,
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let id = setup.add(limits).await;
+        let h = setup.load().await;
+        h.lock.set(LockReading::Locked);
+        let items = vec![
+            item(Source::Screen, NOON_MS - MINUTE_MS, "on screen"),
+            item(Source::Mic, NOON_MS - 2 * MINUTE_MS, "heard"),
+        ];
+        let stub = StubRead::new(SearchFilter::All, answer(items.clone()));
+        let reply = h.layer.serve(id, stub.clone()).await;
+        let expected = ReadOutput {
+            items,
+            covered: (FROM_MS, NOON_MS),
+            rest: Rest::Search { next_offset: None },
+            not_ready: NotReady::default(),
+            sources: SearchFilter::All,
+        };
+        assert_eq!(
+            reply,
+            encode(&expected),
+            "the reply is the encoded output and nothing more"
+        );
+        let scope = ReadScope::new(Some(NOON_MS - 7 * DAY_MS), SearchFilter::All, REPLY_TOKENS);
+        let seen = Seen {
+            scope,
+            item_budget_bytes: 80_000 - ENVELOPE_ALLOWANCE_BYTES,
+        };
+        assert_eq!(stub.seen(), [seen]);
+        assert!(!h.layer.reading_now());
+    }
+
+    #[tokio::test]
+    async fn a_removed_or_unknown_assistant_gets_removed() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        h.remove(id).await;
+        for assistant in [id, 999] {
+            let stub = StubRead::new(SearchFilter::All, answer(vec![]));
+            let reply = h.layer.serve(assistant, stub.clone()).await;
+            assert_eq!(code(&reply).as_deref(), Some("removed"));
+            assert!(stub.seen().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_waits_5_s_for_the_slot_gets_busy() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let held = Arc::clone(&h.layer.slot).try_acquire_owned().unwrap();
+        let stub = StubRead::new(SearchFilter::All, answer(vec![]));
+        let start = tokio::time::Instant::now();
+        let reply = h.layer.serve(id, stub.clone()).await;
+        let waited = start.elapsed();
+        assert_eq!(code(&reply).as_deref(), Some("busy"));
+        assert!(waited >= SLOT_WAIT, "it waited {waited:?}");
+        assert!(
+            waited < SLOT_WAIT + Duration::from_secs(1),
+            "it waited {waited:?}"
+        );
+        assert!(stub.seen().is_empty());
+        drop(held);
+        let reply = h.layer.serve(id, stub).await;
+        assert_eq!(reply_type(&reply), "read");
+    }
+
+    /// Aborting the task stands for both a disconnect and a request given up.
+    #[tokio::test]
+    async fn a_dropped_serve_holds_the_slot_until_the_read_returns() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let (stub, mut gate) = StubRead::held(SearchFilter::All, answer(vec![]));
+        let serving = h.spawn_serve(id, stub);
+        gate.entered().await;
+        serving.abort();
+        assert!(serving.await.unwrap_err().is_cancelled());
+        assert!(h.layer.reading_now(), "the read still holds the slot");
+        assert!(h.layer.slot.try_acquire().is_err());
+        gate.release();
+        let slot = Arc::clone(&h.layer.slot);
+        let back = tokio::time::timeout(Duration::from_secs(5), slot.acquire_owned()).await;
+        assert!(back.is_ok(), "the slot comes back once the read returns");
+    }
+
+    #[tokio::test]
+    async fn read_errors_get_their_codes_and_free_the_slot() {
+        let setup = Setup::new().await;
+        let open = setup.add(ALL).await;
+        let nearly_spent = setup.add(ALL).await;
+        testing::log_read(&setup.storage, nearly_spent, NOON_MS - MINUTE_MS, 490_000).await;
+        let no_audio = setup
+            .add(Limits {
+                audio: false,
+                ..ALL
+            })
+            .await;
+        let h = setup.load().await;
+        let storage_error = || ReadError::Storage(StorageError::Other("stub".to_owned()));
+        let heard = vec![item(Source::Mic, NOON_MS, "heard")];
+        let cases = [
+            (
+                open,
+                StubRead::new(SearchFilter::All, |_| Err(ReadError::BadRequest)),
+                "bad_request",
+            ),
+            (
+                open,
+                StubRead::new(SearchFilter::All, |_| Err(ReadError::TimedOut)),
+                "read_timed_out",
+            ),
+            (
+                open,
+                StubRead::new(SearchFilter::All, |_| Err(ReadError::BudgetTooSmall)),
+                "internal",
+            ),
+            (
+                nearly_spent,
+                StubRead::new(SearchFilter::All, |_| Err(ReadError::BudgetTooSmall)),
+                "daily_cap_reached",
+            ),
+            (
+                open,
+                StubRead::new(SearchFilter::All, move |_| Err(storage_error())),
+                "internal",
+            ),
+            (
+                open,
+                StubRead::new(SearchFilter::All, |_| panic!("the stub read panics")),
+                "internal",
+            ),
+            (
+                no_audio,
+                StubRead::new(SearchFilter::All, answer(heard)),
+                "internal",
+            ),
+        ];
+        for (id, stub, expected) in cases {
+            let reply = h.layer.serve(id, stub.clone()).await;
+            assert_eq!(code(&reply).as_deref(), Some(expected));
+            assert_eq!(stub.seen().len(), 1, "{expected}: the read ran");
+            assert!(!h.layer.reading_now(), "{expected}: the slot is free");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_fails_a_check_is_dropped_with_a_fixed_reason() {
+        const WORDS: &str = "captured words";
+        let earliest = NOON_MS - DAY_MS;
+        let audio = ReadScope::new(Some(earliest), SearchFilter::AudioOnly, REPLY_TOKENS);
+        let all = ReadScope::new(Some(earliest), SearchFilter::All, REPLY_TOKENS);
+        let small = ReadScope::new(None, SearchFilter::All, 100);
+        let reply = |sources: SearchFilter, from_ms: i64, items: Vec<TextItem>| ReadOutput {
+            items,
+            covered: (from_ms, NOON_MS),
+            rest: Rest::Search { next_offset: None },
+            not_ready: NotReady::default(),
+            sources,
+        };
+        let mut still = item(Source::Screen, earliest, WORDS);
+        still.captured_ms = Some(earliest - 1);
+        let screen_item = vec![item(Source::Screen, NOON_MS, WORDS)];
+        let old_item = vec![item(Source::Mic, earliest - 1, WORDS)];
+        let long_item = vec![item(Source::Mic, NOON_MS, &WORDS.repeat(40))];
+        let cases = [
+            (
+                audio,
+                reply(SearchFilter::All, earliest, vec![]),
+                DropReason::Sources,
+            ),
+            (
+                audio,
+                reply(SearchFilter::AudioOnly, earliest - 1, vec![]),
+                DropReason::Covered,
+            ),
+            (
+                audio,
+                reply(SearchFilter::AudioOnly, earliest, screen_item),
+                DropReason::ItemSource,
+            ),
+            (
+                all,
+                reply(SearchFilter::All, earliest, old_item),
+                DropReason::ItemTime,
+            ),
+            (
+                all,
+                reply(SearchFilter::All, earliest, vec![still]),
+                DropReason::CapturedTime,
+            ),
+            (
+                small,
+                reply(SearchFilter::All, earliest, long_item),
+                DropReason::TooLarge,
+            ),
+        ];
+        for (scope, output, reason) in cases {
+            assert_eq!(checked_reply(&scope, &output).err(), Some(reason));
+            assert!(
+                !reason.to_string().contains(WORDS),
+                "the warn line holds no content"
+            );
+        }
+        let fine = reply(
+            SearchFilter::All,
+            earliest,
+            vec![item(Source::Mic, earliest, WORDS)],
+        );
+        assert_eq!(checked_reply(&all, &fine).ok(), Some(encode(&fine)));
     }
 }
