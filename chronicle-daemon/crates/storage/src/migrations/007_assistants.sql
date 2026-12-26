@@ -1,8 +1,9 @@
 -- Approved assistants and the log of what each one read (CHR-261). Times are
 -- clock milliseconds. `token_hash` is the SHA-256 of the token. `screen`,
 -- `audio` and `allow_locked` hold 0 or 1. `max_age_days` is NULL when the
--- assistant may read everything Chronicle keeps. `AUTOINCREMENT` never gives
--- an id out again, even after retention deletes its row.
+-- assistant may read everything Chronicle keeps. `assistants.id` uses
+-- `AUTOINCREMENT`, so an assistant's id is never given out again, even if its
+-- row is deleted.
 CREATE TABLE assistants (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     name           TEXT    NOT NULL,
