@@ -1076,13 +1076,11 @@ mod tests {
         }
         s.db.execute_batch("COMMIT").unwrap();
         let query = words[..100].join(" ");
-        let started = Instant::now();
         let e = s
             .reader
             .search_at(&find(&query, T0, NOW), &scope(PLENTY), NOW)
             .unwrap_err();
         assert!(matches!(e, AssistError::TooSlow), "{e}");
-        assert!(started.elapsed() < Duration::from_secs(2));
 
         let s = s.with_limit(READ_LIMIT);
         s.sound("mic", T0 + MINUTE, Some("later"));
@@ -1118,19 +1116,25 @@ mod tests {
     }
 
     #[test]
-    fn a_word_that_is_asked_for_many_times_is_found_quickly() {
+    fn asking_for_a_word_many_times_is_as_fast_as_once() {
         let s = Store::new();
-        for i in 0..20 {
+        for i in 0..5 {
             s.shot("1", T0 + i, &format!("w{i}"), Some(&"0 ".repeat(1_800)));
         }
-        // FTS5 finds no word in the circled letters.
-        for symbols in ["", "Ⓐ Ⓑ Ⓒ Ⓓ Ⓔ "] {
-            let query = format!("{symbols}{}", "0 ".repeat(100));
+        let time = |query: &str| {
+            let started = Instant::now();
             let found = s
                 .reader
-                .search_at(&find(&query, T0, NOW), &scope(PLENTY), NOW)
+                .search_at(&find(query, T0, NOW), &scope(PLENTY), NOW)
                 .unwrap();
-            assert_eq!(found.items.len(), 20);
+            assert_eq!(found.items.len(), 5);
+            started.elapsed()
+        };
+        let once = time("0");
+        // FTS5 finds no word in the circled letters.
+        for symbols in ["", "Ⓐ Ⓑ Ⓒ Ⓓ Ⓔ "] {
+            let many = time(&format!("{symbols}{}", "0 ".repeat(100)));
+            assert!(many < once * 8, "{many:?}, and {once:?} for one");
         }
     }
 

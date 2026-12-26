@@ -1101,20 +1101,34 @@ mod tests {
     #[test]
     fn no_reply_is_over_its_budget() {
         let mut random = Random(7);
+        let mut cut = 0;
         for round in 0..40 {
             let s = Store::new();
+            let mut typed = String::from("send the rep");
             for i in 0..30 {
-                let at = T0 + random.below(600) as i64 * SECOND;
-                let text = random.text();
+                // Only 12 times, so that some moments hold several rows.
+                let at = T0 + random.below(12) as i64 * 50 * SECOND;
+                let mut text = random.text();
+                if random.below(4) == 0 {
+                    text = text.repeat(1 + random.below(20) as usize);
+                }
                 let title = format!("w{}", random.below(3));
-                match random.below(3) {
+                match random.below(4) {
                     0 => s.sound("mic", at, Some(&text)),
                     1 => s.shot("1", at, &title, Some(&text)),
+                    2 => {
+                        typed += "ab ";
+                        let at = T0 + i * 20 * SECOND;
+                        s.shot("1", at, "typing", Some(&format!("top\n{typed}")))
+                    }
                     _ => s.shot("1", at, &text, Some(&format!("{text}\nline {i}"))),
                 };
             }
-            for _ in 0..10 {
-                let budget = 200 + random.below(8_000) as usize;
+            for n in 0..10 {
+                let budget = match n % 2 {
+                    0 => 120 + random.below(500) as usize,
+                    _ => 200 + random.below(8_000) as usize,
+                };
                 let scope = AssistScope {
                     item_size: &json_size,
                     ..scope(budget)
@@ -1137,29 +1151,28 @@ mod tests {
                         Err(AssistError::BudgetTooSmall) => continue,
                         Err(e) => panic!("round {round}: {e}"),
                     };
+                    cut += usize::from(read.items.iter().any(|i| i.text_cut));
                     let items: usize = read.items.iter().map(json_size).sum();
                     assert!(items <= budget, "round {round}: {items} > {budget}");
-                    let size = encode(&read).len();
-                    assert!(
-                        size <= budget + ALLOWANCE,
-                        "round {round}: {size} > {budget}"
-                    );
+                    let (size, most) = (encode(&read).len(), budget + ALLOWANCE);
+                    assert!(size <= most, "round {round}: {size} > {most}");
                 }
             }
         }
+        assert!(cut > 30, "only {cut} replies were cut");
     }
 
     #[test]
     fn a_still_screen_with_a_clock_costs_at_most_2500_tokens() {
         let s = Store::new();
-        let page: Vec<String> = (0..60)
+        let page: Vec<String> = (0..67)
             .map(|i| format!("line {i} of a page that is about sixty letters long, ok"))
             .collect();
         let page = page.join("\n");
         for i in 0..450 {
             let at = i * 2 * SECOND;
             let text = format!("File Edit View Fri 25 Dec 10:{:02}\n{page}", at / MINUTE);
-            assert!((3_300..4_000).contains(&text.len()), "{}", text.len());
+            assert!((3_650..3_750).contains(&text.len()), "{}", text.len());
             s.shot("1", T0 + at, "w", Some(&text));
         }
         let scope = AssistScope {
@@ -1170,6 +1183,8 @@ mod tests {
         let read = s.reader.read_text_at(&request, &scope, NOW).unwrap();
         let clocks = read.items.iter().filter(|i| i.text.contains("Dec 10:"));
         assert_eq!(clocks.count(), 15, "each minute of the clock is given");
+        let pages = read.items.iter().filter(|i| i.text.contains("line 30 of"));
+        assert_eq!(pages.count(), 1, "the page is given once");
         let tokens = encode(&read).len().div_ceil(4);
         println!("{tokens} tokens");
         assert!(tokens <= 2_500, "{tokens} tokens");
