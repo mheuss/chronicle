@@ -116,7 +116,8 @@ chronicle-daemon/crates/storage/src/
     ├── 003_null_marker_transcripts.sql
     ├── 004_transcribe_attempts.sql
     ├── 005_ocr_completion.sql
-    └── 006_capture_spans.sql
+    ├── 006_capture_spans.sql
+    └── 007_assistants.sql
 ```
 
 `lib.rs` is the public API surface. Every public method is `async` and uses

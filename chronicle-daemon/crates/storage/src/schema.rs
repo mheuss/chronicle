@@ -9,6 +9,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/004_transcribe_attempts.sql"),
     include_str!("migrations/005_ocr_completion.sql"),
     include_str!("migrations/006_capture_spans.sql"),
+    include_str!("migrations/007_assistants.sql"),
 ];
 
 /// Configure connection-level PRAGMAs. Call on every new connection.
@@ -36,9 +37,16 @@ fn rows_with_transcript(conn: &Connection) -> Option<i64> {
 
 /// Run pending migrations. Uses PRAGMA user_version to track progress.
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
+    migrate_with(conn, MIGRATIONS)
+}
+
+/// Run each of `migrations` above the stored `user_version`. `migrations[i]` is
+/// version `i + 1`. A database stamped past the end of the list runs none and
+/// keeps its version.
+pub(crate) fn migrate_with(conn: &Connection, migrations: &[&str]) -> Result<()> {
     let current_version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
 
-    for (i, migration) in MIGRATIONS.iter().enumerate() {
+    for (i, migration) in migrations.iter().enumerate() {
         let version = (i + 1) as u32;
         if version > current_version {
             // The migration and its version stamp must land together. As two
@@ -51,9 +59,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             // propagates NULL, so a cleared (NULL) transcript makes the whole
             // predicate NULL (asserted by
             // `migration_003_nulls_marker_transcripts_only`). 004 and 005 use
-            // `ALTER TABLE ADD COLUMN`, which has no idempotent form. 006 creates
-            // its table without `IF NOT EXISTS`. All three fail on replay, so only
-            // this transaction protects them.
+            // `ALTER TABLE ADD COLUMN`, which has no idempotent form. 006 and 007
+            // create their tables without `IF NOT EXISTS`. All four fail on
+            // replay, so only this transaction protects them.
             //
             // Announce before running. 003 is the first migration that mutates
             // existing user data rather than only shaping the schema, and it
@@ -630,7 +638,7 @@ mod tests {
         assert!(MIGRATIONS[5].contains("CREATE TABLE capture_spans"));
         let conn = Connection::open_in_memory().unwrap();
         setup_connection(&conn).unwrap();
-        migrate(&conn).unwrap();
+        migrate_with(&conn, &MIGRATIONS[..6]).unwrap();
         let version: u32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
@@ -661,12 +669,89 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(migrate(&conn).is_err());
+        assert!(migrate_with(&conn, &MIGRATIONS[..6]).is_err());
         assert_eq!(state(), (5, 0));
         conn.execute_batch("DROP INDEX idx_screenshots_display_time")
             .unwrap();
-        migrate(&conn).unwrap();
+        migrate_with(&conn, &MIGRATIONS[..6]).unwrap();
         assert_eq!(state(), (6, 1));
+    }
+
+    #[test]
+    fn assistants_is_the_seventh_migration() {
+        assert!(MIGRATIONS[6].contains("CREATE TABLE assistants"));
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate_with(&conn, &MIGRATIONS[..7]).unwrap();
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 7);
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table'
+                 AND name IN ('assistants', 'assist_reads') ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(tables, ["assist_reads", "assistants"]);
+        assert!(index_names(&conn).contains(&"idx_assist_reads_assistant_at".to_string()));
+        assert!(
+            conn.execute_batch(MIGRATIONS[6]).is_err(),
+            "007 fails on replay, so only migrate's transaction protects it"
+        );
+    }
+
+    /// Business requirement 9 of CHR-261.
+    #[test]
+    fn a_build_without_007_opens_and_searches_a_version_7_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("chronicle.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            setup_connection(&conn).unwrap();
+            migrate_with(&conn, &MIGRATIONS[..7]).unwrap();
+            crate::screenshots::insert(
+                &conn,
+                &crate::models::ScreenshotMetadata {
+                    timestamp: 1_700_000_000_000,
+                    display_id: "1".into(),
+                    app_name: None,
+                    app_bundle_id: None,
+                    window_title: None,
+                    image_path: "/a.heif".into(),
+                    ocr_text: Some("kubernetes deployment".into()),
+                    phash: None,
+                    resolution: None,
+                },
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO assistants (name, token_hash, added_at, screen, audio, allow_locked)
+                 VALUES ('a', zeroblob(32), 1, 1, 1, 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = Connection::open(&db_path).unwrap();
+        setup_connection(&conn).unwrap();
+        migrate_with(&conn, &MIGRATIONS[..6]).unwrap();
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 7, "an older build must not move the version back");
+        let assistants: i64 = conn
+            .query_row("SELECT count(*) FROM assistants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(assistants, 1, "an older build leaves 007's tables alone");
+        let hits =
+            crate::search::search(&conn, "kubernetes", &crate::SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(hits.len(), 1);
     }
 
     #[test]
