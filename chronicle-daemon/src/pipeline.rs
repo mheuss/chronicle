@@ -366,11 +366,31 @@ fn warn_abandoned_queue(abandoned: usize) {
     );
 }
 
+/// Limiters for the transcription lines. One per operation (ADR-029).
+pub(crate) struct TranscribeLogs {
+    attempt_write: LimitedLog,
+    result_write: LimitedLog,
+    engine: LimitedLog,
+    check: LimitedLog,
+}
+
+impl Default for TranscribeLogs {
+    fn default() -> Self {
+        Self {
+            attempt_write: LimitedLog::new(module_path!()),
+            result_write: LimitedLog::new(module_path!()),
+            engine: LimitedLog::new(module_path!()),
+            check: LimitedLog::new(module_path!()),
+        }
+    }
+}
+
 /// Decode, transcribe and write one segment with `engine`. A backfill job
 /// passes its token, and nothing starts once it has fired.
 async fn process_job(
     engine: Arc<dyn chronicle_transcription::Transcriber>,
     storage: &Storage,
+    logs: &TranscribeLogs,
     row_id: i64,
     audio_path: PathBuf,
     cancel: Option<&chronicle_ipc::CancellationToken>,
@@ -380,11 +400,20 @@ async fn process_job(
     // Counted before decode and whisper run, not after they fail: a call that
     // kills the process never returns, and the row would otherwise be retried
     // on every start. A successful write then stamps the row anyway.
-    if let Err(e) = storage
+    match storage
         .record_transcription_attempt(row_id, &audio_path)
         .await
     {
-        log::error!("failed to record transcription attempt for segment {row_id}: {e}");
+        Ok(()) => logs
+            .attempt_write
+            .recovered(format_args!("transcription attempts are recorded again")),
+        Err(e) => logs.attempt_write.failed(
+            log::Level::Error,
+            format_args!(
+                "failed to record transcription attempt for segment {row_id}: {}",
+                e.for_log()
+            ),
+        ),
     }
     // The write above can wait on the database, and cancel can fire meanwhile.
     // The row keeps that attempt, which the cap absorbs.
@@ -406,6 +435,8 @@ async fn process_job(
 
     match result {
         Ok(Ok(transcript)) => {
+            logs.engine
+                .recovered(format_args!("transcription works again"));
             // Whitespace normalization only, and deliberately only that: trim
             // once and use it for both the check and the write, so a sloppy
             // impl returning "  hi  " can land neither a padded nor a
@@ -455,7 +486,11 @@ async fn process_job(
                 )
                 .await
             {
-                Ok(()) => outcome,
+                Ok(()) => {
+                    logs.result_write
+                        .recovered(format_args!("transcription results are stored again"));
+                    outcome
+                }
                 // No cap here: this run already counted, so on a row's last
                 // attempt the capped check would read a failed write as a skip.
                 Err(e) => match storage
@@ -470,8 +505,12 @@ async fn process_job(
                         BackfillOutcome::Skipped
                     }
                     _ => {
-                        log::error!(
-                            "failed to record transcription result for segment {row_id}: {e}"
+                        logs.result_write.failed(
+                            log::Level::Error,
+                            format_args!(
+                                "failed to record transcription result for segment {row_id}: {}",
+                                e.for_log()
+                            ),
                         );
                         BackfillOutcome::EngineFailed
                     }
@@ -479,18 +518,28 @@ async fn process_job(
             }
         }
         Ok(Err(e)) => {
-            log::warn!("transcription failed for segment {row_id}: {e}");
+            logs.engine.failed(
+                log::Level::Warn,
+                format_args!("transcription failed for segment {row_id}: {e}"),
+            );
             if matches!(e, chronicle_transcription::TranscriptionError::Decode(_)) {
                 BackfillOutcome::DecodeFailed
             } else {
                 BackfillOutcome::EngineFailed
             }
         }
-        // Neutral "failed": `JoinError`'s Display names the cause ("panicked
-        // with message …" / "was cancelled"), and the shutdown contract on
-        // `transcribe_loop` means a cancellation is never observed here.
+        // A panic's message can hold a path, so the line names only the kind.
+        // The process panic hook already logged the full panic.
         Err(e) => {
-            log::error!("transcription task failed for segment {row_id}: {e}");
+            let why = if e.is_panic() {
+                "panicked"
+            } else {
+                "was cancelled"
+            };
+            logs.engine.failed(
+                log::Level::Error,
+                format_args!("transcription task failed for segment {row_id}: it {why}"),
+            );
             BackfillOutcome::EngineFailed
         }
     }
@@ -506,6 +555,7 @@ enum Next {
 async fn run_backfill(
     handle: &crate::provisioning::EngineHandle,
     storage: &Storage,
+    logs: &TranscribeLogs,
     cancel: &chronicle_ipc::CancellationToken,
     row_id: i64,
     audio_path: PathBuf,
@@ -521,11 +571,26 @@ async fn run_backfill(
         .await
     {
         // Cancel can fire during the check above. Nothing starts after it.
-        Ok(true) if cancel.is_cancelled() => BackfillOutcome::Skipped,
-        Ok(true) => process_job(engine, storage, row_id, audio_path, Some(cancel)).await,
-        Ok(false) => BackfillOutcome::Skipped,
+        Ok(true) if cancel.is_cancelled() => {
+            logs.check
+                .recovered(format_args!("segments can be checked again"));
+            BackfillOutcome::Skipped
+        }
+        Ok(true) => {
+            logs.check
+                .recovered(format_args!("segments can be checked again"));
+            process_job(engine, storage, logs, row_id, audio_path, Some(cancel)).await
+        }
+        Ok(false) => {
+            logs.check
+                .recovered(format_args!("segments can be checked again"));
+            BackfillOutcome::Skipped
+        }
         Err(e) => {
-            log::warn!("backfill could not check segment {row_id}: {e}");
+            logs.check.failed(
+                log::Level::Warn,
+                format_args!("backfill could not check segment {row_id}: {}", e.for_log()),
+            );
             BackfillOutcome::Skipped
         }
     }
@@ -594,6 +659,7 @@ pub async fn transcribe_loop(
     use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
     use std::sync::atomic::Ordering;
 
+    let logs = TranscribeLogs::default();
     loop {
         let next = tokio::select! {
             biased;
@@ -641,17 +707,24 @@ pub async fn transcribe_loop(
                 let pending = storage
                     .needs_transcription(job.row_id, &job.audio_path, MAX_TRANSCRIBE_ATTEMPTS)
                     .await;
-                if let Err(e) = &pending {
+                match &pending {
+                    Ok(_) => logs
+                        .check
+                        .recovered(format_args!("segments can be checked again")),
                     // A failed read must not cost live work, so transcribe anyway.
-                    log::warn!(
-                        "could not check segment {} before transcribing: {e}",
-                        job.row_id
-                    );
+                    Err(e) => logs.check.failed(
+                        log::Level::Warn,
+                        format_args!(
+                            "could not check segment {} before transcribing: {}",
+                            job.row_id,
+                            e.for_log()
+                        ),
+                    ),
                 }
                 if matches!(pending, Ok(false)) {
                     log::debug!("segment {} is no longer pending; skipping", job.row_id);
                 } else {
-                    process_job(engine, &storage, job.row_id, job.audio_path, None).await;
+                    process_job(engine, &storage, &logs, job.row_id, job.audio_path, None).await;
                 }
             }
             Next::Backfill(job) => {
@@ -661,9 +734,15 @@ pub async fn transcribe_loop(
                         job.row_id
                     );
                 } else {
-                    let outcome =
-                        run_backfill(&engine, &storage, &job.cancel, job.row_id, job.audio_path)
-                            .await;
+                    let outcome = run_backfill(
+                        &engine,
+                        &storage,
+                        &logs,
+                        &job.cancel,
+                        job.row_id,
+                        job.audio_path,
+                    )
+                    .await;
                     let _ = job.reply.send(outcome);
                 }
             }
@@ -2355,6 +2434,215 @@ done"#,
 
     /// A `FakeTranscriber` already installed in an `EngineHandle` — the shape
     /// `transcribe_loop` takes now that it resolves per segment.
+    fn exact_info(lines: &[crate::test_log::Line], needle: &str, text: &str) {
+        let infos = crate::test_log::matching(lines, log::Level::Info, needle);
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(infos[0].text, text);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_engine_failure_logs_once_then_its_recovery() {
+        let (storage, good_row, good_path, dir) = persist_segment_with_opus().await;
+        let missing = dir.path().join("missing.opus");
+        let row = insert_pending_row(&storage, &missing).await;
+        let engine: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(base_engine("hi"));
+        let logs = TranscribeLogs::default();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            process_job(
+                Arc::clone(&engine),
+                &storage,
+                &logs,
+                row,
+                missing.clone(),
+                None,
+            )
+            .await;
+        }
+        process_job(
+            Arc::clone(&engine),
+            &storage,
+            &logs,
+            good_row,
+            good_path,
+            None,
+        )
+        .await;
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "transcription failed for segment");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert!(!warns[0].text.contains('/'), "{}", warns[0].text);
+        exact_info(
+            &lines,
+            "transcription works again",
+            "transcription works again after 200 failures",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_with_a_path_in_it_is_logged_without_the_path() {
+        struct PanicsWithAPath;
+        impl chronicle_transcription::Transcriber for PanicsWithAPath {
+            fn transcribe(
+                &self,
+                _pcm: &[f32],
+            ) -> Result<
+                chronicle_transcription::Transcript,
+                chronicle_transcription::TranscriptionError,
+            > {
+                panic!("cannot read /Users/someone/secret.opus");
+            }
+            fn variant(&self) -> &str {
+                "panics"
+            }
+        }
+        let (storage, row, path, _dir) = persist_segment_with_opus().await;
+        let engine: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(PanicsWithAPath);
+        let logs = TranscribeLogs::default();
+        let log = crate::test_log::start();
+        process_job(engine, &storage, &logs, row, path, None).await;
+        let lines = log.take();
+        let errors =
+            crate::test_log::matching(&lines, log::Level::Error, "transcription task failed");
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert!(
+            errors[0].text.ends_with("it panicked"),
+            "{}",
+            errors[0].text
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_attempt_write_failure_logs_once() {
+        let (storage, dir) = temp_storage().await;
+        let missing = dir.path().join("audio/missing.opus");
+        let row = insert_pending_row(&storage, &missing).await;
+        raw_connection(&dir)
+            .execute_batch(
+                "CREATE TRIGGER no_attempts BEFORE UPDATE OF transcribe_attempts ON audio_segments
+                 BEGIN SELECT RAISE(ABORT, 'forced write failure'); END;",
+            )
+            .unwrap();
+        let engine: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(base_engine("hi"));
+        let logs = TranscribeLogs::default();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            process_job(
+                Arc::clone(&engine),
+                &storage,
+                &logs,
+                row,
+                missing.clone(),
+                None,
+            )
+            .await;
+        }
+        raw_connection(&dir)
+            .execute_batch("DROP TRIGGER no_attempts")
+            .unwrap();
+        process_job(
+            Arc::clone(&engine),
+            &storage,
+            &logs,
+            row,
+            missing.clone(),
+            None,
+        )
+        .await;
+        let lines = log.take();
+        let errors = crate::test_log::matching(
+            &lines,
+            log::Level::Error,
+            "failed to record transcription attempt",
+        );
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        exact_info(
+            &lines,
+            "transcription attempts are recorded again",
+            "transcription attempts are recorded again after 200 failures",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_result_write_failure_logs_once() {
+        let (storage, row, path, dir) = persist_segment_with_opus().await;
+        raw_connection(&dir)
+            .execute_batch(
+                "CREATE TRIGGER fail_result BEFORE UPDATE OF transcript ON audio_segments
+                 BEGIN SELECT RAISE(ABORT, 'forced write failure'); END;",
+            )
+            .unwrap();
+        let engine: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(base_engine("hi"));
+        let logs = TranscribeLogs::default();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            process_job(
+                Arc::clone(&engine),
+                &storage,
+                &logs,
+                row,
+                path.clone(),
+                None,
+            )
+            .await;
+        }
+        raw_connection(&dir)
+            .execute_batch("DROP TRIGGER fail_result")
+            .unwrap();
+        process_job(
+            Arc::clone(&engine),
+            &storage,
+            &logs,
+            row,
+            path.clone(),
+            None,
+        )
+        .await;
+        let lines = log.take();
+        let errors = crate::test_log::matching(
+            &lines,
+            log::Level::Error,
+            "failed to record transcription result",
+        );
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        exact_info(
+            &lines,
+            "transcription results are stored again",
+            "transcription results are stored again after 200 failures",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_check_failure_logs_once_then_its_recovery() {
+        let (storage, row, path, dir) = persist_segment_with_opus().await;
+        let handle = handle_with(base_engine("hi"));
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let db = raw_connection(&dir);
+        db.execute_batch("ALTER TABLE audio_segments RENAME TO hidden_segments")
+            .unwrap();
+        let logs = TranscribeLogs::default();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            run_backfill(&handle, &storage, &logs, &cancel, row, path.clone()).await;
+        }
+        db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
+            .unwrap();
+        run_backfill(&handle, &storage, &logs, &cancel, row, path.clone()).await;
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "could not check segment");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert!(!warns[0].text.contains('/'), "{}", warns[0].text);
+        exact_info(
+            &lines,
+            "segments can be checked again",
+            "segments can be checked again after 200 failures",
+        );
+    }
+
     fn handle_with(engine: FakeTranscriber) -> Arc<crate::provisioning::EngineHandle> {
         let handle = Arc::new(crate::provisioning::EngineHandle::new());
         handle.set(Arc::new(engine));
@@ -2782,7 +3070,15 @@ done"#,
         }
 
         let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
-        process_job(Arc::new(SaysItsQos), &storage, row_id, opus_path, None).await;
+        process_job(
+            Arc::new(SaysItsQos),
+            &storage,
+            &TranscribeLogs::default(),
+            row_id,
+            opus_path,
+            None,
+        )
+        .await;
 
         let seg = storage.get_audio_segment(row_id).await.unwrap();
         let utility = libc::qos_class_t::QOS_CLASS_UTILITY as u32;
@@ -3085,7 +3381,15 @@ done"#,
         let fired = chronicle_ipc::CancellationToken::new();
         fired.cancel();
 
-        let outcome = run_backfill(&handle, &storage, &fired, row_id, opus_path).await;
+        let outcome = run_backfill(
+            &handle,
+            &storage,
+            &TranscribeLogs::default(),
+            &fired,
+            row_id,
+            opus_path,
+        )
+        .await;
 
         assert_eq!(outcome, BackfillOutcome::Skipped);
         assert_eq!(engine.calls(), 0);
@@ -3146,7 +3450,17 @@ done"#,
         let task = tokio::spawn({
             let storage = Arc::clone(&storage);
             let cancel = cancel.clone();
-            async move { run_backfill(&handle, &storage, &cancel, row_id, opus_path).await }
+            async move {
+                run_backfill(
+                    &handle,
+                    &storage,
+                    &TranscribeLogs::default(),
+                    &cancel,
+                    row_id,
+                    opus_path,
+                )
+                .await
+            }
         });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         cancel.cancel();
