@@ -1,3 +1,4 @@
+mod assist;
 mod capture_runtime;
 mod capture_supervisor;
 mod child_process;
@@ -674,6 +675,8 @@ const SOCKET_NAME: &str = "ipc.sock";
 
 /// [`SOCKET_NAME`] under `base_dir`. A longer path would fail only at `bind`,
 /// after the preflight and storage open, and without naming the limit.
+/// `assist.sock` checks its own length when it starts, and a path too long for
+/// it leaves only that socket closed.
 fn checked_socket_path(base_dir: &std::path::Path) -> Result<std::path::PathBuf> {
     let path = base_dir.join(SOCKET_NAME);
     let len = path.as_os_str().len();
@@ -803,6 +806,13 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         log::error!("Startup playback cache wipe failed: {e}");
     }
 
+    // --- Assistant list: a failed load leaves it empty, and the daemon runs on ---
+    let assist_registry = assist::registry::Registry::open(
+        Arc::clone(&storage),
+        Arc::new(assist::clock::SystemClock),
+    )
+    .await;
+
     // --- Pipeline observability primitives (constructed before IPC server
     // so `DaemonHandler::new` can borrow them). The metadata provider is
     // kept here as well so the `capture_store_loop` spawn can pass it in.
@@ -852,8 +862,32 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         storage_status_snapshot.store(Arc::new(snapshot));
     }
 
-    // --- IPC server ---
     let cancel = CancellationToken::new();
+
+    // --- Assistant socket: open only while the list holds an assistant ---
+    let mut assist_socket = assist::socket::AssistSocket::new(
+        socket_path.with_file_name(assist::socket::ASSIST_SOCKET_NAME),
+        Arc::clone(&assist_registry),
+        Arc::new(assist::protocol::AssistProtocol::new(
+            Arc::clone(&assist_registry),
+            Arc::new(session_lock::read),
+        )),
+        cancel.clone(),
+    );
+    if let Err(e) = assist_socket.startup().await {
+        // A bind or permissions error names the full path, so log only its
+        // cause.
+        let (step, why) = match &e {
+            chronicle_ipc::ServerError::Bind { source, .. } => ("bind", source),
+            chronicle_ipc::ServerError::Permissions { source, .. } => ("permissions", source),
+            chronicle_ipc::ServerError::SecretInstall { source } => ("install", source),
+        };
+        log::warn!(
+            "assist.sock did not open at startup ({step} failed), and the daemon runs on without it: {why}"
+        );
+    }
+
+    // --- IPC server ---
     // Control channel: the IPC handler forwards mic toggles to the event loop
     // below; the shared atom carries the latest result back for `Status`.
     let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<ipc_handler::MicCommand>(8);
@@ -1220,10 +1254,13 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // An in-flight run ends at its next batch boundary rather than running to
     // completion — see `cancellation_stop_signal` for why `cancel` alone
     // drives that.
-    let cleanup_ops = Arc::new(retention_task::StorageCleanupOps::new(
-        Arc::clone(&storage),
-        cancellation_stop_signal(&cancel),
-    ));
+    let cleanup_ops = Arc::new(
+        retention_task::StorageCleanupOps::new(
+            Arc::clone(&storage),
+            cancellation_stop_signal(&cancel),
+        )
+        .with_assist(Arc::clone(&assist_registry)),
+    );
     let cleanup_handle = tokio::spawn(retention_task::run_cleanup_loop(
         cleanup_ops,
         cancel.clone(),
@@ -1834,6 +1871,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // Stop the IPC server before the capture engine: stop accepting
     // requests and await socket cleanup.
     ipc_server.shutdown().await;
+    assist_socket.shutdown().await;
 
     // Stop the capture runtime (if active) — stops SCStream and joins
     // the store loop for up to `STOP_JOIN_LIMIT`, detaching it if it is still
@@ -2488,6 +2526,19 @@ mod tests {
         );
         assert!(err.contains("is 104 bytes"), "{err}");
         assert!(err.contains("103-byte limit"), "{err}");
+    }
+
+    #[test]
+    fn the_check_passes_a_root_too_long_only_for_assist_sock() {
+        let base = base_for_socket_len(MAX_SOCKET_PATH_BYTES);
+        assert!(
+            base.join(crate::assist::socket::ASSIST_SOCKET_NAME)
+                .as_os_str()
+                .len()
+                > MAX_SOCKET_PATH_BYTES,
+            "assist.sock alone is too long"
+        );
+        assert_eq!(checked_socket_path(&base).unwrap(), base.join(SOCKET_NAME));
     }
 
     #[test]
