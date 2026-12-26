@@ -1,9 +1,13 @@
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -71,8 +75,7 @@ impl LogLimiter {
 type RejectLog = LogLimiter;
 
 /// The limits that differ between the app's socket and the assistants' socket.
-/// `None` turns a limit off. The server applies only `pending`,
-/// `hello_deadline` and `max_line`.
+/// `None` turns a limit off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerLimits {
     /// Connections that may wait for their hello at once.
@@ -127,11 +130,11 @@ pub enum HelloVerdict<P> {
     },
 }
 
-/// One socket's hello and requests. The server reads and frames the lines.
-/// Each line a method returns is without its newline. An empty line closes
-/// the connection without a write.
+/// One socket's hello and requests. The server reads and frames the lines and
+/// applies its [`ServerLimits`]. Each line a method returns is without its
+/// newline. An empty line closes the connection without a write.
 pub trait LineProtocol: Send + Sync + 'static {
-    /// Who a connection is, for each request.
+    /// Who a connection is, for the per-peer cap and for each request.
     type Peer: Clone + Eq + std::hash::Hash + Send + Sync + 'static;
 
     /// The socket's file name, which the rejected-connection log line names.
@@ -146,7 +149,7 @@ pub trait LineProtocol: Send + Sync + 'static {
     /// Answer one complete request line.
     fn handle_line(&self, peer: &Self::Peer, line: &[u8]) -> impl Future<Output = Vec<u8>> + Send;
 
-    /// The reply for a full open-connection cap. The server doesn't send it.
+    /// The reply when an open-connection cap is full.
     fn too_many(&self) -> Vec<u8>;
 
     /// The reply to a line over [`ServerLimits::max_line`].
@@ -220,7 +223,7 @@ where
     let HelloVerdict::Accept { ack, .. } = app_hello(authenticator, &line) else {
         return HandshakeOutcome::Rejected;
     };
-    if send(writer, ack).await {
+    if send(writer, ack, None).await {
         HandshakeOutcome::Authenticated
     } else {
         HandshakeOutcome::Rejected
@@ -373,13 +376,130 @@ fn response_line(response: &Response) -> Vec<u8> {
     })
 }
 
-/// Write `line` and its newline. An empty line writes nothing and returns false.
-async fn send<W: AsyncWrite + Unpin>(writer: &mut W, mut line: Vec<u8>) -> bool {
+/// Write `line` and its newline, within `timeout` when one is set. An empty
+/// line writes nothing and returns false.
+async fn send<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut line: Vec<u8>,
+    timeout: Option<Duration>,
+) -> bool {
     if line.is_empty() {
         return false;
     }
     line.push(b'\n');
-    writer.write_all(&line).await.is_ok()
+    let Some(limit) = timeout else {
+        return writer.write_all(&line).await.is_ok();
+    };
+    match tokio::time::timeout(limit, writer.write_all(&line)).await {
+        Ok(result) => result.is_ok(),
+        Err(_) => {
+            log::warn!("IPC reply not taken within {limit:?}; closing the connection");
+            false
+        }
+    }
+}
+
+/// Counts the open connections, in total and per peer, against their caps.
+struct OpenConns<K> {
+    total_cap: Option<usize>,
+    per_peer_cap: Option<usize>,
+    counts: std::sync::Mutex<OpenCounts<K>>,
+}
+
+struct OpenCounts<K> {
+    total: usize,
+    by_peer: HashMap<K, usize>,
+}
+
+/// One open connection's place in the counts, given back on drop.
+struct OpenSlot<'a, K: Eq + Hash> {
+    conns: &'a OpenConns<K>,
+    peer: K,
+}
+
+impl<K: Clone + Eq + Hash> OpenConns<K> {
+    fn new(total_cap: Option<usize>, per_peer_cap: Option<usize>) -> Self {
+        Self {
+            total_cap,
+            per_peer_cap,
+            counts: std::sync::Mutex::new(OpenCounts {
+                total: 0,
+                by_peer: HashMap::new(),
+            }),
+        }
+    }
+
+    /// A slot for `peer`, or `None` when either cap is full.
+    fn try_open(&self, peer: &K) -> Option<OpenSlot<'_, K>> {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let mine = counts.by_peer.get(peer).copied().unwrap_or(0);
+        if self.total_cap.is_some_and(|cap| counts.total >= cap)
+            || self.per_peer_cap.is_some_and(|cap| mine >= cap)
+        {
+            return None;
+        }
+        counts.total += 1;
+        *counts.by_peer.entry(peer.clone()).or_insert(0) += 1;
+        Some(OpenSlot {
+            conns: self,
+            peer: peer.clone(),
+        })
+    }
+
+    #[cfg(test)]
+    fn total(&self) -> usize {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .total
+    }
+}
+
+impl<K: Eq + Hash> Drop for OpenSlot<'_, K> {
+    fn drop(&mut self) {
+        let mut counts = self
+            .conns
+            .counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        counts.total = counts.total.saturating_sub(1);
+        if let Some(n) = counts.by_peer.get_mut(&self.peer) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.by_peer.remove(&self.peer);
+            }
+        }
+    }
+}
+
+/// How waiting for the next request line ended.
+enum LineRead {
+    Line,
+    Eof,
+    Idle,
+    Failed(std::io::Error),
+}
+
+/// Read the next line into `buf`. With `idle` set, give up when no complete
+/// line arrives in that time, counted from the start of the wait.
+async fn next_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    idle: Option<Duration>,
+) -> LineRead {
+    let read = reader.read_until(b'\n', buf);
+    let result = match idle {
+        None => read.await,
+        Some(limit) => match tokio::time::timeout(limit, read).await {
+            Ok(result) => result,
+            Err(_) => return LineRead::Idle,
+        },
+    };
+    match result {
+        Ok(0) => LineRead::Eof,
+        Ok(_) => LineRead::Line,
+        Err(e) => LineRead::Failed(e),
+    }
 }
 
 /// What every connection of one server shares.
@@ -387,6 +507,7 @@ struct Shared<P: LineProtocol> {
     protocol: Arc<P>,
     limits: ServerLimits,
     pending: tokio::sync::Semaphore,
+    open: OpenConns<P::Peer>,
     reject_log: RejectLog,
 }
 
@@ -396,6 +517,7 @@ impl<P: LineProtocol> Shared<P> {
             protocol,
             limits,
             pending: tokio::sync::Semaphore::new(limits.pending),
+            open: OpenConns::new(limits.open_total, limits.open_per_peer),
             reject_log: RejectLog::new(),
         }
     }
@@ -409,8 +531,9 @@ impl<P: LineProtocol> Shared<P> {
     }
 }
 
-/// Serve one connection: hold a pending-hello slot, judge the hello, then answer
-/// each request line until the peer leaves or the server stops.
+/// Serve one connection: hold a pending-hello slot, judge the hello, take an
+/// open slot, then answer each request line until the peer leaves, the idle
+/// timer runs out or the server stops.
 async fn serve_connection<P, S>(stream: S, shared: Arc<Shared<P>>, cancel: CancellationToken)
 where
     P: LineProtocol,
@@ -440,13 +563,18 @@ where
         HelloVerdict::Accept { peer, ack } => (peer, ack),
         HelloVerdict::Reject { reply, reason } => {
             if let Some(reply) = reply {
-                send(&mut writer, reply).await;
+                send(&mut writer, reply, limits.send_timeout).await;
             }
             shared.log_reject(reason);
             return;
         }
     };
-    if !send(&mut writer, ack).await {
+    let Some(_slot) = shared.open.try_open(&peer) else {
+        send(&mut writer, shared.protocol.too_many(), limits.send_timeout).await;
+        shared.log_reject("too many open connections");
+        return;
+    };
+    if !send(&mut writer, ack, limits.send_timeout).await {
         shared.log_reject("handshake failed");
         return;
     }
@@ -460,12 +588,16 @@ where
         // reads are appended to `buf` and resumed correctly.
         let read = tokio::select! {
             _ = cancel.cancelled() => break,
-            read = buf_reader.read_until(b'\n', &mut buf) => read,
+            read = next_line(&mut buf_reader, &mut buf, limits.idle) => read,
         };
         match read {
-            Ok(0) => break, // EOF — client disconnected
-            Ok(_) => {}
-            Err(e) => {
+            LineRead::Line => {}
+            LineRead::Eof => break, // client disconnected
+            LineRead::Idle => {
+                log::info!("IPC connection idle; closing it");
+                break;
+            }
+            LineRead::Failed(e) => {
                 log::error!("IPC read error: {e}");
                 break;
             }
@@ -476,14 +608,19 @@ where
         let len = buf.len() as u64;
         if len > limits.max_line || (len == limits.max_line && !buf.ends_with(b"\n")) {
             log::warn!("IPC request exceeded max line length");
-            send(&mut writer, shared.protocol.too_large()).await;
+            send(
+                &mut writer,
+                shared.protocol.too_large(),
+                limits.send_timeout,
+            )
+            .await;
             break; // close connection — framing is desynced
         }
         if buf.ends_with(b"\n") {
             buf.pop();
         }
         let reply = shared.protocol.handle_line(&peer, &buf).await;
-        if !send(&mut writer, reply).await {
+        if !send(&mut writer, reply, limits.send_timeout).await {
             break;
         }
         // Reset the take limit for the next request
@@ -1832,5 +1969,195 @@ mod tests {
             rest.is_empty(),
             "the connection closes after a line over the limit"
         );
+    }
+
+    /// Send the hello for `name`, then read until the server closes.
+    async fn refused_with(
+        shared: &Arc<Shared<TestProtocol>>,
+        cancel: &CancellationToken,
+        name: &str,
+    ) -> String {
+        let (mut reader, mut writer) = serve_duplex(shared, cancel);
+        writer
+            .write_all(format!("hello {name}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut all = String::new();
+        tokio::time::timeout(Duration::from_secs(1), reader.read_to_string(&mut all))
+            .await
+            .expect("the server closes the connection")
+            .unwrap();
+        all
+    }
+
+    #[test]
+    fn open_slots_count_per_peer_and_in_total() {
+        let conns = OpenConns::new(Some(3), Some(2));
+        let a1 = conns.try_open(&"a").expect("first of a");
+        let a2 = conns.try_open(&"a").expect("second of a");
+        assert!(
+            conns.try_open(&"a").is_none(),
+            "a third of a is over the per-peer cap"
+        );
+        let b1 = conns.try_open(&"b").expect("first of b");
+        assert!(
+            conns.try_open(&"c").is_none(),
+            "a fourth in all is over the total cap"
+        );
+        drop(a1);
+        assert!(
+            conns.try_open(&"c").is_some(),
+            "a dropped slot is given back"
+        );
+        drop((a2, b1));
+        assert_eq!(conns.total(), 0);
+
+        let unlimited = OpenConns::new(None, None);
+        let many: Vec<_> = (0..100)
+            .map(|_| unlimited.try_open(&"a").unwrap())
+            .collect();
+        assert_eq!(many.len(), 100);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_fifth_connection_of_a_peer_and_the_ninth_in_all_get_too_many() {
+        let limits = ServerLimits {
+            open_total: ServerLimits::ASSIST.open_total,
+            open_per_peer: ServerLimits::ASSIST.open_per_peer,
+            ..TEST_LIMITS
+        };
+        let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), limits));
+        let cancel = CancellationToken::new();
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(hello_duplex(&shared, &cancel, "a").await);
+        }
+        assert_eq!(refused_with(&shared, &cancel, "a").await, "too many\n");
+        for name in ["b", "c", "d", "e"] {
+            held.push(hello_duplex(&shared, &cancel, name).await);
+        }
+        assert_eq!(held.len(), 8);
+        assert_eq!(refused_with(&shared, &cancel, "f").await, "too many\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_connection_gives_back_its_open_slot() {
+        let limits = ServerLimits {
+            open_total: Some(1),
+            open_per_peer: Some(1),
+            ..TEST_LIMITS
+        };
+        let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), limits));
+        let cancel = CancellationToken::new();
+        let first = hello_duplex(&shared, &cancel, "a").await;
+        assert_eq!(refused_with(&shared, &cancel, "a").await, "too many\n");
+        drop(first);
+        for _ in 0..100 {
+            if shared.open.total() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            shared.open.total(),
+            0,
+            "the closed connection gave its slot back"
+        );
+        let _again = hello_duplex(&shared, &cancel, "a").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_timer_cuts_a_half_line_after_the_idle_time() {
+        let limits = ServerLimits {
+            idle: ServerLimits::ASSIST.idle,
+            ..TEST_LIMITS
+        };
+        let idle = limits.idle.unwrap();
+        let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), limits));
+        let cancel = CancellationToken::new();
+        let (mut reader, mut writer) = hello_duplex(&shared, &cancel, "a").await;
+
+        writer.write_all(b"half a li").await.unwrap();
+        tokio::time::sleep(idle - Duration::from_secs(1)).await;
+        writer
+            .write_all(b"ne")
+            .await
+            .expect("still open a second before the idle time");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), reader.read_to_end(&mut rest))
+            .await
+            .expect("cut once the idle time passed, counted from the start of the line")
+            .unwrap();
+        assert!(rest.is_empty(), "a cut line gets no reply");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_timer_never_cuts_a_connection_while_it_serves_a_request() {
+        let limits = ServerLimits {
+            idle: ServerLimits::ASSIST.idle,
+            ..TEST_LIMITS
+        };
+        let idle = limits.idle.unwrap();
+        let protocol = Arc::new(TestProtocol::default());
+        let shared = Arc::new(Shared::new(Arc::clone(&protocol), limits));
+        let cancel = CancellationToken::new();
+        let (mut reader, mut writer) = hello_duplex(&shared, &cancel, "a").await;
+
+        writer.write_all(b"hold\n").await.unwrap();
+        tokio::time::sleep(idle * 3).await;
+        protocol.release.notify_one();
+        assert_eq!(line_of(&mut reader).await, "held\n");
+        writer.write_all(b"ping\n").await.unwrap();
+        assert_eq!(
+            line_of(&mut reader).await,
+            "ping\n",
+            "still served after the long request"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_send_timeout_closes_a_client_that_never_reads() {
+        let limits = ServerLimits {
+            send_timeout: ServerLimits::ASSIST.send_timeout,
+            ..TEST_LIMITS
+        };
+        let wait = limits.send_timeout.unwrap();
+        let shared = Arc::new(Shared::new(Arc::new(TestProtocol::default()), limits));
+        let cancel = CancellationToken::new();
+        let (mut reader, mut writer) = hello_duplex(&shared, &cancel, "a").await;
+
+        writer.write_all(b"big\n").await.unwrap();
+        tokio::time::sleep(wait - Duration::from_secs(1)).await;
+        writer
+            .write_all(b"x")
+            .await
+            .expect("still open while the send waits");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), reader.read_to_end(&mut got))
+            .await
+            .expect("closed once the send timed out")
+            .unwrap();
+        assert!(
+            got.len() < BIG_REPLY,
+            "only part of the reply went out, got {} bytes",
+            got.len()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_app_limits_never_cut_an_idle_connection() {
+        let shared = Arc::new(Shared::new(
+            Arc::new(TestProtocol::default()),
+            ServerLimits::APP,
+        ));
+        let cancel = CancellationToken::new();
+        let (mut reader, mut writer) = hello_duplex(&shared, &cancel, "a").await;
+        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        writer.write_all(b"ping\n").await.unwrap();
+        assert_eq!(line_of(&mut reader).await, "ping\n");
     }
 }
