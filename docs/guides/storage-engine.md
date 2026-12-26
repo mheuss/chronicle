@@ -295,17 +295,17 @@ does it. A run of lines is left out when it matches one of those pictures withou
 was gone from that place for at most a minute. When one run starts right after another, its
 first line is given.
 
-If at least half of the lines of the larger one match the nearest picture of the display,
-all pictures of that display count. Otherwise only the ones with the same app and title
-do. So a title that changes by itself gives nothing again, and neither does a window that
-comes back unchanged. A window that was not taken before is compared with all pictures of
-the display.
+A new picture is first compared with the nearest one of its display. If at least half of
+the lines of the larger of the two match, all pictures of that display count. Otherwise
+only the ones with the same app and title do. So a title that changes by itself gives
+nothing again, and neither does a window that comes back unchanged. A window that was not
+taken before is compared with all pictures of the display.
 
 Each run of new lines comes with the line above it, even when that one is a repeat. "…"
 marks lines that are left out after a run. A half-typed line of 10 or more letters and
-digits is replaced by its longer version, unless that one is a repeat itself. A number
-that got longer is a new value, so both lines are given. A half-typed line can still show
-as the line above a new one.
+digits is replaced by its longer version. It can stay when it was taken first and the
+longer version is a repeat itself. A number that got longer is a new value, so both lines
+are given. A half-typed line can still show as the line above a new one.
 
 **Asking for the rest:** `covered` is the stretch that was read. When `before` or `after` is
 true, ask again from that edge of `covered`.
