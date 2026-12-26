@@ -1138,20 +1138,32 @@ done"#,
     async fn a_lasting_ocr_store_failure_logs_once_then_its_recovery() {
         let (storage, dir) = temp_storage().await;
         let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
+        let logs = OcrLogs::default();
+        let log = crate::test_log::start();
+        // Two OCR failures first, so `logs.failed` owes a recovery line.
+        for _ in 0..2 {
+            let result = Err(OcrFailure::ReadImage(std::io::ErrorKind::TimedOut.into()));
+            record_ocr(&storage, &logs, row, &path, result).await;
+        }
         let db = raw_connection(&dir);
         db.execute_batch(
             "CREATE TRIGGER no_writes BEFORE UPDATE ON screenshots
              BEGIN SELECT RAISE(ABORT, 'no writes'); END",
         )
         .unwrap();
-        let logs = OcrLogs::default();
-        let log = crate::test_log::start();
         for _ in 0..200 {
             record_ocr(&storage, &logs, row, &path, Ok(Reply::Text("t".into()))).await;
         }
+        let while_failing = log.take();
+        assert!(
+            crate::test_log::matching(&while_failing, log::Level::Info, "OCR works again")
+                .is_empty(),
+            "{while_failing:#?}"
+        );
         db.execute_batch("DROP TRIGGER no_writes").unwrap();
         record_ocr(&storage, &logs, row, &path, Ok(Reply::Text("t".into()))).await;
-        let lines = log.take();
+        let mut lines = while_failing;
+        lines.extend(log.take());
         let errors =
             crate::test_log::matching(&lines, log::Level::Error, "Failed to store the OCR outcome");
         assert_eq!(errors.len(), 1, "{lines:#?}");
@@ -1163,10 +1175,9 @@ done"#,
             infos[0].text,
             "OCR outcomes are stored again after 200 failures"
         );
-        assert!(
-            crate::test_log::matching(&lines, log::Level::Info, "OCR works again").is_empty(),
-            "{lines:#?}"
-        );
+        let works = crate::test_log::matching(&lines, log::Level::Info, "OCR works again");
+        assert_eq!(works.len(), 1, "{lines:#?}");
+        assert_eq!(works[0].text, "OCR works again after 2 failures");
     }
 
     #[tokio::test]
