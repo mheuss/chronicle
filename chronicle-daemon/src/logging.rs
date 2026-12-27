@@ -261,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn the_stderr_filter_obeys_rust_log_for_whisper() {
+    fn the_unwrapped_filter_obeys_rust_log_for_whisper() {
         let enabled = |rust_log: Option<&str>, level: log::Level| {
             build_filter(rust_log, crate::DEFAULT_LOG_FILTER).enabled(
                 &log::Metadata::builder()
