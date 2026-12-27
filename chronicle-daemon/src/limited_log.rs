@@ -51,9 +51,14 @@ impl LimitedLog {
     }
 
     /// Logs `line` at `level` unless a failure or summary line went out in the
-    /// last `PERIOD`.
-    /// Otherwise logs it at debug.
+    /// last `PERIOD`. Otherwise logs it at debug.
     pub(crate) fn failed(&self, level: log::Level, line: fmt::Arguments<'_>) {
+        let _ = self.failed_admitted(level, line);
+    }
+
+    /// `failed`, and returns whether the limiter admitted `line` at `level`.
+    /// It says what the limiter decided, not whether a backend stored it.
+    pub(crate) fn failed_admitted(&self, level: log::Level, line: fmt::Arguments<'_>) -> bool {
         let now = Instant::now();
         let logged = {
             let mut s = self.state();
@@ -78,6 +83,7 @@ impl LimitedLog {
             ),
             None => log::log!(target: self.target, log::Level::Debug, "{line}"),
         }
+        logged.is_some()
     }
 
     /// Adds a failure to the run with no line from this limiter. Only the
@@ -128,6 +134,16 @@ mod tests {
     use log::Level;
 
     const TARGET: &str = "chronicle_daemon::probe";
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_admitted_reports_the_limiters_decision() {
+        let limit = LimitedLog::new(TARGET);
+        let _log = start();
+        assert!(limit.failed_admitted(Level::Warn, format_args!("x failed")));
+        assert!(!limit.failed_admitted(Level::Warn, format_args!("x failed")));
+        tokio::time::advance(PERIOD).await;
+        assert!(limit.failed_admitted(Level::Warn, format_args!("x failed")));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_counted_failure_joins_the_recovery_count() {
