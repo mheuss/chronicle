@@ -170,8 +170,8 @@ A screenshot wider than the strip limit in `ReadOptions::default()` is read
 in overlapping full-height strips, one Vision call each (CHR-253). Vision found
 almost no text under 14 pt in a full 3440x1440 picture. `chronicle-ocr` joins
 lines that two strips both read at a seam. When it can't tell that two readings
-are one line, it keeps both. The worker still sends one reply per screenshot. A failed strip fails the whole
-screenshot.
+are one line, it keeps both. The worker still sends one reply per screenshot.
+A failed strip fails the whole screenshot.
 
 - **Limits:** a worker gets 5 minutes per image until its first text reply, then
   60 s. The first Vision call after an install takes about 27 s. It took 38 to
