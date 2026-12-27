@@ -21,11 +21,9 @@ final class TextFetchGate {
 
     var isClosed: Bool { timeouts >= Self.maxTimeouts }
 
-    /// Queues `owner` for the slot, unless it is queued already. `start` runs
-    /// when the owner gets the slot. That can happen before this returns. The
-    /// owner then calls `record(_:)` with the fetch's result, and only after
-    /// that calls `release()` once. In the other order, the next fetch starts
-    /// before a second timeout closes the gate.
+    /// Queues `owner` for the slot once. `start` may run before this returns.
+    /// The owner calls `record(_:)` before `release()`, or the next fetch can
+    /// start before a second timeout closes the gate.
     func ask(
         _ owner: ObjectIdentifier,
         isPlaying: @escaping @MainActor () -> Bool,
@@ -54,10 +52,8 @@ final class TextFetchGate {
         }
     }
 
-    /// Counts the result of a window's own segment fetch. Of a window's own
-    /// fetches, only the first one's reply opens the gate again. That is the
-    /// fetch sent when the user opens a transcript. A reload's reply follows
-    /// every timeout. Counting it would undo the count each time.
+    /// Only the reply to a window's first fetch opens the gate again. A reload's
+    /// reply follows every timeout, so counting it would undo the count.
     func windowFetched(_ result: Result<AudioSegmentDetail?, any Error>, isFirst: Bool) {
         if isFirst, Self.isAnswer(result) { reopen() }
     }
@@ -189,7 +185,7 @@ final class TranscriptFollow {
         self.isConnected = isConnected
     }
 
-    /// Adds the segments not listed yet. Nil adds none. An older daemon sends nil.
+    /// Adds the segments not listed yet. An older daemon sends nil.
     func merge(_ segments: [PlaybackSegment]?) {
         var added: [TranscriptRef] = []
         for segment in segments ?? [] {
@@ -339,10 +335,8 @@ final class TranscriptFollow {
         askForSlot()
     }
 
-    /// Asks again after `lossRetryDelay`. A reconnect that lands while a fetch
-    /// is in flight asks nothing, because `inFlight` is set. If that fetch then
-    /// fails with a lost connection, this timer asks. It also spaces out asks
-    /// while the session goes down.
+    /// Covers a reconnect that lands mid-fetch, since that one asks nothing. The
+    /// delay also spaces out asks while the session goes down.
     private func retryAfterLoss() {
         guard !lossRetryPending else { return }
         lossRetryPending = true

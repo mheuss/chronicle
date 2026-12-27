@@ -249,7 +249,6 @@ struct TranscriptDetailView: View {
     }
 }
 
-/// One block in a Transcript window's list.
 struct FollowBlockRow: View {
     let block: FollowBlock
     let startLabel: String

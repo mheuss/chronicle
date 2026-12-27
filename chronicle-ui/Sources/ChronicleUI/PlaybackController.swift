@@ -67,7 +67,6 @@ final class PlaybackController {
     /// True when a seek to `ms` stays inside the loaded sound.
     func holds(_ ms: Int64) -> Bool { state == .ready && items.contains { $0.range.covers(ms) } }
 
-    /// The range of the first queued item. Nil with nothing queued.
     var currentRange: PlaybackRange? { items.first?.range }
 
     /// Raised by each `play()` call and each `seek(toMs:)` that `canSeek`
