@@ -54,8 +54,8 @@ fn cut(s: &str, max: usize) -> &str {
 const PERIOD_MS: u64 = 60_000;
 const NEVER: u64 = u64::MAX;
 
-/// The direct path's rate limit. Atomics only, so the C callback never
-/// waits on a lock here.
+/// The direct path's rate limit. Atomics only, so no caller waits on a lock
+/// here.
 struct Latch {
     last_ms: AtomicU64,
     skipped: AtomicU64,
@@ -112,7 +112,8 @@ fn direct_one(latch: &Latch, now_ms: u64, line: &WhisperLine) {
     }
 }
 
-/// Logs a closed call's held lines, ERROR lines first. `alerts` counts all
+/// Logs a closed call's held lines in the order given. The caller puts ERROR
+/// lines first. `alerts` counts all
 /// of the call's WARN and ERROR lines, held or not. The first line logged
 /// carries the count of the others.
 fn direct_burst(latch: &Latch, now_ms: u64, lines: Vec<WhisperLine>, alerts: u64) {
