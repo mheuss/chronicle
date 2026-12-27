@@ -197,7 +197,9 @@ fn assistant_error(code: ErrorCode) -> Response {
     let message = match code {
         ErrorCode::NoSource => "an assistant needs screen text, transcripts or both",
         ErrorCode::BadLimits => "max_age_days must be from 1 to 3650, or null",
-        ErrorCode::BadName => "a name needs 1 to 64 characters and no control or format characters",
+        ErrorCode::BadName => {
+            "a name needs 1 to 64 characters and no control, format, line or paragraph separator characters"
+        }
         ErrorCode::NameTaken => "an assistant on the list already has this name",
         ErrorCode::TooManyAssistants => "the list already holds 16 assistants",
         ErrorCode::UnknownAssistant => "no assistant on the list has this id",
@@ -856,7 +858,8 @@ impl DaemonHandler {
         }
         let first = on_list == 0;
         if first && let Err(e) = a.socket.lock().await.open().await {
-            log::warn!("assist.sock did not open, so no assistant is added: {e}");
+            let (step, why) = crate::assist::socket::failed_step(&e);
+            log::warn!("assist.sock did not open ({step} failed), so no assistant is added: {why}");
             return assistant_error(ErrorCode::AssistSocketFailed);
         }
         let token = Token::generate();
@@ -910,7 +913,10 @@ impl DaemonHandler {
             );
         });
         if !first && let Err(e) = a.socket.lock().await.sync().await {
-            log::warn!("assist.sock did not open after assistant {id} was added: {e}");
+            let (step, why) = crate::assist::socket::failed_step(&e);
+            log::warn!(
+                "assist.sock did not open after assistant {id} was added ({step} failed): {why}"
+            );
         }
         let socket_path_too_long = a.socket.lock().await.path_too_long();
         drop(held);
@@ -1021,7 +1027,10 @@ impl DaemonHandler {
         publish_row(&a.registry, &held, id, |row| row.removed_at_ms = Some(now));
         let synced = a.socket.lock().await.sync().await;
         if let Err(e) = synced {
-            log::warn!("assist.sock did not close after assistant {id} was removed: {e}");
+            let (step, why) = crate::assist::socket::failed_step(&e);
+            log::warn!(
+                "assist.sock did not open after assistant {id} was removed ({step} failed): {why}"
+            );
         }
         drop(held);
         log::info!("assistant {id} removed");
@@ -1557,9 +1566,9 @@ impl RequestHandler for DaemonHandler {
                 }
             }
             Request::SetWhisperModel { variant } => self.set_whisper_model(&variant),
-            Request::SetRetention { days, confirmed } => tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(self.change_retention(days, confirmed))
-            }),
+            Request::SetRetention { days, confirmed } => {
+                block_on(self.change_retention(days, confirmed))
+            }
             Request::AssistantAdd { name, limits } => block_on(self.add_assistant(name, limits)),
             Request::AssistantChange { id, limits } => block_on(self.change_assistant(id, limits)),
             Request::AssistantRenew { id } => block_on(self.renew_assistant(id)),
@@ -4931,9 +4940,22 @@ mod tests {
         let (handler, registry, _clock, _layer, dir) =
             handler_with_assistants(SocketPlace::InAMissingFolder).await;
         let folder = dir.path().join("missing");
+        let log = crate::test_log::start();
         assert_eq!(
             refused(add(&handler, "Helper")),
             ErrorCode::AssistSocketFailed
+        );
+        let lines = log.take();
+        crate::test_log::assert_no_path(&lines);
+        assert_eq!(
+            crate::test_log::matching(
+                &lines,
+                log::Level::Warn,
+                "assist.sock did not open (bind failed)"
+            )
+            .len(),
+            1,
+            "{lines:?}"
         );
         assert_eq!(registry.list_len(), 0, "no map entry");
         assert!(registry.listed().is_empty());

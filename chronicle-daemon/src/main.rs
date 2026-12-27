@@ -954,13 +954,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         cancel.clone(),
     );
     if let Err(e) = assist_socket.startup().await {
-        // A bind or permissions error names the full path, so log only its
-        // cause.
-        let (step, why) = match &e {
-            chronicle_ipc::ServerError::Bind { source, .. } => ("bind", source),
-            chronicle_ipc::ServerError::Permissions { source, .. } => ("permissions", source),
-            chronicle_ipc::ServerError::SecretInstall { source } => ("install", source),
-        };
+        let (step, why) = assist::socket::failed_step(&e);
         log::warn!(
             "assist.sock did not open at startup ({step} failed), and the daemon runs on without it: {why}"
         );

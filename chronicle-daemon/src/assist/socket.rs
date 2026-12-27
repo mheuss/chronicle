@@ -22,6 +22,16 @@ pub struct AssistSocket {
     limits: ServerLimits,
 }
 
+/// The step that failed and its cause. A bind or permissions error names the
+/// full path, so a log line takes these and not the error.
+pub fn failed_step(e: &ServerError) -> (&'static str, &std::io::Error) {
+    match e {
+        ServerError::Bind { source, .. } => ("bind", source),
+        ServerError::Permissions { source, .. } => ("permissions", source),
+        ServerError::SecretInstall { source } => ("install", source),
+    }
+}
+
 /// Whether `path` is too long for a Unix socket address.
 fn too_long(path: &std::path::Path) -> bool {
     path.as_os_str().len() > crate::MAX_SOCKET_PATH_BYTES
