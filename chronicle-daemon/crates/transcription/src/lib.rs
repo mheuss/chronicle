@@ -177,7 +177,8 @@ pub struct Transcript {
 
 /// Errors from model loading, Opus decoding, or the whisper call.
 ///
-/// `Display` never prints the attached whisper lines. The app shows the `Display` text.
+/// `Display` never prints the attached whisper lines. The app shows a model
+/// load error's `Display` text.
 #[derive(Debug, thiserror::Error)]
 pub enum TranscriptionError {
     #[error("model load failed: {message}")]
