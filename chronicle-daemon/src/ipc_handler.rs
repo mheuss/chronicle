@@ -1259,7 +1259,6 @@ impl DaemonHandler {
     }
 
     /// Serve the assistant requests from these parts.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
     pub(crate) fn with_assistants(
         mut self,
         registry: Arc<Registry>,
