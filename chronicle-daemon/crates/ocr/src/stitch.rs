@@ -226,7 +226,8 @@ struct Anchor {
 /// The longest run of characters that both sides hold in the same place.
 /// Whitespace is ignored. A run shorter than `rules.shortest_run` does not
 /// count. A run's place is estimated from where it starts in its side's
-/// string.
+/// string. Of two runs of one length, the one whose places are closer wins,
+/// and on an exact tie the first found.
 fn anchor(left: &Side, right: &Side, rules: &Rules) -> Option<Anchor> {
     let visible = |text: &str| -> Vec<(usize, char)> {
         text.chars()
@@ -240,7 +241,7 @@ fn anchor(left: &Side, right: &Side, rules: &Rules) -> Option<Anchor> {
     let tolerance = rules.position_tolerance * left.char_width().max(right.char_width());
     let place =
         |side: &Side, len: f64, index: usize| side.rect.x + side.rect.width * index as f64 / len;
-    let mut best: Option<(usize, Anchor)> = None;
+    let mut best: Option<(usize, f64, Anchor)> = None;
     let mut previous = vec![0usize; r.len() + 1];
     for i in 0..l.len() {
         let mut current = vec![0usize; r.len() + 1];
@@ -253,25 +254,27 @@ fn anchor(left: &Side, right: &Side, rules: &Rules) -> Option<Anchor> {
             // A shorter run that ends here can start in the right place when
             // the longest one doesn't.
             for len in (rules.shortest_run.max(1)..=run).rev() {
-                if best.is_some_and(|(longest, _)| len <= longest) {
+                if best.is_some_and(|(longest, _, _)| len < longest) {
                     break;
                 }
                 let (l_start, r_start) = (l[i + 1 - len].0, r[j + 1 - len].0);
-                if (place(left, l_len, l_start) - place(right, r_len, r_start)).abs() <= tolerance {
-                    best = Some((
-                        len,
-                        Anchor {
-                            left_end: l[i].0 + 1,
-                            right_end: r[j].0 + 1,
-                        },
-                    ));
-                    break;
+                let apart = (place(left, l_len, l_start) - place(right, r_len, r_start)).abs();
+                if apart > tolerance {
+                    continue;
                 }
+                if best.is_none_or(|(longest, closest, _)| len > longest || apart < closest) {
+                    let at = Anchor {
+                        left_end: l[i].0 + 1,
+                        right_end: r[j].0 + 1,
+                    };
+                    best = Some((len, apart, at));
+                }
+                break;
             }
         }
         previous = current;
     }
-    best.map(|(_, anchor)| anchor)
+    best.map(|(_, _, anchor)| anchor)
 }
 
 #[cfg(test)]
@@ -495,5 +498,24 @@ pub(crate) mod tests {
             ..RULES
         };
         assert!(anchor(&l, &r, &rules).is_none());
+    }
+
+    #[test]
+    fn of_two_equal_runs_the_one_in_the_closer_place_wins() {
+        // The right side's eight zeros are the left side's last eight. The
+        // run that starts one zero earlier is as long, 40 px off and within
+        // the tolerance, and is found first.
+        let l = side_at("total 1000000000", 1000.0, LEFT, true, true);
+        let r = side_at("00000000 due", 1320.0, RIGHT, false, false);
+        let a = anchor(&l, &r, &RULES).unwrap();
+        assert_eq!(joined(&l, &r, a), "total 1000000000 due");
+    }
+
+    #[test]
+    fn a_shift_under_half_a_character_keeps_the_closer_run() {
+        let l = side_at("total 1000000000", 1000.0, LEFT, true, true);
+        let r = side_at("00000000 due", 1335.0, RIGHT, false, false);
+        let a = anchor(&l, &r, &RULES).unwrap();
+        assert_eq!(joined(&l, &r, a), "total 1000000000 due");
     }
 }
