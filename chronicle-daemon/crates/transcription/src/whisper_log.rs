@@ -1,4 +1,4 @@
-//! Routes whisper.cpp and ggml log lines into the `log` facade (ADR-030).
+//! Level map and text cleanup for whisper.cpp and ggml log lines (ADR-030).
 
 #![allow(
     dead_code,
