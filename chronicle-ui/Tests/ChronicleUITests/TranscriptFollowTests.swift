@@ -383,6 +383,16 @@ struct TranscriptFollowBlockTests {
         #expect(!again)
     }
 
+    @Test func aLaterResumeWithoutButtonFocusKeepsAWaitingMove() {
+        var focus = FollowFocus()
+        let first = focus.resumed(backFocused: true, preparing: true)
+        let second = focus.resumed(backFocused: false, preparing: true)
+        let whenReady = focus.preparingEnded()
+        #expect(!first)
+        #expect(!second)
+        #expect(whenReady)
+    }
+
     @Test func aUserScrollCancelsAWaitingFocusMove() {
         var focus = FollowFocus()
         let now = focus.resumed(backFocused: true, preparing: true)
