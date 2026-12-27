@@ -3052,8 +3052,8 @@ done"#,
                 Script::BySignal if has_signal(pcm) => "speech",
                 Script::BySignal => "",
                 Script::WhisperErr => {
-                    return Err(chronicle_transcription::TranscriptionError::Whisper(
-                        "scripted failure".into(),
+                    return Err(chronicle_transcription::TranscriptionError::whisper(
+                        "scripted failure",
                     ));
                 }
                 Script::Panic => panic!("scripted panic"),

@@ -1,10 +1,5 @@
 //! A per-thread logger for this crate's tests, with an optional filter.
 
-#![allow(
-    dead_code,
-    reason = "later CHR-17 tasks use every helper; Task 5 removes this"
-)]
-
 use std::cell::RefCell;
 use std::sync::Once;
 

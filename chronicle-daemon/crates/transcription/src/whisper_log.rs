@@ -1,10 +1,5 @@
 //! Routes whisper.cpp and ggml log lines into the `log` facade (ADR-030).
 
-#![allow(
-    dead_code,
-    reason = "callers arrive by Task 5 of CHR-17, which removes this"
-)]
-
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
