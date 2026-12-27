@@ -1172,9 +1172,9 @@ impl DaemonHandler {
 
     /// The assistant that holds the read slot now, or else the one whose read
     /// ran last, or else the last one that took the slot, named from the map
-    /// now. None until a read has taken the slot, and
-    /// None once that assistant has been removed and pruned from the map. One
-    /// snapshot of the layer gives the reader, the end time and `reading`.
+    /// now. None until a read has taken the slot. None again once that
+    /// assistant has been removed and pruned from the map. One snapshot of the
+    /// layer gives the reader, the end time and `reading`.
     fn assistant_reading(&self) -> Option<chronicle_ipc::AssistantReading> {
         let a = self.assistants.as_ref()?;
         let reader = a.layer.last_reader()?;
@@ -6322,5 +6322,46 @@ mod tests {
             "the read log was read again after 2 failures",
         );
         assert_eq!(recovered.len(), 1, "{lines:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_status_keeps_a_removed_reader_until_it_is_pruned() {
+        use crate::retention_task::{CleanupOps, StorageCleanupOps};
+
+        let (handler, registry, clock, layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let storage = handler.storage_for_test();
+        storage.set_config("retention_days", "1").await.unwrap();
+        let (id, _) = added(add(&handler, "Helper"));
+        clock.set_now_ms(T0 + 5_000);
+        let reply = String::from_utf8(layer.serve(id, Arc::new(EmptyRead)).await).unwrap();
+        assert!(
+            !reply.contains(r#""type":"error""#),
+            "the read is served: {reply}"
+        );
+        assert!(matches!(
+            handler.handle(Request::AssistantRemove { id }),
+            Response::AssistantRemoved { ok: true }
+        ));
+        assert_eq!(
+            status_block(&handler).map(|b| (b.id, b.name)),
+            Some((id, AssistantName::new("Helper"))),
+            "a removed assistant that isn't pruned still names the block"
+        );
+
+        clock.set_now_ms(T0 + 10 * DAY_MS);
+        let ops = StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false))
+            .with_assist(Arc::clone(&registry));
+        let pruned = ops
+            .prune_assist()
+            .await
+            .unwrap()
+            .expect("the list is loaded");
+        assert!(pruned.assistant_ids.contains(&id), "{pruned:?}");
+        assert_eq!(
+            status_block(&handler),
+            None,
+            "a pruned reader leaves the block out"
+        );
     }
 }

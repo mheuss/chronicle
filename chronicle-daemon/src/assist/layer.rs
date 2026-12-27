@@ -443,8 +443,8 @@ pub struct LastReader {
     pub reading: bool,
 }
 
-/// Who holds the slot, and the last read that ran. One mutex guards both, so a
-/// snapshot never mixes two holders.
+/// Who holds the slot, who took it last, and the last read that ran. One mutex
+/// guards all three, so a snapshot never mixes two holders.
 #[derive(Default)]
 struct Readers {
     /// The assistant that holds the slot now.
@@ -519,8 +519,8 @@ impl Layer {
     }
 
     /// The read that holds the slot now, or else the last read that ran, or
-    /// else the last assistant that took the slot and was refused inside it.
-    /// None until a read has taken the slot.
+    /// else the last assistant that took the slot, when no read has run. None
+    /// until a read has taken the slot.
     pub fn last_reader(&self) -> Option<LastReader> {
         let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
         let ended_at_ms = readers.last.map(|(_, ended_at_ms)| ended_at_ms);
