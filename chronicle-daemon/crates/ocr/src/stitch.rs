@@ -60,8 +60,8 @@ pub struct Rules {
     pub shortest_run: usize,
     /// How far apart an anchor's two places may be, in characters.
     pub position_tolerance: f64,
-    /// Drop keeps both boxes when one is more than this many times as tall as
-    /// the other.
+    /// Both sides are kept, with no rule tried, when one box is more than
+    /// this many times as tall as the other.
     pub height_ratio: f64,
 }
 
@@ -381,9 +381,18 @@ fn mixes_rows(side: &[usize], rects: &[Rect]) -> bool {
     })
 }
 
-/// Joins, keeps or drops the two sides of a group. The first rule that
-/// applies wins.
+/// Joins, keeps or drops the two sides of a group. Two sides whose heights
+/// differ too much are both kept. Otherwise the first rule that applies wins.
 fn resolve(left: Side, right: Side, rules: &Rules) -> Vec<Part> {
+    let (tall, short) = if left.rect.height >= right.rect.height {
+        (left.rect.height, right.rect.height)
+    } else {
+        (right.rect.height, left.rect.height)
+    };
+    let similar_height = tall <= short * rules.height_ratio;
+    if !similar_height {
+        return left.parts.into_iter().chain(right.parts).collect();
+    }
     match anchor(&left, &right, rules) {
         Some(found) => {
             let slack = left.char_width().max(right.char_width());
@@ -404,7 +413,7 @@ fn resolve(left: Side, right: Side, rules: &Rules) -> Vec<Part> {
                 (false, false) => vec![join(left, right, found)],
             }
         }
-        None => drop_or_keep(left, right, rules),
+        None => drop_or_keep(left, right),
     }
 }
 
@@ -438,18 +447,11 @@ fn join(left: Side, right: Side, at: Anchor) -> Part {
 }
 
 /// No anchor. A side is dropped only when more than half of its box lies
-/// inside the kept side's box. Nothing is dropped when both are cut, or when
-/// one box is more than `rules.height_ratio` times as tall as the other.
-fn drop_or_keep(left: Side, right: Side, rules: &Rules) -> Vec<Part> {
+/// inside the kept side's box. When both are cut, nothing is dropped.
+fn drop_or_keep(left: Side, right: Side) -> Vec<Part> {
     let mostly_inside =
         |a: &Rect, b: &Rect| a.shared_width(b) * a.shared_height(b) > a.width * a.height / 2.0;
-    let (tall, short) = if left.rect.height >= right.rect.height {
-        (left.rect.height, right.rect.height)
-    } else {
-        (right.rect.height, left.rect.height)
-    };
-    let similar_height = tall <= short * rules.height_ratio;
-    if (left.cut && right.cut) || !similar_height {
+    if left.cut && right.cut {
         return left.parts.into_iter().chain(right.parts).collect();
     }
     if keeps_left(&left, &right) {
@@ -1027,6 +1029,46 @@ pub(crate) mod tests {
         assert_eq!(
             texts(&two(vec![heading], vec![small])),
             ["Heading", "small text below"]
+        );
+    }
+
+    #[test]
+    fn a_heading_over_a_smaller_line_that_starts_the_same_is_not_merged() {
+        // Both start with the same word at x 1600, so the two sides have an
+        // anchor. The heading is more than twice as tall, so it is not a
+        // second reading of the smaller line.
+        let heading = Line {
+            text: "Settings".into(),
+            rect: Rect {
+                x: 1600.0,
+                y: 0.0,
+                width: 160.0,
+                height: 40.0,
+            },
+        };
+        let small = Line {
+            text: "Settings for this display".into(),
+            rect: Rect {
+                x: 1600.0,
+                y: 30.0,
+                width: 200.0,
+                height: 12.0,
+            },
+        };
+        assert_eq!(
+            texts(&two(vec![heading], vec![small])),
+            ["Settings", "Settings for this display"]
+        );
+    }
+
+    #[test]
+    fn two_reads_of_one_line_with_slightly_different_heights_join() {
+        let l = line("the river bank was wid3", 1440.0, 0.0, 460.0);
+        let mut r = line("xver bank was wide and slow", 1540.0, 0.0, 540.0);
+        r.rect.height = 17.0;
+        assert_eq!(
+            texts(&two(vec![l], vec![r])),
+            ["the river bank was wide and slow"]
         );
     }
 }

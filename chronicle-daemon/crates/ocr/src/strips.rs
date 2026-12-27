@@ -116,7 +116,7 @@ mod tests {
         let layouts = [(1900, 360), (1960, 480), (1720, 360), (1720, 240)];
         for (limit, overlap) in layouts {
             let layout = Layout { limit, overlap };
-            for width in [2560, 3440, 5120] {
+            for width in 1..=8000 {
                 let strips = plan(width, layout);
                 for trio in strips.windows(3) {
                     assert!(
