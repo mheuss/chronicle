@@ -60,6 +60,9 @@ pub struct Rules {
     pub shortest_run: usize,
     /// How far apart an anchor's two places may be, in characters.
     pub position_tolerance: f64,
+    /// How many times taller one box may be than the other for Drop to drop
+    /// one of them.
+    pub height_ratio: f64,
 }
 
 /// A line on its way through the seams. Each end remembers whether a strip
@@ -301,8 +304,10 @@ fn anchor(left: &Side, right: &Side, rules: &Rules) -> Option<Anchor> {
 }
 
 /// Joins the lines that overlapping strips read near each seam. `reads[i]` are
-/// the lines of `strips[i]`. Lines that reach into no overlap pass through
-/// unchanged. The result runs top to bottom, then left to right.
+/// the lines of `strips[i]`. Each strip may overlap only its neighbors. Lines
+/// that reach into no overlap pass through unchanged. The result always runs
+/// top to bottom, then left to right, so a one-strip picture that should keep
+/// Vision's order doesn't call this.
 pub fn stitch(strips: &[Strip], reads: Vec<Vec<Line>>, rules: &Rules) -> Vec<Line> {
     assert_eq!(strips.len(), reads.len(), "one read per strip");
     let mut per_strip = parts(strips, reads, rules).into_iter();
@@ -399,7 +404,7 @@ fn resolve(left: Side, right: Side, rules: &Rules) -> Vec<Part> {
                 (false, false) => vec![join(left, right, found)],
             }
         }
-        None => drop_or_keep(left, right),
+        None => drop_or_keep(left, right, rules),
     }
 }
 
@@ -433,11 +438,18 @@ fn join(left: Side, right: Side, at: Anchor) -> Part {
 }
 
 /// No anchor. A side is dropped only when more than half of its box lies
-/// inside the kept side's box. When both are cut, nothing is dropped.
-fn drop_or_keep(left: Side, right: Side) -> Vec<Part> {
+/// inside the kept side's box. Nothing is dropped when both are cut, or when
+/// one box is more than `rules.height_ratio` times as tall as the other.
+fn drop_or_keep(left: Side, right: Side, rules: &Rules) -> Vec<Part> {
     let mostly_inside =
         |a: &Rect, b: &Rect| a.shared_width(b) * a.shared_height(b) > a.width * a.height / 2.0;
-    if left.cut && right.cut {
+    let (tall, short) = if left.rect.height >= right.rect.height {
+        (left.rect.height, right.rect.height)
+    } else {
+        (right.rect.height, left.rect.height)
+    };
+    let similar_height = tall <= short * rules.height_ratio;
+    if (left.cut && right.cut) || !similar_height {
         return left.parts.into_iter().chain(right.parts).collect();
     }
     if keeps_left(&left, &right) {
@@ -458,6 +470,7 @@ pub(crate) mod tests {
         cut_margin: 4.0,
         shortest_run: 6,
         position_tolerance: 3.0,
+        height_ratio: 2.0,
     };
     pub(crate) const LEFT: Strip = Strip { x: 0, width: 1900 };
     pub(crate) const RIGHT: Strip = Strip {
@@ -986,5 +999,34 @@ pub(crate) mod tests {
         let reads = vec![vec![first_read], vec![middle_read], vec![piece]];
         let stitched = stitch(&strips, reads, &RULES);
         assert_eq!(texts(&stitched), [text]);
+    }
+
+    #[test]
+    fn a_short_line_under_a_much_taller_one_is_not_dropped() {
+        // The two boxes share 7 px of height, more than half of 12, so they
+        // are on one row. The heading is more than twice as tall, so it is
+        // not a second reading of the small line.
+        let heading = Line {
+            text: "Heading".into(),
+            rect: Rect {
+                x: 1600.0,
+                y: 0.0,
+                width: 200.0,
+                height: 40.0,
+            },
+        };
+        let small = Line {
+            text: "small text below".into(),
+            rect: Rect {
+                x: 1600.0,
+                y: 33.0,
+                width: 200.0,
+                height: 12.0,
+            },
+        };
+        assert_eq!(
+            texts(&two(vec![heading], vec![small])),
+            ["Heading", "small text below"]
+        );
     }
 }

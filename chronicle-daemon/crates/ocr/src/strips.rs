@@ -1,6 +1,8 @@
 //! Splits a wide picture into overlapping full-height strips (CHR-253).
 
-/// How wide a strip may be, and how far neighbors overlap, in pixels.
+/// How wide a strip may be, and how far neighbors overlap, in pixels. The
+/// stitcher needs each strip to overlap only its neighbors, so the overlap
+/// may not be more than the step between strips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     pub limit: u32,
@@ -106,5 +108,22 @@ mod tests {
             (Some(strips[1].x), Some(strips[1].right()))
         );
         assert_eq!(inner_edges(&strips, 2), (Some(strips[2].x), None));
+    }
+
+    #[test]
+    fn the_measured_layouts_overlap_only_neighbors() {
+        let layouts = [(1900, 360), (1960, 480), (1720, 360), (1720, 240)];
+        for (limit, overlap) in layouts {
+            let layout = Layout { limit, overlap };
+            for width in [2560, 3440, 5120] {
+                let strips = plan(width, layout);
+                for trio in strips.windows(3) {
+                    assert!(
+                        trio[0].right() <= trio[2].x,
+                        "{layout:?} at {width}: {trio:?}"
+                    );
+                }
+            }
+        }
     }
 }
