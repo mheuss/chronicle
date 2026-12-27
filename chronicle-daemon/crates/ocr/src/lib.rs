@@ -30,7 +30,8 @@ pub enum Aim {
     Crop,
 }
 
-/// How `read_with` reads a picture.
+/// Options for reading a picture in strips. `read_with` ignores them and
+/// reads every picture as one strip.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReadOptions {
     pub layout: Layout,
@@ -106,7 +107,7 @@ fn data_handler(image_data: &[u8]) -> objc2::rc::Retained<objc2_vision::VNImageR
 }
 
 /// The picture's width and height in pixels, or `None` when ImageIO can't
-/// read it. Vision then reports its own error.
+/// read it.
 fn picture_size(image_data: &[u8]) -> Option<(u32, u32)> {
     let image = decode(image_data)?;
     let width = objc2_core_graphics::CGImage::width(Some(&image));
