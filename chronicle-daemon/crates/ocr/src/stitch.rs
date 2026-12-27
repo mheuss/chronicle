@@ -226,8 +226,8 @@ struct Anchor {
 /// The longest run of characters that both sides hold in the same place.
 /// Whitespace is ignored. A run shorter than `rules.shortest_run` does not
 /// count. A run's place is estimated from where it starts in its side's
-/// string. Of two runs of one length, the one whose places are closer wins,
-/// and on an exact tie the first found.
+/// string. Of two runs of one length, the one whose places are closer wins.
+/// On an exact tie, the first one found wins.
 fn anchor(left: &Side, right: &Side, rules: &Rules) -> Option<Anchor> {
     let visible = |text: &str| -> Vec<(usize, char)> {
         text.chars()
@@ -502,9 +502,9 @@ pub(crate) mod tests {
 
     #[test]
     fn of_two_equal_runs_the_one_in_the_closer_place_wins() {
-        // The right side's eight zeros are the left side's last eight. The
-        // run that starts one zero earlier is as long, 40 px off and within
-        // the tolerance, and is found first.
+        // The right side's eight zeros are the left side's last eight. A run
+        // one zero earlier is just as long and is found first. It is 40 px
+        // off, which is still within the tolerance.
         let l = side_at("total 1000000000", 1000.0, LEFT, true, true);
         let r = side_at("00000000 due", 1320.0, RIGHT, false, false);
         let a = anchor(&l, &r, &RULES).unwrap();
