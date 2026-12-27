@@ -48,10 +48,11 @@
 
 ## Why transcription Is Not A Dependent
 
-`transcription` is deliberately absent from `## Depended On By`. Its only
-`chronicle_audio` use is `OggOpusEncoder`, at seven sites. Six are `use` lines, at
-`lib.rs:927`, `:965`, `:990`, `:1019`, `:1055` and `:1285`, and one is a full path
-at `:1306`. All are inside the `#[cfg(test)] mod tests` that opens at `:552`,
+`transcription` is deliberately absent from `## Depended On By`. Its
+`chronicle_audio` uses are `OggOpusEncoder` and `SAMPLE_RATE`. `OggOpusEncoder`
+appears at seven sites. Six are `use` lines, at `lib.rs:927`, `:965`, `:990`,
+`:1019`, `:1055` and `:1285`, and one is a full path at `:1306`. `SAMPLE_RATE` is
+at `:1522`. All are inside the `#[cfg(test)] mod tests` that opens at `:552`,
 and `chronicle-audio` is declared in its `[dev-dependencies]`. It does not depend
 on this domain in production, even though `OggOpusEncoder` is now owned here. The
 two are joined by the file format rather than by an import — see
