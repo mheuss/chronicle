@@ -2,7 +2,7 @@
 
 **Status:** Decided 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21
 **Owns:** The daemon–UI wire — the request and response vocabulary, the value types carried on it, the socket transport at both ends, the dispatch that turns a request into a response and gathers what it reports, and the rules that keep the two sides talking across a version gap.
-**Code:** `chronicle-daemon/crates/ipc/src/lib.rs`, `chronicle-daemon/crates/ipc/src/retention.rs`, `chronicle-daemon/crates/ipc/src/server.rs`, `chronicle-daemon/crates/ipc/src/assist.rs`, `chronicle-daemon/src/ipc_handler.rs`, `chronicle-daemon/src/media_presence.rs`, `chronicle-daemon/src/peer_auth.rs`, `chronicle-daemon/src/assist/mod.rs`, `chronicle-daemon/src/assist/token.rs`, `chronicle-daemon/src/assist/clock.rs`, `chronicle-daemon/src/assist/registry.rs`, `chronicle-daemon/src/assist/protocol.rs`, `chronicle-daemon/src/assist/socket.rs`, `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift`, `chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift`, `chronicle-ui/Sources/ChronicleUI/DataRoot.swift`
+**Code:** `chronicle-daemon/crates/ipc/src/lib.rs`, `chronicle-daemon/crates/ipc/src/retention.rs`, `chronicle-daemon/crates/ipc/src/server.rs`, `chronicle-daemon/crates/ipc/src/assist.rs`, `chronicle-daemon/src/ipc_handler.rs`, `chronicle-daemon/src/media_presence.rs`, `chronicle-daemon/src/peer_auth.rs`, `chronicle-daemon/src/assist/mod.rs`, `chronicle-daemon/src/assist/token.rs`, `chronicle-daemon/src/assist/clock.rs`, `chronicle-daemon/src/assist/registry.rs`, `chronicle-daemon/src/assist/protocol.rs`, `chronicle-daemon/src/assist/socket.rs`, `chronicle-daemon/src/assist/layer.rs`, `chronicle-daemon/src/assist/stub.rs`, `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift`, `chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift`, `chronicle-ui/Sources/ChronicleUI/DataRoot.swift`
 
 ## Boundary
 
@@ -16,6 +16,8 @@
 - inside: holding the assistant list in memory by token hash. It also owns the lock for every change to assistants and the read log — `chronicle-daemon/src/assist/registry.rs` — `Registry`
 - inside: judging the token hello on the assistant socket and answering its requests — `chronicle-daemon/src/assist/protocol.rs` — `AssistProtocol`
 - inside: opening the assistant socket while the list holds an assistant and closing it when the list empties — `chronicle-daemon/src/assist/socket.rs` — `AssistSocket`
+- inside: the scope an assistant read runs in and the one slot reads share. It also owns the reply encoder, the token count and the commit that logs a read before its reply is sent — `chronicle-daemon/src/assist/layer.rs` — `Layer`
+- inside: a stand-in read with a set answer, built only into tests of the assistant read path — `chronicle-daemon/src/assist/stub.rs` — `StubRead`
 - inside: the trait a daemon-side handler implements to answer a request — `chronicle-daemon/crates/ipc/src/lib.rs` — `RequestHandler`
 - inside: dispatching each request variant against the daemon's runtime and shaping the response — `chronicle-daemon/src/ipc_handler.rs` — `DaemonHandler`
 - inside: converting a domain's own type into the wire shape at the daemon boundary — `chronicle-daemon/src/ipc_handler.rs` — `search_hit_from_storage`
@@ -40,10 +42,12 @@
 - chronicle-daemon/crates/ipc/src/retention.rs
 - chronicle-daemon/crates/ipc/src/server.rs
 - chronicle-daemon/src/assist/clock.rs
+- chronicle-daemon/src/assist/layer.rs
 - chronicle-daemon/src/assist/mod.rs
 - chronicle-daemon/src/assist/protocol.rs
 - chronicle-daemon/src/assist/registry.rs
 - chronicle-daemon/src/assist/socket.rs
+- chronicle-daemon/src/assist/stub.rs
 - chronicle-daemon/src/assist/token.rs
 - chronicle-daemon/src/ipc_handler.rs
 - chronicle-daemon/src/media_presence.rs
@@ -67,9 +71,9 @@
 - pipeline — `chronicle-daemon/src/main.rs` — `IpcServer`
 - capture — `chronicle-daemon/src/mic_gate.rs` — `map_outcome`
 - capture — `chronicle-daemon/src/permission_gate.rs` — `MicState`
-- capture — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:740`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`
+- capture — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:741`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`
 - storage — `chronicle-daemon/crates/storage/src/lib.rs` — `Retention`
-- background-work — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:740`, not the wire — `chronicle-daemon/src/retention_task.rs` — `CancellationToken`
+- background-work — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:741`, not the wire — `chronicle-daemon/src/retention_task.rs` — `CancellationToken`
 - background-work — the read-log prune holds the assistant list's write lock and drops pruned assistants from it — `chronicle-daemon/src/retention_task.rs` — `Registry`
 - transcription — `chronicle-daemon/src/provisioning.rs` — `TranscriptionStats`
 - UI — `chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift` — `DaemonConnection`
@@ -120,4 +124,4 @@ boundary that `storage` owns.
 
 - CHR-56 — `ipc_handler.rs` mixes protocol dispatch with daemon runtime wiring; labelled `needs-domain` with the measurement added as a comment rather than a duplicate ticket
 - CHR-154 — `DaemonConnection.swift` holds the transport class and the 25 wire types in one file
-- CHR-155 — this crate's bare re-export of `tokio_util`'s `CancellationToken` at `crates/ipc/src/lib.rs:740` is the daemon's only path to the type. So the map shows a background-work dependency on IPC that is a build artifact rather than a protocol edge
+- CHR-155 — this crate's bare re-export of `tokio_util`'s `CancellationToken` at `crates/ipc/src/lib.rs:741` is the daemon's only path to the type. So the map shows a background-work dependency on IPC that is a build artifact rather than a protocol edge

@@ -200,6 +200,7 @@ fn run_cleanup_with_pause(
     }
 
     let mut stats = CleanupStats::default();
+    let mut not_deleted = 0;
 
     // One rule for the whole run, whatever table a batch is in.
     let mut first = true;
@@ -216,9 +217,11 @@ fn run_cleanup_with_pause(
         window,
         stop,
         &mut before_batch,
+        &mut not_deleted,
     )?;
     stats.screenshots_deleted += shots.deleted;
     stats.bytes_freed += shots.freed;
+    stats.files_not_deleted = not_deleted;
     if shots.stopped {
         stats.outcome = CleanupOutcome::StopObserved;
         return Ok(stats);
@@ -231,9 +234,11 @@ fn run_cleanup_with_pause(
         window,
         stop,
         &mut before_batch,
+        &mut not_deleted,
     )?;
     stats.audio_segments_deleted += audio.deleted;
     stats.bytes_freed += audio.freed;
+    stats.files_not_deleted = not_deleted;
     if audio.stopped {
         stats.outcome = CleanupOutcome::StopObserved;
         return Ok(stats);
@@ -246,6 +251,21 @@ fn run_cleanup_with_pause(
     }
 
     Ok(stats)
+}
+
+/// Counts a failed delete, and logs it if it is the run's first. Returns
+/// whether it logged.
+fn note_not_deleted(count: &mut usize, e: &StorageError) -> bool {
+    *count += 1;
+    let first = *count == 1;
+    if first {
+        log::warn!(
+            "cleanup: an expired file could not be deleted ({}); later ones are counted, not logged, \
+             and a run that finishes reports the count",
+            e.for_log()
+        );
+    }
+    first
 }
 
 #[derive(Debug)]
@@ -271,6 +291,7 @@ fn cleanup_media(
     window: &mut RunWindow,
     stop: &StopSignal,
     before_batch: &mut dyn FnMut(),
+    not_deleted: &mut usize,
 ) -> Result<TableCleanup> {
     let mut deleted = 0usize;
     let mut freed = 0u64;
@@ -326,7 +347,7 @@ fn cleanup_media(
             match media_mgr.delete_file(Path::new(path)) {
                 Ok(bytes) => freed += bytes,
                 Err(e) => {
-                    log::warn!("cleanup: failed to delete {}: {}", path, e);
+                    note_not_deleted(not_deleted, &e);
                 }
             }
         }
@@ -1888,6 +1909,109 @@ mod tests {
         )
     }
 
+    #[test]
+    fn files_that_cannot_be_deleted_are_counted() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        for i in 0..3 {
+            insert_aged_shot_with_file(&conn, &mgr, i);
+            let path = mgr
+                .base_dir()
+                .join("screenshots")
+                .join(format!("s{i}.heif"));
+            // A non-empty folder where the file was can't be removed as a file.
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir_all(path.join("keep")).unwrap();
+        }
+        let mut not_deleted = 0;
+        let out = cleanup_media(
+            &conn,
+            &SCREENSHOT_TABLE,
+            &mgr,
+            &mut up_to_now(),
+            &stop_after(usize::MAX),
+            &mut || (),
+            &mut not_deleted,
+        )
+        .unwrap();
+        assert_eq!(out.deleted, 3);
+        assert_eq!(not_deleted, 3);
+    }
+
+    #[test]
+    fn a_run_reports_its_undeletable_files() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        for i in 0..3 {
+            insert_aged_shot_with_file(&conn, &mgr, i);
+            let path = mgr
+                .base_dir()
+                .join("screenshots")
+                .join(format!("s{i}.heif"));
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir_all(path.join("keep")).unwrap();
+        }
+        let stats = run_cleanup_with_pause(
+            &conn,
+            &mgr,
+            &mut up_to_now(),
+            &stop_after(usize::MAX),
+            &|| (),
+        )
+        .unwrap();
+        assert_eq!(stats.files_not_deleted, 3);
+    }
+
+    #[test]
+    fn a_run_keeps_one_count_across_tables() {
+        let undeletable = |path: std::path::PathBuf| {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir_all(path.join("keep")).unwrap();
+        };
+        let fill = |conn: &Connection, mgr: &crate::media::MediaManager| {
+            insert_aged_shot_with_file(conn, mgr, 0);
+            undeletable(mgr.base_dir().join("screenshots").join("s0.heif"));
+            insert_aged_audio_with_file(conn, mgr, 0, FIXTURE_BYTES, None);
+            undeletable(mgr.base_dir().join("audio").join("a0.opus"));
+        };
+
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        fill(&conn, &mgr);
+        let stats = run_cleanup_with_pause(
+            &conn,
+            &mgr,
+            &mut up_to_now(),
+            &stop_after(usize::MAX),
+            &|| (),
+        )
+        .unwrap();
+        assert_eq!(stats.files_not_deleted, 2);
+
+        // A full screenshot batch, then a stop at its post-commit check, so the
+        // run returns from the screenshot table with the audio table untouched.
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        fill(&conn, &mgr);
+        for i in 1..=CLEANUP_BATCH_SIZE {
+            insert_aged_shot_with_file(&conn, &mgr, i);
+        }
+        let stats =
+            run_cleanup_with_pause(&conn, &mgr, &mut up_to_now(), &stop_after(1), &|| ()).unwrap();
+        assert_eq!(stats.outcome, CleanupOutcome::StopObserved);
+        assert_eq!(stats.audio_segments_deleted, 0);
+        assert_eq!(stats.files_not_deleted, 1);
+    }
+
+    #[test]
+    fn only_a_run_s_first_failed_delete_is_logged() {
+        let e = || StorageError::Io(std::io::ErrorKind::PermissionDenied.into());
+        let mut count = 0;
+        assert!(note_not_deleted(&mut count, &e()));
+        assert!(!note_not_deleted(&mut count, &e()));
+        assert_eq!(count, 2);
+    }
+
     /// A window whose own cutoff is now. The seeded 30-day setting still
     /// applies.
     fn up_to_now() -> RunWindow {
@@ -2257,6 +2381,7 @@ mod tests {
             &mut up_to_now(),
             &stop_after(1),
             &mut || (),
+            &mut 0,
         )
         .unwrap();
 
@@ -2798,6 +2923,7 @@ mod tests {
             &mut up_to_now(),
             &never,
             &mut || (),
+            &mut 0,
         )
         .unwrap();
         let elapsed = start.elapsed();
@@ -2843,6 +2969,7 @@ mod tests {
             &mut up_to_now(),
             &never,
             &mut || (),
+            &mut 0,
         )
         .unwrap();
         let elapsed = start.elapsed();

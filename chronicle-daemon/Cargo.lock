@@ -297,6 +297,7 @@ dependencies = [
  "oslog",
  "reqwest",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha1",
  "subtle",

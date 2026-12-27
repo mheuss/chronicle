@@ -49,10 +49,12 @@ chronicle-daemon/crates/storage/src/screenshots.rs
 chronicle-daemon/crates/storage/src/search.rs
 chronicle-daemon/crates/transcription/src/lib.rs
 chronicle-daemon/src/assist/clock.rs
+chronicle-daemon/src/assist/layer.rs
 chronicle-daemon/src/assist/mod.rs
 chronicle-daemon/src/assist/protocol.rs
 chronicle-daemon/src/assist/registry.rs
 chronicle-daemon/src/assist/socket.rs
+chronicle-daemon/src/assist/stub.rs
 chronicle-daemon/src/assist/token.rs
 chronicle-daemon/src/capture_runtime.rs
 chronicle-daemon/src/capture_supervisor.rs
@@ -61,6 +63,7 @@ chronicle-daemon/src/drop_reporter.rs
 chronicle-daemon/src/fault_hook.rs
 chronicle-daemon/src/instance_lock.rs
 chronicle-daemon/src/ipc_handler.rs
+chronicle-daemon/src/limited_log.rs
 chronicle-daemon/src/logging.rs
 chronicle-daemon/src/loop_watchdog.rs
 chronicle-daemon/src/main.rs
@@ -85,6 +88,7 @@ chronicle-daemon/src/session_lock.rs
 chronicle-daemon/src/settings.rs
 chronicle-daemon/src/span_recorder.rs
 chronicle-daemon/src/stall_watch.rs
+chronicle-daemon/src/test_log.rs
 chronicle-ui/Sources/ChronicleUI/BackgroundService.swift
 chronicle-ui/Sources/ChronicleUI/CaptureAvailability.swift
 chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift

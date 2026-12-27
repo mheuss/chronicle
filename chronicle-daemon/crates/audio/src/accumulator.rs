@@ -24,6 +24,8 @@ pub struct SegmentAccumulator {
     output_dir: Box<Path>,
     segment_start_ms: Option<i64>,
     sender: mpsc::Sender<CompletedSegment>,
+    /// The closed-channel line was logged. A closed channel never reopens.
+    orphan_logged: bool,
 }
 
 impl SegmentAccumulator {
@@ -51,6 +53,7 @@ impl SegmentAccumulator {
             output_dir: output_dir.into(),
             segment_start_ms: None,
             sender,
+            orphan_logged: false,
         }
     }
 
@@ -61,8 +64,9 @@ impl SegmentAccumulator {
     ///
     /// When enough samples have accumulated, the segment is encoded and sent.
     /// If a single push contains more than one segment worth of data, multiple
-    /// segments are flushed.
-    pub fn push(&mut self, samples: &[f32], timestamp_ms: i64) -> Result<()> {
+    /// segments are flushed. Returns how many segments it encoded.
+    pub fn push(&mut self, samples: &[f32], timestamp_ms: i64) -> Result<usize> {
+        let mut sent = 0;
         // Sleep-gap detection: a forward wall-clock jump past the threshold
         // means capture was interrupted. Close the current partial and start
         // fresh so no segment spans the gap.
@@ -72,7 +76,7 @@ impl SegmentAccumulator {
             if timestamp_ms > expected_ms + GAP_THRESHOLD_MS {
                 // flush() resets segment_start_ms in both branches (empty or
                 // not), so the block below starts the post-gap segment fresh.
-                self.flush()?;
+                sent += self.flush()?;
             }
         }
 
@@ -85,12 +89,13 @@ impl SegmentAccumulator {
         while self.buffer.len() >= self.samples_per_segment {
             let segment_samples: Vec<f32> = self.buffer.drain(..self.samples_per_segment).collect();
             self.flush_segment(&segment_samples)?;
+            sent += 1;
             // Next segment starts right after the previous one ended.
             let duration_ms = self.samples_to_ms(self.samples_per_segment);
             self.segment_start_ms = Some(self.segment_start_ms.unwrap() + duration_ms);
         }
 
-        Ok(())
+        Ok(sent)
     }
 
     /// Flush remaining buffered samples as a partial segment.
@@ -100,16 +105,17 @@ impl SegmentAccumulator {
     /// stop-flush would stamp the next segment with a time earlier than its
     /// first sample (a sub-threshold pause/resume right after a segment
     /// boundary is the concrete case — gap detection can't catch it).
-    pub fn flush(&mut self) -> Result<()> {
+    /// Returns how many segments it encoded: 0 or 1.
+    pub fn flush(&mut self) -> Result<usize> {
         if self.buffer.is_empty() {
             self.segment_start_ms = None;
-            return Ok(());
+            return Ok(0);
         }
 
         let samples = std::mem::take(&mut self.buffer);
         self.flush_segment(&samples)?;
         self.segment_start_ms = None;
-        Ok(())
+        Ok(1)
     }
 
     /// Convert a sample count into a millisecond duration at the accumulator's
@@ -134,16 +140,27 @@ impl SegmentAccumulator {
             end_timestamp: end_ms,
         };
 
-        // Best-effort send. Log if the receiver dropped — the file is now orphaned.
+        // Best-effort send. A dropped receiver leaves the file orphaned.
         if self.sender.send(segment).is_err() {
-            log::warn!(
-                "segment channel closed — orphaned file at {}",
-                path.display()
-            );
+            note_orphan(&mut self.orphan_logged, self.source);
         }
 
         Ok(())
     }
+}
+
+/// Logs that the segment channel closed, once per accumulator. A closed
+/// channel never takes a send again, so there is no recovery to log. Returns
+/// whether it logged.
+fn note_orphan(logged: &mut bool, source: AudioSource) -> bool {
+    let first = !std::mem::replace(logged, true);
+    if first {
+        log::warn!(
+            "segment channel closed; {} segment files stay in staging, and later ones aren't logged",
+            source.as_str()
+        );
+    }
+    first
 }
 
 #[cfg(test)]
@@ -166,6 +183,40 @@ mod tests {
             dir,
             sender,
         )
+    }
+
+    #[test]
+    fn a_closed_channel_is_logged_once() {
+        let mut logged = false;
+        assert!(note_orphan(&mut logged, AudioSource::Microphone));
+        assert!(!note_orphan(&mut logged, AudioSource::Microphone));
+    }
+
+    #[test]
+    fn push_and_flush_return_the_segments_they_encoded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut acc = make_accumulator(dir.path(), tx);
+        let t = 1_700_000_000_000_i64;
+        assert_eq!(acc.push(&make_silence(100), t).unwrap(), 0);
+        assert_eq!(acc.push(&make_silence(SAMPLES_PER_SEGMENT), t).unwrap(), 1);
+        assert_eq!(acc.push(&make_silence(100), t + 1_000).unwrap(), 0);
+        assert_eq!(acc.flush().unwrap(), 1);
+        assert_eq!(acc.flush().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_push_after_a_gap_counts_the_flushed_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut acc = make_accumulator(dir.path(), tx);
+        let t = 1_700_000_000_000_i64;
+        assert_eq!(acc.push(&make_silence(100), t).unwrap(), 0);
+        assert_eq!(
+            acc.push(&make_silence(100), t + 60_000).unwrap(),
+            1,
+            "the partial before the gap"
+        );
     }
 
     fn make_silence(num_samples: usize) -> Vec<f32> {

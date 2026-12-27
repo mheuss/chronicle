@@ -14,3 +14,11 @@ disallowed-methods = [
     { path = "libc::popen", reason = "use child_process (ADR-023)" },
     { path = "libc::system", reason = "use child_process (ADR-023)" },
 ]
+
+# A log line that a per-item path can reach goes through LimitedLog (ADR-029).
+# log::log is not listed: debug! and trace! expand to it, so listing it would refuse them too.
+disallowed-macros = [
+    { path = "log::error", reason = "use LimitedLog, or allow with a reason that says why the line can't repeat (ADR-029)" },
+    { path = "log::warn", reason = "use LimitedLog, or allow with a reason that says why the line can't repeat (ADR-029)" },
+    { path = "log::info", reason = "use LimitedLog, or allow with a reason that says why the line can't repeat (ADR-029)" },
+]

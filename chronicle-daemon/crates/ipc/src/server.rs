@@ -640,6 +640,36 @@ where
     }
 }
 
+/// Serves connections that come as streams instead of from a socket, with the
+/// handling and limits a socket connection gets. Tests serve in-memory pipes
+/// through it, so they control how much a pipe holds.
+pub struct StreamServer<P: LineProtocol> {
+    shared: Arc<Shared<P>>,
+    cancel: CancellationToken,
+}
+
+impl<P: LineProtocol> StreamServer<P> {
+    pub fn new(protocol: Arc<P>, limits: ServerLimits, cancel: CancellationToken) -> Self {
+        Self {
+            shared: Arc::new(Shared::new(protocol, limits)),
+            cancel,
+        }
+    }
+
+    /// Serve `stream` on a task of its own, as the accept loop serves a
+    /// connection.
+    pub fn serve<S>(&self, stream: S)
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        tokio::spawn(serve_connection(
+            stream,
+            Arc::clone(&self.shared),
+            self.cancel.clone(),
+        ));
+    }
+}
+
 /// A Unix socket server that frames newline-delimited lines for one
 /// [`LineProtocol`] under one [`ServerLimits`].
 pub struct IpcServer {

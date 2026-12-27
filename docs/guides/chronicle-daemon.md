@@ -392,7 +392,7 @@ it. If the read never comes, the `RESUME_READ_WAIT` deadline answers it.
 
 Start here when a microphone records silence, near-silence, or empty
 transcripts. The daemon logs the device's identity and native input format
-once, when it installs the tap:
+when it installs the tap:
 
 ```text
 [2026-08-22T22:02:06Z INFO  chronicle_audio::microphone] microphone tap installed (capture starts on mic-on): device_name="Yeti Stereo Microphone" device_uid="AppleUSBAudioEngine:Generic:Blue Microphones:<serial>:1", 2 ch, 48000 Hz, interleaved=false, format=f32
@@ -401,6 +401,10 @@ once, when it installs the tap:
 It reports the input device you selected — its name and CoreAudio UID — then
 channel count, sample rate, whether samples are interleaved, and the sample
 format.
+
+A later install that prints the same line logs at `debug`. A normal run shows
+the first install since the daemon started. It also shows each install whose
+line changed.
 
 **The two halves can describe different CoreAudio objects.** The device fields
 name the input device you selected in System Settings. The format numbers come

@@ -13,6 +13,11 @@
 //! and every restart re-derives the deadline from the wall clock and resets
 //! the drift.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "a few lines per cleanup run or scheduler start"
+)]
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
