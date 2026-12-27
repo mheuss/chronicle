@@ -368,8 +368,9 @@ unsafe extern "C" fn on_log(level: u32, text: *const c_char, _user_data: *mut c_
 }
 
 /// Installs the callback for whisper.cpp, which also hands it to ggml.
-/// Only the daemon should call this outside its own integration test, after
-/// its logger starts and before any model load. `whisper_log_set` writes C globals with no lock.
+/// Only the daemon and this crate's hook integration test should call this.
+/// Call it after the logger starts and before any model load.
+/// `whisper_log_set` writes C globals with no lock.
 pub fn install_log_hook() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
@@ -382,6 +383,57 @@ pub fn install_log_hook() {
 /// Opens a capture for one load or transcribe call on this thread.
 pub(crate) fn open() -> CaptureGuard {
     open_with(&DIRECT, now_ms)
+}
+
+/// The unified log stores at most this many bytes of an error or fault
+/// entry (SDK `os/log.h`).
+const RECORD_CAP: usize = 256;
+
+/// Logs a failed call's lines, each as its own record, in print order.
+/// `site` is the level of the site's own line. `admitted` is whether that
+/// line was logged at `site`; when it wasn't, these go to Debug.
+pub fn log_attached(lines: &WhisperLines, site: log::Level, admitted: bool) {
+    let last = lines.lines.len().saturating_sub(1);
+    for (i, line) in lines.lines.iter().enumerate() {
+        let level = if admitted {
+            line.level.min(site)
+        } else {
+            log::Level::Debug
+        };
+        let more = if i == last { lines.more } else { 0 };
+        let prefix_len = "whisper.cpp : ".len() + line.level.as_str().len();
+        let suffix_len = if more == 0 {
+            0
+        } else {
+            " ( more whisper lines)".len() + digits(more)
+        };
+        let room = RECORD_CAP.saturating_sub(prefix_len + suffix_len);
+        log::log!(
+            target: TARGET,
+            level,
+            "whisper.cpp {}: {}{}",
+            line.level.as_str(),
+            cut(&line.text, room),
+            More(more)
+        );
+    }
+}
+
+/// Writes " (N more whisper lines)", or nothing when N is 0.
+struct More(u64);
+
+impl std::fmt::Display for More {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 == 0 {
+            Ok(())
+        } else {
+            write!(f, " ({} more whisper lines)", self.0)
+        }
+    }
+}
+
+fn digits(n: u64) -> usize {
+    n.checked_ilog10().map_or(1, |d| d as usize + 1)
 }
 
 #[cfg(test)]
@@ -755,9 +807,10 @@ mod tests {
         );
         assert!(CAPTURE.with(|cell| cell.borrow().is_none()));
     }
-    #[test]
     // The only lib test that may send an alert through `on_log` with no
-    // capture open: any other would claim `DIRECT`'s period first.
+    // capture open, or close an `open()` guard that holds one: any other
+    // would claim `DIRECT`'s period first.
+    #[test]
     fn the_callback_routes_c_text_through_the_static_latch() {
         let log = crate::test_log::start(None);
         // SAFETY: each pointer is a NUL-terminated literal, or null.
@@ -767,6 +820,10 @@ mod tests {
             on_log(4, c"boom".as_ptr(), std::ptr::null_mut());
             on_log(4, c"boom2".as_ptr(), std::ptr::null_mut());
         }
+        let guard = open();
+        // SAFETY: a NUL-terminated literal.
+        unsafe { on_log(4, c"boom3".as_ptr(), std::ptr::null_mut()) };
+        drop(guard);
         let lines = log.take();
         assert_eq!(
             crate::test_log::matching(&lines, Level::Info, "init line").len(),
@@ -782,6 +839,11 @@ mod tests {
             crate::test_log::matching(&lines, Level::Debug, "boom2").len(),
             1,
             "the static latch holds the second line back: {lines:#?}"
+        );
+        assert_eq!(
+            crate::test_log::matching(&lines, Level::Debug, "boom3").len(),
+            1,
+            "open() closes onto the same static latch: {lines:#?}"
         );
     }
 
@@ -819,5 +881,83 @@ mod tests {
         let lines = guard.into_attached().lines;
         assert_eq!(lines[0].text, "a\u{FFFD}b");
         assert_eq!(lines[1].text.len(), LINE_CAP);
+    }
+    fn attached(lines: Vec<WhisperLine>, more: u64) -> WhisperLines {
+        WhisperLines { lines, more }
+    }
+
+    #[test]
+    fn attached_lines_take_the_more_severe_level_in_print_order() {
+        let log = crate::test_log::start(None);
+        log_attached(
+            &attached(vec![info("cause"), error("boom")], 0),
+            Level::Warn,
+            true,
+        );
+        let lines = log.take();
+        let texts: Vec<_> = lines.iter().map(|l| (l.level, l.text.as_str())).collect();
+        assert_eq!(
+            texts,
+            [
+                (Level::Warn, "whisper.cpp INFO: cause"),
+                (Level::Error, "whisper.cpp ERROR: boom")
+            ]
+        );
+        assert!(lines.iter().all(|l| l.target == TARGET));
+    }
+
+    #[test]
+    fn attached_lines_go_to_debug_when_the_limiter_held_the_site_back() {
+        let log = crate::test_log::start(None);
+        log_attached(&attached(vec![error("boom")], 0), Level::Warn, false);
+        assert_eq!(log.take()[0].level, Level::Debug);
+    }
+
+    #[test]
+    fn the_last_attached_record_carries_the_count() {
+        let log = crate::test_log::start(None);
+        log_attached(
+            &attached(vec![info("a"), error("b")], 19),
+            Level::Warn,
+            true,
+        );
+        assert_eq!(
+            log.take()[1].text,
+            "whisper.cpp ERROR: b (19 more whisper lines)"
+        );
+    }
+
+    #[test]
+    fn an_attached_record_fits_256_bytes() {
+        let log = crate::test_log::start(None);
+        let long = WhisperLine {
+            level: Level::Error,
+            text: "é".repeat(LINE_CAP),
+        };
+        log_attached(&attached(vec![long], u64::MAX), Level::Warn, true);
+        assert!(log.take()[0].text.len() <= RECORD_CAP);
+    }
+
+    #[test]
+    fn rust_log_error_keeps_an_attached_error_at_a_warn_site() {
+        let log = crate::test_log::start(Some("error"));
+        let latch = leaked_latch();
+        let guard = open_with(latch, fixed_clock);
+        route(info("cause"), latch, 0);
+        route(error("boom"), latch, 0);
+        log_attached(&guard.into_attached(), Level::Warn, true);
+        let lines = log.take();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(lines[0].text, "whisper.cpp ERROR: boom");
+    }
+
+    #[test]
+    fn the_default_filter_keeps_attached_info_at_a_warn_site_and_hides_bare_info() {
+        let log = crate::test_log::start(Some("warn,chronicle=info"));
+        log_attached(&attached(vec![info("cause")], 0), Level::Warn, true);
+        route(info("bare"), leaked_latch(), 0);
+        let lines = log.take();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(lines[0].text, "whisper.cpp INFO: cause");
     }
 }
