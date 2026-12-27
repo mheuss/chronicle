@@ -24,6 +24,7 @@
 #[cfg(test)]
 mod test_log;
 mod whisper_log;
+pub use whisper_log::{TARGET as WHISPER_TARGET, WhisperLine, WhisperLines, install_log_hook};
 
 use std::fmt;
 use std::path::{Path, PathBuf};

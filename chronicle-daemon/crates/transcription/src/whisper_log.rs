@@ -1,4 +1,4 @@
-//! Level map and text cleanup for whisper.cpp and ggml log lines (ADR-030).
+//! Routes whisper.cpp and ggml log lines into the `log` facade (ADR-030).
 
 #![allow(
     dead_code,
@@ -7,9 +7,11 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::CStr;
+use std::ffi::{CStr, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Once, OnceLock};
+use std::time::Instant;
 
 /// The `log` target of every whisper.cpp and ggml line.
 pub const TARGET: &str = "whisper_cpp";
@@ -339,6 +341,51 @@ impl Drop for CaptureGuard {
             direct_burst(latch, clock(), lines, alerts);
         }
     }
+}
+
+static DIRECT: Latch = Latch::new();
+static START: OnceLock<Instant> = OnceLock::new();
+
+fn now_ms() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// The whisper.cpp and ggml log callback. Never unwinds into C.
+///
+/// # Safety
+///
+/// `text` is null or a NUL-terminated string valid for this call, as
+/// whisper.cpp and ggml pass it.
+unsafe extern "C" fn on_log(level: u32, text: *const c_char, _user_data: *mut c_void) {
+    guarded(|| {
+        if text.is_null() {
+            return;
+        }
+        // SAFETY: non-null and NUL-terminated per this function's contract.
+        // The text is copied into an owned String before this returns.
+        let raw = unsafe { std::ffi::CStr::from_ptr(text) };
+        let line = WhisperLine {
+            level: map_level(level),
+            text: clean(raw),
+        };
+        route(line, &DIRECT, now_ms());
+    });
+}
+
+/// Installs the callback for whisper.cpp, which also hands it to ggml.
+/// Only the daemon calls this, after its logger starts.
+pub fn install_log_hook() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        // SAFETY: `on_log` is a `'static` function that never unwinds and
+        // ignores its user-data pointer.
+        unsafe { whisper_rs::whisper_rs_sys::whisper_log_set(Some(on_log), std::ptr::null_mut()) };
+    });
+}
+
+/// Opens a capture for one load or transcribe call on this thread.
+pub(crate) fn open() -> CaptureGuard {
+    open_with(&DIRECT, now_ms)
 }
 
 #[cfg(test)]
@@ -711,5 +758,61 @@ mod tests {
             "{lines:#?}"
         );
         assert!(CAPTURE.with(|cell| cell.borrow().is_none()));
+    }
+    #[test]
+    fn the_callback_routes_c_text_through_the_static_latch() {
+        let log = crate::test_log::start(None);
+        // SAFETY: each pointer is a NUL-terminated literal, or null.
+        unsafe {
+            on_log(2, c"init line".as_ptr(), std::ptr::null_mut());
+            on_log(4, std::ptr::null(), std::ptr::null_mut());
+            on_log(4, c"boom".as_ptr(), std::ptr::null_mut());
+        }
+        let lines = log.take();
+        assert_eq!(
+            crate::test_log::matching(&lines, Level::Info, "init line").len(),
+            1,
+            "{lines:#?}"
+        );
+        assert_eq!(
+            crate::test_log::matching(&lines, Level::Error, "boom").len(),
+            1,
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn the_callback_holds_an_alert_while_a_capture_is_open() {
+        let log = crate::test_log::start(None);
+        let guard = open_with(leaked_latch(), fixed_clock);
+        // SAFETY: a NUL-terminated literal.
+        unsafe { on_log(3, c"held".as_ptr(), std::ptr::null_mut()) };
+        assert!(crate::test_log::matching(&log.take(), Level::Warn, "held").is_empty());
+        assert_eq!(guard.into_attached().lines[0].text, "held");
+    }
+
+    #[test]
+    fn a_panicking_logger_never_unwinds_out_of_the_callback() {
+        let _log = crate::test_log::start_panicking_on("explode");
+        // SAFETY: a NUL-terminated literal.
+        unsafe { on_log(2, c"explode".as_ptr(), std::ptr::null_mut()) };
+        let guard = open_with(leaked_latch(), fixed_clock);
+        // SAFETY: a NUL-terminated literal.
+        unsafe { on_log(2, c"explode".as_ptr(), std::ptr::null_mut()) };
+        drop(guard);
+    }
+
+    #[test]
+    fn the_callback_takes_non_utf8_and_overlong_text() {
+        let guard = open_with(leaked_latch(), fixed_clock);
+        let long = std::ffi::CString::new("x".repeat(LINE_CAP + 1)).unwrap();
+        // SAFETY: each pointer is a NUL-terminated string.
+        unsafe {
+            on_log(3, c"a\xffb".as_ptr(), std::ptr::null_mut());
+            on_log(3, long.as_ptr(), std::ptr::null_mut());
+        }
+        let lines = guard.into_attached().lines;
+        assert_eq!(lines[0].text, "a\u{FFFD}b");
+        assert_eq!(lines[1].text.len(), LINE_CAP);
     }
 }

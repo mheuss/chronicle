@@ -7,7 +7,7 @@
 ## Boundary
 
 - inside: running whisper over decoded PCM — `chronicle-daemon/crates/transcription/src/lib.rs` — `TranscriptionEngine`
-- inside: routing whisper.cpp and ggml log lines into the daemon's logger — `chronicle-daemon/crates/transcription/src/whisper_log.rs` — `WhisperLine`
+- inside: routing whisper.cpp and ggml log lines into the daemon's logger — `chronicle-daemon/crates/transcription/src/whisper_log.rs` — `install_log_hook`
 - inside: decoding a stored Ogg/Opus segment to mono PCM at a chosen rate, 16 kHz for whisper — `chronicle-daemon/crates/transcription/src/lib.rs` — `decode_opus_mono`
 - inside: which model variants exist and where they live on disk — `chronicle-daemon/crates/transcription/src/lib.rs` — `model_path`
 - inside: acquiring and verifying a model file — `chronicle-daemon/src/provisioning.rs` — `download_model`
