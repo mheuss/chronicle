@@ -335,12 +335,6 @@ fn seam(left: Vec<Part>, right: Vec<Part>, overlap: (f64, f64), rules: &Rules) -
     let left_rects: Vec<Rect> = left_in.iter().map(|p| p.line.rect).collect();
     let right_rects: Vec<Rect> = right_in.iter().map(|p| p.line.rect).collect();
     let groups = groups(&left_rects, &right_rects);
-    let mut grouped_left = vec![false; left_in.len()];
-    let mut grouped_right = vec![false; right_in.len()];
-    for (l, r) in &groups {
-        l.iter().for_each(|&i| grouped_left[i] = true);
-        r.iter().for_each(|&j| grouped_right[j] = true);
-    }
     let mut left_slots: Vec<Option<Part>> = left_in.into_iter().map(Some).collect();
     let mut right_slots: Vec<Option<Part>> = right_in.into_iter().map(Some).collect();
     for (l, r) in groups {
@@ -726,10 +720,14 @@ pub(crate) mod tests {
 
     #[test]
     fn slightly_different_boxes_from_two_reads_give_one_line() {
-        for x in [1650.0, 1700.0] {
+        // The strips' middles are at x 950 and 2490. Below about x 1659 the
+        // left read is nearer its middle, and above it the right read is.
+        for (x, kept_x) in [(1650.0, 1650.0), (1700.0, 1702.0)] {
             let a = line("both strips read this", x, 0.0, 120.0);
             let b = line("both strips read this", x + 2.0, 1.0, 119.0);
-            assert_eq!(two(vec![a], vec![b]).len(), 1, "at {x}");
+            let stitched = two(vec![a], vec![b]);
+            assert_eq!(stitched.len(), 1, "at {x}");
+            assert_eq!(stitched[0].rect.x, kept_x, "at {x}");
         }
     }
 
@@ -873,7 +871,7 @@ pub(crate) mod tests {
             text: "small text below".into(),
             rect: Rect {
                 x: 1600.0,
-                y: 34.0,
+                y: 36.0,
                 width: 200.0,
                 height: 12.0,
             },
@@ -953,6 +951,39 @@ pub(crate) mod tests {
             .iter()
             .map(|&(from, to)| vec![slice(from, to)])
             .collect();
+        let stitched = stitch(&strips, reads, &RULES);
+        assert_eq!(texts(&stitched), [text]);
+    }
+
+    #[test]
+    fn a_joined_line_keeps_its_right_end_flags_at_the_next_seam() {
+        // 30 px a character from x 20, so the line ends at x 2360. That is
+        // inside the second overlap, and the middle strip reads its end
+        // whole. The third strip reads only a garbled piece, cut at its left
+        // edge. With no anchor, the uncut joined line is kept and the piece
+        // inside it is dropped.
+        let strips = crate::strips::plan(
+            3440,
+            crate::strips::Layout {
+                limit: 1720,
+                overlap: 360,
+            },
+        );
+        let text = "this line runs across the first strip and the middle one and stops in the next";
+        let per_char = 30.0;
+        let end = 20.0 + text.chars().count() as f64 * per_char;
+        let slice = |from: f64, to: f64| {
+            let a = ((from - 20.0) / per_char).ceil().max(0.0) as usize;
+            let b = ((to - 20.0) / per_char).floor() as usize;
+            let t: String = text.chars().skip(a).take(b - a).collect();
+            let x = from.max(20.0);
+            line(&t, x, 0.0, to.min(end) - x)
+        };
+        let (first, middle, last) = (strips[0], strips[1], strips[2]);
+        let first_read = slice(0.0, f64::from(first.right()));
+        let middle_read = slice(f64::from(middle.x), f64::from(middle.right()));
+        let piece = line("zzzz", f64::from(last.x), 0.0, 100.0);
+        let reads = vec![vec![first_read], vec![middle_read], vec![piece]];
         let stitched = stitch(&strips, reads, &RULES);
         assert_eq!(texts(&stitched), [text]);
     }
