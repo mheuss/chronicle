@@ -3,6 +3,7 @@ import SwiftUI
 struct PlayerBar: View {
     let controller: PlaybackController
     let segmentStartMs: Int64
+    var playFocused: FocusState<Bool>.Binding
     @State private var scrub = ScrubState()
 
     var body: some View {
@@ -14,6 +15,7 @@ struct PlayerBar: View {
                     Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                 }
                 .buttonStyle(.borderless)
+                .focused(playFocused)
                 .disabled(controller.state == .preparing)
                 .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
 

@@ -10,7 +10,10 @@ struct TranscriptDetailView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var follow: TranscriptFollow?
     @State private var scroll = FollowScroll()
-    @State private var scrolledTo: TranscriptRef?
+    @State private var position = ScrollPosition(idType: TranscriptRef.self)
+    @FocusState private var backFocused: Bool
+    @FocusState private var playFocused: Bool
+    @State private var focusPlayWhenReady = false
 
     private struct LoadKey: Hashable {
         let ref: TranscriptRef
@@ -69,6 +72,7 @@ struct TranscriptDetailView: View {
         .onChange(of: playback?.positionMs) { _, _ in syncPlayHead() }
         .onChange(of: playback?.isPlaying) { _, _ in syncPlayHead() }
         .onChange(of: playback?.userActions) { _, _ in resumeFollowing() }
+        .onChange(of: playback?.state == .preparing) { _, _ in movePlayFocus() }
         .onChange(of: connection.isConnected) { _, connected in follow?.connectionChanged(connected) }
         .onDisappear {
             follow?.close()
@@ -79,7 +83,7 @@ struct TranscriptDetailView: View {
     @ViewBuilder
     private func playerArea(_ playback: PlaybackController, segmentStartMs: Int64) -> some View {
         if !playback.foundNoAudio {
-            PlayerBar(controller: playback, segmentStartMs: segmentStartMs)
+            PlayerBar(controller: playback, segmentStartMs: segmentStartMs, playFocused: $playFocused)
         } else {
             notice("Audio removed", systemImage: "trash")
         }
@@ -150,7 +154,7 @@ struct TranscriptDetailView: View {
             }
             .scrollTargetLayout()
         }
-        .scrollPosition(id: $scrolledTo, anchor: .top)
+        .scrollPosition($position, anchor: .top)
         .onScrollPhaseChange { _, phase in
             if FollowScroll.isUserScroll(phase) { scroll.userScrolled() }
         }
@@ -158,25 +162,44 @@ struct TranscriptDetailView: View {
             guard scroll.following, let first else { return }
             show(first)
         }
+        // The strip keeps its space while hidden. A strip that came and went
+        // changed the list's inset mid-scroll and undid the first scroll.
         .safeAreaInset(edge: .bottom) {
-            if !scroll.following {
-                Button("Back to playback") { resumeFollowing() }
-                    .padding(8)
-            }
+            let hidden = scroll.following
+            Button("Back to playback") { resumeFollowing() }
+                .focused($backFocused)
+                .disabled(hidden)
+                .padding(8)
+                .frame(maxWidth: .infinity)
+                .background(.bar)
+                .opacity(hidden ? 0 : 1)
+                .allowsHitTesting(!hidden)
+                .accessibilityHidden(hidden)
         }
     }
 
     private func show(_ ref: TranscriptRef) {
         if reduceMotion {
-            scrolledTo = ref
+            position.scrollTo(id: ref, anchor: .top)
         } else {
-            withAnimation { scrolledTo = ref }
+            withAnimation { position.scrollTo(id: ref, anchor: .top) }
         }
     }
 
+    /// The button, Play and a seek all land here while the button can still
+    /// hold focus. Focus on a button about to hide moves to play/pause, once
+    /// play/pause is enabled again.
     private func resumeFollowing() {
+        if backFocused { focusPlayWhenReady = true }
         scroll.resume()
         if let target = follow?.resumeTarget { show(target) }
+        movePlayFocus()
+    }
+
+    private func movePlayFocus() {
+        guard focusPlayWhenReady, let playback, playback.state != .preparing else { return }
+        focusPlayWhenReady = false
+        playFocused = true
     }
 
     private func syncPlayHead() {
