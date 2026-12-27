@@ -50,8 +50,8 @@
 | `docs/use-cases/INDEX.md` | Does not name `power`. Its only sleep reference is `audio-encoding`, for "sleep-gap detection" | stale by omission |
 | `docs/guides/` | `chronicle-daemon.md` lists sleep, wake, lock and unlock among the event loop's inputs, and says the permission monitor idles while asleep or locked | accurate about the reaction; no guide describes the observation |
 | `docs/decisions/` | Nothing — no ADR mentions power, sleep or wake | accurate, in that no decision was needed here |
-| `chronicle-daemon/src/power.rs:135` | A code comment justifies fire-and-forget delivery by citing "`SegmentAccumulator` gap-detection (design §5.2)" | wrong — `design §5.2` does not exist in the corpus, and `SegmentAccumulator` has since moved to `audio`. Counted in CHR-36 |
+| `chronicle-daemon/src/power.rs:136` | A code comment justifies fire-and-forget delivery by citing "`SegmentAccumulator` gap-detection (design §5.2)" | wrong — `design §5.2` does not exist in the corpus, and `SegmentAccumulator` has since moved to `audio`. Counted in CHR-36 |
 
 ## Offshoots Filed
 
-- CHR-36 — a dangling `design §5.2` citation at `power.rs:135`; the existing issue already counts this file, so it was labeled rather than duplicated
+- CHR-36 — a dangling `design §5.2` citation at `power.rs:136`; the existing issue already counts this file, so it was labeled rather than duplicated

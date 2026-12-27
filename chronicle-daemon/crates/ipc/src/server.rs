@@ -2412,7 +2412,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_that_fails_to_parse_logs_a_fixed_class() {
+    fn a_bad_assistant_request_line_holds_no_value() {
         let name_as_id = r#"{"type":"assistant_renew","id":"Secret Helper"}"#;
         let number_as_name = r#"{"type":"assistant_add","name":123456,"limits":{"max_age_days":null,"screen":true,"audio":true,"allow_locked":false}}"#;
         for (text, quoted) in [(name_as_id, "Secret Helper"), (number_as_name, "123456")] {
