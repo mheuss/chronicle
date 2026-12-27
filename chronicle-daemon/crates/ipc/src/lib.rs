@@ -95,7 +95,10 @@ pub enum Request {
         days: i64,
         confirmed: bool,
     },
-    /// Add an assistant. Only this request's reply carries the token.
+    /// Add an assistant. Only this request's reply carries the token. The
+    /// daemon alone decides whether a name is allowed and whether it is
+    /// taken. The app sends the name as typed and shows `bad_name` or
+    /// `name_taken` when the daemon refuses it.
     AssistantAdd {
         name: AssistantName,
         limits: AssistantLimitsWire,
@@ -176,7 +179,8 @@ pub enum ErrorCode {
     NoSource,
     /// `max_age_days` is outside 1 to 3,650.
     BadLimits,
-    /// The name is empty, longer than 64 characters, or holds a refused character.
+    /// The name is empty, longer than 64 characters, or holds a refused
+    /// character. The daemon counts Unicode code points.
     BadName,
     /// An assistant on the list has this name, compared without regard to case.
     NameTaken,
