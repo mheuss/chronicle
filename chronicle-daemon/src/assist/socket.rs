@@ -96,9 +96,9 @@ impl AssistSocket {
 
     /// Open the socket if it isn't open, whatever the list holds. The first
     /// add calls it before it saves, under the registry's write lock. A path
-    /// too long for a socket leaves it closed.
+    /// too long for a socket, or a cancelled daemon, leaves it closed.
     pub async fn open(&mut self) -> Result<(), ServerError> {
-        if self.server.is_none() && !too_long(&self.path) {
+        if self.server.is_none() && !too_long(&self.path) && !self.cancel.is_cancelled() {
             let server = IpcServer::start_with(
                 &self.path,
                 self.limits,
@@ -805,5 +805,22 @@ mod tests {
             "a new hello is refused: {removed}"
         );
         socket.shutdown().await;
+    }
+
+    /// A request still running after shutdown must not bind the socket again.
+    #[tokio::test]
+    async fn an_open_after_shutdown_leaves_the_socket_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_registry, mut socket, cancel, _id, _token) = open_with_one(dir.path()).await;
+        let path = dir.path().join(ASSIST_SOCKET_NAME);
+        assert!(path.exists(), "open while the list holds an assistant");
+
+        cancel.cancel();
+        socket.shutdown().await;
+        assert!(!path.exists());
+        socket.open().await.unwrap();
+        socket.sync().await.unwrap();
+        assert!(!socket.is_open(), "nothing opens once the daemon stops");
+        assert!(!path.exists(), "no socket file comes back");
     }
 }
