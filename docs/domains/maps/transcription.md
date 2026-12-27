@@ -2,11 +2,12 @@
 
 **Status:** Decided 2026-09-17, revised 2026-09-21, revised 2026-10-05, revised 2026-12-10
 **Owns:** Turning a stored audio segment into text, and having a working model to do it with.
-**Code:** `chronicle-daemon/crates/transcription/src/lib.rs` and `chronicle-daemon/src/provisioning.rs`
+**Code:** `chronicle-daemon/crates/transcription/src/lib.rs`, `chronicle-daemon/crates/transcription/src/whisper_log.rs` and `chronicle-daemon/src/provisioning.rs`
 
 ## Boundary
 
 - inside: running whisper over decoded PCM — `chronicle-daemon/crates/transcription/src/lib.rs` — `TranscriptionEngine`
+- inside: routing whisper.cpp and ggml log lines into the daemon's logger — `chronicle-daemon/crates/transcription/src/whisper_log.rs` — `WhisperLine`
 - inside: decoding a stored Ogg/Opus segment to mono PCM at a chosen rate, 16 kHz for whisper — `chronicle-daemon/crates/transcription/src/lib.rs` — `decode_opus_mono`
 - inside: which model variants exist and where they live on disk — `chronicle-daemon/crates/transcription/src/lib.rs` — `model_path`
 - inside: acquiring and verifying a model file — `chronicle-daemon/src/provisioning.rs` — `download_model`
@@ -24,6 +25,8 @@
 ## Owned Files
 
 - chronicle-daemon/crates/transcription/src/lib.rs
+- chronicle-daemon/crates/transcription/src/test_log.rs
+- chronicle-daemon/crates/transcription/src/whisper_log.rs
 - chronicle-daemon/src/provisioning.rs
 
 ## Depends On

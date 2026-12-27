@@ -7,7 +7,7 @@ description = "Whisper.cpp transcription engine + Opus decode for captured audio
 license = "MIT"
 
 [dependencies]
-whisper-rs = { version = "0.14", default-features = false }
+whisper-rs = { version = "0.14", default-features = false, features = ["raw-api"] }
 opus = "0.3"
 ogg = "0.9"
 log = "0.4"
@@ -20,6 +20,7 @@ metal = ["whisper-rs/metal"]
 cpu = []
 
 [dev-dependencies]
+env_filter = "1"
 # data_root, so the real-model tests and the example find models where the daemon puts them.
 chronicle-storage = { path = "../storage" }
 tempfile = "3"

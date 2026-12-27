@@ -21,6 +21,10 @@
     reason = "the guard covers the daemon only; a library crate limits its own per-item lines (ADR-029)"
 )]
 
+#[cfg(test)]
+mod test_log;
+mod whisper_log;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 
