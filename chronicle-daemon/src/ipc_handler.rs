@@ -875,6 +875,7 @@ impl RequestHandler for DaemonHandler {
                         },
                         transcription: self.transcription_status.stats(self.storage.base_dir()),
                         permissions: (**self.permissions.load()).clone(),
+                        assistant_reading: None,
                     },
                 }
             }
@@ -1227,6 +1228,16 @@ impl RequestHandler for DaemonHandler {
             Request::SetRetention { days, confirmed } => tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(self.change_retention(days, confirmed))
             }),
+            Request::AssistantAdd { .. }
+            | Request::AssistantList
+            | Request::AssistantChange { .. }
+            | Request::AssistantRenew { .. }
+            | Request::AssistantRemove { .. }
+            | Request::AssistantReads { .. } => Response::Error {
+                ok: false,
+                code: chronicle_ipc::ErrorCode::InvalidRequest,
+                message: "this request is not available".to_string(),
+            },
         }
     }
 }

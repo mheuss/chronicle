@@ -367,6 +367,7 @@ mod tests {
                         storage: Default::default(),
                         transcription: Default::default(),
                         permissions: Default::default(),
+                        assistant_reading: None,
                     },
                 }
             }
@@ -573,6 +574,7 @@ mod tests {
                         storage: Default::default(),
                         transcription: Default::default(),
                         permissions: Default::default(),
+                        assistant_reading: None,
                     },
                 }
             }

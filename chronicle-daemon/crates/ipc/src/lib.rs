@@ -95,6 +95,34 @@ pub enum Request {
         days: i64,
         confirmed: bool,
     },
+    /// Add an assistant. Only this request's reply carries the token.
+    AssistantAdd {
+        name: AssistantName,
+        limits: AssistantLimitsWire,
+    },
+    /// Every assistant on the list, expired ones included.
+    AssistantList,
+    /// Replace an assistant's limits. It doesn't renew the assistant.
+    AssistantChange {
+        id: i64,
+        limits: AssistantLimitsWire,
+    },
+    /// Restart an assistant's 30 days.
+    AssistantRenew {
+        id: i64,
+    },
+    AssistantRemove {
+        id: i64,
+    },
+    /// Read-log entries, newest first, at most 200. `before` is the last
+    /// entry of the previous page. `id` keeps one assistant's entries.
+    AssistantReads {
+        #[serde(default)]
+        id: Option<i64>,
+        #[serde(default)]
+        before: Option<ReadCursor>,
+        limit: u32,
+    },
 }
 
 /// The first message on every connection. Carries the shared secret.
@@ -144,6 +172,22 @@ pub enum ErrorCode {
     /// `prepare_playback`, `prepare_playback_range`, `get_screen_timeline` and
     /// `get_frames` send a fixed message and log the cause.
     InvalidRequest,
+    /// An assistant add or change switched off both screen text and transcripts.
+    NoSource,
+    /// `max_age_days` is outside 1 to 3,650.
+    BadLimits,
+    /// The name is empty, longer than 64 characters, or holds a refused character.
+    BadName,
+    /// An assistant on the list has this name, compared without regard to case.
+    NameTaken,
+    /// The list already holds 16 assistants.
+    TooManyAssistants,
+    /// No assistant on the list has this id.
+    UnknownAssistant,
+    /// The assistants' socket didn't open, so nothing was added.
+    AssistSocketFailed,
+    /// The assistant list didn't load from the database.
+    AssistantsUnavailable,
 }
 
 /// Current microphone capture state, reported to the UI.
@@ -299,6 +343,38 @@ pub enum Response {
         /// Set when the period is shorter and was not confirmed.
         needs_confirmation: Option<RetentionLoss>,
     },
+    /// The new assistant's id and token. No other reply carries a token.
+    #[serde(rename = "assistant_add")]
+    AssistantAdded {
+        ok: bool,
+        id: i64,
+        token: AssistantToken,
+    },
+    AssistantList {
+        ok: bool,
+        assistants: Vec<AssistantInfo>,
+        /// Whether `assist.sock` is open. Additive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        socket_open: Option<bool>,
+    },
+    #[serde(rename = "assistant_change")]
+    AssistantLimitsStored {
+        ok: bool,
+        limits: AssistantLimitsWire,
+    },
+    #[serde(rename = "assistant_renew")]
+    AssistantRenewed {
+        ok: bool,
+        expires_at_ms: i64,
+    },
+    #[serde(rename = "assistant_remove")]
+    AssistantRemoved {
+        ok: bool,
+    },
+    AssistantReads {
+        ok: bool,
+        entries: Vec<AssistantReadEntry>,
+    },
     Error {
         ok: bool,
         code: ErrorCode,
@@ -329,6 +405,9 @@ pub struct StatusData {
     /// decodes that to all-`Unavailable`. The Swift UI decodes it to nil.
     #[serde(default)]
     pub permissions: PermissionsStats,
+    /// Additive. Left out until an assistant read has started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_reading: Option<AssistantReading>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -721,6 +800,124 @@ pub enum SearchFilter {
     AudioOnly,
 }
 
+/// An assistant's name on the wire. `Debug` leaves the text out.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AssistantName(String);
+
+impl AssistantName {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AssistantName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AssistantName(…)")
+    }
+}
+
+/// An assistant's token, sent once in the add reply. `Debug` prints `chra_…`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AssistantToken(String);
+
+impl AssistantToken {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AssistantToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("chra_…")
+    }
+}
+
+/// A read-log query on the wire. `Debug` leaves the text out.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ReadQuery(String);
+
+impl ReadQuery {
+    pub fn new(query: impl Into<String>) -> Self {
+        Self(query.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ReadQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadQuery(…)")
+    }
+}
+
+/// What an assistant may read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssistantLimitsWire {
+    /// `None` reads everything Chronicle keeps.
+    pub max_age_days: Option<u32>,
+    pub screen: bool,
+    pub audio: bool,
+    pub allow_locked: bool,
+}
+
+/// The `(at, id)` of the last entry on a read-log page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadCursor {
+    pub at_ms: i64,
+    pub id: i64,
+}
+
+/// One assistant on the list. It never carries the token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssistantInfo {
+    pub id: i64,
+    pub name: AssistantName,
+    pub limits: AssistantLimitsWire,
+    pub added_at_ms: i64,
+    pub last_used_at_ms: Option<i64>,
+    pub expires_at_ms: i64,
+    pub expired: bool,
+}
+
+/// One read-log entry. It holds no captured text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssistantReadEntry {
+    pub id: i64,
+    pub assistant_id: i64,
+    pub at_ms: i64,
+    pub tool: String,
+    pub query: Option<ReadQuery>,
+    pub result_count: u32,
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    pub tokens: u32,
+}
+
+/// The assistant whose read runs now, or that read last. `reading` is true
+/// while a read holds the slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssistantReading {
+    pub id: i64,
+    pub name: AssistantName,
+    /// When the last read ended. Left out until one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_at_ms: Option<i64>,
+    pub reading: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Handler trait
 // ---------------------------------------------------------------------------
@@ -836,6 +1033,7 @@ mod tests {
                     microphone: PermissionState::Denied,
                     microphone_checked_at_ms: Some(6),
                 },
+                assistant_reading: None,
             },
         };
         let json = serde_json::to_string(&resp).unwrap();
@@ -884,6 +1082,7 @@ mod tests {
                 storage: StorageStats::default(),
                 transcription: TranscriptionStats::default(),
                 permissions: PermissionsStats::default(),
+                assistant_reading: None,
             },
         };
         let json = serde_json::to_string(&resp).unwrap();
@@ -1761,6 +1960,7 @@ mod tests {
                 storage: StorageStats::default(),
                 transcription: TranscriptionStats::default(),
                 permissions: PermissionsStats::default(),
+                assistant_reading: None,
             },
         };
         let json = serde_json::to_string(&resp).unwrap();
@@ -1880,6 +2080,7 @@ mod tests {
                 storage: StorageStats::default(),
                 transcription: TranscriptionStats::default(),
                 permissions: PermissionsStats::default(),
+                assistant_reading: None,
             },
         };
         let value: serde_json::Value =
@@ -1899,5 +2100,284 @@ mod tests {
         assert_eq!(value["type"], "set_whisper_model");
         assert_eq!(value["ok"], true);
         assert_eq!(value["status"]["state"], "missing");
+    }
+
+    fn some_limits() -> AssistantLimitsWire {
+        AssistantLimitsWire {
+            max_age_days: Some(7),
+            screen: true,
+            audio: false,
+            allow_locked: false,
+        }
+    }
+
+    fn bare_status() -> StatusData {
+        StatusData {
+            uptime_secs: 1,
+            version: "v".to_string(),
+            capture: CaptureStats::default(),
+            ocr: OcrStats::default(),
+            audio: AudioStats::default(),
+            storage: StorageStats::default(),
+            transcription: TranscriptionStats::default(),
+            permissions: PermissionsStats::default(),
+            assistant_reading: None,
+        }
+    }
+
+    #[test]
+    fn assistant_requests_use_their_wire_names() {
+        let limits = r#"{"max_age_days":7,"screen":true,"audio":false,"allow_locked":false}"#;
+        let cases = [
+            (
+                Request::AssistantAdd {
+                    name: AssistantName::new("Helper"),
+                    limits: some_limits(),
+                },
+                format!(r#"{{"type":"assistant_add","name":"Helper","limits":{limits}}}"#),
+            ),
+            (
+                Request::AssistantList,
+                r#"{"type":"assistant_list"}"#.to_string(),
+            ),
+            (
+                Request::AssistantChange {
+                    id: 3,
+                    limits: some_limits(),
+                },
+                format!(r#"{{"type":"assistant_change","id":3,"limits":{limits}}}"#),
+            ),
+            (
+                Request::AssistantRenew { id: 3 },
+                r#"{"type":"assistant_renew","id":3}"#.to_string(),
+            ),
+            (
+                Request::AssistantRemove { id: 3 },
+                r#"{"type":"assistant_remove","id":3}"#.to_string(),
+            ),
+            (
+                Request::AssistantReads {
+                    id: Some(3),
+                    before: Some(ReadCursor { at_ms: 9, id: 4 }),
+                    limit: 50,
+                },
+                r#"{"type":"assistant_reads","id":3,"before":{"at_ms":9,"id":4},"limit":50}"#
+                    .to_string(),
+            ),
+        ];
+        for (req, json) in cases {
+            assert_eq!(serde_json::to_string(&req).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), req);
+        }
+    }
+
+    #[test]
+    fn assistant_reads_decodes_without_an_id_or_a_cursor() {
+        let req: Request =
+            serde_json::from_str(r#"{"type":"assistant_reads","limit":200}"#).unwrap();
+        assert_eq!(
+            req,
+            Request::AssistantReads {
+                id: None,
+                before: None,
+                limit: 200
+            }
+        );
+    }
+
+    #[test]
+    fn assistant_replies_use_their_wire_names() {
+        let token = format!("chra_{}", "A".repeat(43));
+        let limits = serde_json::json!(
+            {"max_age_days": 7, "screen": true, "audio": false, "allow_locked": false}
+        );
+        let cases = [
+            (
+                Response::AssistantAdded {
+                    ok: true,
+                    id: 1,
+                    token: AssistantToken::new(token.clone()),
+                },
+                serde_json::json!({"type": "assistant_add", "ok": true, "id": 1, "token": token}),
+            ),
+            (
+                Response::AssistantList {
+                    ok: true,
+                    assistants: vec![AssistantInfo {
+                        id: 1,
+                        name: AssistantName::new("Helper"),
+                        limits: some_limits(),
+                        added_at_ms: 10,
+                        last_used_at_ms: None,
+                        expires_at_ms: 20,
+                        expired: false,
+                    }],
+                    socket_open: Some(true),
+                },
+                serde_json::json!({"type": "assistant_list", "ok": true, "assistants": [{
+                    "id": 1, "name": "Helper", "limits": limits, "added_at_ms": 10,
+                    "last_used_at_ms": null, "expires_at_ms": 20, "expired": false
+                }], "socket_open": true}),
+            ),
+            (
+                Response::AssistantLimitsStored {
+                    ok: true,
+                    limits: some_limits(),
+                },
+                serde_json::json!({"type": "assistant_change", "ok": true, "limits": limits}),
+            ),
+            (
+                Response::AssistantRenewed {
+                    ok: true,
+                    expires_at_ms: 30,
+                },
+                serde_json::json!({"type": "assistant_renew", "ok": true, "expires_at_ms": 30}),
+            ),
+            (
+                Response::AssistantRemoved { ok: true },
+                serde_json::json!({"type": "assistant_remove", "ok": true}),
+            ),
+            (
+                Response::AssistantReads {
+                    ok: true,
+                    entries: vec![AssistantReadEntry {
+                        id: 5,
+                        assistant_id: 1,
+                        at_ms: 40,
+                        tool: "search".into(),
+                        query: Some(ReadQuery::new("budget")),
+                        result_count: 2,
+                        from_ms: Some(1),
+                        to_ms: Some(2),
+                        tokens: 12,
+                    }],
+                },
+                serde_json::json!({"type": "assistant_reads", "ok": true, "entries": [{
+                    "id": 5, "assistant_id": 1, "at_ms": 40, "tool": "search",
+                    "query": "budget", "result_count": 2, "from_ms": 1, "to_ms": 2,
+                    "tokens": 12
+                }]}),
+            ),
+        ];
+        for (resp, want) in cases {
+            let got = serde_json::to_value(&resp).unwrap();
+            assert_eq!(got, want);
+            assert_eq!(serde_json::from_value::<Response>(got).unwrap(), resp);
+        }
+    }
+
+    #[test]
+    fn assistant_error_codes_use_their_wire_names() {
+        for (code, word) in [
+            (ErrorCode::NoSource, "no_source"),
+            (ErrorCode::BadLimits, "bad_limits"),
+            (ErrorCode::BadName, "bad_name"),
+            (ErrorCode::NameTaken, "name_taken"),
+            (ErrorCode::TooManyAssistants, "too_many_assistants"),
+            (ErrorCode::UnknownAssistant, "unknown_assistant"),
+            (ErrorCode::AssistSocketFailed, "assist_socket_failed"),
+            (ErrorCode::AssistantsUnavailable, "assistants_unavailable"),
+        ] {
+            assert_eq!(serde_json::to_value(code).unwrap(), word);
+            assert_eq!(
+                serde_json::from_value::<ErrorCode>(word.into()).unwrap(),
+                code
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_debug_leaves_out_the_token_the_name_and_the_query() {
+        let token = format!("chra_{}", "Q".repeat(43));
+        let shown = format!(
+            "{:?}",
+            Response::AssistantAdded {
+                ok: true,
+                id: 1,
+                token: AssistantToken::new(token.clone()),
+            }
+        );
+        assert!(!shown.contains(&token), "{shown}");
+        assert!(shown.contains("chra_…"), "{shown}");
+
+        let shown = format!(
+            "{:?}",
+            Request::AssistantAdd {
+                name: AssistantName::new("Hidden Helper"),
+                limits: some_limits(),
+            }
+        );
+        assert!(!shown.contains("Hidden Helper"), "{shown}");
+
+        let shown = format!(
+            "{:?}",
+            AssistantReading {
+                id: 1,
+                name: AssistantName::new("Hidden Helper"),
+                last_read_at_ms: Some(5),
+                reading: false,
+            }
+        );
+        assert!(!shown.contains("Hidden Helper"), "{shown}");
+
+        let shown = format!(
+            "{:?}",
+            AssistantReadEntry {
+                id: 5,
+                assistant_id: 1,
+                at_ms: 40,
+                tool: "search".into(),
+                query: Some(ReadQuery::new("private words")),
+                result_count: 0,
+                from_ms: None,
+                to_ms: None,
+                tokens: 1,
+            }
+        );
+        assert!(!shown.contains("private words"), "{shown}");
+    }
+
+    #[test]
+    fn assistant_reading_block_is_sent_only_when_set() {
+        let mut data = bare_status();
+        let v = serde_json::to_value(&data).unwrap();
+        assert!(v.get("assistant_reading").is_none(), "{v}");
+
+        data.assistant_reading = Some(AssistantReading {
+            id: 2,
+            name: AssistantName::new("Helper"),
+            last_read_at_ms: None,
+            reading: true,
+        });
+        let v = serde_json::to_value(&data).unwrap();
+        assert_eq!(
+            v["assistant_reading"],
+            serde_json::json!({"id": 2, "name": "Helper", "reading": true}),
+            "a first read that still runs has no end time"
+        );
+        assert_eq!(serde_json::from_value::<StatusData>(v).unwrap(), data);
+
+        data.assistant_reading = Some(AssistantReading {
+            id: 2,
+            name: AssistantName::new("Helper"),
+            last_read_at_ms: Some(1_700_000_000_000),
+            reading: false,
+        });
+        let v = serde_json::to_value(&data).unwrap();
+        assert_eq!(
+            v["assistant_reading"],
+            serde_json::json!({
+                "id": 2, "name": "Helper", "last_read_at_ms": 1_700_000_000_000_i64,
+                "reading": false
+            })
+        );
+        assert_eq!(serde_json::from_value::<StatusData>(v).unwrap(), data);
+    }
+
+    #[test]
+    fn assistant_reading_block_absent_still_decodes() {
+        let json = r#"{"uptime_secs":1,"version":"v","capture":{"state":"running","active_displays":1,"frames_captured":0,"frames_dropped":0,"frames_processed":0,"frames_failed":0,"paused":false},"ocr":{"enqueued":0,"dropped":0},"audio":{"segments_persisted":0,"transcription_enqueued":0,"transcription_dropped":0,"mic_state":"off"},"storage":{"db_size_bytes":0,"total_disk_usage_bytes":0,"screenshot_count":0,"audio_segment_count":0,"oldest_entry_ms":null,"retention":null,"media_served":0,"media_absent":0},"transcription":{"state":"missing","variant":"base","loaded_variant":null,"error":null,"download_bytes":null,"download_total_bytes":null,"models":[]}}"#;
+        let data: StatusData = serde_json::from_str(json).unwrap();
+        assert_eq!(data.assistant_reading, None);
     }
 }

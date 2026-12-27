@@ -907,6 +907,7 @@ mod tests {
                         storage: StorageStats::default(),
                         transcription: TranscriptionStats::default(),
                         permissions: crate::PermissionsStats::default(),
+                        assistant_reading: None,
                     },
                 },
                 Request::SetMicEnabled { .. } => Response::SetMicEnabled {
@@ -970,6 +971,12 @@ mod tests {
                     retention: Some(crate::Retention::Days { value: 90 }),
                     needs_confirmation: None,
                 },
+                Request::AssistantAdd { .. }
+                | Request::AssistantList
+                | Request::AssistantChange { .. }
+                | Request::AssistantRenew { .. }
+                | Request::AssistantRemove { .. }
+                | Request::AssistantReads { .. } => Response::AssistantRemoved { ok: true },
             }
         }
     }
@@ -2402,5 +2409,84 @@ mod tests {
         let line = bad_request_line(&err);
         assert!(!line.contains("words_from_the_request"), "{line}");
         assert_eq!(line, "ipc.sock request not understood: Data");
+    }
+
+    #[test]
+    fn a_request_that_fails_to_parse_logs_a_fixed_class() {
+        let name_as_id = r#"{"type":"assistant_renew","id":"Secret Helper"}"#;
+        let number_as_name = r#"{"type":"assistant_add","name":123456,"limits":{"max_age_days":null,"screen":true,"audio":true,"allow_locked":false}}"#;
+        for (text, quoted) in [(name_as_id, "Secret Helper"), (number_as_name, "123456")] {
+            let err = serde_json::from_str::<Request>(text).unwrap_err();
+            assert!(
+                err.to_string().contains(quoted),
+                "serde quotes the value: {err}"
+            );
+            assert_eq!(
+                bad_request_line(&err),
+                "ipc.sock request not understood: Data",
+                "{text}"
+            );
+        }
+        let cut_off = r#"{"type":"assistant_add","name":"#;
+        let err = serde_json::from_str::<Request>(cut_off).unwrap_err();
+        assert_eq!(
+            bad_request_line(&err),
+            "ipc.sock request not understood: Eof"
+        );
+    }
+
+    /// Every record logged in this test binary, formatted. A test finds its
+    /// own records by a marker no other test logs.
+    struct CapturedLog(std::sync::Mutex<Vec<String>>);
+
+    impl log::Log for CapturedLog {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            let line = record.args().to_string();
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+        }
+
+        fn flush(&self) {}
+    }
+
+    static CAPTURED: CapturedLog = CapturedLog(std::sync::Mutex::new(Vec::new()));
+
+    /// Installs `CAPTURED` as the logger, once per test binary.
+    fn captured_log() -> &'static std::sync::Mutex<Vec<String>> {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&CAPTURED).expect("no other logger in this test binary");
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+        &CAPTURED.0
+    }
+
+    #[test]
+    fn a_wrongly_typed_name_is_logged_without_its_value() {
+        let records = captured_log();
+        let protocol = AppProtocol {
+            handler: MockHandler,
+            authenticator: Arc::new(FixedSecret("s".into())),
+            bad_request_log: LogLimiter::new(),
+        };
+        let marker = "Marker-7f3a Helper";
+        let line = format!(r#"{{"type":"assistant_renew","id":"{marker}"}}"#);
+
+        let reply: serde_json::Value =
+            serde_json::from_slice(&protocol.reply(line.as_bytes())).unwrap();
+
+        assert_eq!(reply["code"], "invalid_request");
+        let records = records.lock().unwrap_or_else(|e| e.into_inner());
+        let ours: Vec<&String> = records.iter().filter(|r| r.contains("7f3a")).collect();
+        assert!(ours.is_empty(), "a log line holds the value: {ours:?}");
+        assert!(
+            records
+                .iter()
+                .any(|r| r == "ipc.sock request not understood: Data"),
+            "the fixed class is logged: {records:?}"
+        );
     }
 }

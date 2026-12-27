@@ -653,6 +653,17 @@ struct CodableTests {
                 "new transcription block ignored, not a decode failure")
     }
 
+    @Test("Today's StatusData ignores the assistant_reading block")
+    func statusIgnoresTheAssistantReadingBlock() throws {
+        let json = """
+        {"type":"status","ok":true,"data":{"uptime_secs":5,"version":"0.1.0",
+         "assistant_reading":{"id":2,"name":"Helper","last_read_at_ms":1700000000000,
+         "reading":true}}}
+        """
+        let resp = try decodeStatus(json)
+        #expect(resp.data.version == "0.1.0", "the new block is skipped, not a decode failure")
+    }
+
     @Test("SetWhisperModelResponse decodes the accept reply")
     func setWhisperModelResponseDecodes() throws {
         // The reply carries the whole transcription block, not just a flag —
