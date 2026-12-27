@@ -166,6 +166,12 @@ loop gets one line of JSON back (ADR-023). The child is the daemon binary, run w
 Apple's Vision framework sometimes hangs forever. A hung call blocks every
 later one in its process. A child can be killed.
 
+A screenshot wider than the strip limit is read in overlapping full-height
+strips, one Vision call each (CHR-253). Vision found almost no text under 14 pt
+in a full 3440x1440 picture. `chronicle-ocr` joins lines that two strips both
+read at a seam, so the worker still sends one reply per screenshot. A failed
+strip fails the whole screenshot.
+
 - **Limits:** a worker gets 5 minutes per image until its first text reply, then
   60 s. The first Vision call after an install takes about 27 s. It took 38 to
   91 s when two workers started together, as live OCR and the OCR backfill can. A

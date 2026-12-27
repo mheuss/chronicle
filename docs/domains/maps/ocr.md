@@ -9,6 +9,7 @@
 - inside: splitting a wide picture into overlapping strips — `chronicle-daemon/crates/ocr/src/strips.rs` — `plan`
 - inside: joining the lines that overlapping strips read near a seam — `chronicle-daemon/crates/ocr/src/stitch.rs` — `Line`
 - inside: extracting text from image bytes — `chronicle-daemon/crates/ocr/src/lib.rs` — `extract_text_from_bytes`
+- inside: reading a picture as lines with their boxes, for measuring — `chronicle-daemon/crates/ocr/src/lib.rs` — `read_with`
 - inside: the vocabulary for an extraction failure — `chronicle-daemon/crates/ocr/src/lib.rs` — `OcrError`
 - outside: deciding which images get extracted and when — `chronicle-daemon/src/pipeline.rs` — `ocr_loop`
 - outside: running extraction in a child process and killing one that hangs — `chronicle-daemon/src/ocr_worker.rs` — `OcrClient`
