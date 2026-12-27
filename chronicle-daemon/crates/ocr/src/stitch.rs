@@ -60,8 +60,8 @@ pub struct Rules {
     pub shortest_run: usize,
     /// How far apart an anchor's two places may be, in characters.
     pub position_tolerance: f64,
-    /// Both sides are kept, with no rule tried, when one box is more than
-    /// this many times as tall as the other.
+    /// When one box is more than this many times as tall as the other, both
+    /// sides are kept and no rule is tried.
     pub height_ratio: f64,
 }
 
