@@ -58,6 +58,7 @@ impl LimitedLog {
 
     /// `failed`, and returns whether the limiter admitted `line` at `level`.
     /// It says what the limiter decided, not whether a backend stored it.
+    #[must_use]
     pub(crate) fn failed_admitted(&self, level: log::Level, line: fmt::Arguments<'_>) -> bool {
         let now = Instant::now();
         let logged = {
