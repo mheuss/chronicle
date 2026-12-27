@@ -60,8 +60,8 @@ pub struct Rules {
     pub shortest_run: usize,
     /// How far apart an anchor's two places may be, in characters.
     pub position_tolerance: f64,
-    /// How many times taller one box may be than the other for Drop to drop
-    /// one of them.
+    /// Drop keeps both boxes when one is more than this many times as tall as
+    /// the other.
     pub height_ratio: f64,
 }
 
@@ -306,8 +306,8 @@ fn anchor(left: &Side, right: &Side, rules: &Rules) -> Option<Anchor> {
 /// Joins the lines that overlapping strips read near each seam. `reads[i]` are
 /// the lines of `strips[i]`. Each strip may overlap only its neighbors. Lines
 /// that reach into no overlap pass through unchanged. The result always runs
-/// top to bottom, then left to right, so a one-strip picture that should keep
-/// Vision's order doesn't call this.
+/// top to bottom, then left to right. Don't call this for a one-strip
+/// picture, which should keep Vision's order.
 pub fn stitch(strips: &[Strip], reads: Vec<Vec<Line>>, rules: &Rules) -> Vec<Line> {
     assert_eq!(strips.len(), reads.len(), "one read per strip");
     let mut per_strip = parts(strips, reads, rules).into_iter();
@@ -1003,9 +1003,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_short_line_under_a_much_taller_one_is_not_dropped() {
-        // The two boxes share 7 px of height, more than half of 12, so they
-        // are on one row. The heading is more than twice as tall, so it is
-        // not a second reading of the small line.
+        // The two boxes share 7 px of height. That is more than half of 12,
+        // so they are on one row. The heading is more than twice as tall, so
+        // it is not a second reading of the small line.
         let heading = Line {
             text: "Heading".into(),
             rect: Rect {

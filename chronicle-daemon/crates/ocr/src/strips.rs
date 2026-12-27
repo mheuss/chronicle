@@ -1,8 +1,9 @@
 //! Splits a wide picture into overlapping full-height strips (CHR-253).
 
 /// How wide a strip may be, and how far neighbors overlap, in pixels. The
-/// stitcher needs each strip to overlap only its neighbors, so the overlap
-/// may not be more than the step between strips.
+/// stitcher needs each strip to overlap only its neighbors, so no strip may
+/// reach the one after next. `plan` doesn't check that, so each layout in use
+/// is tested for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     pub limit: u32,
