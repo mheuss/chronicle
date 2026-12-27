@@ -258,6 +258,18 @@ mod tests {
                 "{rust_log}"
             );
         }
+        let logger = Filtered {
+            filter: build_filter(Some("debug"), crate::DEFAULT_LOG_FILTER),
+            inner: Levels::default(),
+        };
+        let at = |level| {
+            log::Metadata::builder()
+                .level(level)
+                .target(chronicle_transcription::WHISPER_TARGET)
+                .build()
+        };
+        assert!(!log::Log::enabled(&logger, &at(log::Level::Debug)));
+        assert!(log::Log::enabled(&logger, &at(log::Level::Info)));
     }
 
     #[test]
@@ -274,6 +286,7 @@ mod tests {
         assert!(!enabled(None, log::Level::Info));
         assert!(!enabled(Some("error"), log::Level::Warn));
         assert!(enabled(Some("error"), log::Level::Error));
+        assert!(enabled(Some("whisper_cpp=debug"), log::Level::Info));
         assert!(enabled(Some("whisper_cpp=debug"), log::Level::Debug));
     }
 
