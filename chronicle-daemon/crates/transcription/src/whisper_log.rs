@@ -287,11 +287,13 @@ fn take_capture() -> Option<Capture> {
         .flatten()
 }
 
-/// Closes this thread's capture on drop.
+/// Closes this thread's capture on drop. Not `Send`: dropped on another
+/// thread, it would close that thread's capture.
 pub(crate) struct CaptureGuard {
     latch: &'static Latch,
     clock: fn() -> u64,
     done: bool,
+    _thread_bound: std::marker::PhantomData<*const ()>,
 }
 
 fn open_with(latch: &'static Latch, clock: fn() -> u64) -> CaptureGuard {
@@ -304,6 +306,7 @@ fn open_with(latch: &'static Latch, clock: fn() -> u64) -> CaptureGuard {
         latch,
         clock,
         done: false,
+        _thread_bound: std::marker::PhantomData,
     }
 }
 
@@ -328,12 +331,12 @@ impl Drop for CaptureGuard {
             return;
         };
         let (lines, alerts) = capture.into_direct();
-        let (latch, now_ms) = (self.latch, (self.clock)());
+        let (latch, clock) = (self.latch, self.clock);
         if std::thread::panicking() {
             // A second panic during unwinding would abort the process.
-            guarded(|| direct_burst(latch, now_ms, lines, alerts));
+            guarded(|| direct_burst(latch, clock(), lines, alerts));
         } else {
-            direct_burst(latch, now_ms, lines, alerts);
+            direct_burst(latch, clock(), lines, alerts);
         }
     }
 }
@@ -531,8 +534,32 @@ mod tests {
         let mut capture = Capture::default();
         capture.push(error("first"));
         capture.push(info("late"));
+        capture.push(warn("late w"));
         let attached = capture.into_attached();
-        assert!(attached.lines.iter().all(|l| l.text != "late"));
+        assert!(
+            attached
+                .lines
+                .iter()
+                .all(|l| l.text != "late" && l.text != "late w")
+        );
+    }
+
+    #[test]
+    fn more_counts_the_warn_and_error_lines_left_out() {
+        let mut capture = Capture::default();
+        capture.push(warn("w1"));
+        capture.push(warn("w2"));
+        capture.push(error("e1"));
+        for i in 0..3 {
+            capture.push(warn(&format!("late w{i}")));
+        }
+        for i in 2..7 {
+            capture.push(error(&format!("e{i}")));
+        }
+        let attached = capture.into_attached();
+        let texts: Vec<_> = attached.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["w1", "w2", "e1", "e2", "e3", "e4"]);
+        assert_eq!(attached.more, 5);
     }
 
     #[test]
@@ -564,8 +591,26 @@ mod tests {
         route(error("e"), leaked_latch(), 0);
         let attached = guard.into_attached();
         assert_eq!(attached.lines.len(), 2);
+        assert_eq!(attached.more, 0);
         let lines = log.take();
         assert!(lines.iter().all(|l| l.level > Level::Warn), "{lines:#?}");
+    }
+
+    #[test]
+    fn route_logs_info_at_once_and_keeps_it_as_context() {
+        let log = crate::test_log::start(None);
+        let guard = open_with(leaked_latch(), fixed_clock);
+        route(info("cause"), leaked_latch(), 0);
+        route(error("e"), leaked_latch(), 0);
+        let attached = guard.into_attached();
+        let texts: Vec<_> = attached.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["cause", "e"]);
+        let lines = log.take();
+        assert_eq!(
+            crate::test_log::matching(&lines, Level::Info, "cause").len(),
+            1,
+            "{lines:#?}"
+        );
     }
 
     #[test]
