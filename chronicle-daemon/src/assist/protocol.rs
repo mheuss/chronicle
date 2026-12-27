@@ -5,7 +5,9 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use chronicle_ipc::assist::{AssistErrorCode, AssistHello, AssistReply, AssistRequest, WhoamiData};
-use chronicle_ipc::{HelloAck, HelloTag, HelloVerdict, LineProtocol, LogLimiter};
+use chronicle_ipc::{
+    CancellationToken, HelloAck, HelloTag, HelloVerdict, LineProtocol, LogLimiter,
+};
 use serde_json::error::Category;
 
 use super::layer::{AssistRead, Layer};
@@ -31,6 +33,9 @@ pub struct AssistProtocol {
     hello_log: std::sync::Mutex<HashMap<i64, LogLimiter>>,
     /// Runs the reads, one at a time.
     layer: Arc<Layer>,
+    /// One token for each assistant that has connected since it was last
+    /// closed. Cancelling it closes that assistant's connections.
+    closers: std::sync::Mutex<HashMap<i64, CancellationToken>>,
     #[cfg(test)]
     test_reads: std::sync::Mutex<HashMap<i64, Arc<dyn AssistRead>>>,
 }
@@ -43,9 +48,31 @@ impl AssistProtocol {
             warn_log: LogLimiter::new(),
             hello_log: std::sync::Mutex::new(HashMap::new()),
             layer,
+            closers: std::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             test_reads: std::sync::Mutex::default(),
         }
+    }
+
+    /// Close assistant `id`'s connections. A connection's running request
+    /// finishes first.
+    pub fn close(&self, id: i64) {
+        let token = self
+            .closers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    #[cfg(test)]
+    fn holds_a_closer_for(&self, id: i64) -> bool {
+        self.closers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&id)
     }
 
     #[cfg(test)]
@@ -151,6 +178,24 @@ impl LineProtocol for AssistProtocol {
                 }
             }
         }
+    }
+
+    /// The token comes first and the list check second. A removal that
+    /// lands between the hello and this call then closes the connection
+    /// here, since the removal's own close ran before this token existed.
+    fn peer_closer(&self, peer: &i64) -> Option<CancellationToken> {
+        let token = self
+            .closers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(*peer)
+            .or_default()
+            .clone();
+        if !self.registry.by_id(*peer).is_some_and(|e| e.on_list()) {
+            self.close(*peer);
+            token.cancel();
+        }
+        Some(token)
     }
 
     fn handle_line(&self, peer: &Self::Peer, line: &[u8]) -> impl Future<Output = Vec<u8>> + Send {
@@ -513,6 +558,46 @@ mod read_tests {
         let whoami = protocol.handle_line(&peer, br#"{"type":"whoami"}"#).await;
         assert_eq!(code(&whoami).as_deref(), Some("removed"));
     }
+
+    #[tokio::test]
+    async fn a_close_cancels_the_assistants_token_and_drops_it() {
+        let setup = Setup::new().await;
+        let (id, token) = testing::add(&setup.storage, "Helper", NOON_MS, ALL).await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let peer = hello_peer(&protocol, &token);
+        let closer = protocol.peer_closer(&peer).unwrap();
+        assert!(
+            !closer.is_cancelled(),
+            "an assistant on the list stays open"
+        );
+        assert!(protocol.holds_a_closer_for(id));
+        let second = protocol.peer_closer(&peer).unwrap();
+        h.remove(id).await;
+        protocol.close(id);
+        assert!(
+            closer.is_cancelled() && second.is_cancelled(),
+            "one token for both"
+        );
+        assert!(!protocol.holds_a_closer_for(id), "no entry is left");
+    }
+
+    #[tokio::test]
+    async fn a_removal_between_the_hello_and_the_closer_still_closes() {
+        let setup = Setup::new().await;
+        let (id, token) = testing::add(&setup.storage, "Helper", NOON_MS, ALL).await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let peer = hello_peer(&protocol, &token);
+        h.remove(id).await;
+        protocol.close(id);
+        let closer = protocol.peer_closer(&peer).unwrap();
+        assert!(
+            closer.is_cancelled(),
+            "the list check in peer_closer closes it"
+        );
+        assert!(!protocol.holds_a_closer_for(id), "no entry is left");
+    }
 }
 
 #[cfg(test)]
@@ -781,8 +866,8 @@ mod tests {
         assert_eq!(whoami(&protocol, id).await["code"], "removed");
     }
 
-    /// An open connection keeps only its peer id, so `handle_line` with A's id
-    /// stands for A's connection.
+    /// A request carries only the peer id, so `handle_line` with A's id
+    /// stands for a request on A's connection.
     #[tokio::test]
     async fn a_pruned_assistants_connection_never_passes_as_the_next_one() {
         use chronicle_storage::assistants::AssistPruneStats;

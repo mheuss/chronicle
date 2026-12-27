@@ -147,6 +147,14 @@ pub trait LineProtocol: Send + Sync + 'static {
     /// Runs once for each accepted connection, before its first request.
     fn on_connect(&self, _peer: &Self::Peer) {}
 
+    /// A token that closes this peer's connections when it is cancelled. The
+    /// server asks once a connection has its slot, before the ack. With
+    /// `None`, nothing closes the connection early for its peer. The other
+    /// limits still apply.
+    fn peer_closer(&self, _peer: &Self::Peer) -> Option<CancellationToken> {
+        None
+    }
+
     /// Answer one complete request line.
     fn handle_line(&self, peer: &Self::Peer, line: &[u8]) -> impl Future<Output = Vec<u8>> + Send;
 
@@ -541,7 +549,7 @@ impl<P: LineProtocol> Shared<P> {
 
 /// Serve one connection: hold a pending-hello slot, judge the hello, take an
 /// open slot, then answer each request line until the peer leaves, the idle
-/// timer runs out or the server stops.
+/// timer runs out, the peer's closer is cancelled or the server stops.
 async fn serve_connection<P, S>(stream: S, shared: Arc<Shared<P>>, cancel: CancellationToken)
 where
     P: LineProtocol,
@@ -588,8 +596,11 @@ where
         shared.log_reject("too many open connections");
         return;
     };
+    let closer = shared.protocol.peer_closer(&peer).unwrap_or_default();
     let acked = tokio::select! {
+        biased;
         _ = cancel.cancelled() => return,
+        _ = closer.cancelled() => return,
         acked = shared.send(&mut writer, ack) => acked,
     };
     if !acked {
@@ -604,8 +615,14 @@ where
         buf.clear();
         // A cancel or an idle cut ends the read and closes the connection,
         // so a partial line in `buf` is dropped, never resumed.
+        // A closed peer wins over a line that is waiting to be read.
         let read = tokio::select! {
+            biased;
             _ = cancel.cancelled() => break,
+            _ = closer.cancelled() => {
+                shared.log_closed(log::Level::Info, "its peer was closed");
+                break;
+            }
             read = next_line(&mut buf_reader, &mut buf, limits.idle) => read,
         };
         match read {
@@ -2396,6 +2413,16 @@ mod tests {
             .await
             .expect("the shutdown ended the wait")
             .unwrap();
+    }
+
+    #[test]
+    fn the_app_socket_never_closes_a_peer() {
+        let protocol = AppProtocol {
+            handler: MockHandler,
+            authenticator: Arc::new(FixedSecret("s".into())),
+            bad_request_log: LogLimiter::new(),
+        };
+        assert!(protocol.peer_closer(&()).is_none());
     }
 
     #[test]

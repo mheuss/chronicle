@@ -187,7 +187,7 @@ pub(crate) struct Assistants {
     socket: Arc<tokio::sync::Mutex<AssistSocket>>,
 }
 
-/// Runs one async request from the sync `handle`, as `SetRetention` does.
+/// Runs one async request to its end from the sync `handle`.
 fn block_on(work: impl std::future::Future<Output = Response>) -> Response {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(work))
 }
@@ -1025,7 +1025,10 @@ impl DaemonHandler {
             return reply;
         }
         publish_row(&a.registry, &held, id, |row| row.removed_at_ms = Some(now));
-        let synced = a.socket.lock().await.sync().await;
+        let mut socket = a.socket.lock().await;
+        socket.close_assistant(id);
+        let synced = socket.sync().await;
+        drop(socket);
         if let Err(e) = synced {
             let (step, why) = crate::assist::socket::failed_step(&e);
             log::warn!(
@@ -5330,5 +5333,39 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_remove_closes_the_assistants_open_connections() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+        let (handler, _registry, _clock, _layer, dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let (id, token) = added(add(&handler, "Helper"));
+        added(add(&handler, "Other"));
+        let sock = dir.path().join("assist.sock");
+        let mut conn =
+            tokio::io::BufReader::new(tokio::net::UnixStream::connect(&sock).await.unwrap());
+        let hello = format!("{{\"type\":\"hello\",\"token\":\"{token}\"}}\n");
+        conn.get_mut().write_all(hello.as_bytes()).await.unwrap();
+        let mut ack = String::new();
+        conn.read_line(&mut ack).await.unwrap();
+        assert!(ack.contains("\"ok\":true"), "{ack}");
+
+        assert!(matches!(
+            handler.handle(Request::AssistantRemove { id }),
+            Response::AssistantRemoved { ok: true }
+        ));
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            conn.read_to_end(&mut rest),
+        )
+        .await;
+        assert!(closed.is_ok(), "the remove closes the connection");
+        assert!(
+            sock.exists(),
+            "the socket stays open for the other assistant"
+        );
     }
 }

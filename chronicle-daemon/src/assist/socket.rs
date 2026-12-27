@@ -112,6 +112,12 @@ impl AssistSocket {
         Ok(())
     }
 
+    /// Close assistant `id`'s open connections. Call it after the removal is
+    /// published.
+    pub fn close_assistant(&self, id: i64) {
+        self.protocol.close(id);
+    }
+
     /// Whether the path is too long for a socket, so the socket stays closed.
     pub fn path_too_long(&self) -> bool {
         too_long(&self.path)
@@ -729,5 +735,70 @@ mod tests {
             "the pending cap closes one more"
         );
         cancel.cancel();
+    }
+
+    /// A removal closes that assistant's connections and frees their slots.
+    /// Another assistant's connections stay open.
+    // Real time: the connections are real sockets.
+    #[tokio::test]
+    async fn removing_an_assistant_closes_its_connections_and_frees_their_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let (a, a_token) = testing::add(&storage, "A", NOON_MS, ALL).await;
+        let (_b, b_token) = testing::add(&storage, "B", NOON_MS, ALL).await;
+        let (_c, c_token) = testing::add(&storage, "C", NOON_MS, ALL).await;
+        let registry = Registry::load(Arc::clone(&storage), Arc::new(TestClock::new(NOON_MS, 0)))
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let path = dir.path().join(ASSIST_SOCKET_NAME);
+        let mut socket = assist_socket(dir.path(), &registry, &cancel);
+        socket.startup().await.unwrap();
+
+        let mut a_conns = Vec::new();
+        let mut b_conns = Vec::new();
+        for _ in 0..4 {
+            a_conns.push(hello_when_free(&path, a_token.as_str()).await);
+            b_conns.push(hello_when_free(&path, b_token.as_str()).await);
+        }
+        let (_full, refused) = hello(&path, c_token.as_str()).await;
+        assert!(
+            refused.contains("\"ok\":false"),
+            "the total cap is full: {refused}"
+        );
+
+        let guard = registry.write().await;
+        assert!(storage.remove_assistant(a, NOON_MS + 1).await.unwrap());
+        registry.publish(&guard, |map| {
+            if let Some(entry) = map.get_mut(&a_token.hash()) {
+                entry.row.removed_at_ms = Some(NOON_MS + 1);
+            }
+        });
+        socket.close_assistant(a);
+        socket.sync().await.unwrap();
+        drop(guard);
+
+        for conn in &mut a_conns {
+            assert!(
+                closed_within(conn.get_mut(), Duration::from_secs(5)).await,
+                "the removed assistant's connection closes"
+            );
+        }
+        let mut c_conn = hello_when_free(&path, c_token.as_str()).await;
+        for conn in b_conns.iter_mut().chain(std::iter::once(&mut c_conn)) {
+            conn.get_mut()
+                .write_all(b"{\"type\":\"whoami\"}\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            conn.read_line(&mut line).await.unwrap();
+            assert!(line.contains("\"type\":\"whoami\""), "still served: {line}");
+        }
+        let (_gone, removed) = hello(&path, a_token.as_str()).await;
+        assert!(
+            removed.contains("removed"),
+            "a new hello is refused: {removed}"
+        );
+        socket.shutdown().await;
     }
 }
