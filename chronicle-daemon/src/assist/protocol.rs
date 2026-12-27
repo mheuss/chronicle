@@ -67,6 +67,24 @@ impl AssistProtocol {
         }
     }
 
+    /// The body of `peer_closer`. `between` runs after the token is taken and
+    /// before the list is read, so a test can land a removal there.
+    fn closer_for(&self, id: i64, between: impl FnOnce()) -> CancellationToken {
+        let token = self
+            .closers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id)
+            .or_default()
+            .clone();
+        between();
+        if !self.registry.by_id(id).is_some_and(|e| e.on_list()) {
+            self.close(id);
+            token.cancel();
+        }
+        token
+    }
+
     #[cfg(test)]
     fn holds_a_closer_for(&self, id: i64) -> bool {
         self.closers
@@ -184,18 +202,7 @@ impl LineProtocol for AssistProtocol {
     /// lands between the hello and this call then closes the connection
     /// here, since the removal's own close ran before this token existed.
     fn peer_closer(&self, peer: &i64) -> Option<CancellationToken> {
-        let token = self
-            .closers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(*peer)
-            .or_default()
-            .clone();
-        if !self.registry.by_id(*peer).is_some_and(|e| e.on_list()) {
-            self.close(*peer);
-            token.cancel();
-        }
-        Some(token)
+        Some(self.closer_for(*peer, || {}))
     }
 
     fn handle_line(&self, peer: &Self::Peer, line: &[u8]) -> impl Future<Output = Vec<u8>> + Send {
@@ -578,6 +585,28 @@ mod read_tests {
         assert!(
             closer.is_cancelled() && second.is_cancelled(),
             "one token for both"
+        );
+        assert!(!protocol.holds_a_closer_for(id), "no entry is left");
+    }
+
+    /// The removal lands after the token is taken and before the list is
+    /// read. Its close then finds the token and cancels it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_between_the_token_and_the_list_check_still_closes() {
+        let setup = Setup::new().await;
+        let (id, token) = testing::add(&setup.storage, "Helper", NOON_MS, ALL).await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let peer = hello_peer(&protocol, &token);
+        let closer = protocol.closer_for(peer, || {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(h.remove(id));
+            });
+            protocol.close(id);
+        });
+        assert!(
+            closer.is_cancelled(),
+            "the removal's close cancels the token"
         );
         assert!(!protocol.holds_a_closer_for(id), "no entry is left");
     }
