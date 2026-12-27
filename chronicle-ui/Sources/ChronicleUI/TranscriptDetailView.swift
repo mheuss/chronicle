@@ -209,6 +209,7 @@ struct TranscriptDetailView: View {
         if Task.isCancelled { return }
         if let next = TranscriptLoadState.after(result, for: ref) {
             state = next
+            if case .loaded(let segment) = next { follow?.refreshHit(segment) }
             if case .loaded = next, playback == nil {
                 playback = PlaybackController(
                     startMs: ref.startTimestampMs,

@@ -256,6 +256,27 @@ struct TranscriptFollowBlockTests {
         await hold.release()
     }
 
+    @Test func aReloadRefreshesOnlyTheHitBlock() {
+        let f = follow(hitText: nil, transcribed: false)
+        let next = Made.segment(2, Made.start + 30_000)
+        f.merge([next])
+        f.setAnswer(.notTranscribed, for: Made.ref(next))
+        #expect(f.line(for: f.blocks[0]) == .note("Not transcribed yet"))
+        f.refreshHit(Made.detail(Made.hit, text: "made-up words"))
+        #expect(f.line(for: f.blocks[0]) == .text("made-up words"))
+        #expect(f.blocks[1].answer == .notTranscribed)
+        #expect(f.blocks.map(\.ref.id) == [1, 2])
+    }
+
+    @Test func aReloadWithNoSpeechShowsTheHitAsAFreshOpenDoes() {
+        let f = follow(hitText: nil, transcribed: false)
+        f.refreshHit(Made.detail(Made.hit, text: nil, transcribed: true))
+        let fresh = follow(hitText: nil, transcribed: true)
+        #expect(f.visibleBlocks.map(\.ref.id) == [1])
+        #expect(f.blocks.map(f.line(for:)) == fresh.blocks.map(fresh.line(for:)))
+        #expect(f.line(for: f.blocks[0]) == .note("No speech was found in this audio"))
+    }
+
     @Test func theHitBlockAlwaysShows() {
         let f = follow(hitText: nil, transcribed: true)
         f.update(positionMs: Made.start + 600_000, isPlaying: true)

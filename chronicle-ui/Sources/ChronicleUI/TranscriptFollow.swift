@@ -204,6 +204,11 @@ final class TranscriptFollow {
         askForSlot()
     }
 
+    /// A reload brings the hit's segment again, maybe with its text now.
+    func refreshHit(_ segment: AudioSegmentDetail) {
+        setAnswer(FollowBlock.answer(for: segment, ref: hitRef), for: hitRef)
+    }
+
     func update(positionMs: Int64, isPlaying: Bool) {
         if self.positionMs != positionMs { self.positionMs = positionMs }
         if self.isPlaying != isPlaying { self.isPlaying = isPlaying }
