@@ -1,5 +1,3 @@
-#![expect(dead_code, reason = "no seam rule calls these yet")]
-
 //! Lines that overlapping strips read near a seam (CHR-253).
 
 use crate::strips::{Strip, inner_edges};
@@ -39,6 +37,10 @@ impl Rect {
             width: self.right().max(other.right()) - x,
             height: self.bottom().max(other.bottom()) - y,
         }
+    }
+
+    fn center_x(&self) -> f64 {
+        self.x + self.width / 2.0
     }
 }
 
@@ -213,6 +215,28 @@ impl Side {
     fn char_width(&self) -> f64 {
         self.rect.width / self.text.chars().count().max(1) as f64
     }
+
+    /// The side as one part. Its outer ends keep the flags of its outer lines.
+    fn into_part(self) -> Part {
+        let first = &self.parts[0];
+        let last = self.parts.last().expect("a side has a line");
+        Part {
+            line: Line {
+                text: self.text,
+                rect: self.rect,
+            },
+            cut_left: first.cut_left,
+            cut_right: last.cut_right,
+            left_home: first.left_home,
+            right_home: last.right_home,
+        }
+    }
+
+    /// Distance from the side's center to the middle of the strip that read
+    /// its seam end.
+    fn off_middle(&self) -> f64 {
+        (self.rect.center_x() - (f64::from(self.home.x) + f64::from(self.home.width) / 2.0)).abs()
+    }
 }
 
 /// Where two sides are joined: each side's character index just past the
@@ -274,6 +298,162 @@ fn anchor(left: &Side, right: &Side, rules: &Rules) -> Option<Anchor> {
         previous = current;
     }
     best.map(|(_, _, anchor)| anchor)
+}
+
+/// Joins the lines that overlapping strips read near each seam. `reads[i]` are
+/// the lines of `strips[i]`. Lines that reach into no overlap pass through
+/// unchanged. The result runs top to bottom, then left to right.
+pub fn stitch(strips: &[Strip], reads: Vec<Vec<Line>>, rules: &Rules) -> Vec<Line> {
+    assert_eq!(strips.len(), reads.len(), "one read per strip");
+    let mut per_strip = parts(strips, reads, rules).into_iter();
+    let Some(mut done) = per_strip.next() else {
+        return Vec::new();
+    };
+    for (index, right) in per_strip.enumerate() {
+        let overlap = (
+            f64::from(strips[index + 1].x),
+            f64::from(strips[index].right()),
+        );
+        done = seam(done, right, overlap, rules);
+    }
+    let mut lines: Vec<Line> = done.into_iter().map(|part| part.line).collect();
+    lines.sort_by(|a, b| {
+        a.rect
+            .y
+            .total_cmp(&b.rect.y)
+            .then(a.rect.x.total_cmp(&b.rect.x))
+    });
+    lines
+}
+
+/// One seam. `overlap` is the x range that both strips cover.
+fn seam(left: Vec<Part>, right: Vec<Part>, overlap: (f64, f64), rules: &Rules) -> Vec<Part> {
+    let touches = |p: &Part| p.line.rect.right() > overlap.0 && p.line.rect.x < overlap.1;
+    let (left_in, mut out): (Vec<Part>, Vec<Part>) = left.into_iter().partition(|p| touches(p));
+    let (right_in, right_out): (Vec<Part>, Vec<Part>) = right.into_iter().partition(|p| touches(p));
+    out.extend(right_out);
+    let left_rects: Vec<Rect> = left_in.iter().map(|p| p.line.rect).collect();
+    let right_rects: Vec<Rect> = right_in.iter().map(|p| p.line.rect).collect();
+    let groups = groups(&left_rects, &right_rects);
+    let mut grouped_left = vec![false; left_in.len()];
+    let mut grouped_right = vec![false; right_in.len()];
+    for (l, r) in &groups {
+        l.iter().for_each(|&i| grouped_left[i] = true);
+        r.iter().for_each(|&j| grouped_right[j] = true);
+    }
+    let mut left_slots: Vec<Option<Part>> = left_in.into_iter().map(Some).collect();
+    let mut right_slots: Vec<Option<Part>> = right_in.into_iter().map(Some).collect();
+    for (l, r) in groups {
+        if mixes_rows(&l, &left_rects) || mixes_rows(&r, &right_rects) {
+            out.extend(
+                l.iter()
+                    .map(|&i| left_slots[i].take().expect("one group per line")),
+            );
+            out.extend(
+                r.iter()
+                    .map(|&j| right_slots[j].take().expect("one group per line")),
+            );
+            continue;
+        }
+        let l_side = Side::left(
+            l.iter()
+                .map(|&i| left_slots[i].take().expect("one group per line"))
+                .collect(),
+        );
+        let r_side = Side::right(
+            r.iter()
+                .map(|&j| right_slots[j].take().expect("one group per line"))
+                .collect(),
+        );
+        out.extend(resolve(l_side, r_side, rules));
+    }
+    out.extend(left_slots.into_iter().flatten());
+    out.extend(right_slots.into_iter().flatten());
+    out
+}
+
+/// True when two lines of one side are not on one row. That means links
+/// joined stacked rows. Such a group is not stitched.
+fn mixes_rows(side: &[usize], rects: &[Rect]) -> bool {
+    side.iter().enumerate().any(|(n, &a)| {
+        side[n + 1..]
+            .iter()
+            .any(|&b| !same_row(&rects[a], &rects[b]))
+    })
+}
+
+/// Joins, keeps or drops the two sides of a group. The first rule that
+/// applies wins.
+fn resolve(left: Side, right: Side, rules: &Rules) -> Vec<Part> {
+    match anchor(&left, &right, rules) {
+        Some(found) => {
+            let slack = left.char_width().max(right.char_width());
+            let spans = |a: &Side, b: &Side| {
+                a.rect.x <= b.rect.x + slack && a.rect.right() >= b.rect.right() - slack
+            };
+            match (spans(&left, &right), spans(&right, &left)) {
+                (true, true) => vec![
+                    if keeps_left(&left, &right) {
+                        left
+                    } else {
+                        right
+                    }
+                    .into_part(),
+                ],
+                (true, false) => vec![left.into_part()],
+                (false, true) => vec![right.into_part()],
+                (false, false) => vec![join(left, right, found)],
+            }
+        }
+        None => drop_or_keep(left, right),
+    }
+}
+
+/// The uncut side wins. When neither or both are cut, the side nearer the
+/// middle of its own strip wins. A tie goes left.
+fn keeps_left(left: &Side, right: &Side) -> bool {
+    match (left.cut, right.cut) {
+        (false, true) => true,
+        (true, false) => false,
+        _ => left.off_middle() <= right.off_middle(),
+    }
+}
+
+/// The left side up to the anchor's end, then the right side after it.
+fn join(left: Side, right: Side, at: Anchor) -> Part {
+    let text: String = left
+        .text
+        .chars()
+        .take(at.left_end)
+        .chain(right.text.chars().skip(at.right_end))
+        .collect();
+    let rect = left.rect.union(&right.rect);
+    let (outer_left, outer_right) = (left.into_part(), right.into_part());
+    Part {
+        line: Line { text, rect },
+        cut_left: outer_left.cut_left,
+        cut_right: outer_right.cut_right,
+        left_home: outer_left.left_home,
+        right_home: outer_right.right_home,
+    }
+}
+
+/// No anchor. A side is dropped only when more than half of its box lies
+/// inside the kept side's box. When both are cut, nothing is dropped.
+fn drop_or_keep(left: Side, right: Side) -> Vec<Part> {
+    let mostly_inside =
+        |a: &Rect, b: &Rect| a.shared_width(b) * a.shared_height(b) > a.width * a.height / 2.0;
+    if left.cut && right.cut {
+        return left.parts.into_iter().chain(right.parts).collect();
+    }
+    if keeps_left(&left, &right) {
+        if mostly_inside(&right.rect, &left.rect) {
+            return vec![left.into_part()];
+        }
+    } else if mostly_inside(&left.rect, &right.rect) {
+        return vec![right.into_part()];
+    }
+    left.parts.into_iter().chain(right.parts).collect()
 }
 
 #[cfg(test)]
@@ -523,5 +703,257 @@ pub(crate) mod tests {
         let l = side_at("abcdefgh", f64::NAN, LEFT, true, true);
         let r = side_at("abcdefgh", 1000.0, RIGHT, false, false);
         assert!(anchor(&l, &r, &RULES).is_none());
+    }
+
+    fn texts(lines: &[Line]) -> Vec<&str> {
+        lines.iter().map(|l| l.text.as_str()).collect()
+    }
+
+    fn two(left: Vec<Line>, right: Vec<Line>) -> Vec<Line> {
+        stitch(&[LEFT, RIGHT], vec![left, right], &RULES)
+    }
+
+    #[test]
+    fn a_line_read_whole_by_one_strip_and_cut_by_the_other_is_stored_once() {
+        // 40 px a character from x 1560. The left strip ends at 1900.
+        let whole = line("the quick brown fox jumps", 1560.0, 0.0, 1000.0);
+        let cut = line("the quic", 1560.0, 0.0, 340.0);
+        assert_eq!(
+            texts(&two(vec![cut], vec![whole])),
+            ["the quick brown fox jumps"]
+        );
+    }
+
+    #[test]
+    fn slightly_different_boxes_from_two_reads_give_one_line() {
+        for x in [1650.0, 1700.0] {
+            let a = line("both strips read this", x, 0.0, 120.0);
+            let b = line("both strips read this", x + 2.0, 1.0, 119.0);
+            assert_eq!(two(vec![a], vec![b]).len(), 1, "at {x}");
+        }
+    }
+
+    #[test]
+    fn the_same_text_split_into_words_differently_is_stored_once() {
+        let a = line("run build123 now", 1600.0, 0.0, 160.0);
+        let b = line("run build 123 now", 1600.0, 0.0, 160.0);
+        assert_eq!(two(vec![a], vec![b]).len(), 1);
+    }
+
+    #[test]
+    fn a_row_with_the_same_word_twice_keeps_both() {
+        let l = line("status fine status", 1180.0, 0.0, 720.0);
+        let r = line("status failed", 1660.0, 0.0, 520.0);
+        assert_eq!(texts(&two(vec![l], vec![r])), ["status fine status failed"]);
+    }
+
+    #[test]
+    fn a_line_that_only_one_strip_read_is_kept() {
+        let only = line("only the left strip saw this", 1600.0, 0.0, 200.0);
+        assert_eq!(
+            texts(&two(vec![only], vec![])),
+            ["only the left strip saw this"]
+        );
+    }
+
+    #[test]
+    fn a_string_without_spaces_cut_by_both_strips_joins_on_matching_ends() {
+        // The whole path starts at x 1400, at 10 px a character. The left strip
+        // ends at 1900 and the right one starts at 1540.
+        let l = line(
+            "/Users/me/Projects/chronicle/src/pipeline/ocr_back",
+            1400.0,
+            0.0,
+            500.0,
+        );
+        let r = line(
+            "ects/chronicle/src/pipeline/ocr_backfill.rs",
+            1540.0,
+            0.0,
+            430.0,
+        );
+        let stitched = two(vec![l], vec![r]);
+        assert_eq!(
+            texts(&stitched),
+            ["/Users/me/Projects/chronicle/src/pipeline/ocr_backfill.rs"]
+        );
+    }
+
+    #[test]
+    fn a_string_without_spaces_cut_by_both_strips_with_no_match_keeps_both() {
+        let l = line("a1b2c3d4e5f6a7b8c9d0e1f2", 1500.0, 0.0, 400.0);
+        let r = line("zz99yy88xx77ww66", 1544.0, 0.0, 380.0);
+        assert_eq!(two(vec![l], vec![r]).len(), 2);
+    }
+
+    #[test]
+    fn a_garbled_cut_end_on_one_side_joins() {
+        let l = line("garden simr", 1460.0, 0.0, 440.0);
+        let r = line("den simple market", 1580.0, 0.0, 680.0);
+        assert_eq!(texts(&two(vec![l], vec![r])), ["garden simple market"]);
+    }
+
+    #[test]
+    fn garbled_cut_ends_on_both_sides_join() {
+        // 20 px a character from x 1440. Each strip garbles its cut end.
+        let l = line("the river bank was wid3", 1440.0, 0.0, 460.0);
+        let r = line("xver bank was wide and slow", 1540.0, 0.0, 540.0);
+        assert_eq!(
+            texts(&two(vec![l], vec![r])),
+            ["the river bank was wide and slow"]
+        );
+    }
+
+    #[test]
+    fn two_different_texts_that_barely_share_width_are_both_kept() {
+        let a = line("left column ends here", 1600.0, 0.0, 280.0);
+        let b = line("right column starts", 1875.0, 0.0, 300.0);
+        assert_eq!(two(vec![a], vec![b]).len(), 2);
+    }
+
+    #[test]
+    fn a_side_that_runs_on_past_the_kept_side_is_not_dropped() {
+        // The right side is nearer its strip's middle. It would be kept. The left
+        // side starts well left of the right side's box. It is not dropped.
+        let would_drop = line("abc def ghi", 1560.0, 0.0, 200.0);
+        let kept = line("xyz uvw rst opq lmn", 1700.0, 0.0, 800.0);
+        assert_eq!(two(vec![would_drop], vec![kept]).len(), 2);
+    }
+
+    #[test]
+    fn one_line_against_two_pieces_of_it_is_stored_once() {
+        let whole = line("one line read whole here", 1500.0, 0.0, 400.0);
+        let a = line("one line", 1542.0, 0.0, 130.0);
+        let b = line("read whole here", 1690.0, 0.0, 210.0);
+        let stitched = two(vec![whole], vec![a, b]);
+        assert_eq!(texts(&stitched), ["one line read whole here"]);
+    }
+
+    #[test]
+    fn two_columns_on_one_row_stay_apart() {
+        // The gap between the columns lies inside the overlap.
+        let a = line("first column", 1500.0, 0.0, 200.0);
+        let b = line("second column", 1760.0, 0.0, 200.0);
+        assert_eq!(
+            texts(&two(vec![a], vec![b])),
+            ["first column", "second column"]
+        );
+    }
+
+    #[test]
+    fn with_no_anchor_a_cut_side_inside_an_uncut_one_is_dropped() {
+        // The cut side is nearer its strip's middle. Only the cut rule
+        // keeps the uncut side.
+        let uncut = line("qqqqqqqq", 1540.0, 0.0, 354.0);
+        let cut = line("zzzz", 1542.0, 0.0, 400.0);
+        assert_eq!(texts(&two(vec![uncut], vec![cut])), ["qqqqqqqq"]);
+    }
+
+    #[test]
+    fn when_both_sides_span_each_other_the_uncut_one_is_kept() {
+        // The cut side is nearer its strip's middle. Only the cut rule
+        // keeps the uncut side.
+        let uncut = line("same text here", 1542.0, 0.0, 350.0);
+        let cut = line("same text herx", 1542.0, 0.0, 370.0);
+        assert_eq!(texts(&two(vec![uncut], vec![cut])), ["same text here"]);
+    }
+
+    #[test]
+    fn rows_with_mixed_text_sizes_are_not_merged() {
+        let big = Line {
+            text: "Heading".into(),
+            rect: Rect {
+                x: 1600.0,
+                y: 0.0,
+                width: 200.0,
+                height: 40.0,
+            },
+        };
+        let small = Line {
+            text: "small text below".into(),
+            rect: Rect {
+                x: 1600.0,
+                y: 34.0,
+                width: 200.0,
+                height: 12.0,
+            },
+        };
+        assert_eq!(two(vec![big], vec![small]).len(), 2);
+    }
+
+    #[test]
+    fn a_tall_box_over_two_stacked_rows_is_left_unstitched() {
+        let tall = Line {
+            text: "row one row two".into(),
+            rect: Rect {
+                x: 1600.0,
+                y: 0.0,
+                width: 250.0,
+                height: 30.0,
+            },
+        };
+        let one = line("row one", 1600.0, 0.0, 120.0);
+        let two_ = line("row two", 1600.0, 16.0, 120.0);
+        let stitched = two(vec![tall.clone()], vec![one.clone(), two_.clone()]);
+        assert_eq!(stitched.len(), 3);
+        for l in [&tall, &one, &two_] {
+            assert!(stitched.contains(l), "{l:?} kept unchanged");
+        }
+    }
+
+    #[test]
+    fn lines_away_from_the_overlap_pass_through_unchanged() {
+        let a = line("left only", 100.0, 0.0, 200.0);
+        let b = line("right only", 3000.0, 20.0, 200.0);
+        assert_eq!(two(vec![a.clone()], vec![b.clone()]), [a, b]);
+    }
+
+    #[test]
+    fn lines_come_out_top_to_bottom_then_left_to_right() {
+        let a = line("second row", 100.0, 40.0, 200.0);
+        let b = line("first row right", 3000.0, 0.0, 200.0);
+        let c = line("first row left", 100.0, 0.0, 200.0);
+        assert_eq!(
+            texts(&two(vec![a, c], vec![b])),
+            ["first row left", "first row right", "second row"]
+        );
+    }
+
+    #[test]
+    fn three_strips_stitch_a_line_across_both_seams() {
+        let strips = crate::strips::plan(
+            3440,
+            crate::strips::Layout {
+                limit: 1720,
+                overlap: 360,
+            },
+        );
+        let text = "this long line runs across all three strips of the wide screenshot and keeps going until it reaches the right edge";
+        let count = text.chars().count();
+        let per_char = 3400.0 / count as f64;
+        // Each strip reads the characters that lie wholly inside it. A box cut at an inner
+        // edge ends at the strip edge, like Vision's.
+        let slice = |from: f64, to: f64| {
+            let a = ((from - 20.0) / per_char).ceil().max(0.0) as usize;
+            let b = (((to - 20.0) / per_char).floor() as usize).min(count);
+            let t: String = text.chars().skip(a).take(b - a).collect();
+            let x = if from > 0.0 { from } else { 20.0 };
+            let right = if to < 3440.0 {
+                to
+            } else {
+                20.0 + count as f64 * per_char
+            };
+            line(&t, x, 0.0, right - x)
+        };
+        let edges: Vec<(f64, f64)> = strips
+            .iter()
+            .map(|s| (f64::from(s.x), f64::from(s.right())))
+            .collect();
+        let reads = edges
+            .iter()
+            .map(|&(from, to)| vec![slice(from, to)])
+            .collect();
+        let stitched = stitch(&strips, reads, &RULES);
+        assert_eq!(texts(&stitched), [text]);
     }
 }
