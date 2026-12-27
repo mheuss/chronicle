@@ -373,7 +373,7 @@ unsafe extern "C" fn on_log(level: u32, text: *const c_char, _user_data: *mut c_
 }
 
 /// Installs the callback for whisper.cpp, which also hands it to ggml.
-/// Only the daemon calls this, after its logger starts.
+/// Only the daemon should call this, after its logger starts.
 pub fn install_log_hook() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
