@@ -113,9 +113,10 @@ fn direct_one(latch: &Latch, now_ms: u64, line: &WhisperLine) {
 }
 
 /// Logs a closed call's held lines in the order given. The caller puts ERROR
-/// lines first. `alerts` counts all
-/// of the call's WARN and ERROR lines, held or not. The first line logged
-/// carries the count of the others.
+/// lines first. `alerts` counts all of the call's WARN and ERROR lines, held
+/// or not. The first line that passes the filter and claims the period
+/// carries the count of the others. When the filter drops every line, none
+/// of them is counted, as in `direct_one`.
 fn direct_burst(latch: &Latch, now_ms: u64, lines: Vec<WhisperLine>, alerts: u64) {
     let mut tried = false;
     let mut logged = false;
@@ -131,7 +132,7 @@ fn direct_burst(latch: &Latch, now_ms: u64, lines: Vec<WhisperLine>, alerts: u64
         }
         log::log!(target: TARGET, log::Level::Debug, "{}", line.text);
     }
-    if !logged {
+    if tried && !logged {
         latch.skip(alerts);
     }
 }
@@ -188,11 +189,29 @@ mod tests {
         direct_one(&latch, 0, &warn("hidden"));
         direct_one(&latch, 1, &error("shown"));
         let lines = log.take();
-        assert_eq!(
-            crate::test_log::matching(&lines, Level::Error, "shown").len(),
-            1,
-            "{lines:#?}"
-        );
+        let shown = crate::test_log::matching(&lines, Level::Error, "shown");
+        assert_eq!(shown.len(), 1, "{lines:#?}");
+        assert_eq!(shown[0].text, "shown", "a filtered line adds no count");
+    }
+
+    #[test]
+    fn a_burst_the_filter_drops_entirely_adds_no_count() {
+        let latch = Latch::new();
+        let log = crate::test_log::start(Some("error"));
+        direct_burst(&latch, 0, vec![warn("w1"), warn("w2")], 19);
+        direct_one(&latch, 1, &error("shown"));
+        let lines = log.take();
+        let shown = crate::test_log::matching(&lines, Level::Error, "shown");
+        assert_eq!(shown.len(), 1, "{lines:#?}");
+        assert_eq!(shown[0].text, "shown");
+    }
+
+    #[test]
+    fn the_period_ends_at_exactly_sixty_seconds() {
+        let latch = Latch::new();
+        assert_eq!(latch.admit(0), Some(0));
+        assert_eq!(latch.admit(PERIOD_MS - 1), None);
+        assert_eq!(latch.admit(PERIOD_MS), Some(0));
     }
 
     #[test]
@@ -224,8 +243,18 @@ mod tests {
             "{lines:#?}"
         );
         assert_eq!(
-            crate::test_log::matching(&lines, Level::Warn, "next")[0].text,
-            "next (3 more whisper lines)"
+            crate::test_log::matching(&lines, Level::Debug, "e1").len(),
+            1
+        );
+        assert_eq!(
+            crate::test_log::matching(&lines, Level::Debug, "w1").len(),
+            1
+        );
+        let next = crate::test_log::matching(&lines, Level::Warn, "next");
+        assert_eq!(
+            next.first().map(|l| l.text.as_str()),
+            Some("next (3 more whisper lines)"),
+            "{lines:#?}"
         );
     }
 
