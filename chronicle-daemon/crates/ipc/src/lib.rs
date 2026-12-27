@@ -97,8 +97,8 @@ pub enum Request {
     },
     /// Add an assistant. Only this request's reply carries the token. The
     /// daemon alone decides whether a name is allowed and whether it is
-    /// taken. The app sends the name as typed and shows `bad_name` or
-    /// `name_taken` when the daemon refuses it.
+    /// taken. The app needs no name rule of its own. It should send the name
+    /// as typed and show `bad_name` or `name_taken` when the daemon refuses it.
     AssistantAdd {
         name: AssistantName,
         limits: AssistantLimitsWire,
@@ -182,7 +182,7 @@ pub enum ErrorCode {
     /// The name is empty, longer than 64 characters, or holds a refused
     /// character. The daemon counts Unicode code points.
     BadName,
-    /// An assistant on the list has this name, compared without regard to case.
+    /// An assistant on the list has this name, compared after lowercasing.
     NameTaken,
     /// The list already holds 16 assistants.
     TooManyAssistants,
@@ -918,8 +918,9 @@ pub struct AssistantReadEntry {
     pub tokens: u32,
 }
 
-/// The assistant whose read runs now, or that read last. `reading` is true
-/// while a read holds the slot.
+/// The assistant that holds the read slot now, or whose read ran last, or
+/// else that took the slot last. `reading` is true while a read holds the
+/// slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssistantReading {
     pub id: i64,

@@ -149,7 +149,25 @@ impl Registry {
         }
     }
 
-    /// False after a failed load at startup.
+    /// Load the list from the database when it isn't loaded. `guard` must be
+    /// this registry's write lock, so `loaded` turns true only under it.
+    pub async fn load_again(
+        &self,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), StorageError> {
+        if self.is_loaded() {
+            return Ok(());
+        }
+        let fresh = Self::load(Arc::clone(&self.storage), Arc::clone(&self.clock)).await?;
+        let mut fresh_map = fresh.map.write().unwrap_or_else(PoisonError::into_inner);
+        let loaded = std::mem::take(&mut *fresh_map);
+        drop(fresh_map);
+        self.publish(guard, |map| *map = loaded);
+        self.loaded.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// False after a failed load at startup, until `load_again` loads the list.
     pub fn is_loaded(&self) -> bool {
         self.loaded.load(Ordering::SeqCst)
     }

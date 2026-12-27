@@ -118,6 +118,11 @@ impl AssistSocket {
         self.protocol.close(id);
     }
 
+    /// Whether the socket is open now.
+    pub fn is_open(&self) -> bool {
+        self.server.is_some()
+    }
+
     /// Whether the path is too long for a socket, so the socket stays closed.
     pub fn path_too_long(&self) -> bool {
         too_long(&self.path)
