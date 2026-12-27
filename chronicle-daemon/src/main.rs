@@ -786,6 +786,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(ocr_worker::run_worker(ocr_worker::recognize));
     }
     logging::init(DEFAULT_LOG_FILTER);
+    chronicle_transcription::install_log_hook();
     log::info!("chronicle-daemon starting");
     std::process::ExitCode::from(exit_code_for(run_main()))
 }
