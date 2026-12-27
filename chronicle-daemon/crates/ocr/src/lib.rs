@@ -376,8 +376,9 @@ mod tests {
                 aim,
                 ..ReadOptions::default()
             };
-            // Vision fails in CI and in VMs. When the read works, its strips
-            // must be the planned ones.
+            // Vision fails in CI and in VMs, so an error is skipped. A read
+            // that works always holds the planned strips, so this only shows
+            // that neither aim panics. It is no proof that either aim reads.
             if let Ok(reading) = read_with(&bytes, &options) {
                 let strips: Vec<_> = reading.strips.iter().map(|(s, _)| *s).collect();
                 assert_eq!(strips, strips::plan(3440, options.layout), "{aim:?}");
@@ -402,6 +403,8 @@ mod tests {
     #[test]
     fn a_narrow_picture_keeps_one_strip_and_vision_order() {
         let bytes = std::fs::read(fixtures_dir().join("sample-text.png")).unwrap();
+        // An error is skipped, and a one-strip read's lines are its strip's
+        // lines by construction. So this is no proof of Vision's order.
         if let Ok(reading) = read_with(&bytes, &ReadOptions::default()) {
             assert_eq!(reading.strips.len(), 1);
             assert_eq!(reading.lines, reading.strips[0].1);

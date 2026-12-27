@@ -1071,4 +1071,30 @@ pub(crate) mod tests {
             ["the river bank was wide and slow"]
         );
     }
+
+    #[test]
+    fn a_heading_read_by_the_right_strip_is_not_merged_either() {
+        let small = Line {
+            text: "Settings for this display".into(),
+            rect: Rect {
+                x: 1600.0,
+                y: 30.0,
+                width: 200.0,
+                height: 12.0,
+            },
+        };
+        let heading = Line {
+            text: "Settings".into(),
+            rect: Rect {
+                x: 1600.0,
+                y: 0.0,
+                width: 160.0,
+                height: 40.0,
+            },
+        };
+        assert_eq!(
+            texts(&two(vec![small], vec![heading])),
+            ["Settings", "Settings for this display"]
+        );
+    }
 }
