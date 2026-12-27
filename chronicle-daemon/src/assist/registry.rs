@@ -173,6 +173,14 @@ impl Registry {
             .count()
     }
 
+    /// Every entry on the list, by id.
+    pub fn listed(&self) -> Vec<Entry> {
+        let map = self.read_map();
+        let mut entries: Vec<Entry> = map.values().filter(|e| e.on_list()).cloned().collect();
+        entries.sort_by_key(|e| e.row.id);
+        entries
+    }
+
     /// The one write lock: save to the database, publish to the map, then
     /// release.
     pub async fn write(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -489,5 +497,41 @@ mod tests {
         let other = tokio::sync::Mutex::new(());
         let guard = other.lock().await;
         registry.publish(&guard, |map| map.clear());
+    }
+
+    #[tokio::test]
+    async fn listed_holds_only_the_assistants_on_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            chronicle_storage::Storage::open(chronicle_storage::StorageConfig {
+                base_dir: dir.path().to_path_buf(),
+                pool_size: 1,
+            })
+            .await
+            .unwrap(),
+        );
+        let second = storage
+            .insert_assistant("Second", [2; 32], 10, None, true, true, false)
+            .await
+            .unwrap();
+        let first = storage
+            .insert_assistant("First", [1; 32], 10, None, true, true, false)
+            .await
+            .unwrap();
+        let gone = storage
+            .insert_assistant("Gone", [3; 32], 10, None, true, true, false)
+            .await
+            .unwrap();
+        assert!(storage.remove_assistant(gone, 20).await.unwrap());
+        let clock: Arc<dyn crate::assist::clock::Clock> =
+            Arc::new(crate::assist::clock::TestClock::new(30, 0));
+        let registry = Registry::load(storage, clock).await.unwrap();
+
+        let ids: Vec<i64> = registry.listed().iter().map(|e| e.row.id).collect();
+        assert_eq!(ids, [second, first], "by id, and a removed one is left out");
+        assert!(
+            registry.by_id(gone).is_some(),
+            "the map still holds the removed one"
+        );
     }
 }

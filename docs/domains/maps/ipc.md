@@ -11,7 +11,7 @@
 - inside: the daemon-side gate that writes the per-run secret next to the socket and checks the one a connection presents — `chronicle-daemon/src/peer_auth.rs` — `ContainerSecretAuthenticator`
 - inside: declaring the assistant socket's hello, requests, replies and error codes, and each code's fixed message — `chronicle-daemon/crates/ipc/src/assist.rs` — `AssistErrorCode`
 - inside: grouping the assistant socket's daemon modules — `chronicle-daemon/src/assist/mod.rs` — `token`
-- inside: hashing a presented assistant token with SHA-256, in a type whose debug output hides the bytes — `chronicle-daemon/src/assist/token.rs` — `TokenHash`
+- inside: making assistant tokens, hashing a presented token with SHA-256, and checking assistant names, in types whose debug output hides them — `chronicle-daemon/src/assist/token.rs` — `Token`
 - inside: the wall clock the assistant list reads for expiry and for the start of the local day — `chronicle-daemon/src/assist/clock.rs` — `Clock`
 - inside: holding the assistant list in memory by token hash. It also owns the lock for every change to assistants and the read log — `chronicle-daemon/src/assist/registry.rs` — `Registry`
 - inside: judging the token hello on the assistant socket and answering its requests — `chronicle-daemon/src/assist/protocol.rs` — `AssistProtocol`
@@ -71,9 +71,9 @@
 - pipeline — `chronicle-daemon/src/main.rs` — `IpcServer`
 - capture — `chronicle-daemon/src/mic_gate.rs` — `map_outcome`
 - capture — `chronicle-daemon/src/permission_gate.rs` — `MicState`
-- capture — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:943`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`
+- capture — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:951`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`
 - storage — `chronicle-daemon/crates/storage/src/lib.rs` — `Retention`
-- background-work — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:943`, not the wire — `chronicle-daemon/src/retention_task.rs` — `CancellationToken`
+- background-work — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:951`, not the wire — `chronicle-daemon/src/retention_task.rs` — `CancellationToken`
 - background-work — the read-log prune holds the assistant list's write lock and drops pruned assistants from it — `chronicle-daemon/src/retention_task.rs` — `Registry`
 - transcription — `chronicle-daemon/src/provisioning.rs` — `TranscriptionStats`
 - UI — `chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift` — `DaemonConnection`
@@ -124,4 +124,4 @@ boundary that `storage` owns.
 
 - CHR-56 — `ipc_handler.rs` mixes protocol dispatch with daemon runtime wiring; labelled `needs-domain` with the measurement added as a comment rather than a duplicate ticket
 - CHR-154 — `DaemonConnection.swift` holds the transport class and the 25 wire types in one file
-- CHR-155 — this crate's bare re-export of `tokio_util`'s `CancellationToken` at `crates/ipc/src/lib.rs:943` is the daemon's only path to the type. So the map shows a background-work dependency on IPC that is a build artifact rather than a protocol edge
+- CHR-155 — this crate's bare re-export of `tokio_util`'s `CancellationToken` at `crates/ipc/src/lib.rs:951` is the daemon's only path to the type. So the map shows a background-work dependency on IPC that is a build artifact rather than a protocol edge

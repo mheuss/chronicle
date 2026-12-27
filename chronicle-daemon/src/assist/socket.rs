@@ -11,8 +11,8 @@ use super::registry::Registry;
 /// The assistants' socket, beside `ipc.sock` in the data root.
 pub const ASSIST_SOCKET_NAME: &str = "assist.sock";
 
-/// `assist.sock`. [`AssistSocket::sync`] opens it when the list holds an
-/// assistant and closes it when the list is empty.
+/// `assist.sock`, open while the list holds an assistant. The first add opens
+/// it just before it saves the assistant.
 pub struct AssistSocket {
     path: PathBuf,
     server: Option<IpcServer>,
@@ -76,8 +76,19 @@ impl AssistSocket {
     /// list holds the registry's write lock. A close returns once the socket
     /// file is gone. A path too long for a socket keeps it closed.
     pub async fn sync(&mut self) -> Result<(), ServerError> {
-        let wanted = self.registry.list_len() > 0 && !too_long(&self.path);
-        if wanted && self.server.is_none() {
+        if self.registry.list_len() > 0 && !too_long(&self.path) {
+            self.open().await?;
+        } else if let Some(server) = self.server.take() {
+            server.shutdown().await;
+        }
+        Ok(())
+    }
+
+    /// Open the socket if it isn't open, whatever the list holds. The first
+    /// add calls it before it saves, under the registry's write lock. A path
+    /// too long for a socket leaves it closed.
+    pub async fn open(&mut self) -> Result<(), ServerError> {
+        if self.server.is_none() && !too_long(&self.path) {
             let server = IpcServer::start_with(
                 &self.path,
                 self.limits,
@@ -87,10 +98,13 @@ impl AssistSocket {
             )
             .await?;
             self.server = Some(server);
-        } else if !wanted && let Some(server) = self.server.take() {
-            server.shutdown().await;
         }
         Ok(())
+    }
+
+    /// Whether the path is too long for a socket, so the socket stays closed.
+    pub fn path_too_long(&self) -> bool {
+        too_long(&self.path)
     }
 
     /// Close the socket and wait until its file is gone.

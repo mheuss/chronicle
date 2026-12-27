@@ -349,6 +349,10 @@ pub enum Response {
         ok: bool,
         id: i64,
         token: AssistantToken,
+        /// The data folder's path is too long for `assist.sock`, so the socket
+        /// stays closed. Additive, and left out when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        socket_path_too_long: bool,
     },
     AssistantList {
         ok: bool,
@@ -356,6 +360,10 @@ pub enum Response {
         /// Whether `assist.sock` is open. Additive.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         socket_open: Option<bool>,
+        /// The data folder's path is too long for `assist.sock`, so the socket
+        /// stays closed. Additive, and left out when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        socket_path_too_long: bool,
     },
     #[serde(rename = "assistant_change")]
     AssistantLimitsStored {
@@ -2197,8 +2205,21 @@ mod tests {
                     ok: true,
                     id: 1,
                     token: AssistantToken::new(token.clone()),
+                    socket_path_too_long: false,
                 },
                 serde_json::json!({"type": "assistant_add", "ok": true, "id": 1, "token": token}),
+            ),
+            (
+                Response::AssistantAdded {
+                    ok: true,
+                    id: 2,
+                    token: AssistantToken::new(token.clone()),
+                    socket_path_too_long: true,
+                },
+                serde_json::json!({
+                    "type": "assistant_add", "ok": true, "id": 2, "token": token,
+                    "socket_path_too_long": true
+                }),
             ),
             (
                 Response::AssistantList {
@@ -2213,6 +2234,7 @@ mod tests {
                         expired: false,
                     }],
                     socket_open: Some(true),
+                    socket_path_too_long: false,
                 },
                 serde_json::json!({"type": "assistant_list", "ok": true, "assistants": [{
                     "id": 1, "name": "Helper", "limits": limits, "added_at_ms": 10,
@@ -2267,6 +2289,34 @@ mod tests {
     }
 
     #[test]
+    fn assistant_replies_without_the_path_flag_still_decode() {
+        let token = format!("chra_{}", "B".repeat(43));
+        let added: Response = serde_json::from_value(
+            serde_json::json!({"type": "assistant_add", "ok": true, "id": 1, "token": token}),
+        )
+        .unwrap();
+        assert!(matches!(
+            added,
+            Response::AssistantAdded {
+                socket_path_too_long: false,
+                ..
+            }
+        ));
+        let list: Response = serde_json::from_value(
+            serde_json::json!({"type": "assistant_list", "ok": true, "assistants": []}),
+        )
+        .unwrap();
+        assert!(matches!(
+            list,
+            Response::AssistantList {
+                socket_open: None,
+                socket_path_too_long: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn assistant_error_codes_use_their_wire_names() {
         for (code, word) in [
             (ErrorCode::NoSource, "no_source"),
@@ -2295,6 +2345,7 @@ mod tests {
                 ok: true,
                 id: 1,
                 token: AssistantToken::new(token.clone()),
+                socket_path_too_long: false,
             }
         );
         assert!(!shown.contains(&token), "{shown}");
