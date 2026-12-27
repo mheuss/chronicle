@@ -67,7 +67,7 @@ extension PlaybackController {
     }
 }
 
-/// The body to show for a loaded segment.
+/// What a loaded segment holds: its text, no transcript yet, or no speech.
 enum TranscriptBody: Equatable {
     case text(String)
     case notTranscribed
