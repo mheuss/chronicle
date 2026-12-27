@@ -5,7 +5,10 @@
     reason = "callers arrive by Task 5 of CHR-17, which removes this"
 )]
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::CStr;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The `log` target of every whisper.cpp and ggml line.
@@ -134,6 +137,204 @@ fn direct_burst(latch: &Latch, now_ms: u64, lines: Vec<WhisperLine>, alerts: u64
     }
     if tried && !logged {
         latch.skip(alerts);
+    }
+}
+
+const MAX_ERRORS: usize = 4;
+const MAX_CONTEXT: usize = 4;
+const MAX_WARNS: usize = 4;
+
+/// A failed call's lines, for the daemon's log sites.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WhisperLines {
+    /// Print order: the context lines, then the ERROR lines.
+    pub lines: Vec<WhisperLine>,
+    /// The call's WARN and ERROR lines that `lines` leaves out.
+    pub more: u64,
+}
+
+/// A context entry is a line of its own or the index of a held WARN line.
+/// This way no WARN line is copied.
+enum Context {
+    Line(WhisperLine),
+    Warn(usize),
+}
+
+#[derive(Default)]
+struct Capture {
+    errors: Vec<WhisperLine>,
+    context: VecDeque<Context>,
+    warns: Vec<WhisperLine>,
+    alerts: u64,
+    seen_error: bool,
+}
+
+impl Capture {
+    fn push(&mut self, line: WhisperLine) {
+        match line.level {
+            log::Level::Error => {
+                self.alerts += 1;
+                self.seen_error = true;
+                if self.errors.len() < MAX_ERRORS {
+                    self.errors.push(line);
+                }
+            }
+            log::Level::Warn => {
+                self.alerts += 1;
+                if self.warns.len() < MAX_WARNS {
+                    self.warns.push(line);
+                    if !self.seen_error {
+                        self.keep_context(Context::Warn(self.warns.len() - 1));
+                    }
+                } else if !self.seen_error {
+                    self.keep_context(Context::Line(line));
+                }
+            }
+            log::Level::Info => {
+                if !self.seen_error {
+                    self.keep_context(Context::Line(line));
+                }
+            }
+            log::Level::Debug | log::Level::Trace => {}
+        }
+    }
+
+    fn keep_context(&mut self, entry: Context) {
+        if self.context.len() == MAX_CONTEXT {
+            self.context.pop_front();
+        }
+        self.context.push_back(entry);
+    }
+
+    fn into_attached(mut self) -> WhisperLines {
+        let mut lines = Vec::with_capacity(MAX_CONTEXT + MAX_ERRORS);
+        for entry in std::mem::take(&mut self.context) {
+            lines.push(match entry {
+                Context::Line(line) => line,
+                Context::Warn(i) => std::mem::replace(
+                    &mut self.warns[i],
+                    WhisperLine {
+                        level: log::Level::Warn,
+                        text: String::new(),
+                    },
+                ),
+            });
+        }
+        lines.extend(self.errors);
+        let attached = lines.iter().filter(|l| l.level <= log::Level::Warn).count() as u64;
+        WhisperLines {
+            lines,
+            more: self.alerts.saturating_sub(attached),
+        }
+    }
+
+    fn into_direct(self) -> (Vec<WhisperLine>, u64) {
+        let mut lines = self.errors;
+        lines.extend(self.warns);
+        (lines, self.alerts)
+    }
+}
+
+thread_local! {
+    static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
+}
+
+/// Gives `line` to this thread's open capture. Returns it when there is no
+/// capture or the capture is borrowed.
+fn hold(line: WhisperLine) -> Option<WhisperLine> {
+    let mut line = Some(line);
+    let _ = CAPTURE.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && let Some(capture) = slot.as_mut()
+            && let Some(line) = line.take()
+        {
+            capture.push(line);
+        }
+    });
+    line
+}
+
+/// Sends one line where it belongs. INFO and DEBUG are logged at once, and
+/// INFO is also kept as context. WARN and ERROR go to the capture, or to the
+/// direct path when none is open.
+fn route(line: WhisperLine, latch: &Latch, now_ms: u64) {
+    if line.level >= log::Level::Info {
+        log::log!(target: TARGET, line.level, "{}", line.text);
+        if line.level == log::Level::Info {
+            let _ = hold(line);
+        }
+        return;
+    }
+    if let Some(line) = hold(line) {
+        direct_one(latch, now_ms, &line);
+    }
+}
+
+/// Runs `f` and swallows its panic. The payload is dropped inside a second
+/// guard. If that drop panics too, its payload is forgotten, not dropped.
+fn guarded(f: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f))
+        && let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload)))
+    {
+        std::mem::forget(again);
+    }
+}
+
+fn take_capture() -> Option<Capture> {
+    CAPTURE
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+}
+
+/// Closes this thread's capture on drop.
+pub(crate) struct CaptureGuard {
+    latch: &'static Latch,
+    clock: fn() -> u64,
+    done: bool,
+}
+
+fn open_with(latch: &'static Latch, clock: fn() -> u64) -> CaptureGuard {
+    let _ = CAPTURE.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = Some(Capture::default());
+        }
+    });
+    CaptureGuard {
+        latch,
+        clock,
+        done: false,
+    }
+}
+
+impl CaptureGuard {
+    /// Closes the capture and returns its lines for a failed call's error.
+    pub(crate) fn into_attached(mut self) -> WhisperLines {
+        self.done = true;
+        take_capture()
+            .map(Capture::into_attached)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // Taken out of the thread-local first, so no borrow is held while
+        // anything logs.
+        let Some(capture) = take_capture() else {
+            return;
+        };
+        let (lines, alerts) = capture.into_direct();
+        let (latch, now_ms) = (self.latch, (self.clock)());
+        if std::thread::panicking() {
+            // A second panic during unwinding would abort the process.
+            guarded(|| direct_burst(latch, now_ms, lines, alerts));
+        } else {
+            direct_burst(latch, now_ms, lines, alerts);
+        }
     }
 }
 
@@ -287,5 +488,183 @@ mod tests {
         assert!(cleaned.chars().all(|c| c == 'é'));
         assert_eq!(cut("abc", 1), "a");
         assert_eq!(cut("é", 1), "");
+    }
+    #[test]
+    fn the_cause_survives_a_warn_burst_before_the_error() {
+        let mut capture = Capture::default();
+        for i in 0..19 {
+            capture.push(warn(&format!("skipping kernel {i}")));
+        }
+        for i in 0..30 {
+            capture.push(info(&format!("init {i}")));
+        }
+        capture.push(info("command buffer 0 failed with status 5"));
+        capture.push(error("failed to encode"));
+        let attached = capture.into_attached();
+        let tail: Vec<_> = attached
+            .lines
+            .iter()
+            .rev()
+            .take(2)
+            .rev()
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(
+            tail,
+            ["command buffer 0 failed with status 5", "failed to encode"]
+        );
+        assert_eq!(attached.more, 19);
+    }
+
+    #[test]
+    fn a_capture_never_holds_a_debug_line() {
+        let mut capture = Capture::default();
+        capture.push(WhisperLine {
+            level: Level::Debug,
+            text: "token 'hello'".into(),
+        });
+        assert!(capture.into_attached().lines.is_empty());
+    }
+
+    #[test]
+    fn the_context_stops_at_the_first_error() {
+        let mut capture = Capture::default();
+        capture.push(error("first"));
+        capture.push(info("late"));
+        let attached = capture.into_attached();
+        assert!(attached.lines.iter().all(|l| l.text != "late"));
+    }
+
+    #[test]
+    fn a_closed_call_passes_errors_before_warnings() {
+        let mut capture = Capture::default();
+        for i in 0..19 {
+            capture.push(warn(&format!("w{i}")));
+        }
+        capture.push(error("e"));
+        let (lines, alerts) = capture.into_direct();
+        assert_eq!(lines[0].text, "e");
+        assert_eq!(lines.len(), 1 + MAX_WARNS);
+        assert_eq!(alerts, 20);
+    }
+
+    fn fixed_clock() -> u64 {
+        0
+    }
+
+    fn leaked_latch() -> &'static Latch {
+        Box::leak(Box::new(Latch::new()))
+    }
+
+    #[test]
+    fn an_err_close_returns_the_lines_and_logs_none_directly() {
+        let log = crate::test_log::start(None);
+        let guard = open_with(leaked_latch(), fixed_clock);
+        route(warn("w"), leaked_latch(), 0);
+        route(error("e"), leaked_latch(), 0);
+        let attached = guard.into_attached();
+        assert_eq!(attached.lines.len(), 2);
+        let lines = log.take();
+        assert!(lines.iter().all(|l| l.level > Level::Warn), "{lines:#?}");
+    }
+
+    #[test]
+    fn an_ok_close_logs_one_held_line_with_the_count() {
+        let log = crate::test_log::start(None);
+        let guard = open_with(leaked_latch(), fixed_clock);
+        for i in 0..19 {
+            route(warn(&format!("skipping kernel {i}")), leaked_latch(), 0);
+        }
+        drop(guard);
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, Level::Warn, "skipping kernel");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(warns[0].text, "skipping kernel 0 (18 more whisper lines)");
+    }
+
+    #[test]
+    fn a_debug_line_is_logged_at_once_and_never_held() {
+        let log = crate::test_log::start(None);
+        let guard = open_with(leaked_latch(), fixed_clock);
+        route(
+            WhisperLine {
+                level: Level::Debug,
+                text: "token".into(),
+            },
+            leaked_latch(),
+            0,
+        );
+        assert_eq!(
+            crate::test_log::matching(&log.take(), Level::Debug, "token").len(),
+            1
+        );
+        assert!(guard.into_attached().lines.is_empty());
+    }
+
+    #[test]
+    fn a_borrowed_capture_sends_the_line_direct() {
+        let log = crate::test_log::start(None);
+        let _guard = open_with(leaked_latch(), fixed_clock);
+        CAPTURE.with(|cell| {
+            let _held = cell.borrow_mut();
+            route(warn("while borrowed"), leaked_latch(), 0);
+        });
+        let lines = log.take();
+        assert_eq!(
+            crate::test_log::matching(&lines, Level::Warn, "while borrowed").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn guarded_swallows_a_panic_and_payloads_that_panic_again() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("payload drop");
+            }
+        }
+        struct Nested;
+        impl Drop for Nested {
+            fn drop(&mut self) {
+                std::panic::panic_any(Bomb);
+            }
+        }
+        guarded(|| panic!("plain"));
+        guarded(|| std::panic::panic_any(Bomb));
+        guarded(|| std::panic::panic_any(Nested));
+    }
+
+    #[test]
+    fn a_panicking_logger_during_unwind_cleanup_is_contained() {
+        let _log = crate::test_log::start_panicking_on("explode");
+        let latch = leaked_latch();
+        let result = std::panic::catch_unwind(|| {
+            let _guard = open_with(latch, fixed_clock);
+            route(error("explode"), latch, 0);
+            panic!("scripted panic");
+        });
+        assert!(result.is_err());
+        assert!(CAPTURE.with(|cell| cell.borrow().is_none()));
+    }
+
+    #[test]
+    fn a_panicking_call_logs_its_held_lines_and_closes() {
+        let log = crate::test_log::start(None);
+        let latch = leaked_latch();
+        let result = std::panic::catch_unwind(|| {
+            let _guard = open_with(latch, fixed_clock);
+            route(warn("w"), latch, 0);
+            route(error("e"), latch, 0);
+            panic!("scripted panic");
+        });
+        assert!(result.is_err());
+        let lines = log.take();
+        assert_eq!(
+            crate::test_log::matching(&lines, Level::Error, "e").len(),
+            1,
+            "{lines:#?}"
+        );
+        assert!(CAPTURE.with(|cell| cell.borrow().is_none()));
     }
 }
