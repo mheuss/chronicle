@@ -112,6 +112,7 @@ mod tests {
     use tokio::net::UnixStream;
 
     use crate::assist::clock::TestClock;
+    use crate::assist::layer::Layer;
     use crate::assist::protocol::LockProbe;
     use crate::assist::testing::{self, ALL, NOON_MS, TestToken};
     use crate::session_lock::LockReading;
@@ -128,7 +129,8 @@ mod tests {
         cancel: &CancellationToken,
     ) -> AssistSocket {
         let lock: LockProbe = Arc::new(|| LockReading::Unlocked);
-        let protocol = Arc::new(AssistProtocol::new(Arc::clone(registry), lock));
+        let layer = Arc::new(Layer::new(Arc::clone(registry), Arc::clone(&lock)));
+        let protocol = Arc::new(AssistProtocol::new(Arc::clone(registry), lock, layer));
         AssistSocket::new(
             dir.join(ASSIST_SOCKET_NAME),
             Arc::clone(registry),

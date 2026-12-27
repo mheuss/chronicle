@@ -193,6 +193,31 @@ impl Registry {
         f(&mut self.map.write().unwrap_or_else(PoisonError::into_inner));
     }
 
+    /// Today's use of assistant `id`. When the day start has changed since the
+    /// map counted it, the read log is summed again under the write lock.
+    pub async fn tokens_today(&self, id: i64) -> Result<u64, StorageError> {
+        let day_start_ms = self.clock.day_start_ms(self.clock.now_ms());
+        match self.by_id(id) {
+            None => return Ok(0),
+            Some(entry) if entry.day_start_ms == day_start_ms => return Ok(entry.tokens_today),
+            Some(_) => {}
+        }
+        let guard = self.write().await;
+        if let Some(entry) = self.by_id(id)
+            && entry.day_start_ms == day_start_ms
+        {
+            return Ok(entry.tokens_today);
+        }
+        let tokens = self.storage.read_tokens_since(id, day_start_ms).await?;
+        self.publish(&guard, |map| {
+            if let Some(entry) = map.values_mut().find(|entry| entry.row.id == id) {
+                entry.day_start_ms = day_start_ms;
+                entry.tokens_today = tokens;
+            }
+        });
+        Ok(tokens)
+    }
+
     pub fn clock(&self) -> &dyn Clock {
         self.clock.as_ref()
     }
@@ -209,6 +234,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     use crate::assist::clock::TestClock;
     use crate::assist::testing::{self, ALL, DAY_MS, HOUR_MS, MIDNIGHT_MS, NOON_MS, TestToken};
@@ -336,6 +362,97 @@ mod tests {
         let registry = Registry::open(storage, clock).await;
         assert!(registry.is_loaded());
         assert_eq!(registry.list_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tokens_today_keeps_the_cache_within_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let (id, _) = testing::add(&storage, "A", NOON_MS - DAY_MS, ALL).await;
+        let registry = Registry::load(Arc::clone(&storage), Arc::new(TestClock::new(NOON_MS, 0)))
+            .await
+            .unwrap();
+        testing::log_read(&storage, id, NOON_MS + 1, 500).await;
+
+        assert_eq!(
+            registry.tokens_today(id).await.unwrap(),
+            0,
+            "the same day reads the map, not the database"
+        );
+    }
+
+    #[tokio::test]
+    async fn tokens_today_sums_again_after_midnight() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let (id, _) = testing::add(&storage, "A", NOON_MS - DAY_MS, ALL).await;
+        let clock = Arc::new(TestClock::new(NOON_MS, 0));
+        let registry = Registry::load(Arc::clone(&storage), clock.clone())
+            .await
+            .unwrap();
+        testing::log_read(&storage, id, MIDNIGHT_MS + DAY_MS + HOUR_MS, 700).await;
+
+        clock.set_now_ms(MIDNIGHT_MS + DAY_MS + 2 * HOUR_MS);
+
+        assert_eq!(registry.tokens_today(id).await.unwrap(), 700);
+        let cached = registry.by_id(id).unwrap();
+        assert_eq!(
+            (cached.day_start_ms, cached.tokens_today),
+            (MIDNIGHT_MS + DAY_MS, 700)
+        );
+    }
+
+    #[tokio::test]
+    async fn tokens_today_sums_again_after_a_time_zone_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let (id, _) = testing::add(&storage, "A", MIDNIGHT_MS - 2 * DAY_MS, ALL).await;
+        testing::log_read(&storage, id, MIDNIGHT_MS - HOUR_MS, 300).await;
+        testing::log_read(&storage, id, MIDNIGHT_MS + HOUR_MS, 200).await;
+        let clock = Arc::new(TestClock::new(MIDNIGHT_MS + 3 * HOUR_MS, 0));
+        let registry = Registry::load(Arc::clone(&storage), clock.clone())
+            .await
+            .unwrap();
+        assert_eq!(registry.tokens_today(id).await.unwrap(), 200);
+
+        // 03:00 UTC is 22:00 the day before at UTC-5, whose day began at 05:00 UTC.
+        clock.set_utc_offset_secs(-5 * 3600);
+
+        assert_eq!(registry.tokens_today(id).await.unwrap(), 500);
+        assert_eq!(
+            registry.by_id(id).unwrap().day_start_ms,
+            MIDNIGHT_MS - 19 * HOUR_MS
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tokens_today_waits_for_the_write_lock_to_sum_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let (id, _) = testing::add(&storage, "A", NOON_MS - DAY_MS, ALL).await;
+        let clock = Arc::new(TestClock::new(NOON_MS, 0));
+        let registry = Registry::load(Arc::clone(&storage), clock.clone())
+            .await
+            .unwrap();
+        clock.set_now_ms(NOON_MS + DAY_MS);
+
+        let held = registry.write().await;
+        let sum = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            async move { registry.tokens_today(id).await }
+        });
+        // A database call holds the paused clock still, so a sum that skipped
+        // the lock would finish before this sleep ends.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            !sum.is_finished(),
+            "the new day is summed under the write lock"
+        );
+        // A sum taken before the lock would miss this use.
+        testing::log_read(&storage, id, NOON_MS + DAY_MS, 300).await;
+        drop(held);
+
+        assert_eq!(sum.await.unwrap().unwrap(), 300);
     }
 
     #[tokio::test]

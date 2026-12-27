@@ -740,7 +740,8 @@ pub trait RequestHandler: Send + Sync + 'static {
 mod server;
 
 pub use server::{
-    HelloVerdict, IpcServer, LineProtocol, LogLimiter, PeerAuthenticator, ServerError, ServerLimits,
+    HelloVerdict, IpcServer, LineProtocol, LogLimiter, PeerAuthenticator, ServerError,
+    ServerLimits, StreamServer,
 };
 pub use tokio_util::sync::CancellationToken;
 
