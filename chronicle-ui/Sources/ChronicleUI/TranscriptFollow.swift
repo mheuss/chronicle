@@ -52,8 +52,9 @@ final class TextFetchGate {
         }
     }
 
-    /// Only the reply to a window's first fetch opens the gate again. A reload's
-    /// reply follows every timeout, so counting it would undo the count.
+    /// Of a window's own fetches, only the first one's reply opens the gate
+    /// again. A reload's reply follows every timeout, so counting it would undo
+    /// the count.
     func windowFetched(_ result: Result<AudioSegmentDetail?, any Error>, isFirst: Bool) {
         if isFirst, Self.isAnswer(result) { reopen() }
     }
