@@ -208,6 +208,70 @@ impl Side {
             parts,
         }
     }
+
+    /// The side's box width divided by its string length.
+    fn char_width(&self) -> f64 {
+        self.rect.width / self.text.chars().count().max(1) as f64
+    }
+}
+
+/// Where two sides are joined: each side's character index just past the
+/// anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Anchor {
+    left_end: usize,
+    right_end: usize,
+}
+
+/// The longest run of characters that both sides hold in the same place.
+/// Whitespace is ignored. A run shorter than `rules.shortest_run` does not
+/// count. A run's place is estimated from where it starts in its side's
+/// string.
+fn anchor(left: &Side, right: &Side, rules: &Rules) -> Option<Anchor> {
+    let visible = |text: &str| -> Vec<(usize, char)> {
+        text.chars()
+            .enumerate()
+            .filter(|(_, c)| !c.is_whitespace())
+            .collect()
+    };
+    let (l, r) = (visible(&left.text), visible(&right.text));
+    let l_len = left.text.chars().count() as f64;
+    let r_len = right.text.chars().count() as f64;
+    let tolerance = rules.position_tolerance * left.char_width().max(right.char_width());
+    let place =
+        |side: &Side, len: f64, index: usize| side.rect.x + side.rect.width * index as f64 / len;
+    let mut best: Option<(usize, Anchor)> = None;
+    let mut previous = vec![0usize; r.len() + 1];
+    for i in 0..l.len() {
+        let mut current = vec![0usize; r.len() + 1];
+        for j in 0..r.len() {
+            if l[i].1 != r[j].1 {
+                continue;
+            }
+            let run = previous[j] + 1;
+            current[j + 1] = run;
+            // A shorter run that ends here can start in the right place when
+            // the longest one doesn't.
+            for len in (rules.shortest_run..=run).rev() {
+                if best.is_some_and(|(longest, _)| len <= longest) {
+                    break;
+                }
+                let (l_start, r_start) = (l[i + 1 - len].0, r[j + 1 - len].0);
+                if (place(left, l_len, l_start) - place(right, r_len, r_start)).abs() <= tolerance {
+                    best = Some((
+                        len,
+                        Anchor {
+                            left_end: l[i].0 + 1,
+                            right_end: r[j].0 + 1,
+                        },
+                    ));
+                    break;
+                }
+            }
+        }
+        previous = current;
+    }
+    best.map(|(_, anchor)| anchor)
 }
 
 #[cfg(test)]
@@ -326,5 +390,97 @@ pub(crate) mod tests {
         );
         assert!(side.cut);
         assert_eq!(side.home, RIGHT);
+    }
+
+    /// A side from one line whose characters are 40 px wide.
+    fn side_at(text: &str, x: f64, home: Strip, cut_facing: bool, left_of_seam: bool) -> Side {
+        let width = 40.0 * text.chars().count() as f64;
+        let part = if left_of_seam {
+            Part::new(line(text, x, 0.0, width), home, false, cut_facing)
+        } else {
+            Part::new(line(text, x, 0.0, width), home, cut_facing, false)
+        };
+        if left_of_seam {
+            Side::left(vec![part])
+        } else {
+            Side::right(vec![part])
+        }
+    }
+
+    fn joined(l: &Side, r: &Side, a: Anchor) -> String {
+        let left: String = l.text.chars().take(a.left_end).collect();
+        let right: String = r.text.chars().skip(a.right_end).collect();
+        left + &right
+    }
+
+    #[test]
+    fn a_garbled_cut_end_falls_outside_the_anchor() {
+        let l = side_at("garden simr", 1500.0, LEFT, true, true);
+        let r = side_at("den simple market", 1620.0, RIGHT, false, false);
+        let a = anchor(&l, &r, &RULES).unwrap();
+        assert_eq!(joined(&l, &r, a), "garden simple market");
+    }
+
+    #[test]
+    fn one_differing_character_in_the_overlap_leaves_a_shorter_anchor() {
+        let l = side_at("total 1ength of the list", 1000.0, LEFT, true, true);
+        let r = side_at("al length of the list ends", 1160.0, RIGHT, false, false);
+        let a = anchor(&l, &r, &RULES).unwrap();
+        assert_eq!(joined(&l, &r, a), "total 1ength of the list ends");
+    }
+
+    #[test]
+    fn two_differing_characters_still_leave_an_anchor() {
+        let l = side_at("read 0nly the f1rst column", 1000.0, LEFT, true, true);
+        let r = side_at("ad only the first column now", 1080.0, RIGHT, false, false);
+        let a = anchor(&l, &r, &RULES).unwrap();
+        assert_eq!(joined(&l, &r, a), "read 0nly the f1rst column now");
+    }
+
+    #[test]
+    fn a_repeated_word_in_the_wrong_place_is_not_an_anchor() {
+        // The left side has "status" twice. The first copy matches 7
+        // characters, "statusf", but sits in the wrong place. The second copy
+        // matches 6 in the right place.
+        let l = side_at("status fine status", 1000.0, LEFT, true, true);
+        let r = side_at("status failed", 1480.0, RIGHT, false, false);
+        let a = anchor(&l, &r, &RULES).unwrap();
+        assert_eq!(a.left_end, 18);
+        assert_eq!(joined(&l, &r, a), "status fine status failed");
+    }
+
+    #[test]
+    fn a_shorter_run_in_the_right_place_is_an_anchor_when_the_whole_run_is_not() {
+        // The full match starts 70 px apart, beyond the 60 px tolerance. Its
+        // suffix from the third character starts 59 px apart.
+        let text = "abcdefghijklmnopqrst";
+        let l = Side::left(vec![Part::new(
+            line(text, 1610.0, 0.0, 290.0),
+            LEFT,
+            false,
+            true,
+        )]);
+        let r = Side::right(vec![Part::new(
+            line(text, 1540.0, 0.0, 400.0),
+            RIGHT,
+            true,
+            false,
+        )]);
+        let a = anchor(&l, &r, &RULES).unwrap();
+        assert_eq!((a.left_end, a.right_end), (20, 20));
+    }
+
+    #[test]
+    fn no_anchor_shorter_than_the_shortest_run() {
+        let l = side_at("abc defg", 1000.0, LEFT, true, true);
+        let r = side_at("defgh xyz", 1160.0, RIGHT, false, false);
+        assert!(anchor(&l, &r, &RULES).is_none());
+    }
+
+    #[test]
+    fn whitespace_is_ignored_when_matching() {
+        let l = side_at("run build123 now", 1000.0, LEFT, false, true);
+        let r = side_at("run build 123 now", 1000.0, RIGHT, false, false);
+        assert!(anchor(&l, &r, &RULES).is_some());
     }
 }
