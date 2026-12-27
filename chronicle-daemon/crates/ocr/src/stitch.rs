@@ -259,17 +259,16 @@ fn anchor(left: &Side, right: &Side, rules: &Rules) -> Option<Anchor> {
                 }
                 let (l_start, r_start) = (l[i + 1 - len].0, r[j + 1 - len].0);
                 let apart = (place(left, l_len, l_start) - place(right, r_len, r_start)).abs();
-                if apart > tolerance {
-                    continue;
+                if apart <= tolerance {
+                    if best.is_none_or(|(longest, closest, _)| len > longest || apart < closest) {
+                        let at = Anchor {
+                            left_end: l[i].0 + 1,
+                            right_end: r[j].0 + 1,
+                        };
+                        best = Some((len, apart, at));
+                    }
+                    break;
                 }
-                if best.is_none_or(|(longest, closest, _)| len > longest || apart < closest) {
-                    let at = Anchor {
-                        left_end: l[i].0 + 1,
-                        right_end: r[j].0 + 1,
-                    };
-                    best = Some((len, apart, at));
-                }
-                break;
             }
         }
         previous = current;
@@ -517,5 +516,12 @@ pub(crate) mod tests {
         let r = side_at("00000000 due", 1335.0, RIGHT, false, false);
         let a = anchor(&l, &r, &RULES).unwrap();
         assert_eq!(joined(&l, &r, a), "total 1000000000 due");
+    }
+
+    #[test]
+    fn a_box_with_no_place_gives_no_anchor() {
+        let l = side_at("abcdefgh", f64::NAN, LEFT, true, true);
+        let r = side_at("abcdefgh", 1000.0, RIGHT, false, false);
+        assert!(anchor(&l, &r, &RULES).is_none());
     }
 }
