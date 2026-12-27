@@ -2435,9 +2435,9 @@ mod tests {
         );
     }
 
-    /// Every record logged in this test binary, formatted. A test finds its
-    /// own records by a marker no other test logs.
-    struct CapturedLog(std::sync::Mutex<Vec<String>>);
+    /// Every record logged in this test binary after the logger is installed,
+    /// with the thread that logged it. Other tests log here too.
+    struct CapturedLog(std::sync::Mutex<Vec<(std::thread::ThreadId, String)>>);
 
     impl log::Log for CapturedLog {
         fn enabled(&self, _: &log::Metadata) -> bool {
@@ -2445,8 +2445,8 @@ mod tests {
         }
 
         fn log(&self, record: &log::Record) {
-            let line = record.args().to_string();
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+            let entry = (std::thread::current().id(), record.args().to_string());
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
         }
 
         fn flush(&self) {}
@@ -2455,7 +2455,7 @@ mod tests {
     static CAPTURED: CapturedLog = CapturedLog(std::sync::Mutex::new(Vec::new()));
 
     /// Installs `CAPTURED` as the logger, once per test binary.
-    fn captured_log() -> &'static std::sync::Mutex<Vec<String>> {
+    fn captured_log() -> &'static std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> {
         static INSTALL: std::sync::Once = std::sync::Once::new();
         INSTALL.call_once(|| {
             log::set_logger(&CAPTURED).expect("no other logger in this test binary");
@@ -2480,13 +2480,21 @@ mod tests {
 
         assert_eq!(reply["code"], "invalid_request");
         let records = records.lock().unwrap_or_else(|e| e.into_inner());
-        let ours: Vec<&String> = records.iter().filter(|r| r.contains("7f3a")).collect();
-        assert!(ours.is_empty(), "a log line holds the value: {ours:?}");
+        let holding: Vec<&String> = records
+            .iter()
+            .map(|(_, line)| line)
+            .filter(|line| line.contains("7f3a"))
+            .collect();
         assert!(
-            records
-                .iter()
-                .any(|r| r == "ipc.sock request not understood: Data"),
-            "the fixed class is logged: {records:?}"
+            holding.is_empty(),
+            "a log line holds the value: {holding:?}"
         );
+        let here = std::thread::current().id();
+        let ours: Vec<&String> = records
+            .iter()
+            .filter(|(thread, _)| *thread == here)
+            .map(|(_, line)| line)
+            .collect();
+        assert_eq!(ours, ["ipc.sock request not understood: Data"]);
     }
 }
