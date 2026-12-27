@@ -252,7 +252,7 @@ fn anchor(left: &Side, right: &Side, rules: &Rules) -> Option<Anchor> {
             current[j + 1] = run;
             // A shorter run that ends here can start in the right place when
             // the longest one doesn't.
-            for len in (rules.shortest_run..=run).rev() {
+            for len in (rules.shortest_run.max(1)..=run).rev() {
                 if best.is_some_and(|(longest, _)| len <= longest) {
                     break;
                 }
@@ -479,8 +479,21 @@ pub(crate) mod tests {
 
     #[test]
     fn whitespace_is_ignored_when_matching() {
-        let l = side_at("run build123 now", 1000.0, LEFT, false, true);
-        let r = side_at("run build 123 now", 1000.0, RIGHT, false, false);
-        assert!(anchor(&l, &r, &RULES).is_some());
+        // With the spaces kept, the longest shared run is 3 characters.
+        let l = side_at("ab cdef", 1000.0, LEFT, false, true);
+        let r = side_at("abc def", 1000.0, RIGHT, false, false);
+        let a = anchor(&l, &r, &RULES).unwrap();
+        assert_eq!((a.left_end, a.right_end), (7, 7));
+    }
+
+    #[test]
+    fn a_shortest_run_of_zero_does_not_index_past_the_end() {
+        let l = side_at("ab", 1000.0, LEFT, false, true);
+        let r = side_at("xb", 3000.0, RIGHT, false, false);
+        let rules = Rules {
+            shortest_run: 0,
+            ..RULES
+        };
+        assert!(anchor(&l, &r, &rules).is_none());
     }
 }
