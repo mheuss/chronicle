@@ -376,3 +376,27 @@ struct FollowScroll: Equatable {
         }
     }
 }
+
+/// Whether keyboard focus should move to play/pause when following comes back.
+/// It moves only if "Back to playback" had focus, since that button is about to
+/// hide. Play/pause can't take focus while it is preparing, so the move waits.
+struct FollowFocus: Equatable {
+    private var waiting = false
+
+    /// Following came back. True means move focus now.
+    mutating func resumed(backFocused: Bool, preparing: Bool) -> Bool {
+        if backFocused { waiting = true }
+        return preparing ? false : take()
+    }
+
+    /// Play/pause stopped preparing. True means move focus now.
+    mutating func preparingEnded() -> Bool { take() }
+
+    /// The button shows again, so focus may stay on it.
+    mutating func userScrolled() { waiting = false }
+
+    private mutating func take() -> Bool {
+        defer { waiting = false }
+        return waiting
+    }
+}

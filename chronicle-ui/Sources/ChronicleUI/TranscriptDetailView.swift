@@ -13,7 +13,7 @@ struct TranscriptDetailView: View {
     @State private var position = ScrollPosition(idType: TranscriptRef.self)
     @FocusState private var backFocused: Bool
     @FocusState private var playFocused: Bool
-    @State private var focusPlayWhenReady = false
+    @State private var focus = FollowFocus()
 
     private struct LoadKey: Hashable {
         let ref: TranscriptRef
@@ -72,7 +72,9 @@ struct TranscriptDetailView: View {
         .onChange(of: playback?.positionMs) { _, _ in syncPlayHead() }
         .onChange(of: playback?.isPlaying) { _, _ in syncPlayHead() }
         .onChange(of: playback?.userActions) { _, _ in resumeFollowing() }
-        .onChange(of: playback?.state == .preparing) { _, _ in movePlayFocus() }
+        .onChange(of: playback?.state == .preparing) { _, preparing in
+            if !preparing, focus.preparingEnded() { playFocused = true }
+        }
         .onChange(of: connection.isConnected) { _, connected in follow?.connectionChanged(connected) }
         .onDisappear {
             follow?.close()
@@ -156,14 +158,16 @@ struct TranscriptDetailView: View {
         }
         .scrollPosition($position, anchor: .top)
         .onScrollPhaseChange { _, phase in
-            if FollowScroll.isUserScroll(phase) { scroll.userScrolled() }
+            if FollowScroll.isUserScroll(phase) {
+                scroll.userScrolled()
+                focus.userScrolled()
+            }
         }
         .onChange(of: follow.playing.first) { _, first in
             guard scroll.following, let first else { return }
             show(first)
         }
-        // The strip keeps its space while hidden. A strip that came and went
-        // changed the list's inset mid-scroll and undid the first scroll.
+        // The strip keeps its space while hidden, so following never changes the layout.
         .safeAreaInset(edge: .bottom) {
             let hidden = scroll.following
             Button("Back to playback") { resumeFollowing() }
@@ -187,19 +191,12 @@ struct TranscriptDetailView: View {
     }
 
     /// The button, Play and a seek all land here while the button can still
-    /// hold focus. Focus on a button about to hide moves to play/pause, once
-    /// play/pause is enabled again.
+    /// hold focus.
     private func resumeFollowing() {
-        if backFocused { focusPlayWhenReady = true }
+        let preparing = playback?.state == .preparing
+        if focus.resumed(backFocused: backFocused, preparing: preparing) { playFocused = true }
         scroll.resume()
         if let target = follow?.resumeTarget { show(target) }
-        movePlayFocus()
-    }
-
-    private func movePlayFocus() {
-        guard focusPlayWhenReady, let playback, playback.state != .preparing else { return }
-        focusPlayWhenReady = false
-        playFocused = true
     }
 
     private func syncPlayHead() {

@@ -356,6 +356,41 @@ struct TranscriptFollowBlockTests {
         let counted = FollowScroll.isUserScroll(phase)
         if user { #expect(counted) } else { #expect(!counted) }
     }
+
+    @Test func aFirstResumeWithoutButtonFocusMovesNoFocus() {
+        var focus = FollowFocus()
+        let now = focus.resumed(backFocused: false, preparing: false)
+        let later = focus.preparingEnded()
+        #expect(!now)
+        #expect(!later)
+    }
+
+    @Test func aResumeWithButtonFocusMovesFocusAtOnce() {
+        var focus = FollowFocus()
+        let now = focus.resumed(backFocused: true, preparing: false)
+        let later = focus.preparingEnded()
+        #expect(now)
+        #expect(!later)
+    }
+
+    @Test func aResumeWhilePreparingMovesFocusWhenPreparingEnds() {
+        var focus = FollowFocus()
+        let now = focus.resumed(backFocused: true, preparing: true)
+        let whenReady = focus.preparingEnded()
+        let again = focus.preparingEnded()
+        #expect(!now)
+        #expect(whenReady)
+        #expect(!again)
+    }
+
+    @Test func aUserScrollCancelsAWaitingFocusMove() {
+        var focus = FollowFocus()
+        let now = focus.resumed(backFocused: true, preparing: true)
+        focus.userScrolled()
+        let whenReady = focus.preparingEnded()
+        #expect(!now)
+        #expect(!whenReady)
+    }
 }
 
 @MainActor
