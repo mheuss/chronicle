@@ -363,7 +363,7 @@ unsafe extern "C" fn on_log(level: u32, text: *const c_char, _user_data: *mut c_
         }
         // SAFETY: non-null and NUL-terminated per this function's contract.
         // The text is copied into an owned String before this returns.
-        let raw = unsafe { std::ffi::CStr::from_ptr(text) };
+        let raw = unsafe { CStr::from_ptr(text) };
         let line = WhisperLine {
             level: map_level(level),
             text: clean(raw),
@@ -373,7 +373,8 @@ unsafe extern "C" fn on_log(level: u32, text: *const c_char, _user_data: *mut c_
 }
 
 /// Installs the callback for whisper.cpp, which also hands it to ggml.
-/// Only the daemon should call this, after its logger starts.
+/// Only the daemon should call this, after its logger starts and before any
+/// model load. `whisper_log_set` writes C globals with no lock.
 pub fn install_log_hook() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
@@ -760,6 +761,8 @@ mod tests {
         assert!(CAPTURE.with(|cell| cell.borrow().is_none()));
     }
     #[test]
+    // The only lib test that may send an alert through `on_log` with no
+    // capture open: any other would claim `DIRECT`'s period first.
     fn the_callback_routes_c_text_through_the_static_latch() {
         let log = crate::test_log::start(None);
         // SAFETY: each pointer is a NUL-terminated literal, or null.
@@ -767,6 +770,7 @@ mod tests {
             on_log(2, c"init line".as_ptr(), std::ptr::null_mut());
             on_log(4, std::ptr::null(), std::ptr::null_mut());
             on_log(4, c"boom".as_ptr(), std::ptr::null_mut());
+            on_log(4, c"boom2".as_ptr(), std::ptr::null_mut());
         }
         let lines = log.take();
         assert_eq!(
@@ -778,6 +782,11 @@ mod tests {
             crate::test_log::matching(&lines, Level::Error, "boom").len(),
             1,
             "{lines:#?}"
+        );
+        assert_eq!(
+            crate::test_log::matching(&lines, Level::Debug, "boom2").len(),
+            1,
+            "the static latch holds the second line back: {lines:#?}"
         );
     }
 
@@ -800,6 +809,7 @@ mod tests {
         // SAFETY: a NUL-terminated literal.
         unsafe { on_log(2, c"explode".as_ptr(), std::ptr::null_mut()) };
         drop(guard);
+        assert!(CAPTURE.with(|cell| cell.borrow().is_none()));
     }
 
     #[test]
