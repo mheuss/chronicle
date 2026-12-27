@@ -59,7 +59,10 @@ pub async fn backfill_loop(
             _ = tokio::time::sleep(wait) => {}
         }
     }
-    log::info!("Backfill loop exiting");
+    #[expect(clippy::disallowed_macros, reason = "once per loop end")]
+    {
+        log::info!("Backfill loop exiting");
+    }
 }
 
 /// One walk over the pending rows in id order. Each row is sent at most once.
@@ -82,7 +85,10 @@ async fn run_pass(
         let rows = match listed {
             Ok(rows) => rows,
             Err(e) => {
-                log::warn!("backfill could not list pending segments: {e}");
+                #[expect(clippy::disallowed_macros, reason = "ends the pass, once per pass")]
+                {
+                    log::warn!("backfill could not list pending segments: {e}");
+                }
                 break PassEnd::Done;
             }
         };
@@ -115,10 +121,13 @@ async fn run_pass(
             match outcome {
                 None => break 'pass PassEnd::Stopped,
                 Some(BackfillOutcome::EngineFailed) => {
-                    log::warn!(
-                        "backfill pass stopped at segment {} after an engine failure",
-                        row.id
-                    );
+                    #[expect(clippy::disallowed_macros, reason = "ends the pass, once per pass")]
+                    {
+                        log::warn!(
+                            "backfill pass stopped at segment {} after an engine failure",
+                            row.id
+                        );
+                    }
                     break 'pass PassEnd::Done;
                 }
                 Some(BackfillOutcome::Skipped) => skipped += 1,
@@ -127,7 +136,10 @@ async fn run_pass(
         }
     };
     if sent > 0 {
-        log::info!("backfill pass sent {sent} segment(s), {skipped} skipped");
+        #[expect(clippy::disallowed_macros, reason = "once per pass")]
+        {
+            log::info!("backfill pass sent {sent} segment(s), {skipped} skipped");
+        }
     }
     end
 }

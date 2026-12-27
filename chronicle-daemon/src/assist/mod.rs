@@ -1,10 +1,14 @@
 //! The daemon's code for the assistant socket.
 
 pub mod clock;
+pub mod layer;
 pub mod protocol;
 pub mod registry;
 pub mod socket;
 pub mod token;
+
+#[cfg(test)]
+mod stub;
 
 /// Fixtures for the assistant modules' tests.
 #[cfg(test)]

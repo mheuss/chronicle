@@ -1,6 +1,7 @@
 //! OCR in a child process the daemon can kill (ADR-023). `run_worker` is the
 //! child's side, and `OcrClient` is the daemon's.
 
+use crate::limited_log::LimitedLog;
 use std::fs::File;
 use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
@@ -212,12 +213,16 @@ impl Worker {
         parse_reply(&line).ok_or(OcrFailure::Malformed)
     }
 
-    async fn kill(self) {
-        kill(self.child).await;
+    async fn kill(self) -> (log::Level, String) {
+        kill(self.child).await
     }
 
     /// Closes the worker's stdin, which makes it exit. Kills it if it is still
     /// running after `REAP_LIMIT`.
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "once per planned worker end: a backfill pass, a power pause or a test"
+    )]
     async fn close(self) {
         let Self {
             mut child, stdin, ..
@@ -228,23 +233,35 @@ impl Worker {
             Ok(Ok(status)) => log::warn!("the OCR worker ended: {status}"),
             Ok(Err(e)) => log::error!("the OCR worker could not be reaped: {e}"),
             Err(_) => {
-                log::warn!("the OCR worker was still running {REAP_LIMIT:?} after end of file");
-                kill(child).await;
+                let (level, how) = kill(child).await;
+                log::log!(
+                    level,
+                    "the OCR worker was still running {REAP_LIMIT:?} after end of file, \
+                     so it was killed; it {how}"
+                );
             }
         }
     }
 }
 
-async fn kill(mut child: Child) {
-    if let Err(e) = child.start_kill() {
-        log::error!("the OCR worker could not be killed: {e}");
-    }
-    match tokio::time::timeout(REAP_LIMIT, child.wait()).await {
-        Ok(Ok(status)) => log::warn!("the OCR worker ended: {status}"),
-        Ok(Err(e)) => log::error!("the OCR worker could not be reaped: {e}"),
-        Err(_) => {
-            log::error!("the OCR worker was still running {REAP_LIMIT:?} after it was killed");
-        }
+/// Kills the worker and waits for it. Returns how it ended, for the caller to
+/// log, and the level that fits: error when the kill or the reap failed.
+async fn kill(mut child: Child) -> (log::Level, String) {
+    let not_killed = child.start_kill().err();
+    let (level, end) = match tokio::time::timeout(REAP_LIMIT, child.wait()).await {
+        Ok(Ok(status)) => (log::Level::Warn, format!("ended: {status}")),
+        Ok(Err(e)) => (log::Level::Error, format!("could not be reaped: {e}")),
+        Err(_) => (
+            log::Level::Error,
+            format!("was still running {REAP_LIMIT:?} after it was killed"),
+        ),
+    };
+    match not_killed {
+        Some(e) => (
+            log::Level::Error,
+            format!("could not be killed ({e}), and {end}"),
+        ),
+        None => (level, end),
     }
 }
 
@@ -272,6 +289,10 @@ pub(crate) struct OcrClient {
     /// Held by the one in-flight read thread; a stuck read keeps it, so a
     /// persistent stall leaks one thread, not one per screenshot.
     read_slot: Arc<AtomicBool>,
+    /// Limits the line for a worker that ended badly (ADR-029). A worker that
+    /// once answered is relaunched with no back-off, so its ends can repeat
+    /// at the job rate.
+    ended_log: LimitedLog,
 }
 
 impl OcrClient {
@@ -317,6 +338,7 @@ impl OcrClient {
             read_on_thread: true,
             read_limit: READ_LIMIT,
             read_slot: Arc::new(AtomicBool::new(false)),
+            ended_log: LimitedLog::new(module_path!()),
         }
     }
 
@@ -366,6 +388,8 @@ impl OcrClient {
                         worker.has_succeeded = true;
                         worker.errors = 0;
                         self.barren = 0;
+                        self.ended_log
+                            .recovered(format_args!("OCR workers answer again"));
                     }
                     Reply::Error(_) => worker.errors += 1,
                 }
@@ -373,14 +397,17 @@ impl OcrClient {
                     self.worker = Some(worker);
                     return Ok(reply);
                 }
-                log::warn!(
-                    "the OCR worker answered {MAX_ERRORS} images in a row with errors, \
-                     so it is being replaced"
-                );
                 if !worker.has_succeeded {
                     self.note_barren();
                 }
-                worker.kill().await;
+                let (level, how) = worker.kill().await;
+                self.ended_log.failed(
+                    level,
+                    format_args!(
+                        "the OCR worker answered {MAX_ERRORS} images in a row with errors \
+                         and was replaced; it {how}"
+                    ),
+                );
                 Ok(reply)
             }
             Err(e) => {
@@ -391,7 +418,11 @@ impl OcrClient {
                 if ended {
                     self.doubt_hold_down(&e);
                 }
-                worker.kill().await;
+                let (level, how) = worker.kill().await;
+                self.ended_log.failed(
+                    level,
+                    format_args!("the OCR worker was stopped after a failed job; it {how}"),
+                );
                 Err(e)
             }
         }
@@ -415,7 +446,13 @@ impl OcrClient {
     /// Stops holding workers down, unless `never_plain` rules that out.
     fn doubt_hold_down(&mut self, why: &dyn std::error::Error) {
         if self.hold_down && !self.never_plain {
-            log::warn!("live OCR workers run at normal priority from now on: {why}");
+            #[expect(
+                clippy::disallowed_macros,
+                reason = "once per client: it turns the hold-down off"
+            )]
+            {
+                log::warn!("live OCR workers run at normal priority from now on: {why}");
+            }
             self.hold_down = false;
         }
     }
@@ -423,7 +460,13 @@ impl OcrClient {
     fn note_barren(&mut self) {
         self.barren = self.barren.saturating_add(1);
         let wait = backoff(self.barren);
-        log::warn!("OCR is paused for {wait:?} before the next worker launches");
+        #[expect(
+            clippy::disallowed_macros,
+            reason = "one per barren worker end or failed launch, paced by the back-off it sets"
+        )]
+        {
+            log::warn!("OCR is paused for {wait:?} before the next worker launches");
+        }
         self.next_launch = Some(Instant::now() + wait);
     }
 
@@ -904,6 +947,98 @@ done"#;
         let (_keep, p) = temp_image(b"a");
         text(client.extract(&p).await);
         assert_eq!(client.barren, 0);
+    }
+
+    #[tokio::test]
+    async fn a_worker_replaced_for_errors_logs_once_per_period() {
+        let mut client = scripted(ERRS_ON_BAD, LONG, LONG);
+        let (_bad, bad) = temp_image(b"bad");
+        let (_good, good) = temp_image(b"good");
+        let log = crate::test_log::start();
+        for _ in 0..10 {
+            text(client.extract(&good).await);
+            for _ in 0..MAX_ERRORS {
+                client.extract(&bad).await.unwrap();
+            }
+        }
+        let lines = log.take();
+        let replaced = crate::test_log::matching(&lines, log::Level::Warn, "the OCR worker");
+        assert_eq!(replaced.len(), 1, "{lines:#?}");
+        assert_eq!(
+            replaced[0].text,
+            "the OCR worker answered 3 images in a row with errors and was replaced; \
+             it ended: signal: 9 (SIGKILL)"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test]
+    async fn a_planned_end_is_no_failure_and_an_error_reply_is_no_recovery() {
+        let mut client = scripted(ERRS_ON_BAD, LONG, LONG);
+        let (_bad, bad) = temp_image(b"bad");
+        let (_good, good) = temp_image(b"good");
+        let log = crate::test_log::start();
+        for _ in 0..3 {
+            text(client.extract(&good).await);
+            client.end().await;
+        }
+        let planned = log.take();
+        assert!(
+            crate::test_log::matching(&planned, log::Level::Warn, "the OCR worker").is_empty(),
+            "{planned:#?}"
+        );
+        text(client.extract(&good).await);
+        for _ in 0..MAX_ERRORS {
+            client.extract(&bad).await.unwrap();
+        }
+        client.extract(&bad).await.unwrap();
+        let after_error = log.take();
+        assert!(
+            crate::test_log::matching(&after_error, log::Level::Info, "OCR workers answer")
+                .is_empty(),
+            "{after_error:#?}"
+        );
+        text(client.extract(&good).await);
+        let lines = log.take();
+        let answered = crate::test_log::matching(&lines, log::Level::Info, "OCR workers answer");
+        assert_eq!(answered.len(), 1, "{lines:#?}");
+        assert_eq!(
+            answered[0].text,
+            "OCR workers answer again after 1 failures"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_keeps_ending_logs_once_per_period() {
+        let script = r#"read -r len; dd bs=1 count="$len" >/dev/null 2>&1; printf '{"text":"one"}\n'; read -r len; dd bs=1 count="$len" >/dev/null 2>&1"#;
+        let mut client = scripted(script, LONG, LONG);
+        let (_keep, p) = temp_image(b"x");
+        let log = crate::test_log::start();
+        for _ in 0..20 {
+            text(client.extract(&p).await);
+            assert!(client.extract(&p).await.is_err());
+        }
+        let lines = log.take();
+        let ended = crate::test_log::matching(&lines, log::Level::Warn, "the OCR worker");
+        assert_eq!(ended.len(), 1, "{lines:#?}");
+        // The worker exits by itself, and the kill can land before or after.
+        let prefix = "the OCR worker was stopped after a failed job; it ended: ";
+        assert!(
+            [
+                format!("{prefix}exit status: 0"),
+                format!("{prefix}signal: 9 (SIGKILL)")
+            ]
+            .contains(&ended[0].text),
+            "{}",
+            ended[0].text
+        );
+        let answered = crate::test_log::matching(&lines, log::Level::Info, "OCR workers answer");
+        assert_eq!(answered.len(), 1, "{lines:#?}");
+        assert_eq!(
+            answered[0].text,
+            "OCR workers answer again after 1 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
     }
 
     #[tokio::test]

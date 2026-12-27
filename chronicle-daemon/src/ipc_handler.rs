@@ -149,6 +149,29 @@ pub struct StorageStatusSnapshot {
     pub retention: Option<chronicle_ipc::Retention>,
 }
 
+/// Limiters for the requests a player sends many of (ADR-029). An invalid
+/// request counts as a failure of its kind.
+struct RequestLogs {
+    playback: crate::limited_log::LimitedLog,
+    playback_range: crate::limited_log::LimitedLog,
+    timeline: crate::limited_log::LimitedLog,
+    frames: crate::limited_log::LimitedLog,
+    exclusion_wait: crate::limited_log::LimitedLog,
+}
+
+impl Default for RequestLogs {
+    fn default() -> Self {
+        let limit = || crate::limited_log::LimitedLog::new(module_path!());
+        Self {
+            playback: limit(),
+            playback_range: limit(),
+            timeline: limit(),
+            frames: limit(),
+            exclusion_wait: limit(),
+        }
+    }
+}
+
 /// Daemon-side request handler.
 pub struct DaemonHandler {
     started_at: Instant,
@@ -200,6 +223,7 @@ pub struct DaemonHandler {
     /// a search, screen timeline request or playback prepare while ChronicleUI
     /// is not known to be excluded.
     ui_refresh: Arc<UiRefresh>,
+    request_logs: RequestLogs,
     /// Held while the retention setting changes and `storage_status` follows.
     retention_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -423,8 +447,14 @@ impl DaemonHandler {
             ))
         });
         log::debug!("ui refresh wait {} ms", started.elapsed().as_millis());
+        let limit = &self.request_logs.exclusion_wait;
         if waited.is_err() {
-            log::warn!("exclusion refresh took over 500 ms; going on anyway");
+            limit.failed(
+                log::Level::Warn,
+                format_args!("exclusion refresh took over 500 ms; going on anyway"),
+            );
+        } else {
+            limit.recovered(format_args!("exclusion refreshes finish in time again"));
         }
     }
 
@@ -459,6 +489,10 @@ impl DaemonHandler {
         Arc::clone(&self.storage)
     }
 
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "at most two lines per user pause or resume"
+    )]
     fn send_capture_command(&self, action: CaptureAction) -> Response {
         // Explicit readiness gate — mirrors the mic_ready check in SetMicEnabled.
         if !self.capture_ready.load(Ordering::Acquire) {
@@ -545,6 +579,10 @@ impl DaemonHandler {
     /// reached `Verifying`, `Ready` or `Error` before this read — a disk
     /// precheck failure gets there almost immediately. The wire contract is
     /// the honest one: whatever the state is after the decision.
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "at most two lines per user model command"
+    )]
     fn set_whisper_model(&self, variant: &str) -> Response {
         let stats = || self.transcription_status.stats(self.storage.base_dir());
 
@@ -616,6 +654,10 @@ impl DaemonHandler {
 
     /// Store a retention period, or ask first when it is shorter. The lock
     /// covers only database work and the snapshot.
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "one line per user retention command"
+    )]
     async fn change_retention(&self, days: i64, confirmed: bool) -> Response {
         use chronicle_storage::RetentionChange;
 
@@ -703,6 +745,7 @@ impl DaemonHandler {
             model_tx,
             model_reply_timeout: Duration::from_secs(20),
             ui_refresh: UiRefresh::new(),
+            request_logs: RequestLogs::default(),
             retention_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -918,10 +961,16 @@ impl RequestHandler for DaemonHandler {
                         let n = SEARCH_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
                         if should_sample_search(n) {
                             let latency_us = elapsed.as_micros();
-                            log::info!(
-                                "search latency sample: q_len={} filter={filter:?} hits={hit_count} latency_us={latency_us}",
-                                query.chars().count()
-                            );
+                            #[expect(
+                                clippy::disallowed_macros,
+                                reason = "sampled, 1 in 20 successful searches"
+                            )]
+                            {
+                                log::info!(
+                                    "search latency sample: q_len={} filter={filter:?} hits={hit_count} latency_us={latency_us}",
+                                    query.chars().count()
+                                );
+                            }
                         }
                         Response::Search { ok: true, hits }
                     }
@@ -975,24 +1024,37 @@ impl RequestHandler for DaemonHandler {
                     })
                 });
                 match result {
-                    Ok(playback) => Response::PreparePlayback {
-                        ok: true,
-                        playback: playback.map(|p| chronicle_ipc::Playback {
-                            path: p.path.to_string_lossy().into_owned(),
-                            start_offset_ms: 0,
-                            duration_ms: p.duration_ms,
-                        }),
-                    },
+                    Ok(playback) => {
+                        self.request_logs
+                            .playback
+                            .recovered(format_args!("prepare_playback works again"));
+                        Response::PreparePlayback {
+                            ok: true,
+                            playback: playback.map(|p| chronicle_ipc::Playback {
+                                path: p.path.to_string_lossy().into_owned(),
+                                start_offset_ms: 0,
+                                duration_ms: p.duration_ms,
+                            }),
+                        }
+                    }
                     Err(e) => {
                         let why = e.for_log();
-                        log::warn!("prepare_playback {id}/{start_timestamp_ms} failed: {why}");
+                        self.request_logs.playback.failed(
+                            log::Level::Warn,
+                            format_args!(
+                                "prepare_playback {id} at {start_timestamp_ms} failed: {why}"
+                            ),
+                        );
                         playback_failed()
                     }
                 }
             }
             Request::PreparePlaybackRange { from_ms } => {
                 if !CLOCK_MS.contains(&from_ms) {
-                    log::warn!("prepare_playback_range {from_ms} is outside the clock");
+                    self.request_logs.playback_range.failed(
+                        log::Level::Warn,
+                        format_args!("prepare_playback_range {from_ms} is outside the clock"),
+                    );
                     return playback_failed();
                 }
                 self.wait_for_ui_exclusion();
@@ -1005,10 +1067,18 @@ impl RequestHandler for DaemonHandler {
                     })
                 });
                 match result {
-                    Ok(p) => range_reply(p),
+                    Ok(p) => {
+                        self.request_logs
+                            .playback_range
+                            .recovered(format_args!("prepare_playback_range works again"));
+                        range_reply(p)
+                    }
                     Err(e) => {
                         let why = e.for_log();
-                        log::warn!("prepare_playback_range {from_ms} failed: {why}");
+                        self.request_logs.playback_range.failed(
+                            log::Level::Warn,
+                            format_args!("prepare_playback_range {from_ms} failed: {why}"),
+                        );
                         playback_failed()
                     }
                 }
@@ -1019,7 +1089,10 @@ impl RequestHandler for DaemonHandler {
                 opening,
             } => {
                 if !screen_range_ok(from_ms, to_ms) {
-                    log::warn!("get_screen_timeline {from_ms}..{to_ms} is not a valid range");
+                    self.request_logs.timeline.failed(
+                        log::Level::Warn,
+                        format_args!("get_screen_timeline {from_ms}..{to_ms} is not a valid range"),
+                    );
                     return screen_failed();
                 }
                 if opening {
@@ -1028,10 +1101,18 @@ impl RequestHandler for DaemonHandler {
                     self.request_refresh_unless_excluded();
                 }
                 match self.fitting_timeline(from_ms, to_ms) {
-                    Ok(reply) => reply,
+                    Ok(reply) => {
+                        self.request_logs
+                            .timeline
+                            .recovered(format_args!("get_screen_timeline works again"));
+                        reply
+                    }
                     Err(e) => {
                         let why = e.for_log();
-                        log::warn!("get_screen_timeline {from_ms}..{to_ms} failed: {why}");
+                        self.request_logs.timeline.failed(
+                            log::Level::Warn,
+                            format_args!("get_screen_timeline {from_ms}..{to_ms} failed: {why}"),
+                        );
                         screen_failed()
                     }
                 }
@@ -1047,7 +1128,10 @@ impl RequestHandler for DaemonHandler {
                 let step_ok =
                     (0..=chronicle_storage::screen_timeline::MAX_RANGE_MS).contains(&step_ms);
                 if !screen_range_ok(from_ms, to_ms) || !step_ok {
-                    log::warn!("get_frames {from_ms}..{to_ms} step {step_ms} is not valid");
+                    self.request_logs.frames.failed(
+                        log::Level::Warn,
+                        format_args!("get_frames {from_ms}..{to_ms} step {step_ms} is not valid"),
+                    );
                     return screen_failed();
                 }
                 let storage = Arc::clone(&self.storage);
@@ -1059,10 +1143,18 @@ impl RequestHandler for DaemonHandler {
                     })
                 });
                 match result {
-                    Ok(f) => frames_reply(f),
+                    Ok(f) => {
+                        self.request_logs
+                            .frames
+                            .recovered(format_args!("get_frames works again"));
+                        frames_reply(f)
+                    }
                     Err(e) => {
                         let why = e.for_log();
-                        log::warn!("get_frames {from_ms}..{to_ms} failed: {why}");
+                        self.request_logs.frames.failed(
+                            log::Level::Warn,
+                            format_args!("get_frames {from_ms}..{to_ms} failed: {why}"),
+                        );
                         screen_failed()
                     }
                 }
@@ -1106,9 +1198,12 @@ impl RequestHandler for DaemonHandler {
                         pending: false,
                     },
                     Err(RecvTimeoutError::Timeout) => {
-                        log::warn!(
-                            "mic toggle enabled={enabled} reply timed out; outcome unconfirmed"
-                        );
+                        #[expect(clippy::disallowed_macros, reason = "one per user toggle")]
+                        {
+                            log::warn!(
+                                "mic toggle enabled={enabled} reply timed out; outcome unconfirmed"
+                            );
+                        }
                         Response::SetMicEnabled {
                             ok: false,
                             state: MicState::from_u8(self.mic_state.load(Ordering::Acquire)),
@@ -1116,7 +1211,10 @@ impl RequestHandler for DaemonHandler {
                         }
                     }
                     Err(e @ RecvTimeoutError::Disconnected) => {
-                        log::warn!("mic toggle reply failed: {e}");
+                        #[expect(clippy::disallowed_macros, reason = "one per user toggle")]
+                        {
+                            log::warn!("mic toggle reply failed: {e}");
+                        }
                         Response::SetMicEnabled {
                             ok: false,
                             state: MicState::Error,
@@ -1188,6 +1286,10 @@ fn search_hit_from_storage(r: chronicle_storage::SearchResult) -> chronicle_ipc:
 /// Map a microphone-toggle outcome to the wire-level mic state. A failure is
 /// `error` whatever the permission: `permission_denied` comes only from the
 /// mic gate's refusal (design §1.2).
+#[allow(
+    clippy::disallowed_macros,
+    reason = "one per mic toggle or gate change: a drop empties the mic slot, a failed start stores Error or NoDevice, and a no-device toggle clears the setting, so a tick retries it at most once"
+)]
 pub(crate) fn map_outcome(outcome: chronicle_audio::MicToggleOutcome) -> chronicle_ipc::MicState {
     use chronicle_audio::MicToggleOutcome;
     use chronicle_ipc::MicState;
@@ -2958,6 +3060,255 @@ mod tests {
     }
 
     const PICTURE_AT: i64 = 1_700_000_000_000;
+
+    fn one_line(lines: &[crate::test_log::Line], level: log::Level, needle: &str, text: &str) {
+        let hits = crate::test_log::matching(lines, level, needle);
+        assert_eq!(hits.len(), 1, "{lines:#?}");
+        assert_eq!(hits[0].text, text);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_frame_requests_log_once_then_the_recovery() {
+        let (handler, _dir) = handler_with_a_picture().await;
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            handler.handle(frames_request(PICTURE_AT, PICTURE_AT + 1, -1));
+        }
+        handler.handle(frames_request(PICTURE_AT, PICTURE_AT + 1, 0));
+        let lines = log.take();
+        one_line(
+            &lines,
+            log::Level::Warn,
+            "get_frames",
+            &format!(
+                "get_frames {PICTURE_AT}..{} step -1 is not valid",
+                PICTURE_AT + 1
+            ),
+        );
+        one_line(
+            &lines,
+            log::Level::Info,
+            "get_frames works again",
+            "get_frames works again after 200 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lasting_timeline_failure_logs_once_then_its_recovery() {
+        let (handler, dir) = handler_with_a_picture().await;
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE capture_spans RENAME TO hidden_spans")
+            .unwrap();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            handler.handle(timeline_request(PICTURE_AT, PICTURE_AT + 1, false));
+        }
+        db.execute_batch("ALTER TABLE hidden_spans RENAME TO capture_spans")
+            .unwrap();
+        handler.handle(timeline_request(PICTURE_AT, PICTURE_AT + 1, false));
+        let lines = log.take();
+        one_line(
+            &lines,
+            log::Level::Warn,
+            "get_screen_timeline",
+            &format!(
+                "get_screen_timeline {PICTURE_AT}..{} failed: Unknown",
+                PICTURE_AT + 1
+            ),
+        );
+        one_line(
+            &lines,
+            log::Level::Info,
+            "get_screen_timeline works again",
+            "get_screen_timeline works again after 200 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_timeline_requests_log_once() {
+        let (handler, _dir) = handler_with_a_picture().await;
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            handler.handle(timeline_request(PICTURE_AT + 1, PICTURE_AT, false));
+        }
+        handler.handle(timeline_request(PICTURE_AT, PICTURE_AT + 1, false));
+        let lines = log.take();
+        one_line(
+            &lines,
+            log::Level::Warn,
+            "is not a valid range",
+            &format!(
+                "get_screen_timeline {}..{PICTURE_AT} is not a valid range",
+                PICTURE_AT + 1
+            ),
+        );
+        one_line(
+            &lines,
+            log::Level::Info,
+            "get_screen_timeline works again",
+            "get_screen_timeline works again after 200 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lasting_playback_failure_logs_once_then_its_recovery() {
+        let (handler, id, at, dir) = handler_with_a_row_and_no_refresh_runner().await;
+        let request = || Request::PreparePlayback {
+            id,
+            start_timestamp_ms: at,
+        };
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE audio_segments RENAME TO hidden_segments")
+            .unwrap();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            handler.handle(request());
+        }
+        db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
+            .unwrap();
+        handler.handle(request());
+        let lines = log.take();
+        one_line(
+            &lines,
+            log::Level::Warn,
+            "prepare_playback",
+            &format!("prepare_playback {id} at {at} failed: Unknown"),
+        );
+        one_line(
+            &lines,
+            log::Level::Info,
+            "prepare_playback works again",
+            "prepare_playback works again after 200 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playback_ranges_outside_the_clock_log_once_then_the_recovery() {
+        let (handler, _dir) = handler_with_a_picture().await;
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            handler.handle(Request::PreparePlaybackRange { from_ms: i64::MIN });
+        }
+        handler.handle(Request::PreparePlaybackRange {
+            from_ms: PICTURE_AT,
+        });
+        let lines = log.take();
+        one_line(
+            &lines,
+            log::Level::Warn,
+            "prepare_playback_range",
+            &format!("prepare_playback_range {} is outside the clock", i64::MIN),
+        );
+        one_line(
+            &lines,
+            log::Level::Info,
+            "prepare_playback_range works again",
+            "prepare_playback_range works again after 200 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    /// One recovery line counts the invalid request with the storage failures,
+    /// so both arms share a limiter.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lasting_playback_range_failure_shares_a_limiter_with_invalid_ranges() {
+        let (handler, dir) = handler_with_a_picture().await;
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE audio_segments RENAME TO hidden_segments")
+            .unwrap();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            handler.handle(Request::PreparePlaybackRange {
+                from_ms: PICTURE_AT,
+            });
+        }
+        handler.handle(Request::PreparePlaybackRange { from_ms: i64::MIN });
+        db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
+            .unwrap();
+        handler.handle(Request::PreparePlaybackRange {
+            from_ms: PICTURE_AT,
+        });
+        let lines = log.take();
+        one_line(
+            &lines,
+            log::Level::Warn,
+            "prepare_playback_range",
+            &format!("prepare_playback_range {PICTURE_AT} failed: Unknown"),
+        );
+        one_line(
+            &lines,
+            log::Level::Info,
+            "prepare_playback_range works again",
+            "prepare_playback_range works again after 201 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lasting_frames_failure_shares_a_limiter_with_invalid_frames() {
+        let (handler, dir) = handler_with_a_picture().await;
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE screenshots RENAME TO hidden_shots")
+            .unwrap();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            handler.handle(frames_request(PICTURE_AT, PICTURE_AT + 1, 0));
+        }
+        handler.handle(frames_request(PICTURE_AT, PICTURE_AT + 1, -1));
+        db.execute_batch("ALTER TABLE hidden_shots RENAME TO screenshots")
+            .unwrap();
+        handler.handle(frames_request(PICTURE_AT, PICTURE_AT + 1, 0));
+        let lines = log.take();
+        one_line(
+            &lines,
+            log::Level::Warn,
+            "get_frames",
+            &format!(
+                "get_frames {PICTURE_AT}..{} failed: Unknown",
+                PICTURE_AT + 1
+            ),
+        );
+        one_line(
+            &lines,
+            log::Level::Info,
+            "get_frames works again",
+            "get_frames works again after 201 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_exclusion_refreshes_log_once_then_the_recovery() {
+        let (handler, _id, _start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
+        *handler.capture_probe.lock().unwrap() = Some(probe_in(EngineState::Running));
+        let log = crate::test_log::start();
+        for _ in 0..3 {
+            handler.wait_for_ui_exclusion();
+        }
+        *handler.capture_probe.lock().unwrap() = None;
+        handler
+            .ui_refresh
+            .complete_through(handler.ui_refresh.target());
+        handler.wait_for_ui_exclusion();
+        let lines = log.take();
+        one_line(
+            &lines,
+            log::Level::Warn,
+            "exclusion refresh took over 500 ms",
+            "exclusion refresh took over 500 ms; going on anyway",
+        );
+        one_line(
+            &lines,
+            log::Level::Info,
+            "exclusion refreshes finish in time again",
+            "exclusion refreshes finish in time again after 3 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
 
     /// A store with one stored picture on display "7" and one paused span.
     async fn handler_with_a_picture() -> (DaemonHandler, tempfile::TempDir) {

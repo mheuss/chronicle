@@ -6,6 +6,7 @@
 //! (`whisper_model`). Deliberately not JSON — see the CHR-103 design's
 //! Data Architecture and anti-scope.
 
+use crate::limited_log::LimitedLog;
 use chronicle_transcription::{DEFAULT_VARIANT, ModelVariant, parse_variant};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -43,6 +44,18 @@ fn read_all(base_dir: &Path) -> BTreeMap<String, String> {
 /// while `write_whisper_model` propagates it — a lost model choice is invisible
 /// until the next restart, so it needs a signal the caller can act on.
 fn write_all(base_dir: &Path, map: &BTreeMap<String, String>) -> std::io::Result<()> {
+    write_all_with(base_dir, map, &WRITE_LOG)
+}
+
+/// Limits the settings write's failure lines (ADR-029). A failed write can
+/// repeat on every permission tick, which writes the mic setting again.
+static WRITE_LOG: LimitedLog = LimitedLog::new(module_path!());
+
+fn write_all_with(
+    base_dir: &Path,
+    map: &BTreeMap<String, String>,
+    limit: &LimitedLog,
+) -> std::io::Result<()> {
     let path = base_dir.join(SETTINGS_FILE);
     let tmp = base_dir.join(format!("{SETTINGS_FILE}.tmp"));
 
@@ -68,17 +81,24 @@ fn write_all(base_dir: &Path, map: &BTreeMap<String, String>) -> std::io::Result
         .open(&tmp)
         .and_then(|mut f| f.write_all(body.as_bytes()));
     if let Err(e) = write_result {
-        log::warn!("failed to write settings temp file: {e}");
+        limit.failed(
+            log::Level::Warn,
+            format_args!("failed to write settings temp file: {:?}", e.kind()),
+        );
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
 
     if let Err(e) = std::fs::rename(&tmp, &path) {
-        log::warn!("failed to persist settings file: {e}");
+        limit.failed(
+            log::Level::Warn,
+            format_args!("failed to persist settings file: {:?}", e.kind()),
+        );
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
 
+    limit.recovered(format_args!("settings are written again"));
     Ok(())
 }
 
@@ -158,8 +178,69 @@ pub fn write_whisper_model(base_dir: &Path, variant: ModelVariant) -> std::io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_lasting_rename_failure_logs_once_then_its_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join(SETTINGS_FILE);
+        std::fs::create_dir(&blocker).unwrap();
+        std::fs::write(blocker.join("keep"), b"x").unwrap();
+        let map = BTreeMap::from([("mic".to_string(), "off".to_string())]);
+        let limit = LimitedLog::new(module_path!());
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            assert!(write_all_with(dir.path(), &map, &limit).is_err());
+        }
+        std::fs::remove_dir_all(&blocker).unwrap();
+        write_all_with(dir.path(), &map, &limit).unwrap();
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "settings");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            "failed to persist settings file: IsADirectory"
+        );
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "settings are written again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "settings are written again after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[test]
+    fn a_lasting_write_failure_logs_once_then_its_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("not-yet");
+        let map = BTreeMap::from([("mic".to_string(), "off".to_string())]);
+        let limit = LimitedLog::new(module_path!());
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            assert!(write_all_with(&missing, &map, &limit).is_err());
+        }
+        std::fs::create_dir(&missing).unwrap();
+        write_all_with(&missing, &map, &limit).unwrap();
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "settings");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            "failed to write settings temp file: NotFound"
+        );
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "settings are written again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "settings are written again after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
 
     #[test]
     fn read_missing_file_is_false() {
