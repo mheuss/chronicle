@@ -43,9 +43,6 @@ struct TranscriptDetailView: View {
                     if let follow {
                         followList(follow)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        transcriptBody(segment)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             case .removed:
@@ -124,23 +121,6 @@ struct TranscriptDetailView: View {
         .background(.thinMaterial)
     }
 
-    @ViewBuilder
-    private func transcriptBody(_ segment: AudioSegmentDetail) -> some View {
-        switch TranscriptBody.of(segment) {
-        case .text(let text):
-            ScrollView {
-                Text(text)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-            }
-        case .notTranscribed:
-            ContentUnavailableView("Not transcribed yet", systemImage: "hourglass")
-        case .noSpeech:
-            ContentUnavailableView("No speech was found in this audio", systemImage: "waveform.slash")
-        }
-    }
-
     private func followList(_ follow: TranscriptFollow) -> some View {
         let visible = follow.visibleBlocks
         let playing = Set(follow.playing)
@@ -196,7 +176,10 @@ struct TranscriptDetailView: View {
         let preparing = playback?.state == .preparing
         if focus.resumed(backFocused: backFocused, preparing: preparing) { playFocused = true }
         scroll.resume()
-        if let target = follow?.resumeTarget { show(target) }
+        guard let playback,
+              let target = follow?.resume(positionMs: playback.positionMs, isPlaying: playback.isPlaying)
+        else { return }
+        show(target)
     }
 
     private func syncPlayHead() {

@@ -252,7 +252,7 @@ struct TranscriptFollowBlockTests {
         let other = Made.segment(2, Made.start, "system")
         f.merge([other])
         let block = f.visibleBlocks.first { $0.ref == Made.ref(other) }
-        #expect(block.map(f.line(for:)) == .note("Couldn't load this text. Open the transcript again to retry."))
+        #expect(block.map(f.line(for:)) == .note("Couldn't load this text. Close this transcript and open it again to retry."))
         await hold.release()
     }
 
@@ -292,6 +292,17 @@ struct TranscriptFollowBlockTests {
         #expect(f.resumeTarget == Made.ref(system))
         f.update(positionMs: Made.start + 45_000, isPlaying: false)
         #expect(f.playing == [Made.ref(next)])
+    }
+
+    @Test func aResumeIntoAGapTakesTheNewPlayHead() {
+        let f = follow()
+        let system = Made.segment(2, Made.start + 10_000, "system")
+        f.merge([system])
+        f.setAnswer(.text("a"), for: Made.ref(system))
+        f.update(positionMs: Made.start, isPlaying: false)
+        let target = f.resume(positionMs: Made.start + 40_000, isPlaying: false)
+        #expect(target == Made.ref(system))
+        #expect(f.playing.isEmpty)
     }
 
     @Test func aNoSpeechBlockIsNeverShownOrHighlighted() {

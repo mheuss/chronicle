@@ -229,6 +229,13 @@ final class TranscriptFollow {
         return (visible.first { $0.covers(positionMs) } ?? visible.last { $0.startMs <= positionMs })?.ref
     }
 
+    /// Takes the play head first, since the view's own update for it may not
+    /// have run yet.
+    func resume(positionMs: Int64, isPlaying: Bool) -> TranscriptRef? {
+        update(positionMs: positionMs, isPlaying: isPlaying)
+        return resumeTarget
+    }
+
     func line(for block: FollowBlock) -> BlockLine {
         switch block.answer {
         case .text(let text): .text(text)
@@ -236,7 +243,7 @@ final class TranscriptFollow {
         case .noSpeech: .note("No speech was found in this audio")
         case .removed: .note("Transcript removed")
         case .failed: .note("Couldn't load this text")
-        case nil: .note(gate.isClosed ? "Couldn't load this text. Open the transcript again to retry." : "Loading…")
+        case nil: .note(gate.isClosed ? "Couldn't load this text. Close this transcript and open it again to retry." : "Loading…")
         }
     }
 
