@@ -2,7 +2,7 @@
 
 **Status:** Decided 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21
 **Owns:** The daemon–UI wire — the request and response vocabulary, the value types carried on it, the socket transport at both ends, the dispatch that turns a request into a response and gathers what it reports, and the rules that keep the two sides talking across a version gap.
-**Code:** `chronicle-daemon/crates/ipc/src/lib.rs`, `chronicle-daemon/crates/ipc/src/retention.rs`, `chronicle-daemon/crates/ipc/src/server.rs`, `chronicle-daemon/crates/ipc/src/assist.rs`, `chronicle-daemon/crates/ipc/src/data_root.rs`, `chronicle-daemon/crates/mcp/src/lib.rs`, `chronicle-daemon/crates/mcp/src/time.rs`, `chronicle-daemon/crates/mcp/src/client.rs`, `chronicle-daemon/crates/mcp/src/errors.rs`, `chronicle-daemon/crates/mcp/src/fake.rs`, `chronicle-daemon/crates/mcp/src/render.rs`, `chronicle-daemon/crates/mcp/src/tools.rs`, `chronicle-daemon/src/ipc_handler.rs`, `chronicle-daemon/src/media_presence.rs`, `chronicle-daemon/src/peer_auth.rs`, `chronicle-daemon/src/assist/mod.rs`, `chronicle-daemon/src/assist/token.rs`, `chronicle-daemon/src/assist/clock.rs`, `chronicle-daemon/src/assist/registry.rs`, `chronicle-daemon/src/assist/protocol.rs`, `chronicle-daemon/src/assist/socket.rs`, `chronicle-daemon/src/assist/layer.rs`, `chronicle-daemon/src/assist/reads.rs`, `chronicle-daemon/src/assist/stub.rs`, `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift`, `chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift`, `chronicle-ui/Sources/ChronicleUI/DataRoot.swift`
+**Code:** `chronicle-daemon/crates/ipc/src/lib.rs`, `chronicle-daemon/crates/ipc/src/retention.rs`, `chronicle-daemon/crates/ipc/src/server.rs`, `chronicle-daemon/crates/ipc/src/assist.rs`, `chronicle-daemon/crates/ipc/src/data_root.rs`, `chronicle-daemon/crates/mcp/src/lib.rs`, `chronicle-daemon/crates/mcp/src/main.rs`, `chronicle-daemon/crates/mcp/src/time.rs`, `chronicle-daemon/crates/mcp/src/client.rs`, `chronicle-daemon/crates/mcp/src/errors.rs`, `chronicle-daemon/crates/mcp/src/fake.rs`, `chronicle-daemon/crates/mcp/src/render.rs`, `chronicle-daemon/crates/mcp/src/tools.rs`, `chronicle-daemon/src/ipc_handler.rs`, `chronicle-daemon/src/media_presence.rs`, `chronicle-daemon/src/peer_auth.rs`, `chronicle-daemon/src/assist/mod.rs`, `chronicle-daemon/src/assist/token.rs`, `chronicle-daemon/src/assist/clock.rs`, `chronicle-daemon/src/assist/registry.rs`, `chronicle-daemon/src/assist/protocol.rs`, `chronicle-daemon/src/assist/socket.rs`, `chronicle-daemon/src/assist/layer.rs`, `chronicle-daemon/src/assist/reads.rs`, `chronicle-daemon/src/assist/stub.rs`, `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift`, `chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift`, `chronicle-ui/Sources/ChronicleUI/DataRoot.swift`
 
 ## Boundary
 
@@ -12,12 +12,13 @@
 - inside: declaring the assistant socket's hello, requests, replies and error codes, and each code's fixed message — `chronicle-daemon/crates/ipc/src/assist.rs` — `AssistErrorCode`
 - inside: resolving Chronicle's data folder from `HOME` and `CHRONICLE_DATA_DIR`, and the app group ID that names it — `chronicle-daemon/crates/ipc/src/data_root.rs` — `data_root`
 - inside: grouping the MCP helper's modules — `chronicle-daemon/crates/mcp/src/lib.rs` — `time`
+- inside: the MCP helper's entry point: it takes the token from `CHRONICLE_ASSIST_TOKEN`, removes it from the environment and serves MCP over stdio — `chronicle-daemon/crates/mcp/src/main.rs` — `TOKEN_VAR`
 - inside: reading and writing the MCP helper's ISO 8601 times in the Mac's zone at each call — `chronicle-daemon/crates/mcp/src/time.rs` — `Zone`
 - inside: the MCP helper's side of `assist.sock`: the token hello, one request and one reply per call, one call at a time — `chronicle-daemon/crates/mcp/src/client.rs` — `Client`
 - inside: the fixed sentences the MCP helper gives an assistant when a call fails — `chronicle-daemon/crates/mcp/src/errors.rs` — `CallError`
 - inside: a stand-in `assist.sock`, built only into the MCP helper's tests — `chronicle-daemon/crates/mcp/src/fake.rs` — `FakeDaemon`
 - inside: the JSON an assistant gets for a read, with everything captured under `recorded` — `chronicle-daemon/crates/mcp/src/render.rs` — `render`
-- inside: the MCP helper's two tools, the checks on their arguments and the `assist.sock` request each sends — `chronicle-daemon/crates/mcp/src/tools.rs` — `request`
+- inside: the MCP helper's server and its two tools, the checks on their arguments and the `assist.sock` request each sends — `chronicle-daemon/crates/mcp/src/tools.rs` — `Server`
 - inside: grouping the assistant socket's daemon modules — `chronicle-daemon/src/assist/mod.rs` — `token`
 - inside: making assistant tokens, hashing a presented token with SHA-256, and checking assistant names, in types whose debug output hides them — `chronicle-daemon/src/assist/token.rs` — `Token`
 - inside: the wall clock the assistant list reads for expiry and for the start of the local day — `chronicle-daemon/src/assist/clock.rs` — `Clock`
@@ -55,6 +56,7 @@
 - chronicle-daemon/crates/mcp/src/errors.rs
 - chronicle-daemon/crates/mcp/src/fake.rs
 - chronicle-daemon/crates/mcp/src/lib.rs
+- chronicle-daemon/crates/mcp/src/main.rs
 - chronicle-daemon/crates/mcp/src/render.rs
 - chronicle-daemon/crates/mcp/src/time.rs
 - chronicle-daemon/crates/mcp/src/tools.rs

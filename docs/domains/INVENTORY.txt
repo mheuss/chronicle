@@ -26,6 +26,7 @@ chronicle-daemon/crates/mcp/src/client.rs
 chronicle-daemon/crates/mcp/src/errors.rs
 chronicle-daemon/crates/mcp/src/fake.rs
 chronicle-daemon/crates/mcp/src/lib.rs
+chronicle-daemon/crates/mcp/src/main.rs
 chronicle-daemon/crates/mcp/src/render.rs
 chronicle-daemon/crates/mcp/src/time.rs
 chronicle-daemon/crates/mcp/src/tools.rs
