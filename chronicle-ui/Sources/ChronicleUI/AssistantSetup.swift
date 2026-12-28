@@ -55,7 +55,15 @@ final class AssistantSetup {
             if self?.stage == .approving { self?.stage = .adding }
         }
         if stage == .abandoned {
-            if case .added(let late, _) = outcome, !(await late.abandon()) { abandonFailed = true }
+            switch outcome {
+            case .added(let late, _):
+                if !(await late.abandon()) { abandonFailed = true }
+            case .failed(.mayHaveBeenAdded), .failed(.unreadable):
+                // The add may have landed, and its reply can't say which assistant to remove.
+                abandonFailed = true
+            default:
+                break
+            }
             cleanupPending = false
             return
         }
@@ -89,9 +97,12 @@ final class AssistantSetup {
         stage = .done
     }
 
-    /// Returns once an add abandoned in flight has had its late reply handled.
+    /// Returns once an abandon's clean-up is done: the late add reply handled, or the remove returned.
+    /// Returns early if its task is cancelled.
     func waitUntilSettled() async {
-        while cleanupPending { try? await Task.sleep(for: .milliseconds(10)) }
+        while cleanupPending {
+            do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
+        }
     }
 
     /// Ends the setup at whatever stage it is in. Safe to call more than once.

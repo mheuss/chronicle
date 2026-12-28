@@ -84,6 +84,75 @@ struct AssistantSetupTests {
         #expect(!setup.cleanupPending)
     }
 
+    @Test("an abandoned add whose reply is lost is recorded", arguments: [
+        IPCError.replyTimedOut, IPCError.connectionClosed, IPCError.malformedResponse("x"),
+    ])
+    func abandonedAddWithALostReplyIsRecorded(error: IPCError) async {
+        daemon.holdAdd = true
+        daemon.addError = error
+        let setup = self.setup
+        let add = Task { await setup.add(name: "Claude", limits: .defaults) }
+        #expect(await waitUntil { daemon.addStarted })
+        await setup.abandon()
+        daemon.releaseAdd()
+        await add.value
+        #expect(setup.abandonFailed)
+        #expect(daemon.removes.isEmpty)
+        #expect(!setup.cleanupPending)
+    }
+
+    @Test("an abandoned add the daemon refused needs no clean-up")
+    func abandonedAddTheDaemonRefusedIsClean() async {
+        daemon.holdAdd = true
+        daemon.addError = IPCError.daemonError("x", code: .nameTaken)
+        let setup = self.setup
+        let add = Task { await setup.add(name: "Claude", limits: .defaults) }
+        #expect(await waitUntil { daemon.addStarted })
+        await setup.abandon()
+        daemon.releaseAdd()
+        await add.value
+        #expect(!setup.abandonFailed)
+    }
+
+    @Test("a failed remove of a late reply's assistant is recorded")
+    func failedLateRemoveIsRecorded() async {
+        daemon.holdAdd = true
+        daemon.removeError = IPCError.connectionClosed
+        let setup = self.setup
+        let add = Task { await setup.add(name: "Claude", limits: .defaults) }
+        #expect(await waitUntil { daemon.addStarted })
+        await setup.abandon()
+        daemon.releaseAdd()
+        await add.value
+        #expect(daemon.removes == [1])
+        #expect(setup.abandonFailed)
+    }
+
+    @Test("finish needs a hand-over first")
+    func finishNeedsAHandOver() async {
+        await completeAdd()
+        setup.finish()
+        #expect(setup.stage == .handingOver)
+        setup.copy()
+        setup.finish()
+        #expect(setup.stage == .done)
+    }
+
+    @Test("a cancelled wait for settling returns")
+    func cancelledSettleReturns() async {
+        daemon.holdAdd = true
+        let setup = self.setup
+        let add = Task { await setup.add(name: "Claude", limits: .defaults) }
+        #expect(await waitUntil { daemon.addStarted })
+        await setup.abandon()
+        let settle = Task { await setup.waitUntilSettled() }
+        settle.cancel()
+        await settle.value
+        #expect(setup.cleanupPending)
+        daemon.releaseAdd()
+        await add.value
+    }
+
     @Test("a second copy is ignored")
     func secondCopyIsIgnored() async {
         await completeAdd()
