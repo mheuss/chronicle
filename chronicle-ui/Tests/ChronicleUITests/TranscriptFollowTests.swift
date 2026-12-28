@@ -435,6 +435,31 @@ struct TranscriptFollowBlockTests {
     }
 }
 
+@Suite("Transcript scroll metrics", .watchdog)
+struct ScrollMetricsTests {
+    @Test func insetsAreRemovedFromTheViewport() {
+        let m = ScrollMetrics(
+            contentOffsetY: -10, containerHeight: 300, contentHeight: 1200, topInset: 10, bottomInset: 44)
+        #expect(m == ScrollMetrics(offset: 0, viewport: 246, content: 1200, topInset: 10))
+    }
+
+    @Test func theOffsetCountsFromTheTopInset() {
+        let m = ScrollMetrics(
+            contentOffsetY: 90, containerHeight: 300, contentHeight: 1200, topInset: 10, bottomInset: 0)
+        #expect(m.offset == 100)
+    }
+
+    @Test func maxOffsetNeverGoesBelowZero() {
+        #expect(ScrollMetrics(offset: 0, viewport: 300, content: 100).maxOffset == 0)
+        #expect(ScrollMetrics(offset: 0, viewport: 200, content: 1200).maxOffset == 1000)
+    }
+
+    @Test func aTargetConvertsBackToAContentOffset() {
+        let m = ScrollMetrics(offset: 0, viewport: 200, content: 1200, topInset: 10)
+        #expect(m.contentOffsetY(forOffset: 100) == 90)
+    }
+}
+
 @MainActor
 final class FakeTexts {
     var calls: [Int64] = []

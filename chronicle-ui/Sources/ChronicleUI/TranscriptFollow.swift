@@ -407,3 +407,32 @@ struct FollowFocus: Equatable {
         return waiting
     }
 }
+
+/// Where the transcript text is scrolled, in points from the top of the text.
+struct ScrollMetrics: Equatable {
+    var offset: CGFloat = 0
+    /// The height the text can show, without the scroll view's insets.
+    var viewport: CGFloat = 0
+    /// A lazy list's content height is an estimate until every row is laid out.
+    var content: CGFloat = 0
+    var topInset: CGFloat = 0
+
+    var maxOffset: CGFloat { max(0, content - viewport) }
+
+    /// The `ScrollPosition.scrollTo(y:)` value for a text offset.
+    func contentOffsetY(forOffset y: CGFloat) -> CGFloat { y - topInset }
+}
+
+extension ScrollMetrics {
+    /// From `ScrollGeometry`, whose content offset starts above the top inset.
+    init(
+        contentOffsetY: CGFloat, containerHeight: CGFloat, contentHeight: CGFloat,
+        topInset: CGFloat, bottomInset: CGFloat
+    ) {
+        self.init(
+            offset: contentOffsetY + topInset,
+            viewport: max(0, containerHeight - topInset - bottomInset),
+            content: contentHeight,
+            topInset: topInset)
+    }
+}
