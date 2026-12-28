@@ -417,7 +417,7 @@ pub struct StatusData {
     /// decodes that to all-`Unavailable`. The Swift UI decodes it to nil.
     #[serde(default)]
     pub permissions: PermissionsStats,
-    /// Additive. Left out until an assistant read has started.
+    /// Additive. Left out until an assistant read has taken the read slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_reading: Option<AssistantReading>,
 }
