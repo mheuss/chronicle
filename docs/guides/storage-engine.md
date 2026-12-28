@@ -263,7 +263,7 @@ milliseconds. Both calls block. Run them away from the async workers.
 
 **The connection:** both reads share one read-only connection that is not in the pool.
 It is opened at the first read. One read runs at a time, in one transaction. A read
-stops after 5 seconds with `TooSlow`. SQLite checks the clock as it works. `read_text`
+stops after 5 seconds with `TooSlow`. SQLite checks the clock as it works. `read_text_at`
 also checks it between moments and inside them. After 4 seconds it takes no more moments
 and returns what it has.
 
@@ -273,16 +273,16 @@ without a transcript is given up, and the time between two pictures. The sizes o
 items never add up to more than the budget. A bad request is refused before the earliest
 time is applied. No read goes past the present.
 
-**`search`:** one list, newest first, with plain snippets. A sound's time is its start. It
+**`search_at`:** one list, newest first, with plain snippets. A sound's time is its start. It
 finds the same words as the app's search, with the same 10-minute blocks and the same
 merge. It has no sections. A block always gives its newest match. The range becomes a range
 of row ids for screenshots. Each row's own time is checked too. `next_offset` is set when
 more matches exist. A snippet marks nothing. It looks for at most 5 terms and takes the
 longest first. The time to build a snippet grows fast with the number of terms.
 
-**`read_text`:** starts at `at_ms`. It takes the nearest moment on either side. It stops
+**`read_text_at`:** starts at `at_ms`. It takes the nearest moment on either side. It stops
 when the next one doesn't fit or the 4 seconds are over. A moment is everything with the
-same millisecond. A still screen stores no new pictures. So `read_text` also reads the
+same millisecond. A still screen stores no new pictures. So `read_text_at` also reads the
 picture that stood on each display at `at_ms`. It does the same for the start of the range.
 `captured_ms` says when such a picture was captured.
 
@@ -314,7 +314,7 @@ given. A half-typed line can still show as the line above a new one.
 true, ask again from that edge of `covered`.
 
 **`not_ready`** counts the rows in `covered` that still wait for text. Rows that were given
-up or that finished without text are not counted. `read_text` also looks at the pictures
+up or that finished without text are not counted. `read_text_at` also looks at the pictures
 that stood on a display at `at_ms` and at the start of the range. One that still waits is
 counted when that time is in `covered`, even if it was captured before `covered`. Don't add
 up the counts of several replies. Two of them can count the same picture. Sound on its last
@@ -343,7 +343,7 @@ Without it, SQLite reads every picture of the range.
   another state.
 - When text recognition reads the parts of a screen in another order, the moved lines are
   given again.
-- `search` finds a screen only by its capture time. A still screen that was captured
+- `search_at` finds a screen only by its capture time. A still screen that was captured
   before the range is not found.
 - A screen captured before the earliest time is left out, even if it was still on
   display.
