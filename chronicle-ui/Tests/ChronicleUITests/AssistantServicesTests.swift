@@ -22,7 +22,7 @@ struct AssistantServicesTests {
         var value: Bool { lock.withLock { seen } }
     }
 
-    private func services(quitLimit: Duration = AssistantServices.quitLimit) -> AssistantServices {
+    private func services(quitLimit: Duration = AssistantServices.defaultQuitLimit) -> AssistantServices {
         AssistantServices(daemon: daemon, approver: approver, pasteboard: pasteboard, quitLimit: quitLimit)
     }
 
@@ -180,19 +180,80 @@ struct AssistantServicesTests {
         let setup = services.startSetup()
         await setup.add(name: "Claude", limits: .defaults)
         #expect(setup.stage == .handingOver)
-        var disconnected = false
-        var removeSeenAtDisconnect = false
-        await services.quit(disconnect: {
-            removeSeenAtDisconnect = removeSeen.value
-            disconnected = true
+        let delegate = ChronicleAppDelegate()
+        delegate.assistants = services
+        let removeSeenAtDisconnect = Flag()
+        delegate.disconnect = {
+            removeSeenAtDisconnect.value = removeSeen.value
             conn.disconnect()
-        })
+        }
+        let replied = Flag()
+        #expect(delegate.terminateReply { _ in replied.value = true } == .terminateLater)
+        #expect(await waitUntil { replied.value })
         let line = await server.value
         Darwin.close(serverFD)
         #expect(line.contains(#""type":"assistant_remove""#))
         #expect(line.contains(#""id":7"#))
-        #expect(disconnected)
-        #expect(removeSeenAtDisconnect)
+        #expect(removeSeenAtDisconnect.value)
+    }
+
+    @Test("with nothing open, the delegate disconnects and quits now")
+    func delegateQuitsNowWithNothingOpen() {
+        let delegate = ChronicleAppDelegate()
+        delegate.assistants = services()
+        let disconnected = Flag()
+        delegate.disconnect = { disconnected.value = true }
+        #expect(delegate.terminateReply { _ in Issue.record("no reply expected") } == .terminateNow)
+        #expect(disconnected.value)
+    }
+
+    @Test("a second quit request while one runs starts no second clean-up")
+    func secondQuitRequestIsIgnored() async {
+        let services = services()
+        _ = await handingOver(services)
+        daemon.holdRemove = true
+        let delegate = ChronicleAppDelegate()
+        delegate.assistants = services
+        var disconnects = 0
+        var replies = 0
+        delegate.disconnect = { disconnects += 1 }
+        #expect(delegate.terminateReply { _ in replies += 1 } == .terminateLater)
+        #expect(await waitUntil { daemon.removeStarted })
+        #expect(delegate.terminateReply { _ in replies += 1 } == .terminateLater)
+        daemon.releaseRemove()
+        #expect(await waitUntil { replies == 1 })
+        #expect(disconnects == 1)
+        #expect(daemon.removes == [1])
+    }
+
+    @Test("a quit while approving cancels the prompt and sends nothing")
+    func quitWhileApprovingCancelsThePrompt() async {
+        let services = services()
+        approver.hold = true
+        let setup = services.startSetup()
+        let add = Task { await setup.add(name: "Claude", limits: .defaults) }
+        #expect(await waitUntil { approver.reasons.count == 1 })
+        #expect(services.prepareToQuit() == .later)
+        await services.finishQuit()
+        await add.value
+        #expect(approver.cancels == 1)
+        #expect(daemon.adds.isEmpty)
+        #expect(daemon.removes.isEmpty)
+    }
+
+    @Test("a cancelled quit wait returns at once")
+    func cancelledFinishQuitReturns() async {
+        let services = services()
+        _ = await handingOver(services)
+        daemon.holdRemove = true
+        let clock = ContinuousClock()
+        let start = clock.now
+        let quit = Task { await services.finishQuit() }
+        quit.cancel()
+        await quit.value
+        #expect(start.duration(to: clock.now) < .seconds(1))
+        daemon.releaseRemove()
+        #expect(await waitUntil { daemon.removes == [1] })
     }
 }
 #endif

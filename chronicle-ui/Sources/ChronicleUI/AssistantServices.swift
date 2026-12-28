@@ -6,17 +6,17 @@ import AppKit
 final class AssistantServices {
     enum QuitReply: Equatable { case now, later }
 
-    static let quitLimit: Duration = .seconds(2)
+    static let defaultQuitLimit: Duration = .seconds(2)
 
     let gate: ApprovalGate
     let clearer: ClipboardClearer
     private(set) var setup: AssistantSetup?
-    /// Earlier setups that were abandoned and are still cleaning up.
+    /// Earlier setups that were still cleaning up when a new one started.
     @ObservationIgnored private var pending: [AssistantSetup] = []
     @ObservationIgnored private let quitLimit: Duration
 
     init(daemon: any AssistantDaemonClient, approver: any Approver, pasteboard: any Pasteboard,
-         quitLimit: Duration = AssistantServices.quitLimit) {
+         quitLimit: Duration = AssistantServices.defaultQuitLimit) {
         gate = ApprovalGate(daemon: daemon, approver: approver)
         clearer = ClipboardClearer(pasteboard: pasteboard)
         self.quitLimit = quitLimit
@@ -43,12 +43,6 @@ final class AssistantServices {
         ((setup.map { [$0] } ?? []) + pending).filter { $0.isOpen || $0.cleanupPending }
     }
 
-    /// The whole quit: end an open setup, then disconnect.
-    func quit(disconnect: @MainActor () -> Void) async {
-        if prepareToQuit() == .later { await finishQuit() }
-        disconnect()
-    }
-
     /// Abandons every unfinished setup, waiting at most `quitLimit`. It never awaits the requests themselves.
     func finishQuit() async {
         let setups = unfinished
@@ -67,7 +61,7 @@ final class AssistantServices {
         while !slot.done {
             let left = clock.now.duration(to: deadline)
             guard left > .zero else { return }
-            try? await Task.sleep(for: min(.milliseconds(10), left))
+            do { try await Task.sleep(for: min(.milliseconds(10), left)) } catch { return }
         }
     }
 }
@@ -79,14 +73,24 @@ final class ChronicleAppDelegate: NSObject, NSApplicationDelegate {
     /// Closes the daemon connection. It runs after an open setup has ended, or after `quitLimit`.
     var disconnect: (@MainActor () -> Void)?
 
+    private var quitInFlight = false
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        terminateReply { sender.reply(toApplicationShouldTerminate: $0) }
+    }
+
+    /// The quit decision. For `.terminateLater`, `reply` runs once, after the clean-up and the disconnect.
+    func terminateReply(reply: @escaping @MainActor (Bool) -> Void) -> NSApplication.TerminateReply {
+        guard !quitInFlight else { return .terminateLater }
         guard let assistants, assistants.prepareToQuit() == .later else {
             disconnect?()
             return .terminateNow
         }
+        quitInFlight = true
         Task { @MainActor in
-            await assistants.quit(disconnect: { self.disconnect?() })
-            sender.reply(toApplicationShouldTerminate: true)
+            await assistants.finishQuit()
+            self.disconnect?()
+            reply(true)
         }
         return .terminateLater
     }
