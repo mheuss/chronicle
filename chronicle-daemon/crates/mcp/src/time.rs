@@ -83,7 +83,11 @@ pub fn parse(text: &str, zone: Zone, next_day: bool) -> Option<i64> {
     if let Ok(time) = DateTime::parse_from_rfc3339(text) {
         return Some(time.timestamp_millis());
     }
-    if let Ok(time) = DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M%:z") {
+    let with_offset = match text.strip_suffix(['Z', 'z']) {
+        Some(head) => format!("{head}+00:00"),
+        None => text.to_owned(),
+    };
+    if let Ok(time) = DateTime::parse_from_str(&with_offset, "%Y-%m-%dT%H:%M%:z") {
         return Some(time.timestamp_millis());
     }
     for form in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
@@ -135,6 +139,7 @@ mod tests {
         assert_eq!(parse("2026-12-28T09:00:00-05:00", NY, false), expected);
         assert_eq!(parse("2026-12-28T14:00:00Z", NY, false), expected);
         assert_eq!(parse("2026-12-28T09:00-05:00", NY, false), expected);
+        assert_eq!(parse("2026-12-28T14:00Z", NY, false), expected);
     }
 
     #[test]
