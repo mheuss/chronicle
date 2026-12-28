@@ -6,16 +6,18 @@ import SwiftUI
 @Observable
 final class StripControl {
     static let zoomStep = 1.5
-    /// A swipe or wheel pan with no other for this long has ended.
-    private static let panEnds: Duration = .milliseconds(250)
-
     private let model: LookbackModel
+    /// Returns once a swipe or wheel pan with no other since has ended.
+    private let panEnds: @MainActor () async -> Void
     private(set) var spanMs: Double
     var width: Double = 1
     @ObservationIgnored private var ending: Task<Void, Never>?
 
-    init(model: LookbackModel) {
+    init(model: LookbackModel, panEnds: @escaping @MainActor () async -> Void = {
+        try? await Task.sleep(for: .milliseconds(250))
+    }) {
         self.model = model
+        self.panEnds = panEnds
         spanMs = model.stripSpanMs
     }
 
@@ -26,7 +28,7 @@ final class StripControl {
         case .pan(let points):
             pan(by: points)
             ending = Task {
-                try? await Task.sleep(for: Self.panEnds)
+                await panEnds()
                 if !Task.isCancelled { endPan() }
             }
         case .drag(let points):
