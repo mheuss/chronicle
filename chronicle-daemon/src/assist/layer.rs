@@ -213,7 +213,8 @@ pub enum ReadError {
     BadRequest,
     /// The read stopped itself after 5 s.
     TimedOut,
-    /// Not even one cut item fits the budget.
+    /// Not even the first search match fits the budget, or the first moment with
+    /// text, even when cut.
     BudgetTooSmall,
     Storage(StorageError),
 }
