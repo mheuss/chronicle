@@ -73,9 +73,11 @@ enum SearchHold: Equatable {
         }
     }
 
-    /// Rust's `is_alphanumeric`.
+    /// Rust's `is_alphanumeric`. Swift calls some private-use scalars
+    /// alphabetic, and Rust calls none of them so.
     private static func isLetterOrDigit(_ s: Unicode.Scalar) -> Bool {
-        s.properties.isAlphabetic || isNumber(s)
+        let p = s.properties
+        return (p.isAlphabetic && p.generalCategory != .privateUse) || isNumber(s)
     }
 
     /// `Term::counts` in Rust.

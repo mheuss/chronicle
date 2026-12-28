@@ -1609,7 +1609,7 @@ mod tests {
     #[test]
     fn the_shared_cases_hold_the_right_term() {
         let cases = held_cases();
-        assert_eq!(cases.len(), 26);
+        assert_eq!(cases.len(), 27);
         assert!(
             cases.iter().any(|(_, typed)| typed == "e\u{301}"),
             "the decomposed é must stay two scalars"
@@ -1941,7 +1941,7 @@ mod tests {
                 let quote = ["", "\""][below(2)];
                 query.push_str(&format!("{quote}{}{quote} ", words[below(14)]));
             }
-            let all = all_words(&sanitize_fts5_query(&query));
+            let all = all_words_unreduced(&sanitize_fts5_query(&query));
             let want: Vec<i64> = stmt
                 .query_map([all], |row| row.get(0))
                 .unwrap()

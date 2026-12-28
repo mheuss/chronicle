@@ -46,7 +46,7 @@ struct SearchHoldTests {
     @Test("the shared cases hold the same term as the daemon")
     func sharedCases() throws {
         let cases = try Self.cases()
-        #expect(cases.count == 26)
+        #expect(cases.count == 27)
         #expect(cases.contains { $0.typed.unicodeScalars.count == 2 && $0.typed.unicodeScalars.first == "e" },
                 "the decomposed é must stay two scalars")
         #expect(cases.contains { $0.typed.unicodeScalars.last == " " }, "the trailing space must stay")

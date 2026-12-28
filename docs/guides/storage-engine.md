@@ -249,6 +249,8 @@ Updating the text of an old row is safe because the row keeps its id.
   example. FTS5 builds the whole match list for a prefix before it returns a row.
   One character from a script without upper and lower case can be slow too.
   Chinese is one example.
+- A pasted paragraph with many one- and two-letter words can take a second or
+  two.
 - A rare symbol can put a result under the wrong header or list one that should not
   match. A circled letter is one example.
 - After the clock is set back, new screenshots have earlier times but still list
@@ -282,7 +284,8 @@ time is applied. No read goes past the present.
 
 **`search`:** one list, newest first, with plain snippets. A sound's time is its start. It
 finds the same words as the app's search, with the same 10-minute blocks and the same
-merge. It has no sections. A block always gives its newest match. The range becomes a range
+merge. It doesn't wait for a second letter. A one-letter last word is searched as a
+prefix. It has no sections. A block always gives its newest match. The range becomes a range
 of row ids for screenshots. Each row's own time is checked too. `next_offset` is set when
 more matches exist. A snippet marks nothing. It looks for at most 5 terms and takes the
 longest first. The time to build a snippet grows fast with the number of terms.
