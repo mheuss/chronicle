@@ -148,6 +148,11 @@ final class PlaybackController {
         play()
     }
 
+    /// The Play button's action.
+    func togglePlaying() {
+        if isPlaying { pause() } else { continuePlaying() }
+    }
+
     /// Loads the sound at `ms` and leaves it paused. Any sound that plays stops.
     func load(at ms: Int64) {
         wantsPlaying = false

@@ -200,6 +200,36 @@ struct PlaybackControllerTests {
         #expect(h.controller.isPlaying)
     }
 
+    @Test func togglePlayingFromIdleStartsPlaying() async {
+        let h = Harness()
+        h.replies = [Harness.reply(Harness.first)]
+        h.controller.togglePlaying()
+        await h.waitUntil { h.controller.state == .ready }
+        #expect(h.requests == [Harness.start])
+        #expect(h.controller.isPlaying)
+    }
+
+    @Test func togglePlayingWhilePlayingPauses() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        let pausesBefore = player.pauses
+        h.controller.togglePlaying()
+        #expect(!h.controller.isPlaying)
+        #expect(player.pauses == pausesBefore + 1)
+    }
+
+    @Test func togglePlayingAtAStopResumesFromTheResumeTime() async throws {
+        let h = Harness()
+        h.replies = [Harness.reply(nil, stop: Self.gapStop)]
+        h.controller.play()
+        await h.waitUntil { h.controller.state == .stopped(Self.gapStop) }
+        let resumeAt = try #require(Self.gapStop.resumeAtMs)
+        h.replies = [Harness.reply(Harness.range(resumeAt, resumeAt + 60_000))]
+        h.controller.togglePlaying()
+        await h.waitUntil { h.controller.state == .ready }
+        #expect(h.requests == [Harness.start, resumeAt])
+    }
+
     @Test func noRunAtTheMatchedStartKeepsItsStop() async {
         let h = Harness()
         let stop = PlaybackStop(kind: .gap, resumeAtMs: 5, resumeFound: true)
