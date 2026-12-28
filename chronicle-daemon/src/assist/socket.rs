@@ -11,8 +11,8 @@ use super::registry::Registry;
 /// The assistants' socket, beside `ipc.sock` in the data root.
 pub const ASSIST_SOCKET_NAME: &str = "assist.sock";
 
-/// `assist.sock`. [`AssistSocket::sync`] opens it when the list holds an
-/// assistant and closes it when the list is empty.
+/// `assist.sock`, open while the list holds an assistant. The first add opens
+/// it just before it saves the assistant.
 pub struct AssistSocket {
     path: PathBuf,
     server: Option<IpcServer>,
@@ -20,6 +20,16 @@ pub struct AssistSocket {
     protocol: Arc<AssistProtocol>,
     cancel: CancellationToken,
     limits: ServerLimits,
+}
+
+/// The step that failed and its cause. A bind or permissions error names the
+/// full path, so a log line takes these and not the error.
+pub fn failed_step(e: &ServerError) -> (&'static str, &std::io::Error) {
+    match e {
+        ServerError::Bind { source, .. } => ("bind", source),
+        ServerError::Permissions { source, .. } => ("permissions", source),
+        ServerError::SecretInstall { source } => ("install", source),
+    }
 }
 
 /// Whether `path` is too long for a Unix socket address.
@@ -76,8 +86,19 @@ impl AssistSocket {
     /// list holds the registry's write lock. A close returns once the socket
     /// file is gone. A path too long for a socket keeps it closed.
     pub async fn sync(&mut self) -> Result<(), ServerError> {
-        let wanted = self.registry.list_len() > 0 && !too_long(&self.path);
-        if wanted && self.server.is_none() {
+        if self.registry.list_len() > 0 && !too_long(&self.path) {
+            self.open().await?;
+        } else if let Some(server) = self.server.take() {
+            server.shutdown().await;
+        }
+        Ok(())
+    }
+
+    /// Open the socket if it isn't open, whatever the list holds. The first
+    /// add calls it before it saves, under the registry's write lock. A path
+    /// too long for a socket, or a cancelled daemon, leaves it closed.
+    pub async fn open(&mut self) -> Result<(), ServerError> {
+        if self.server.is_none() && !too_long(&self.path) && !self.cancel.is_cancelled() {
             let server = IpcServer::start_with(
                 &self.path,
                 self.limits,
@@ -87,10 +108,28 @@ impl AssistSocket {
             )
             .await?;
             self.server = Some(server);
-        } else if !wanted && let Some(server) = self.server.take() {
-            server.shutdown().await;
         }
         Ok(())
+    }
+
+    /// Close assistant `id`'s open connections. Call it after the removal is
+    /// published.
+    pub fn close_assistant(&self, id: i64) {
+        self.protocol.close(id);
+    }
+
+    /// Whether the daemon's shutdown token is cancelled, so the socket stays closed.
+    pub fn stopping(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.server.is_some()
+    }
+
+    /// Whether the path is too long for a socket, so the socket stays closed.
+    pub fn path_too_long(&self) -> bool {
+        too_long(&self.path)
     }
 
     /// Close the socket and wait until its file is gone.
@@ -367,6 +406,7 @@ mod tests {
                         storage: Default::default(),
                         transcription: Default::default(),
                         permissions: Default::default(),
+                        assistant_reading: None,
                     },
                 }
             }
@@ -573,6 +613,7 @@ mod tests {
                         storage: Default::default(),
                         transcription: Default::default(),
                         permissions: Default::default(),
+                        assistant_reading: None,
                     },
                 }
             }
@@ -703,5 +744,86 @@ mod tests {
             "the pending cap closes one more"
         );
         cancel.cancel();
+    }
+
+    /// Another assistant's connections stay open.
+    // Real time: the connections are real sockets.
+    #[tokio::test]
+    async fn removing_an_assistant_closes_its_connections_and_frees_their_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let (a, a_token) = testing::add(&storage, "A", NOON_MS, ALL).await;
+        let (_b, b_token) = testing::add(&storage, "B", NOON_MS, ALL).await;
+        let (_c, c_token) = testing::add(&storage, "C", NOON_MS, ALL).await;
+        let registry = Registry::load(Arc::clone(&storage), Arc::new(TestClock::new(NOON_MS, 0)))
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let path = dir.path().join(ASSIST_SOCKET_NAME);
+        let mut socket = assist_socket(dir.path(), &registry, &cancel);
+        socket.startup().await.unwrap();
+
+        let mut a_conns = Vec::new();
+        let mut b_conns = Vec::new();
+        for _ in 0..4 {
+            a_conns.push(hello_when_free(&path, a_token.as_str()).await);
+            b_conns.push(hello_when_free(&path, b_token.as_str()).await);
+        }
+        let (_full, refused) = hello(&path, c_token.as_str()).await;
+        assert!(
+            refused.contains("\"ok\":false"),
+            "the total cap is full: {refused}"
+        );
+
+        let guard = registry.write().await;
+        assert!(storage.remove_assistant(a, NOON_MS + 1).await.unwrap());
+        registry.publish(&guard, |map| {
+            if let Some(entry) = map.get_mut(&a_token.hash()) {
+                entry.row.removed_at_ms = Some(NOON_MS + 1);
+            }
+        });
+        socket.close_assistant(a);
+        socket.sync().await.unwrap();
+        drop(guard);
+
+        for conn in &mut a_conns {
+            assert!(
+                closed_within(conn.get_mut(), Duration::from_secs(5)).await,
+                "the removed assistant's connection closes"
+            );
+        }
+        let mut c_conn = hello_when_free(&path, c_token.as_str()).await;
+        for conn in b_conns.iter_mut().chain(std::iter::once(&mut c_conn)) {
+            conn.get_mut()
+                .write_all(b"{\"type\":\"whoami\"}\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            conn.read_line(&mut line).await.unwrap();
+            assert!(line.contains("\"type\":\"whoami\""), "still served: {line}");
+        }
+        let (_gone, removed) = hello(&path, a_token.as_str()).await;
+        assert!(
+            removed.contains("removed"),
+            "a new hello is refused: {removed}"
+        );
+        socket.shutdown().await;
+    }
+
+    /// A request still running after shutdown must not bind the socket again.
+    #[tokio::test]
+    async fn an_open_after_shutdown_leaves_the_socket_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_registry, mut socket, cancel, _id, _token) = open_with_one(dir.path()).await;
+        let path = dir.path().join(ASSIST_SOCKET_NAME);
+        assert!(path.exists(), "open while the list holds an assistant");
+
+        cancel.cancel();
+        socket.shutdown().await;
+        assert!(!path.exists());
+        socket.open().await.unwrap();
+        socket.sync().await.unwrap();
+        assert!(!socket.is_open(), "nothing opens once the daemon stops");
+        assert!(!path.exists(), "no socket file comes back");
     }
 }

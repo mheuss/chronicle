@@ -73,6 +73,8 @@ libc = "0.2"
 # 32-byte secret for the IPC handshake (CHR-219). Already in the lockfile; a
 # direct dep adds no build. The 0.4 API is getrandom::fill.
 getrandom = "0.4"
+# The text of an assistant's token. Already in the lockfile.
+base64 = "0.22"
 # Constant-time secret compare for the IPC handshake (CHR-219). Already in the
 # lockfile; a direct dep adds no build.
 subtle = "2"
