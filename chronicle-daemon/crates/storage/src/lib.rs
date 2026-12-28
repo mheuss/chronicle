@@ -39,7 +39,7 @@ pub(crate) mod screenshots;
 pub(crate) mod search;
 
 pub use assist_reader::{
-    AssistError, AssistItem, AssistRead, AssistReader, AssistScope, AssistSearch, AssistSource,
+    AssistError, AssistItem, AssistOutput, AssistReader, AssistScope, AssistSearch, AssistSource,
     AssistText, NotReady, Rest,
 };
 pub use assistants::{

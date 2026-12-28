@@ -169,7 +169,7 @@ pub struct NotReady {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AssistRead {
+pub struct AssistOutput {
     pub items: Vec<AssistItem>,
     /// The stretch that was read, without its end. Near the present, sound that
     /// is still being recorded is missing.
@@ -179,7 +179,7 @@ pub struct AssistRead {
     pub not_ready: NotReady,
 }
 
-impl AssistRead {
+impl AssistOutput {
     fn empty(covered: (i64, i64), sources: SearchFilter, rest: Rest) -> Self {
         Self {
             items: Vec::new(),
@@ -324,7 +324,7 @@ impl AssistReader {
         &self,
         request: &AssistSearch<'_>,
         scope: &AssistScope<'_>,
-    ) -> Result<AssistRead, AssistError> {
+    ) -> Result<AssistOutput, AssistError> {
         self.search_at(request, scope, chrono::Utc::now().timestamp_millis())
     }
 
@@ -333,7 +333,7 @@ impl AssistReader {
         request: &AssistSearch<'_>,
         scope: &AssistScope<'_>,
         now: i64,
-    ) -> Result<AssistRead, AssistError> {
+    ) -> Result<AssistOutput, AssistError> {
         check_range(request.from_ms, request.to_ms)?;
         if request.limit == 0 {
             return Err(AssistError::BadRequest("the limit is 0"));
@@ -344,7 +344,7 @@ impl AssistReader {
         let covered = allowed(request.from_ms, request.to_ms, scope.earliest_ms, now);
         if covered.0 == covered.1 {
             let rest = Rest::Search { next_offset: None };
-            return Ok(AssistRead::empty(covered, request.filter, rest));
+            return Ok(AssistOutput::empty(covered, request.filter, rest));
         }
         let limit = request.limit.min(MAX_RESULTS) as usize;
         self.run(scope, |conn, limits| {
@@ -373,7 +373,7 @@ impl AssistReader {
                 return Err(AssistError::BudgetTooSmall);
             }
             let given = items.len();
-            Ok(AssistRead {
+            Ok(AssistOutput {
                 covered,
                 sources: request.filter,
                 rest: Rest::Search {
@@ -389,7 +389,7 @@ impl AssistReader {
         &self,
         request: &AssistText,
         scope: &AssistScope<'_>,
-    ) -> Result<AssistRead, AssistError> {
+    ) -> Result<AssistOutput, AssistError> {
         self.read_text_at(request, scope, chrono::Utc::now().timestamp_millis())
     }
 
@@ -398,7 +398,7 @@ impl AssistReader {
         request: &AssistText,
         scope: &AssistScope<'_>,
         now: i64,
-    ) -> Result<AssistRead, AssistError> {
+    ) -> Result<AssistOutput, AssistError> {
         check_range(request.from_ms, request.to_ms)?;
         if request.to_ms - request.from_ms > MAX_TEXT_RANGE_MS {
             return Err(AssistError::BadRequest("the range is over 4 hours"));
@@ -412,7 +412,7 @@ impl AssistReader {
                 before: false,
                 after: false,
             };
-            return Ok(AssistRead::empty((from, to), request.filter, rest));
+            return Ok(AssistOutput::empty((from, to), request.filter, rest));
         }
         let around = Around {
             from,
@@ -445,6 +445,11 @@ impl AssistReader {
         read: impl FnOnce(&Connection, &Limits<'_>) -> Result<T, AssistError>,
     ) -> Result<T, AssistError> {
         let mut held = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        // A rollback that failed leaves the connection inside a transaction, and
+        // it would refuse every later read.
+        if held.as_ref().is_some_and(|conn| !conn.is_autocommit()) {
+            *held = None;
+        }
         let conn = match &mut *held {
             Some(conn) => conn,
             none => none.insert(open(&self.db)?),
@@ -651,7 +656,7 @@ mod tests {
 
     const PLENTY: usize = 1_000_000;
 
-    fn times(read: &AssistRead) -> Vec<i64> {
+    fn times(read: &AssistOutput) -> Vec<i64> {
         read.items.iter().map(|i| i.at_ms - T0).collect()
     }
 
@@ -1081,6 +1086,9 @@ mod tests {
             .search_at(&find(&query, T0, NOW), &scope(PLENTY), NOW)
             .unwrap_err();
         assert!(matches!(e, AssistError::TooSlow), "{e}");
+        let held = s.reader.conn.lock().unwrap();
+        assert!(held.as_ref().unwrap().is_autocommit());
+        drop(held);
 
         let s = s.with_limit(READ_LIMIT);
         s.sound("mic", T0 + MINUTE, Some("later"));
@@ -1089,6 +1097,19 @@ mod tests {
             ..find("later", T0, NOW)
         };
         let found = s.reader.search_at(&quick, &scope(PLENTY), NOW).unwrap();
+        assert_eq!(found.items.len(), 1);
+    }
+
+    #[test]
+    fn a_reader_left_inside_a_transaction_reads_again() {
+        let s = Store::new();
+        s.sound("mic", T0 + MINUTE, Some("later"));
+        let request = find("later", T0, NOW);
+        s.reader.search_at(&request, &scope(PLENTY), NOW).unwrap();
+        let held = s.reader.conn.lock().unwrap();
+        held.as_ref().unwrap().execute_batch("BEGIN").unwrap();
+        drop(held);
+        let found = s.reader.search_at(&request, &scope(PLENTY), NOW).unwrap();
         assert_eq!(found.items.len(), 1);
     }
 

@@ -4,7 +4,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, Rows, params};
 
 use crate::assist_reader::{
-    AssistError, AssistItem, AssistRead, AssistSource, Limits, Rest, not_ready,
+    AssistError, AssistItem, AssistOutput, AssistSource, Limits, Rest, not_ready,
 };
 use crate::error::Result;
 use crate::line_repeats::{LineRepeats, PictureText, Side};
@@ -175,7 +175,7 @@ pub(crate) fn read(
     around: &Around,
     now: &Now<'_>,
     limits: &Limits<'_>,
-) -> std::result::Result<AssistRead, AssistError> {
+) -> std::result::Result<AssistOutput, AssistError> {
     let &Around { from, to, at, .. } = around;
     let screen = around.filter != SearchFilter::AudioOnly;
     let sound = around.filter != SearchFilter::ScreenOnly;
@@ -362,7 +362,7 @@ pub(crate) fn read(
 
     taken.sort_by_key(|t| (t.time, t.place));
     let items = taken.into_iter().map(|t| t.item);
-    Ok(AssistRead {
+    Ok(AssistOutput {
         items: items.filter(|i| !i.text.is_empty()).collect(),
         covered,
         sources: around.filter,
@@ -435,14 +435,14 @@ mod tests {
     }
 
     /// Each item's time after `T0`, its capture time after `T0` and its text.
-    fn items(read: &AssistRead) -> Vec<(i64, Option<i64>, &str)> {
+    fn items(read: &AssistOutput) -> Vec<(i64, Option<i64>, &str)> {
         let items = read.items.iter();
         items
             .map(|i| (i.at_ms - T0, i.captured_ms.map(|c| c - T0), i.text.as_str()))
             .collect()
     }
 
-    fn left(read: &AssistRead) -> (bool, bool) {
+    fn left(read: &AssistOutput) -> (bool, bool) {
         let Rest::Text { before, after } = read.rest else {
             panic!("{:?}", read.rest)
         };
@@ -1073,7 +1073,7 @@ mod tests {
     }
 
     /// A whole reply as JSON, to compare its size with the budget.
-    fn encode(read: &AssistRead) -> String {
+    fn encode(read: &AssistOutput) -> String {
         let items: Vec<_> = read.items.iter().map(json).collect();
         let (next, before, after) = match read.rest {
             Rest::Search { next_offset } => (next_offset, None, None),

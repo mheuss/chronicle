@@ -117,7 +117,9 @@ fn is_half_typed((short, s): &(&str, Key), (long, l): &(&str, Key)) -> bool {
     let rest = &long[l.ends[s.ends.len() - 1]..];
     let in_number = |c: char| c.is_whitespace() || c == '\'' || c == '’';
     let group = rest.trim_start_matches(in_number);
-    let number_goes_on = short.trim_end().ends_with(char::is_numeric)
+    // A sentence can end with the number: "150." goes on as "150.5.".
+    let short_end = short.trim_end_matches(|c: char| c.is_whitespace() || c == '.' || c == ',');
+    let number_goes_on = short_end.ends_with(char::is_numeric)
         && (group.starts_with(char::is_numeric) || rest.starts_with([',', '.']));
     !number_goes_on
 }
@@ -1173,6 +1175,25 @@ mod tests {
         assert_eq!(texts(&given), ["", "Invoice total: 150 paid"]);
         let list = [(0, "send the report"), (2, "send the report, please")];
         assert_eq!(texts(&forward(&shots(&list)))[0], "");
+    }
+
+    #[test]
+    fn a_number_before_a_period_that_goes_on_is_not_half_typed() {
+        for (short, long) in [
+            ("The balance is 150.", "The balance is 150.5."),
+            ("The balance is 150.", "The balance is 150.5"),
+            ("The balance is 150,", "The balance is 150,000."),
+        ] {
+            let list = [(0, short), (2, long)];
+            assert_eq!(texts(&forward(&shots(&list))), [short, long]);
+        }
+    }
+
+    #[test]
+    fn a_number_before_a_period_and_more_words_is_half_typed() {
+        let list = [(0, "The balance is 150."), (2, "The balance is 150. Next")];
+        let given = forward(&shots(&list));
+        assert_eq!(texts(&given), ["", "The balance is 150. Next"]);
     }
 
     #[test]
