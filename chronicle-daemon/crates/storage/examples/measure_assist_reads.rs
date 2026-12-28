@@ -227,6 +227,13 @@ fn ms(time: Duration) -> f64 {
     time.as_secs_f64() * 1_000.0
 }
 
+/// The present, in clock milliseconds.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 /// Prints a result and returns whether it is within its target.
 fn report(what: &str, times: &mut [Duration], target_ms: f64) -> bool {
     let first = ms(times[0]);
@@ -293,7 +300,7 @@ fn measure_reads(storage: &Storage, start: i64, days: i64) -> Fallible<bool> {
                     offset: 0,
                 };
                 let started = Instant::now();
-                unless_stopped(reader.search(&request, &scope()))?;
+                unless_stopped(reader.search_at(&request, &scope(), now_ms()))?;
                 times.push(started.elapsed());
             }
             within &= report(&format!("search {query:?} in {name}"), &mut times, 200.0);
@@ -323,7 +330,7 @@ fn measure_reads(storage: &Storage, start: i64, days: i64) -> Fallible<bool> {
                         filter,
                     };
                     let started = Instant::now();
-                    let read = unless_stopped(reader.read_text(&request, &scope()))?;
+                    let read = unless_stopped(reader.read_text_at(&request, &scope(), now_ms()))?;
                     times.push(started.elapsed());
                     covered.push(read.map_or(0, |r| r.covered.1 - r.covered.0));
                 }
@@ -388,7 +395,10 @@ async fn measure_hard_screens(folder: &Path, start: i64) -> Fallible<()> {
         let (mut times, mut whole, mut stopped) = (Vec::new(), 0, 0);
         for _ in 0..5 {
             let started = Instant::now();
-            match storage.assist_reader().read_text(&request, &scope) {
+            match storage
+                .assist_reader()
+                .read_text_at(&request, &scope, now_ms())
+            {
                 Ok(read) => whole += i32::from(read.covered == (request.from_ms, request.to_ms)),
                 Err(AssistError::TooSlow) => stopped += 1,
                 Err(e) => return Err(e.into()),
@@ -460,7 +470,7 @@ fn read_without_pause(storage: &Storage, start: i64, end: i64, stop: &AtomicBool
         offset: 0,
     };
     while !stop.load(Ordering::Relaxed) {
-        counts.others_stopped += stopped(reader.search(&everywhere, &scope()));
+        counts.others_stopped += stopped(reader.search_at(&everywhere, &scope(), now_ms()));
         // Of calm screens without sound, so that the budget lasts long.
         let text = AssistText {
             from_ms: start + HALF,
@@ -468,8 +478,9 @@ fn read_without_pause(storage: &Storage, start: i64, end: i64, stop: &AtomicBool
             at_ms: start + HALF + HALF / 2,
             filter: SearchFilter::ScreenOnly,
         };
-        counts.others_stopped += stopped(reader.read_text(&text, &scope()));
-        counts.short_stopped += stopped(reader.search(&slow_search(&short, start, end), &scope()));
+        counts.others_stopped += stopped(reader.read_text_at(&text, &scope(), now_ms()));
+        counts.short_stopped +=
+            stopped(reader.search_at(&slow_search(&short, start, end), &scope(), now_ms()));
         counts.rounds += 1;
     }
     counts
@@ -557,11 +568,11 @@ async fn run(folder: &Path) -> Fallible<bool> {
     let short = short_words();
     let started = Instant::now();
     let end = start + FIRST_DAYS * DAY;
-    unless_stopped(
-        storage
-            .assist_reader()
-            .search(&slow_search(&short, start, end), &scope()),
-    )?;
+    unless_stopped(storage.assist_reader().search_at(
+        &slow_search(&short, start, end),
+        &scope(),
+        now_ms(),
+    ))?;
     println!(
         "search for 100 short words in {FIRST_DAYS} days: {:.0} ms. It has to reach 5 s on {DAYS} days",
         ms(started.elapsed())

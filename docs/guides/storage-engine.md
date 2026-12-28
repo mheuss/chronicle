@@ -256,9 +256,10 @@ ellipsis for context trimming.
 
 ## How reads for assistants work
 
-`Storage::assist_reader()` gives an `AssistReader` with two reads. `search` finds
-matches in a time range. `read_text` gives the screen text and transcripts around a
-time. Both calls block, so run them away from the async workers.
+`Storage::assist_reader()` gives an `AssistReader` with two reads. `search_at` finds
+matches in a time range. `read_text_at` gives the screen text and transcripts around a
+time. The caller passes the present as the last argument. It is in clock
+milliseconds. Both calls block. Run them away from the async workers.
 
 **The connection:** both reads share one read-only connection that is not in the pool.
 It is opened at the first read. One read runs at a time, in one transaction. A read
