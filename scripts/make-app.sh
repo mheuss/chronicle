@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build and sign Chronicle.app from the daemon and UI builds.
+# Build and sign Chronicle.app from the daemon, MCP helper and UI builds.
 #
 # Usage:
 #   scripts/make-app.sh           # debug build (default)
@@ -38,6 +38,7 @@ fi
 
 GUIDE="docs/guides/signing-and-notarization.md"
 DAEMON_ID="dev.heuss.chronicle.daemon"
+MCP_ID="dev.heuss.chronicle.mcp"
 
 # The app group ID is defined in five files. If one differs, the UI looks for
 # the socket in the wrong place and nothing reports it, so compare them first.
@@ -46,7 +47,7 @@ app_group_id_copies() {
     printf '%s|%s\n' \
         packaging/ui.entitlements "$(/usr/libexec/PlistBuddy -c "Print $key" packaging/ui.entitlements 2>/dev/null || true)" \
         packaging/daemon.entitlements "$(/usr/libexec/PlistBuddy -c "Print $key" packaging/daemon.entitlements 2>/dev/null || true)" \
-        chronicle-daemon/crates/storage/src/models.rs "$(sed -nE 's/^pub const APP_GROUP_ID: &str = "([^"]+)";$/\1/p' chronicle-daemon/crates/storage/src/models.rs)" \
+        chronicle-daemon/crates/ipc/src/data_root.rs "$(sed -nE 's/^pub const APP_GROUP_ID: &str = "([^"]+)";$/\1/p' chronicle-daemon/crates/ipc/src/data_root.rs)" \
         chronicle-ui/Sources/ChronicleUI/DataRoot.swift "$(sed -nE 's/^ +static let appGroupID = "([^"]+)"$/\1/p' chronicle-ui/Sources/ChronicleUI/DataRoot.swift)" \
         chronicle-daemon/scripts/fetch-whisper-model.sh "$(sed -nE 's/^APP_GROUP_ID="([^"]+)"$/\1/p' chronicle-daemon/scripts/fetch-whisper-model.sh)"
 }
@@ -145,15 +146,20 @@ m = json.load(sys.stdin)
 print(next(p["version"] for p in m["packages"] if p["name"] == "chronicle-daemon"))' <<<"$METADATA")"
 BUILD="$(git rev-list --count HEAD)"
 
-echo "Building chronicle-daemon ($BUILD_CONFIG)..."
+echo "Building chronicle-daemon and chronicle-mcp ($BUILD_CONFIG)..."
 if [ "$BUILD_CONFIG" = "release" ]; then
     CARGO_ARGS+=(--release)
 fi
-CARGO_JSON="$(CHRONICLE_BUILD_NUMBER="$BUILD" CHRONICLE_DAEMON_BUNDLE_ID="$DAEMON_ID" cargo build "${CARGO_ARGS[@]}")"
+CARGO_JSON="$(CHRONICLE_BUILD_NUMBER="$BUILD" CHRONICLE_DAEMON_BUNDLE_ID="$DAEMON_ID" cargo build "${CARGO_ARGS[@]}" -p chronicle-daemon -p chronicle-mcp)"
 DAEMON_BIN="$(/usr/bin/python3 -c 'import json, sys
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "chronicle-daemon" and m.get("executable"):
+        print(m["executable"])' <<<"$CARGO_JSON")"
+MCP_BIN="$(/usr/bin/python3 -c 'import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "chronicle-mcp" and m.get("executable"):
         print(m["executable"])' <<<"$CARGO_JSON")"
 # Run by hand, this copy would share the installed app's Vision model cache
 # (CHR-238). The next cargo build of this profile puts a development one back.
@@ -200,7 +206,7 @@ UI_BIN="$(cd chronicle-ui && swift build "${SWIFT_ARGS[@]}" --show-bin-path)/Chr
 rm -f "$UI_BIN"
 (cd chronicle-ui && swift build "${SWIFT_ARGS[@]}")
 
-for bin in "$DAEMON_BIN" "$UI_BIN"; do
+for bin in "$DAEMON_BIN" "$UI_BIN" "$MCP_BIN"; do
     if [ ! -f "$bin" ]; then
         echo "Binary not found at $bin" >&2
         exit 1
@@ -244,6 +250,7 @@ mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Library/LaunchAgents"
 cp chronicle-ui/Sources/ChronicleUI/Info.plist "$CONTENTS/Info.plist"
 cp "$UI_BIN" "$CONTENTS/MacOS/ChronicleUI"
 cp "$DAEMON_BIN" "$CONTENTS/MacOS/chronicle-daemon"
+cp "$MCP_BIN" "$CONTENTS/MacOS/chronicle-mcp"
 cp "packaging/$AGENT_PLIST" "$CONTENTS/Library/LaunchAgents/$AGENT_PLIST"
 printf 'APPL????' > "$CONTENTS/PkgInfo"
 
@@ -261,6 +268,7 @@ plutil -lint "$CONTENTS/Info.plist" "$CONTENTS/Library/LaunchAgents/$AGENT_PLIST
 
 DAEMON_ENT="packaging/daemon.entitlements"
 UI_ENT="packaging/ui.entitlements"
+MCP_ENT_ARGS=()
 TIMESTAMP_ARGS=(--timestamp)
 if [ "$CONFIG" = "debug" ]; then
     TIMESTAMP_ARGS=(--timestamp=none)
@@ -271,6 +279,8 @@ if [ "$CONFIG" = "debug" ]; then
     for ent in "$DAEMON_ENT" "$UI_ENT"; do
         /usr/libexec/PlistBuddy -c "Add :com.apple.security.get-task-allow bool true" "$ent"
     done
+    /usr/libexec/PlistBuddy -c "Add :com.apple.security.get-task-allow bool true" "$WORK/mcp.entitlements" >/dev/null
+    MCP_ENT_ARGS=(--entitlements "$WORK/mcp.entitlements")
 fi
 
 sign() {
@@ -279,6 +289,7 @@ sign() {
 
 echo "Signing Chronicle.app..."
 sign --identifier "$DAEMON_ID" --entitlements "$DAEMON_ENT" "$CONTENTS/MacOS/chronicle-daemon"
+sign --identifier "$MCP_ID" ${MCP_ENT_ARGS[@]+"${MCP_ENT_ARGS[@]}"} "$CONTENTS/MacOS/chronicle-mcp"
 sign --entitlements "$UI_ENT" "$STAGE"
 codesign --verify --strict --deep --verbose=2 "$STAGE"
 
@@ -329,6 +340,46 @@ elif ents.get("com.apple.security.device.audio-input") is not True:
         exit 1
     fi
 done
+
+mcp="$CONTENTS/MacOS/chronicle-mcp"
+if ! info="$(codesign -dvv "$mcp" 2>&1)"; then
+    echo "Could not read the signature of MacOS/chronicle-mcp: $info" >&2
+    exit 1
+fi
+if ! grep -q '^Authority=Developer ID Application: ' <<<"$info"; then
+    echo "MacOS/chronicle-mcp is not signed by a Developer ID Application identity" >&2
+    exit 1
+fi
+if [ "$(sed -n 's/^TeamIdentifier=//p' <<<"$info")" != "$TEAM_ID" ]; then
+    echo "MacOS/chronicle-mcp is not signed by team $TEAM_ID" >&2
+    exit 1
+fi
+if [ "$(sed -n 's/^Identifier=//p' <<<"$info")" != "$MCP_ID" ]; then
+    echo "MacOS/chronicle-mcp is not signed as $MCP_ID" >&2
+    exit 1
+fi
+if ! grep -q 'flags=.*runtime' <<<"$info"; then
+    echo "MacOS/chronicle-mcp is not signed with the hardened runtime" >&2
+    exit 1
+fi
+if ! ents="$(codesign -d --entitlements - --xml "$mcp" 2>/dev/null)"; then
+    echo "Could not read the entitlements of MacOS/chronicle-mcp" >&2
+    exit 1
+fi
+if ! mcp_problem="$(CONFIG="$CONFIG" /usr/bin/python3 -c 'import os, plistlib, sys
+data = sys.stdin.buffer.read()
+ents = plistlib.loads(data) if data.strip() else {}
+allowed = {"com.apple.security.get-task-allow"} if os.environ["CONFIG"] == "debug" else set()
+extra = sorted(set(ents) - allowed)
+if extra:
+    print("carries entitlements it must not: " + ", ".join(extra))' <<<"$ents")"; then
+    echo "Could not parse the entitlements of MacOS/chronicle-mcp" >&2
+    exit 1
+fi
+if [ -n "$mcp_problem" ]; then
+    echo "MacOS/chronicle-mcp $mcp_problem" >&2
+    exit 1
+fi
 
 mkdir -p dist
 NEW="dist/.Chronicle.app.new"
