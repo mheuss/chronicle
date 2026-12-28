@@ -75,7 +75,8 @@ final class AssistantSetup {
             addedName = name
             stage = .handingOver
         case .failed(let f):
-            failure = f
+            // An unreadable reply may hide an add that landed.
+            failure = f == .unreadable ? .mayHaveBeenAdded : f
             stage = .editing
         case .busy, .refused, .cancelled:
             stage = .editing

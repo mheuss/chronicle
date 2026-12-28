@@ -133,7 +133,7 @@ struct AssistantsCopyTests {
         #expect(AssistantsCopy.copied == "Copied. It clears from the clipboard in 1 minute.")
         #expect(AssistantsCopy.copyFailed == "Couldn't copy the token. Try again.")
         #expect(AssistantsCopy.busy == "Another approval is open. Finish it first.")
-        #expect(AssistantsCopy.abandonFailed == "The new assistant couldn't be removed. Remove it from the list.")
+        #expect(AssistantsCopy.abandonFailed == "The new assistant may still be on the list. If it shows Not used yet, remove it.")
         #expect(AssistantsCopy.readsFailed == "The read log couldn't be loaded.")
         #expect(AssistantsCopy.added(name: "Claude") == "Claude was added. Hand its token over now. It can be handed over only once.")
     }

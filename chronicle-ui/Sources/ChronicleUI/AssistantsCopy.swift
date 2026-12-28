@@ -106,7 +106,7 @@ enum AssistantsCopy {
     static let socketClosed = "Assistants can't connect right now."
     static let listFailed = "The assistant list couldn't be read."
     static let busy = "Another approval is open. Finish it first."
-    static let abandonFailed = "The new assistant couldn't be removed. Remove it from the list."
+    static let abandonFailed = "The new assistant may still be on the list. If it shows Not used yet, remove it."
     static let readsFailed = "The read log couldn't be loaded."
     static let noAssistants = "No assistants yet."
     static let notUsedYet = "Not used yet"

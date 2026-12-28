@@ -171,6 +171,21 @@ struct AssistantSetupTests {
         #expect(setup.stage == .done)
     }
 
+    @Test("an unreadable add reply says it may have been added")
+    func unreadableAddReplySaysItMayHaveBeenAdded() async {
+        daemon.addError = IPCError.malformedResponse("x")
+        await setup.add(name: "Claude", limits: .defaults)
+        #expect(setup.failure == .mayHaveBeenAdded)
+        #expect(setup.stage == .editing)
+    }
+
+    @Test("a refused add keeps its own message")
+    func refusedAddKeepsItsMessage() async {
+        daemon.addError = IPCError.daemonError("x", code: .nameTaken)
+        await setup.add(name: "Claude", limits: .defaults)
+        #expect(setup.failure == .daemon(.nameTaken))
+    }
+
     @Test("a lost add reply says it may have been added")
     func lostAddReplySaysItMayHaveBeenAdded() async {
         daemon.addError = IPCError.replyTimedOut
