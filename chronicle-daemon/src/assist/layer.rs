@@ -63,20 +63,27 @@ impl std::fmt::Debug for Query {
     }
 }
 
-/// What one read may see.
+/// What one read may see, and the present it runs at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadScope {
     earliest_ms: Option<i64>,
     sources: SearchFilter,
     reply_tokens: u32,
+    now_ms: i64,
 }
 
 impl ReadScope {
-    pub(super) fn new(earliest_ms: Option<i64>, sources: SearchFilter, reply_tokens: u32) -> Self {
+    pub(super) fn new(
+        earliest_ms: Option<i64>,
+        sources: SearchFilter,
+        reply_tokens: u32,
+        now_ms: i64,
+    ) -> Self {
         Self {
             earliest_ms,
             sources,
             reply_tokens,
+            now_ms,
         }
     }
 
@@ -92,6 +99,11 @@ impl ReadScope {
 
     pub fn reply_tokens(&self) -> u32 {
         self.reply_tokens
+    }
+
+    /// The clock reading that `earliest_ms` came from: the present of the read.
+    pub fn now_ms(&self) -> i64 {
+        self.now_ms
     }
 }
 
@@ -561,8 +573,9 @@ impl Layer {
         if left < MIN_TOKENS_LEFT {
             return Err(AssistErrorCode::DailyCapReached);
         }
-        let earliest_ms = scope_earliest_ms(clock.now_ms(), limits.max_age_days);
-        let scope = ReadScope::new(earliest_ms, sources, reply_limit(left));
+        let read_now_ms = clock.now_ms();
+        let earliest_ms = scope_earliest_ms(read_now_ms, limits.max_age_days);
+        let scope = ReadScope::new(earliest_ms, sources, reply_limit(left), read_now_ms);
         let store = ScopedStore::new(Arc::clone(self.registry.storage()), scope);
         let task_read = Arc::clone(&read);
         let task = tokio::task::spawn_blocking(move || {
@@ -764,6 +777,23 @@ mod tests {
     use crate::assist::stub::*;
     use crate::assist::testing::{self, ALL, HOUR_MS, MIDNIGHT_MS, NOON_MS};
 
+    #[tokio::test]
+    async fn a_read_scope_holds_the_present_its_earliest_time_came_from() {
+        let limits = Limits {
+            max_age_days: Some(1),
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let id = setup.add(limits).await;
+        let h = setup.load().await;
+        h.clock.set_now_ms(NOON_MS + HOUR_MS);
+        let stub = StubRead::new(SearchFilter::All, answer(vec![]));
+        h.layer.serve(id, stub.clone()).await;
+        let scope = stub.seen()[0].scope;
+        assert_eq!(scope.now_ms(), NOON_MS + HOUR_MS);
+        assert_eq!(scope.earliest_ms(), Some(NOON_MS + HOUR_MS - DAY_MS));
+    }
+
     fn full_output() -> ReadOutput {
         let first = TextItem {
             source: Source::Screen,
@@ -958,7 +988,12 @@ mod tests {
         let storage = testing::open_storage(dir.path()).await;
         let cases = [(20_000, 78_976), (1_000, 2_976), (256, 0), (100, 0)];
         for (reply_tokens, budget) in cases {
-            let scope = ReadScope::new(Some(FROM_MS), SearchFilter::AudioOnly, reply_tokens);
+            let scope = ReadScope::new(
+                Some(FROM_MS),
+                SearchFilter::AudioOnly,
+                reply_tokens,
+                NOON_MS,
+            );
             assert_eq!(scope.earliest_ms(), Some(FROM_MS));
             assert_eq!(scope.sources(), SearchFilter::AudioOnly);
             assert_eq!(scope.reply_tokens(), reply_tokens);
@@ -1005,7 +1040,7 @@ mod tests {
     async fn the_stub_answers_as_set_and_records_its_scope() {
         let dir = tempfile::tempdir().unwrap();
         let storage = testing::open_storage(dir.path()).await;
-        let scope = ReadScope::new(None, SearchFilter::ScreenOnly, 300);
+        let scope = ReadScope::new(None, SearchFilter::ScreenOnly, 300, NOON_MS);
         let store = ScopedStore::new(storage, scope);
         let items = vec![item(Source::Screen, NOON_MS, "a")];
         let stub = StubRead::new(SearchFilter::All, answer(items));
@@ -1054,7 +1089,12 @@ mod tests {
             encode(&expected),
             "the reply is the encoded output and nothing more"
         );
-        let scope = ReadScope::new(Some(NOON_MS - 7 * DAY_MS), SearchFilter::All, REPLY_TOKENS);
+        let scope = ReadScope::new(
+            Some(NOON_MS - 7 * DAY_MS),
+            SearchFilter::All,
+            REPLY_TOKENS,
+            NOON_MS,
+        );
         let seen = Seen {
             scope,
             item_budget_bytes: 80_000 - ENVELOPE_ALLOWANCE_BYTES,
@@ -1184,9 +1224,14 @@ mod tests {
     fn a_reply_that_fails_a_check_is_dropped_with_a_fixed_reason() {
         const WORDS: &str = "captured words";
         let earliest = NOON_MS - DAY_MS;
-        let audio = ReadScope::new(Some(earliest), SearchFilter::AudioOnly, REPLY_TOKENS);
-        let all = ReadScope::new(Some(earliest), SearchFilter::All, REPLY_TOKENS);
-        let small = ReadScope::new(None, SearchFilter::All, 100);
+        let audio = ReadScope::new(
+            Some(earliest),
+            SearchFilter::AudioOnly,
+            REPLY_TOKENS,
+            NOON_MS,
+        );
+        let all = ReadScope::new(Some(earliest), SearchFilter::All, REPLY_TOKENS, NOON_MS);
+        let small = ReadScope::new(None, SearchFilter::All, 100, NOON_MS);
         let reply = |sources: SearchFilter, from_ms: i64, items: Vec<TextItem>| ReadOutput {
             items,
             covered: (from_ms, NOON_MS),
@@ -1199,7 +1244,12 @@ mod tests {
         let screen_item = vec![item(Source::Screen, NOON_MS, WORDS)];
         let old_item = vec![item(Source::Mic, earliest - 1, WORDS)];
         let long_item = vec![item(Source::Mic, NOON_MS, &WORDS.repeat(40))];
-        let screen = ReadScope::new(Some(earliest), SearchFilter::ScreenOnly, REPLY_TOKENS);
+        let screen = ReadScope::new(
+            Some(earliest),
+            SearchFilter::ScreenOnly,
+            REPLY_TOKENS,
+            NOON_MS,
+        );
         let pending = |sources: SearchFilter, pictures: u32, sound: u32| ReadOutput {
             not_ready: NotReady { pictures, sound },
             ..reply(sources, earliest, vec![])
