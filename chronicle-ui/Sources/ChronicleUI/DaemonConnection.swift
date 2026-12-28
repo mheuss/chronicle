@@ -950,44 +950,46 @@ struct StatusResponse: Decodable, Sendable {
     /// throw that away and show the user nothing. The rest of the snapshot
     /// stays as it was and the next poll replaces all of it.
     func replacingTranscription(_ stats: TranscriptionStats) -> StatusResponse {
-        StatusResponse(
-            type: type,
-            ok: ok,
-            data: StatusData(
-                uptimeSecs: data.uptimeSecs,
-                version: data.version,
-                capture: data.capture,
-                ocr: data.ocr,
-                audio: data.audio,
-                storage: data.storage,
-                transcription: stats,
-                permissions: data.permissions))
+        var copy = StatusData(
+            uptimeSecs: data.uptimeSecs,
+            version: data.version,
+            capture: data.capture,
+            ocr: data.ocr,
+            audio: data.audio,
+            storage: data.storage,
+            transcription: stats,
+            permissions: data.permissions)
+        #if CHRONICLE_ASSISTANTS
+        copy.assistantReading = data.assistantReading
+        #endif
+        return StatusResponse(type: type, ok: ok, data: copy)
     }
 
     /// A copy with a new retention setting, leaving every other field alone.
     /// Without a storage block there is nothing to change.
     func replacingRetention(_ retention: Retention) -> StatusResponse {
         guard let storage = data.storage else { return self }
-        return StatusResponse(
-            type: type,
-            ok: ok,
-            data: StatusData(
-                uptimeSecs: data.uptimeSecs,
-                version: data.version,
-                capture: data.capture,
-                ocr: data.ocr,
-                audio: data.audio,
-                storage: StorageStats(
-                    dbSizeBytes: storage.dbSizeBytes,
-                    totalDiskUsageBytes: storage.totalDiskUsageBytes,
-                    screenshotCount: storage.screenshotCount,
-                    audioSegmentCount: storage.audioSegmentCount,
-                    oldestEntryMs: storage.oldestEntryMs,
-                    retention: retention,
-                    mediaServed: storage.mediaServed,
-                    mediaAbsent: storage.mediaAbsent),
-                transcription: data.transcription,
-                permissions: data.permissions))
+        var copy = StatusData(
+            uptimeSecs: data.uptimeSecs,
+            version: data.version,
+            capture: data.capture,
+            ocr: data.ocr,
+            audio: data.audio,
+            storage: StorageStats(
+                dbSizeBytes: storage.dbSizeBytes,
+                totalDiskUsageBytes: storage.totalDiskUsageBytes,
+                screenshotCount: storage.screenshotCount,
+                audioSegmentCount: storage.audioSegmentCount,
+                oldestEntryMs: storage.oldestEntryMs,
+                retention: retention,
+                mediaServed: storage.mediaServed,
+                mediaAbsent: storage.mediaAbsent),
+            transcription: data.transcription,
+            permissions: data.permissions)
+        #if CHRONICLE_ASSISTANTS
+        copy.assistantReading = data.assistantReading
+        #endif
+        return StatusResponse(type: type, ok: ok, data: copy)
     }
 }
 
@@ -1004,6 +1006,10 @@ struct StatusData: Decodable, Sendable {
     /// Optional, so a daemon built before CHR-97 decodes to nil. A `var` with
     /// a default keeps existing memberwise call sites compiling.
     var permissions: Permissions? = nil
+    #if CHRONICLE_ASSISTANTS
+    /// Optional, so a reply from a daemon without assistants still decodes.
+    var assistantReading: AssistantReading? = nil
+    #endif
 }
 
 struct CaptureStats: Codable, Sendable {
@@ -1206,6 +1212,16 @@ enum DaemonErrorCode: String, Codable, Sendable {
     case requestTooLarge = "request_too_large"
     case invalidUtf8 = "invalid_utf8"
     case invalidRequest = "invalid_request"
+    #if CHRONICLE_ASSISTANTS
+    case noSource = "no_source"
+    case badLimits = "bad_limits"
+    case badName = "bad_name"
+    case nameTaken = "name_taken"
+    case tooManyAssistants = "too_many_assistants"
+    case unknownAssistant = "unknown_assistant"
+    case assistSocketFailed = "assist_socket_failed"
+    case assistantsUnavailable = "assistants_unavailable"
+    #endif
     case unknown
 
     init(from decoder: Decoder) throws {
