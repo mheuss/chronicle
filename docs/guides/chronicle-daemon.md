@@ -394,12 +394,12 @@ answers. `src/assist/reads.rs` turns each request into its storage read.
 ```
 
 - `search` needs `query`, `from_ms` and `to_ms`. `filter` is `all`, `screen`
-  or `audio`, and it defaults to `all`. `limit` defaults to 20 and is held to
+  or `audio`. It defaults to `all`. `limit` defaults to 20 and is held to
   50. `offset` defaults to 0.
 - `read_text` needs `from_ms`, `to_ms` and `at_ms`. `filter` defaults to `all`.
   The range is at most 4 hours.
-- A field that either request doesn't know is refused as `bad_request`, and so
-  is a missing or mistyped one. `whoami` keeps ignoring extra fields.
+- A field that either request doesn't know is refused as `bad_request`. So
+  is a missing or mistyped field. `whoami` keeps ignoring extra fields.
 - The answer is one line whose `type` is `read`. Its `data` holds `items`,
   `covered`, `rest`, `not_ready` and `sources`. The storage guide's "How reads
   for assistants work" says what the first four mean. `sources` is the request's
@@ -414,8 +414,8 @@ A `read_text` answer looks like this, with made-up text:
 ```
 
 An item leaves out `captured_ms`, `app` and `window_title` when they have no
-value, and `text_cut` when it is false. A `search` answer's `rest` is
-`{"kind":"search"}`, with `next_offset` added when more matches exist. The test
+value. It leaves out `text_cut` when that is false. A `search` answer's `rest`
+is `{"kind":"search"}`. It adds `next_offset` when more matches exist. The test
 `encode_writes_the_documented_reply_line` in `src/assist/layer.rs` pins this
 shape.
 

@@ -268,7 +268,6 @@ fn parse_request(line: &[u8]) -> Result<AssistRequest, &'static str> {
     })
 }
 
-/// The route of one line, from its one parse.
 fn route(line: &[u8]) -> Routed {
     match parse_request(line) {
         Ok(AssistRequest::Whoami) => Routed::Whoami,

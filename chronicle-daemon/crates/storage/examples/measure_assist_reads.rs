@@ -5,7 +5,7 @@
 //! With the one argument `waiting`, it runs the waiting check instead: 3 days of
 //! made-up data and 200,000 pictures that still wait for text. Every read must
 //! stay under the 5-second stop. That check runs in a VM, so its times are VM
-//! times. Its only argument is that word, never a path.
+//! times. It never takes a path.
 //!
 //! It works in the temporary directory, which `TMPDIR` sets. It first deletes
 //! folders that a killed run left there. It opens only the folder it makes
@@ -242,7 +242,7 @@ fn report_waiting(what: &str, times: &mut [Duration], stopped: usize, counted: u
 }
 
 /// The waiting check: the first days of made-up data, and `WAITING` pictures
-/// without text. Its times are for the machine it runs on.
+/// without text.
 async fn run_waiting(folder: &Path) -> Fallible<bool> {
     let storage = Storage::open(StorageConfig {
         base_dir: folder.to_path_buf(),

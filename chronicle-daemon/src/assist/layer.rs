@@ -460,14 +460,14 @@ impl From<AssistItem> for TextItem {
     }
 }
 
-/// The JSON bytes of one item plus a comma. `encode` writes no comma before
-/// the first item, so a sum is one byte over, never under.
+/// [`view_bytes`] of the item's view.
 #[cfg(test)]
 pub fn item_bytes(item: &TextItem) -> usize {
     view_bytes(&ItemView::from(item))
 }
 
-/// `item_bytes` of the item a view shows.
+/// The JSON bytes of one item plus a comma. `encode` writes no comma before
+/// the first item, so a sum is one byte over, never under.
 pub fn view_bytes(view: &ItemView<'_>) -> usize {
     serde_json::to_vec(view)
         .expect("a text item always serializes")
