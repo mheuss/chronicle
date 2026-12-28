@@ -460,9 +460,10 @@ read-only tools, `search` and `read_around`, by asking the daemon over
   that Claude Code keeps inline.
 - **Protocol versions.** rmcp serves MCP 2026-07-28 through `server/discover`
   and 2025-11-25 through `initialize`.
-- **A screen larger than one reply.** Its item comes back marked `text_cut`,
-  and asking again with fewer minutes returns the same cut text. The helper
-  can't read such a screen in full.
+- **A screen larger than one reply.** One reply holds about 5,000 tokens. A
+  screen with more text than that comes back marked `text_cut`, and asking
+  again with fewer minutes returns the same cut text. The helper can't read
+  such a screen in full.
 
 The helper logs nothing. Its errors are fixed sentences, such as "Chronicle
 isn't running, or no assistant is set up in it." That one covers both cases,
@@ -635,14 +636,14 @@ tells you which device is selected.
 | `chronicle-ipc` | JSON requests and replies over a Unix socket | `serde`, `serde_json` |
 | `chronicle-mcp` | The MCP helper an AI assistant starts | `rmcp`, `chrono-tz`, `tokio` |
 
-The daemon binary depends on every crate above except `chronicle-mcp`,
-`chronicle-transcription` included: `provisioning.rs` loads and calls it, and
+The daemon binary depends on every crate above except `chronicle-mcp`. That
+includes `chronicle-transcription`. `provisioning.rs` loads and calls it, and
 `transcription-metal` is a default feature. `chronicle-mcp` is a program of its
 own. At runtime the crates are independent of each other with three
 exceptions: `chronicle-capture` depends on `chronicle-audio`,
 `chronicle-storage` depends on `chronicle-ipc`, and so does `chronicle-mcp`.
-Test builds add two more edges. `chronicle-transcription` takes `chronicle-audio` as a
-dev-dependency for `OggOpusEncoder`. It takes `chronicle-storage` as one for
+Test builds add two more edges. `chronicle-transcription` takes
+`chronicle-audio` as a dev-dependency for `OggOpusEncoder`. It takes `chronicle-storage` as one for
 `data_root`. So `cargo test -p chronicle-transcription` builds both.
 
 ### What depends on the daemon
