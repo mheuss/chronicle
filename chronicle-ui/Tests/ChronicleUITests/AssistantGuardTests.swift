@@ -22,6 +22,7 @@ enum AssistantGuards {
         "onOpenURL", "handlesExternalEvents", "application(_:open",
         "NSAppleEventManager", "UNUserNotificationCenter", "CommandLine.arguments", "ProcessInfo.processInfo.arguments",
         "DistributedNotificationCenter", "CFNotificationCenter", "NSUserNotification",
+        "CommandLine.unsafeArgv", "onContinueUserActivity", "AEInstallEventHandler",
     ]
 
     /// What no view file may hold.
@@ -33,12 +34,23 @@ enum AssistantGuards {
     }
 
     /// `application(_ <any name>: NSApplication, open…`, across line breaks.
-    static let openDelegatePattern = #"application\(\s*_\s+\w+\s*:\s*NSApplication\s*,\s*open"#
+    static let openDelegatePattern = #"application\(\s*_\s*(\w+\s*)?:\s*(\w+\.)?NSApplication\s*,\s*open"#
 
     /// Calls to the gate's entry methods on any receiver.
     static let gateCallPatterns = [#"\.add\(\s*name:"#, #"\.renew\(\s*id:"#, #"\.change\(\s*id:"#]
 
-    static let defaultsReads = ["UserDefaults", "@AppStorage", "@SceneStorage"]
+    static let defaultsReads = ["UserDefaults", "AppStorage", "SceneStorage", "CFPreferences"]
+
+    /// The daemon calls that need an approval. Only the gate sends them, through `DaemonConnection`.
+    static let approvedRequests = [
+        "assistantAdd(", "assistantChange(", "assistantRenew(",
+        "\"assistant_add\"", "\"assistant_change\"", "\"assistant_renew\"",
+    ]
+
+    /// The files that may name the token type.
+    static let tokenHolders: Set<String> = [
+        "AssistantWire.swift", "TokenHandover.swift", "ClipboardClearer.swift", "AssistantSetup.swift",
+    ]
 
     static func text(_ file: String) throws -> String {
         try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
@@ -63,10 +75,13 @@ enum AssistantGuards {
         files.filter { !allowed.contains($0.key) && matches(pattern, in: $0.value) }.map(\.key).sorted()
     }
 
-    /// True when the file is gated whole: `#if CHRONICLE_ASSISTANTS` first, `#endif` last.
+    /// True when the file is gated whole: `#if CHRONICLE_ASSISTANTS` first, `#endif` last, and no
+    /// other directive in column 0. Indented blocks such as `#if DEBUG` inside the gate are fine.
     static func gatedWhole(_ text: String) -> Bool {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        let directives = lines.filter { $0.hasPrefix("#if") || $0.hasPrefix("#else") || $0.hasPrefix("#elseif") || $0 == "#endif" }
         return lines.first == "#if CHRONICLE_ASSISTANTS" && lines.last == "#endif"
+            && directives == ["#if CHRONICLE_ASSISTANTS", "#endif"]
     }
 
     /// Files other than `allowed` whose text holds `needle`.
@@ -81,9 +96,10 @@ enum AssistantGuards {
 struct AssistantGuardTests {
     typealias G = AssistantGuards
 
-    /// Each `.take()` and `takeToken(` call in `text`, after removing every exact `requests.take()`.
-    static func tokenTakes(_ text: String) -> [String] {
-        let cleaned = text.replacingOccurrences(of: "requests.take()", with: "")
+    /// Each `.take()` and `takeToken(` call in `text`. In `LookbackWindow.swift` only, its one
+    /// `requests.take()` is not counted.
+    static func tokenTakes(_ text: String, file: String = "") -> [String] {
+        let cleaned = file == "LookbackWindow.swift" ? text.replacingOccurrences(of: "requests.take()", with: "") : text
         let regex = try! NSRegularExpression(pattern: #"\.take\(\)|takeToken\("#)
         let range = NSRange(cleaned.startIndex..., in: cleaned)
         return regex.matches(in: cleaned, range: range).compactMap { Range($0.range, in: cleaned).map { String(cleaned[$0]) } }
@@ -112,7 +128,14 @@ struct AssistantGuardTests {
         }
         #expect(G.callersOutside(["A.swift"], needle: "AssistantSetup(",
                                  files: ["B.swift": "AssistantSetup(gate: g, clearer: c)"]) == ["B.swift"])
-        #expect(Self.tokenTakes("guard let target = requests.take() else { return }").isEmpty)
+        #expect(Self.tokenTakes("guard let target = requests.take() else { return }", file: "LookbackWindow.swift").isEmpty)
+        #expect(!Self.tokenTakes("let t = requests.take()", file: "Other.swift").isEmpty)
+        #expect(G.matches(G.openDelegatePattern, in: "func application(_: NSApplication, open urls: [URL])"))
+        #expect(G.matches(G.openDelegatePattern, in: "func application(_ a: AppKit.NSApplication, open urls: [URL])"))
+        #expect(!G.hits(G.defaultsReads, in: "@SwiftUI.AppStorage(\"x\") var x = 1").isEmpty)
+        #expect(!G.hits(G.approvedRequests, in: "try await connection.assistantRenew(id: 1)").isEmpty)
+        #expect(!G.gatedWhole("#if CHRONICLE_ASSISTANTS\nlet x = 1\n#else\nlet x = 2\n#endif\n"))
+        #expect(!G.gatedWhole("#if CHRONICLE_ASSISTANTS\nlet x = 1\n#endif\nlet y = 2\n#if X\n#endif\n"))
         #expect(!Self.tokenTakes("let t = services.setup?.handover?.take()").isEmpty)
         #expect(!Self.tokenTakes("let t = setup.takeToken()").isEmpty)
         #expect(G.refusedKeys(in: ["CFBundleURLTypes": [Any](), "CFBundleName": "x"]) == ["CFBundleURLTypes"])
@@ -142,7 +165,7 @@ struct AssistantGuardTests {
     func approvalPathReadsNoDefaults() throws {
         for name in ["ApprovalGate.swift", "AssistantSetup.swift", "AssistantServices.swift", "AssistantsTab.swift",
                      "TokenHandover.swift", "ClipboardClearer.swift", "AssistantsCopy.swift", "AssistantWire.swift",
-                     "DaemonConnection.swift"] {
+                     "DaemonConnection.swift", "AssistantsModel.swift", "ChronicleApp.swift"] {
             #expect(G.hits(G.defaultsReads, in: try G.text(name)).isEmpty, "\(name)")
         }
     }
@@ -163,6 +186,25 @@ struct AssistantGuardTests {
         }
         #expect(G.callersOutside(["AssistantsTab.swift", "AssistantServices.swift"], needle: "startSetup(", files: files) == [])
         #expect(G.callersOutside(["AssistantServices.swift", "AssistantSetup.swift"], needle: "AssistantSetup(", files: files) == [])
+        // Anchors: each needle still names a real call, so a rename can't leave a scan matching nothing.
+        let setup = try #require(files["AssistantSetup.swift"])
+        let tab = try #require(files["AssistantsTab.swift"])
+        #expect(G.matches(G.gateCallPatterns[0], in: setup))
+        #expect(G.matches(G.gateCallPatterns[1], in: tab))
+        #expect(G.matches(G.gateCallPatterns[2], in: tab))
+        #expect(tab.contains("startSetup("))
+        #expect(try #require(files["AssistantServices.swift"]).contains("AssistantSetup("))
+    }
+
+    @Test("only the gate sends a request that needs approval")
+    func onlyTheGateSendsApprovedRequests() throws {
+        let files = try Self.allFiles()
+        for needle in G.approvedRequests {
+            #expect(G.callersOutside(["ApprovalGate.swift", "DaemonConnection.swift"], needle: needle, files: files) == [],
+                    "\(needle)")
+        }
+        let gate = try #require(files["ApprovalGate.swift"])
+        #expect(G.hits(["assistantAdd(", "assistantChange(", "assistantRenew("], in: gate).count == 3)
     }
 
     @Test("only the setup takes the token")
@@ -170,14 +212,26 @@ struct AssistantGuardTests {
         let files = try Self.allFiles()
         #expect(G.callersOutside(["AssistantSetup.swift"], needle: "takeToken(", files: files) == [])
         for (name, text) in files where name != "AssistantSetup.swift" && name != "TokenHandover.swift" {
-            #expect(Self.tokenTakes(text).isEmpty, "\(name)")
+            #expect(Self.tokenTakes(text, file: name).isEmpty, "\(name)")
         }
+        let lookback = try #require(files["LookbackWindow.swift"])
+        #expect(lookback.components(separatedBy: "requests.take()").count == 2)
+        // Anchors: the scans still name the real calls.
+        #expect(!Self.tokenTakes(try #require(files["AssistantSetup.swift"]), file: "AssistantSetup.swift").isEmpty)
     }
 
     @Test("only the clearer reads the secret")
     func onlyTheClearerReadsTheSecret() throws {
-        #expect(G.callersOutside(["AssistantWire.swift", "ClipboardClearer.swift"], needle: "withSecret",
-                                 files: try Self.allFiles()) == [])
+        let files = try Self.allFiles()
+        #expect(G.callersOutside(["AssistantWire.swift", "ClipboardClearer.swift"], needle: "withSecret", files: files) == [])
+        #expect(try #require(files["ClipboardClearer.swift"]).contains("withSecret"))
+    }
+
+    @Test("only the token's own files name its type")
+    func onlyTokenFilesNameTheType() throws {
+        let files = try Self.allFiles()
+        #expect(G.callersOutside(G.tokenHolders, needle: "AssistantToken", files: files) == [])
+        #expect(try #require(files["AssistantWire.swift"]).contains("AssistantToken"))
     }
 
     @Test("no view holds the token")
