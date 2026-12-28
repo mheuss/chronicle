@@ -95,11 +95,17 @@ pub(crate) fn search(
     if !query.chars().any(char::is_alphanumeric) {
         return Ok(Vec::new());
     }
-    let terms = sanitize_fts5_query(query);
+    let mut terms = sanitize_fts5_query(query);
+    if held(&terms) != Held::No {
+        terms.pop();
+    }
+    if !terms.iter().any(Term::counts) {
+        return Ok(Vec::new());
+    }
 
     // One snapshot for every read, so a delete in between can't shorten the page.
     let tx = conn.unchecked_transaction()?;
-    find_page(&tx, &terms, filter, limit, offset)
+    find_page(&tx, &terms, filter, limit, offset, all_words)
         .and_then(|sections| load_page(&tx, &sections))
         .map_err(|e| map_fts5_error(e, query.chars().count()))
 }
@@ -153,12 +159,15 @@ pub(crate) fn search_range(
 }
 
 /// The hits at `offset..offset + limit`, counted across both sections.
+/// `join_all` builds the "all words" expression. Tests pass one that drops no
+/// term.
 fn find_page(
     tx: &Transaction,
     terms: &[Term],
     filter: &SearchFilter,
     limit: usize,
     offset: usize,
+    join_all: fn(&[Term]) -> String,
 ) -> rusqlite::Result<Vec<Section>> {
     let want = offset + limit;
     let mut seen = HashSet::new();
@@ -167,7 +176,7 @@ fn find_page(
         let hits = find_hits(tx, &together, filter, want, &mut seen)?;
         if !hits.is_empty() {
             let left = want - hits.len();
-            let apart = words_apart(terms, &together);
+            let apart = words_apart(&join_all(terms), &together);
             sections.push(Section {
                 match_query: together,
                 words_together: Some(true),
@@ -186,7 +195,7 @@ fn find_page(
         }
     }
     if sections.is_empty() {
-        let all = all_words(terms);
+        let all = join_all(terms);
         let hits = find_hits(tx, &all, filter, want, &mut seen)?;
         sections.push(Section {
             match_query: all,
@@ -548,10 +557,66 @@ fn push_phrase(terms: &mut Vec<Term>, phrase: &str, prefix: bool) {
     }
 }
 
+/// How `search()` treats the last term while it is typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    No,
+    /// No term before it has a letter or digit.
+    Lone,
+    /// A term before it has a letter or digit.
+    After,
+}
+
+/// Says whether the last term waits for a second letter or digit. In scripts
+/// without case, one character can be a whole word, so such a letter is never
+/// held.
+fn held(terms: &[Term]) -> Held {
+    let Some((last, before)) = terms.split_last() else {
+        return Held::No;
+    };
+    let mut found = last.text.chars().filter(|c| c.is_alphanumeric());
+    let (Some(one), None) = (found.next(), found.next()) else {
+        return Held::No;
+    };
+    if !last.prefix || !(one.is_uppercase() || one.is_lowercase() || one.is_numeric()) {
+        return Held::No;
+    }
+    if before.iter().any(Term::counts) {
+        Held::After
+    } else {
+        Held::Lone
+    }
+}
+
 /// A match has every term, in any order. FTS5 ANDs terms with only a space
-/// between them.
+/// between them, and leaves a term with no words out of that AND. An explicit
+/// `AND` would not.
+///
+/// Terms that can't change the rows are left out, since FTS5 builds a full
+/// match list for each prefix term. Text is compared as written. Dropping a
+/// prefix term is safe only while the tokenizer does no stemming.
 fn all_words(terms: &[Term]) -> String {
-    let quoted: Vec<String> = terms.iter().map(Term::quoted).collect();
+    let mut kept: Vec<&Term> = Vec::new();
+    for term in terms {
+        if !kept
+            .iter()
+            .any(|k| k.text == term.text && k.prefix == term.prefix)
+        {
+            kept.push(term);
+        }
+    }
+    let implied = |t: &Term| {
+        t.prefix
+            && kept.iter().any(|other| {
+                (other.text.len() > t.text.len() && other.text.starts_with(&t.text))
+                    || (!other.prefix && other.text == t.text)
+            })
+    };
+    let quoted: Vec<String> = kept
+        .iter()
+        .filter(|t| !implied(t))
+        .map(|t| t.quoted())
+        .collect();
     quoted.join(" ")
 }
 
@@ -592,8 +657,8 @@ fn words_together(terms: &[Term]) -> Option<String> {
     Some(phrase)
 }
 
-fn words_apart(terms: &[Term], together: &str) -> String {
-    format!("({}) NOT ({together})", all_words(terms))
+fn words_apart(all: &str, together: &str) -> String {
+    format!("({all}) NOT ({together})")
 }
 
 /// Map an FTS5 `MATCH` query failure to a generic, PII-safe `StorageError`.
@@ -622,6 +687,8 @@ fn map_fts5_error(err: rusqlite::Error, query_len: usize) -> StorageError {
 #[cfg(test)]
 mod tests {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::models::{AudioSegmentMetadata, ScreenshotMetadata};
@@ -953,6 +1020,7 @@ mod tests {
             ("deploy - failed", Some(r#""deploy" + "failed"* "-"*"#)),
             ("deploy -", None),
             ("deploy", None),
+            ("code code", Some(r#""code" + "code"*"#)),
             (r#""deploy failed""#, None),
         ];
         for (input, expected) in cases {
@@ -962,7 +1030,7 @@ mod tests {
         let terms = sanitize_fts5_query("deploy - failed");
         let together = words_together(&terms).unwrap();
         assert_eq!(
-            words_apart(&terms, &together),
+            words_apart(&all_words(&terms), &together),
             r#"("deploy"* "-"* "failed"*) NOT ("deploy" + "failed"* "-"*)"#
         );
     }
@@ -1421,7 +1489,7 @@ mod tests {
             let Some(together) = words_together(&terms) else {
                 continue;
             };
-            let apart = words_apart(&terms, &together);
+            let apart = words_apart(&all_words(&terms), &together);
             let tx = conn.unchecked_transaction().unwrap();
             for section in [&together, &apart] {
                 let result = find_hits(&tx, section, &SearchFilter::All, 10, &mut HashSet::new());
@@ -1507,6 +1575,299 @@ mod tests {
         assert!(matches!(results[0].source, SearchSource::Audio(_)));
     }
 
+    const HELD_CASES: &str = include_str!("../tests/held_terms.tsv");
+
+    /// Decodes the table's `\u{...}` escapes.
+    fn unescape(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("\\u{") {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at + 3..];
+            let end = tail.find('}').unwrap();
+            let code = u32::from_str_radix(&tail[..end], 16).unwrap();
+            out.push(char::from_u32(code).unwrap());
+            rest = &tail[end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The table's rows: the result and the typed text.
+    fn held_cases() -> Vec<(String, String)> {
+        HELD_CASES
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                assert_eq!(fields.len(), 3, "{line:?}");
+                (fields[0].to_string(), unescape(fields[1]))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_shared_cases_hold_the_right_term() {
+        let cases = held_cases();
+        assert_eq!(cases.len(), 27);
+        assert!(
+            cases.iter().any(|(_, typed)| typed == "e\u{301}"),
+            "the decomposed é must stay two scalars"
+        );
+        assert!(
+            cases.iter().any(|(_, typed)| typed == "plan b "),
+            "the trailing space must stay"
+        );
+        for (result, typed) in &cases {
+            let expected = match result.as_str() {
+                "none" => Held::No,
+                "lone" => Held::Lone,
+                "after" => Held::After,
+                other => panic!("unknown result {other:?}"),
+            };
+            assert_eq!(
+                held(&sanitize_fts5_query(typed)),
+                expected,
+                "typed: {typed:?}"
+            );
+        }
+    }
+
+    /// Counts the statements that run on `conn` from now on.
+    fn statements(conn: &mut Connection) -> Arc<AtomicUsize> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        let hook = move |_: TraceEvent<'_>| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        };
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(hook))
+            .unwrap();
+        count
+    }
+
+    #[test]
+    fn a_held_letter_alone_runs_no_query() {
+        let mut conn = setup_db();
+        screen_at(&conn, T0, "w1", "c code cat 7 77");
+        let ran = statements(&mut conn);
+        for query in ["c", "C", "7", "(c", "\"c", "- c", "& 7"] {
+            let results = search(&conn, query, &SearchFilter::All, 10, 0).unwrap();
+            assert!(results.is_empty(), "{query}");
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_held_letter_after_words_searches_the_words() {
+        let conn = setup_db();
+        screen_at(&conn, T0, "w1", "code review");
+        screen_at(&conn, T0 + 20 * MINUTE, "w2", "code only");
+        audio_at(&conn, T0 + 30 * MINUTE, "code talk");
+        screen_at(&conn, T0 + 40 * MINUTE, "w3", "kubernetes");
+        let held = search(&conn, "code t", &SearchFilter::All, 10, 0).unwrap();
+        let words = search(&conn, "code", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(sectioned(&held), sectioned(&words));
+        assert_eq!(held.len(), 3);
+    }
+
+    #[test]
+    fn a_quoted_letter_searches_exactly() {
+        let conn = setup_db();
+        let exact = screen_at(&conn, T0, "w1", "the c language");
+        screen_at(&conn, T0 + 20 * MINUTE, "w2", "code only");
+        let results = search(&conn, "\"c\"", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(hit_keys(&results), [("screen", exact)]);
+    }
+
+    #[test]
+    fn all_words_leaves_out_terms_that_change_no_rows() {
+        for (query, expected) in [
+            ("code code", r#""code"*"#),
+            ("a apple", r#""apple"*"#),
+            ("apple a", r#""apple"*"#),
+            ("C code", r#""C"* "code"*"#),
+            (r#""a" about"#, r#""a" "about"*"#),
+            (r#"a "a""#, r#""a""#),
+            (r#""a" "a""#, r#""a""#),
+            ("a-b a-bc-d", r#""a-bc-d"*"#),
+            ("- -foo", r#""-foo"*"#),
+            ("deploy - failed", r#""deploy"* "-"* "failed"*"#),
+        ] {
+            assert_eq!(all_words(&sanitize_fts5_query(query)), expected, "{query}");
+        }
+    }
+
+    fn all_words_unreduced(terms: &[Term]) -> String {
+        terms.iter().map(Term::quoted).collect::<Vec<_>>().join(" ")
+    }
+
+    /// A page as `search()` builds it, without the hold, with `join_all` as the
+    /// "all words" serializer.
+    fn page_with(
+        conn: &Connection,
+        terms: &[Term],
+        filter: &SearchFilter,
+        (limit, offset): (usize, usize),
+        join_all: fn(&[Term]) -> String,
+    ) -> Vec<((&'static str, i64), Option<bool>)> {
+        let tx = conn.unchecked_transaction().unwrap();
+        let sections = find_page(&tx, terms, filter, limit, offset, join_all).unwrap();
+        sectioned(&load_page(&tx, &sections).unwrap())
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, words: &[&'a str]) -> &'a str {
+            words[self.below(words.len())]
+        }
+
+        fn text(&mut self, words: &[&str], most: usize) -> String {
+            let n = 1 + self.below(most);
+            (0..n)
+                .map(|_| self.pick(words))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    }
+
+    #[test]
+    fn dropped_terms_change_no_rows_order_or_section() {
+        let words = [
+            "a",
+            "ab",
+            "abc",
+            "Ab",
+            "ABC",
+            "about",
+            "apple",
+            "code",
+            "Code",
+            "co",
+            "c",
+            "C",
+            "e",
+            "école",
+            "e\u{301}cole",
+            "ecole",
+            "a-b",
+            "a-bc",
+            "bc",
+            "b",
+            "-",
+            "-foo",
+            "foo",
+            "Ⓐ",
+            "Ⓐfoo",
+            "7",
+            "77",
+            "中",
+            "中文",
+        ];
+        let conn = setup_db();
+        let mut rng = Rng(41);
+        for i in 0..240_i64 {
+            // Three screenshots share each timestamp. A block holds two or three timestamps.
+            let time = T0 + (i / 3) * 4 * MINUTE;
+            let meta = ScreenshotMetadata {
+                timestamp: time,
+                display_id: "display1".into(),
+                app_name: Some(["Notes", "Code", "a-b"][rng.below(3)].into()),
+                app_bundle_id: None,
+                window_title: Some(rng.text(&words[..6], 2)),
+                image_path: "/data/screenshots/shot.heif".into(),
+                ocr_text: Some(rng.text(&words, 6)),
+                phash: None,
+                resolution: None,
+            };
+            screenshots::insert(&conn, &meta).unwrap();
+            if i % 2 == 0 {
+                audio_at(&conn, time, &rng.text(&words, 6));
+            }
+        }
+        let filters = [
+            SearchFilter::All,
+            SearchFilter::ScreenOnly,
+            SearchFilter::AudioOnly,
+        ];
+        let (mut compared, mut differed, mut rows, mut crossed) = (0, 0, 0, 0);
+        let mut reduced_with_rows = 0;
+        for _ in 0..1_500 {
+            let mut parts: Vec<String> = Vec::new();
+            for _ in 0..1 + rng.below(5) {
+                let part = if !parts.is_empty() && rng.below(4) == 0 {
+                    parts[rng.below(parts.len())].clone()
+                } else {
+                    let word = rng.pick(&words);
+                    match rng.below(5) {
+                        0 => format!("\"{word}\""),
+                        1 => format!("\"{word} {}\"", rng.pick(&words)),
+                        _ => word.to_string(),
+                    }
+                };
+                parts.push(part);
+            }
+            if rng.below(6) == 0 {
+                parts.push(format!("\"{}", rng.pick(&words)));
+            }
+            let query = parts.join(" ");
+            if !query.chars().any(char::is_alphanumeric) {
+                continue;
+            }
+            let terms = sanitize_fts5_query(&query);
+            let reduced = all_words(&terms) != all_words_unreduced(&terms);
+            if reduced {
+                differed += 1;
+            }
+            let filter = &filters[rng.below(3)];
+            let page = (1 + rng.below(8), rng.below(12));
+            let want = page_with(&conn, &terms, filter, page, all_words_unreduced);
+            let got = page_with(&conn, &terms, filter, page, all_words);
+            assert_eq!(got, want, "{query:?} page {page:?}");
+            // The public path, with the hold, against the same hold and no drop.
+            let mut kept = sanitize_fts5_query(&query);
+            if held(&kept) != Held::No {
+                kept.pop();
+            }
+            let reference = if kept.iter().any(Term::counts) {
+                page_with(&conn, &kept, filter, page, all_words_unreduced)
+            } else {
+                Vec::new()
+            };
+            let searched = search(&conn, &query, filter, page.0, page.1).unwrap();
+            assert_eq!(
+                sectioned(&searched),
+                reference,
+                "search() for {query:?} page {page:?}"
+            );
+            compared += 1;
+            rows += want.len();
+            if reduced && !want.is_empty() {
+                reduced_with_rows += 1;
+            }
+            if want.iter().any(|(_, s)| *s == Some(true))
+                && want.iter().any(|(_, s)| *s == Some(false))
+            {
+                crossed += 1;
+            }
+        }
+        assert!(compared > 1_000, "{compared}");
+        assert!(differed > 200, "{differed}");
+        assert!(reduced_with_rows > 150, "{reduced_with_rows}");
+        assert!(rows > 500, "{rows}");
+        assert!(
+            crossed > 0,
+            "no page crossed from one section into the next"
+        );
+    }
+
     #[test]
     fn the_plans_of_a_search_of_all_time() {
         let mut conn = setup_db();
@@ -1580,7 +1941,7 @@ mod tests {
                 let quote = ["", "\""][below(2)];
                 query.push_str(&format!("{quote}{}{quote} ", words[below(14)]));
             }
-            let all = all_words(&sanitize_fts5_query(&query));
+            let all = all_words_unreduced(&sanitize_fts5_query(&query));
             let want: Vec<i64> = stmt
                 .query_map([all], |row| row.get(0))
                 .unwrap()
@@ -1599,5 +1960,15 @@ mod tests {
             found += want.len();
         }
         assert!(found > 1_000, "{found}");
+    }
+
+    #[test]
+    fn a_range_search_keeps_a_one_letter_last_word() {
+        let conn = setup_db();
+        let both = screen_at(&conn, T0, "w1", "harbor cabin");
+        screen_at(&conn, T0 + 1, "w2", "harbor only");
+        let range = (T0, T0 + MINUTE);
+        let found = search_range(&conn, "harbor c", &SearchFilter::All, range, 10, 0).unwrap();
+        assert_eq!(hit_keys(&found), [("screen", both)]);
     }
 }
