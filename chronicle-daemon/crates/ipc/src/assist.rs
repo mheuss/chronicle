@@ -119,6 +119,20 @@ pub struct ReadTextRequest {
 /// The smallest `max_tokens` a read may ask for. A smaller one is refused as
 /// `bad_request`.
 pub const MIN_MAX_TOKENS: u32 = 2_000;
+/// The most text tokens one reply may hold.
+pub const REPLY_TOKENS: u32 = 20_000;
+/// A reply's JSON bytes counted as one token.
+pub const BYTES_PER_TOKEN: usize = 4;
+/// The most bytes a reply can need outside `items`. A read's byte budget
+/// holds it back.
+pub const ENVELOPE_ALLOWANCE_BYTES: usize = 1_024;
+
+/// The bytes a read may spend on `items` at a reply limit of `tokens`.
+pub const fn item_budget_bytes(tokens: u32) -> usize {
+    (tokens as usize)
+        .saturating_mul(BYTES_PER_TOKEN)
+        .saturating_sub(ENVELOPE_ALLOWANCE_BYTES)
+}
 
 /// Where a read item's text came from. Both audio sources are transcripts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,15 +228,28 @@ enum WireLine {
     Error { code: AssistErrorCode },
 }
 
+/// Why a line isn't an `AssistLine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseError {
+    NotJson,
+    /// JSON this side doesn't know, such as a new type, error code or field.
+    Shape,
+    /// A hello or read line with `ok` false.
+    NotOk,
+}
+
 impl AssistLine {
-    /// The line parsed, or `None` for a line that is none of these.
-    pub fn parse(line: &[u8]) -> Option<Self> {
-        match serde_json::from_slice(line).ok()? {
-            WireLine::Hello { ok: true } => Some(Self::HelloAck),
-            WireLine::Whoami {} => Some(Self::Whoami),
-            WireLine::Read { ok: true, data } => Some(Self::Read(data)),
-            WireLine::Error { code } => Some(Self::Error(code)),
-            WireLine::Hello { ok: false } | WireLine::Read { ok: false, .. } => None,
+    pub fn parse(line: &[u8]) -> Result<Self, ParseError> {
+        let value: serde_json::Value =
+            serde_json::from_slice(line).map_err(|_| ParseError::NotJson)?;
+        match WireLine::deserialize(value).map_err(|_| ParseError::Shape)? {
+            WireLine::Hello { ok: true } => Ok(Self::HelloAck),
+            WireLine::Whoami {} => Ok(Self::Whoami),
+            WireLine::Read { ok: true, data } => Ok(Self::Read(data)),
+            WireLine::Error { code } => Ok(Self::Error(code)),
+            WireLine::Hello { ok: false } | WireLine::Read { ok: false, .. } => {
+                Err(ParseError::NotOk)
+            }
         }
     }
 }
@@ -489,7 +516,7 @@ mod tests {
 
     #[test]
     fn the_guides_read_reply_parses() {
-        let Some(AssistLine::Read(data)) = AssistLine::parse(GUIDE_READ_REPLY.as_bytes()) else {
+        let Ok(AssistLine::Read(data)) = AssistLine::parse(GUIDE_READ_REPLY.as_bytes()) else {
             panic!("a read line");
         };
         assert_eq!(data.items.len(), 2);
@@ -545,7 +572,7 @@ mod tests {
                 r#"{{"type":"read","ok":true,"data":{{"items":[{{"source":"mic","at_ms":5,"text":"kettle"}}],"covered":{{"from_ms":0,"to_ms":10}},"rest":{rest},"not_ready":{{"pictures":0,"sound":0}},"sources":"audio"}}}}"#
             )
         };
-        let Some(AssistLine::Read(more)) =
+        let Ok(AssistLine::Read(more)) =
             AssistLine::parse(line(r#"{"kind":"search","next_offset":20}"#).as_bytes())
         else {
             panic!("a read line");
@@ -557,8 +584,7 @@ mod tests {
             }
         );
         assert_eq!(more.items[0].source, ItemSource::Mic);
-        let Some(AssistLine::Read(last)) =
-            AssistLine::parse(line(r#"{"kind":"search"}"#).as_bytes())
+        let Ok(AssistLine::Read(last)) = AssistLine::parse(line(r#"{"kind":"search"}"#).as_bytes())
         else {
             panic!("a read line");
         };
@@ -566,37 +592,50 @@ mod tests {
     }
 
     #[test]
-    fn hello_whoami_and_error_lines_parse_and_others_do_not() {
+    fn hello_whoami_and_error_lines_parse_and_others_say_why_not() {
         assert_eq!(
             AssistLine::parse(br#"{"type":"hello","ok":true}"#),
-            Some(AssistLine::HelloAck)
+            Ok(AssistLine::HelloAck)
         );
         let whoami = AssistReply::Whoami {
             ok: true,
             data: data(),
         }
         .to_line();
-        assert_eq!(AssistLine::parse(&whoami), Some(AssistLine::Whoami));
+        assert_eq!(AssistLine::parse(&whoami), Ok(AssistLine::Whoami));
         let locked = AssistReply::error(AssistErrorCode::Locked).to_line();
         assert_eq!(
             AssistLine::parse(&locked),
-            Some(AssistLine::Error(AssistErrorCode::Locked))
+            Ok(AssistLine::Error(AssistErrorCode::Locked))
         );
-        let others: [&[u8]; 5] = [
-            b"not json",
-            br#"{"type":"hello","ok":false}"#,
-            br#"{"type":"read","ok":true}"#,
-            br#"{"type":"error","ok":false,"code":"no_such_code","message":"x"}"#,
-            br#"{"type":"set_mic_enabled"}"#,
+        let others: [(&[u8], ParseError); 6] = [
+            (b"not json", ParseError::NotJson),
+            (br#"{"type":"hello","ok":false}"#, ParseError::NotOk),
+            (
+                br#"{"type":"read","ok":false,"data":null}"#,
+                ParseError::Shape,
+            ),
+            (br#"{"type":"read","ok":true}"#, ParseError::Shape),
+            (
+                br#"{"type":"error","ok":false,"code":"no_such_code","message":"x"}"#,
+                ParseError::Shape,
+            ),
+            (br#"{"type":"set_mic_enabled"}"#, ParseError::Shape),
         ];
-        for line in others {
+        for (line, why) in others {
             assert_eq!(
                 AssistLine::parse(line),
-                None,
+                Err(why),
                 "{}",
                 String::from_utf8_lossy(line)
             );
         }
+        let refused = GUIDE_READ_REPLY.replacen(r#""ok":true"#, r#""ok":false"#, 1);
+        assert_ne!(refused, GUIDE_READ_REPLY);
+        assert_eq!(
+            AssistLine::parse(refused.as_bytes()),
+            Err(ParseError::NotOk)
+        );
     }
 
     #[test]
@@ -636,7 +675,7 @@ mod tests {
 
     #[test]
     fn read_data_debug_leaves_out_captured_text() {
-        let Some(AssistLine::Read(data)) = AssistLine::parse(GUIDE_READ_REPLY.as_bytes()) else {
+        let Ok(AssistLine::Read(data)) = AssistLine::parse(GUIDE_READ_REPLY.as_bytes()) else {
             panic!("a read line");
         };
         let shown = format!("{data:?}");

@@ -193,19 +193,26 @@ fn the_2026_07_28_era_discovers_lists_and_calls() {
         .expect("supported versions");
     assert!(versions.contains(&json!("2026-07-28")), "{discover}");
     assert!(versions.contains(&json!("2025-11-25")), "{discover}");
+    let instructions = discover["result"]["instructions"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(instructions.contains("recorded"), "{discover}");
     let list =
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_meta": meta()}});
     helper.send(&list.to_string());
     let tools = helper.reply(&json!(2));
+    assert_eq!(tools["result"]["resultType"], "complete", "{tools}");
     assert_eq!(tool_names(&tools), ["search", "read_around"]);
     for tool in tools["result"]["tools"].as_array().unwrap() {
         assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
         assert_eq!(tool["annotations"]["openWorldHint"], true, "{tool}");
     }
     helper.send(&search_call(3, true));
-    assert_search_result(&helper.reply(&json!(3)));
+    let found = helper.reply(&json!(3));
+    assert_eq!(found["result"]["resultType"], "complete", "{found}");
+    assert_search_result(&found);
     let stderr = helper.finish();
-    assert!(!stderr.contains(TOKEN), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
 }
 
 #[test]
@@ -231,8 +238,13 @@ fn the_2025_11_25_era_initializes_lists_and_calls() {
     }
     helper.send(&search_call(2, false));
     assert_search_result(&helper.reply(&json!(2)));
+    let unknown = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "write", "arguments": {}}});
+    helper.send(&unknown.to_string());
+    let refused = helper.reply(&json!(3));
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
     let stderr = helper.finish();
-    assert!(!stderr.contains(TOKEN), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
 }
 
 #[test]
@@ -251,7 +263,8 @@ fn a_helper_started_without_a_token_returns_no_data() {
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     let text = reply["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("No Chronicle token"), "{text}");
-    helper.finish();
+    let stderr = helper.finish();
+    assert!(stderr.is_empty(), "{stderr}");
     assert!(
         connections.try_recv().is_err(),
         "the helper never connected"
@@ -259,7 +272,7 @@ fn a_helper_started_without_a_token_returns_no_data() {
 }
 
 #[test]
-fn failed_calls_leave_no_token_on_stderr() {
+fn failed_calls_leave_stderr_empty() {
     let refused = tempfile::tempdir().unwrap();
     let _refusing = fake_daemon(
         refused.path(),
@@ -281,6 +294,6 @@ fn failed_calls_leave_no_token_on_stderr() {
         assert_eq!(reply["result"]["isError"], true, "{reply}");
         assert!(!reply.to_string().contains(TOKEN), "{reply}");
         let stderr = helper.finish();
-        assert!(!stderr.contains(TOKEN), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
     }
 }

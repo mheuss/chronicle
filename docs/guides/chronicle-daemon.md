@@ -445,15 +445,19 @@ and `read_around`. Its code is in `crates/mcp`.
   thread starts. With no token, every call returns an error and nothing
   connects.
 - **The socket.** The helper finds `assist.sock` in the data folder by the
-  daemon's own rule, `chronicle_ipc::data_root`. So a development helper with
-  `CHRONICLE_DATA_DIR` set meets a development daemon with the same setting.
-  The helper reads nothing else in that folder.
+  daemon's own rule, `chronicle_ipc::data_root`. It reads nothing else in that
+  folder. For development, set `CHRONICLE_DATA_DIR` in the assistant's server
+  config, next to the token. The assistant starts the helper, so a value set
+  only in your shell doesn't reach it. A helper and a daemon with the same
+  setting meet.
 - **One call at a time.** Each call opens a connection, sends the hello and one
   request, and reads one reply. A call waits for the one before it. The wait
   counts toward its 30-second deadline.
 - **Times.** The tools take ISO 8601 times. A time without an offset is read in
   the Mac's zone at the moment of the call. Each result gives `now` and
-  `time_zone`.
+  `time_zone`. The helper reads the zone's name from macOS. A named zone's
+  offsets come from `chrono-tz` 0.10.4's own tz data until CHR-273 replaces
+  it.
 - **Results.** Each result is one text block of compact JSON. Captured text,
   app names and window titles sit under `recorded`. The helper asks for
   `max_tokens` 5,000. That keeps the largest reply under the 48,000 characters
@@ -467,7 +471,9 @@ and `read_around`. Its code is in `crates/mcp`.
 
 The helper logs nothing. Its errors are fixed sentences, such as "Chronicle
 isn't running, or no assistant is set up in it." That one covers both cases,
-because `assist.sock` is gone once no assistant is on the list.
+because `assist.sock` is gone once no assistant is on the list. An error result
+is JSON with `now`, `time_zone` and `error`. When the daemon refused the read,
+it also has the daemon's `code`, such as `locked`.
 
 To test it, run `cargo test -p chronicle-mcp`. The `stdio_eras` test starts the
 built helper against a stand-in socket in a temporary folder.

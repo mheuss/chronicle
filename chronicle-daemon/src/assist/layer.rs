@@ -20,11 +20,7 @@ use crate::ipc_handler::CAPTURE_INTERVAL_MS;
 use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
 use crate::session_lock::LockReading;
 
-/// The most text tokens one reply may hold.
-pub const REPLY_TOKENS: u32 = 20_000;
-/// The most bytes a reply can need outside `items`. A read's byte budget
-/// holds it back.
-pub const ENVELOPE_ALLOWANCE_BYTES: usize = 1_024;
+pub use chronicle_ipc::assist::REPLY_TOKENS;
 /// How long a read waits for the slot before it gets `busy`.
 pub const SLOT_WAIT: Duration = Duration::from_secs(5);
 pub(super) const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -121,9 +117,7 @@ impl ScopedStore {
     /// The bytes the read may spend on `items`: the reply limit in bytes, less
     /// the envelope allowance.
     pub fn item_budget_bytes(&self) -> usize {
-        (self.scope.reply_tokens() as usize)
-            .saturating_mul(4)
-            .saturating_sub(ENVELOPE_ALLOWANCE_BYTES)
+        chronicle_ipc::assist::item_budget_bytes(self.scope.reply_tokens())
     }
 
     /// A search inside the scope. The scope's sources replace the request's.
@@ -495,9 +489,10 @@ pub fn view_bytes(view: &ItemView<'_>) -> usize {
         + 1
 }
 
-/// A reply's text tokens: its JSON bytes divided by 4, rounded up.
+/// A reply's text tokens: its JSON bytes divided by `BYTES_PER_TOKEN`,
+/// rounded up.
 pub fn tokens(json: &[u8]) -> u32 {
-    u32::try_from(json.len().div_ceil(4)).unwrap_or(u32::MAX)
+    u32::try_from(json.len().div_ceil(chronicle_ipc::assist::BYTES_PER_TOKEN)).unwrap_or(u32::MAX)
 }
 
 /// Why a finished read's reply was dropped. Its text is fixed, so a warn line
@@ -949,6 +944,8 @@ impl Layer {
 
 #[cfg(test)]
 mod tests {
+    use chronicle_ipc::assist::ENVELOPE_ALLOWANCE_BYTES;
+
     use super::*;
     use crate::assist::registry::EXPIRY_MS;
     use crate::assist::stub::*;
@@ -2822,7 +2819,7 @@ mod tests {
     #[test]
     fn the_encoded_reply_parses_as_the_wire_read_type() {
         use chronicle_ipc::assist::{AssistLine, Covered, ItemSource, ReadRest};
-        let Some(AssistLine::Read(data)) = AssistLine::parse(&encode(&full_output())) else {
+        let Ok(AssistLine::Read(data)) = AssistLine::parse(&encode(&full_output())) else {
             panic!("a read line");
         };
         assert_eq!(data.items.len(), 2);

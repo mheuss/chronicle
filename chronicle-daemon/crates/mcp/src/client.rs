@@ -5,7 +5,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chronicle_ipc::assist::{AssistErrorCode, AssistHello, AssistLine, AssistRequest, ReadData};
+use chronicle_ipc::assist::{
+    AssistErrorCode, AssistHello, AssistLine, AssistRequest, BYTES_PER_TOKEN, REPLY_TOKENS,
+    ReadData,
+};
 use chronicle_ipc::{HelloTag, ServerLimits};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -18,9 +21,9 @@ use crate::errors::CallError;
 pub const SOCKET_NAME: &str = "assist.sock";
 /// How long one call may take, its wait for an earlier call included.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(30);
-/// The longest reply line read. The daemon's largest reply is 20,000 tokens of
-/// 4 bytes each.
+/// The longest reply line read. It holds the daemon's largest reply.
 const MAX_LINE_BYTES: u64 = 128 * 1024;
+const _: () = assert!(MAX_LINE_BYTES > REPLY_TOKENS as u64 * BYTES_PER_TOKEN as u64);
 
 /// The assistant's token. It has no `Debug` or `Display`. Nothing prints it.
 pub struct Token(String);
@@ -141,7 +144,7 @@ async fn next_line(reader: &mut BufReader<OwnedReadHalf>) -> Result<AssistLine, 
     if line.last() != Some(&b'\n') {
         return Err(CallError::Failed);
     }
-    AssistLine::parse(&line).ok_or(CallError::Failed)
+    AssistLine::parse(&line).map_err(|_| CallError::Failed)
 }
 
 #[cfg(test)]
