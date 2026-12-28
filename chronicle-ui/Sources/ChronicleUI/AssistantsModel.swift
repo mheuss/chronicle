@@ -1,7 +1,7 @@
 #if CHRONICLE_ASSISTANTS
 import Foundation
 
-/// The assistant list and the read log the tab shows. Limit changes go through `ApprovalGate`, never here.
+/// The assistant list and the read log. Limit changes go through `ApprovalGate`, never here.
 @MainActor @Observable
 final class AssistantsModel {
     enum ListState: Equatable { case loading, loaded, unavailable, failed }

@@ -66,7 +66,7 @@ struct AssistantsModelTests {
         #expect(M.socketState(listState: .failed, isEmpty: true, socketOpen: nil, pathTooLong: false) == .failed)
     }
 
-    @Test("an unavailable list shows its message")
+    @Test("an unavailable list reports listUnavailable")
     func unavailableListShowsRetry() async {
         daemon.listError = IPCError.daemonError("x", code: .assistantsUnavailable)
         await model.refresh()
