@@ -157,12 +157,27 @@ final class TimelineStore {
         timeline(Self.block(ms))?.displays.map(\.displayId) ?? []
     }
 
-    /// The displays recorded in the 24 h around `ms`, as far as they are loaded.
+    /// The displays recorded in the 24 h around `ms`, as far as they are loaded. Of two that are
+    /// never recorded at the same time, only the one recorded nearer `ms` is kept.
     func displaysRecorded(near ms: Int64) -> Set<String> {
         let near = ClockRange(fromMs: ms - Self.nearbyMs, toMs: ms + Self.nearbyMs)
-        return Set(Self.nearbyBlocks(ms).flatMap { timeline($0)?.displays ?? [] }.filter { display in
-            display.recorded.contains { $0.fromMs < near.toMs && near.fromMs < $0.toMs }
-        }.map(\.displayId))
+        var ranges: [String: [ClockRange]] = [:]
+        for display in Self.nearbyBlocks(ms).flatMap({ timeline($0)?.displays ?? [] }) {
+            ranges[display.displayId, default: []] += display.recorded.filter { $0.overlaps(near) }
+        }
+        ranges = ranges.filter { !$0.value.isEmpty }
+        func distance(_ id: String) -> Int64 {
+            ranges[id, default: []].map { $0.holds(ms) ? 0 : min(abs($0.fromMs - ms), abs($0.toMs - ms)) }.min() ?? .max
+        }
+        // macOS can give a monitor a new id when it restarts, and the old id is never recorded again.
+        var kept: [String] = []
+        for id in ranges.keys.sorted(by: { (distance($0), $0) < (distance($1), $1) }) {
+            let together = kept.allSatisfy { other in
+                ranges[id, default: []].contains { a in ranges[other, default: []].contains { a.overlaps($0) } }
+            }
+            if together { kept.append(id) }
+        }
+        return Set(kept)
     }
 
     func isNearbyLoaded(around ms: Int64) -> Bool {
@@ -262,6 +277,8 @@ final class TimelineStore {
 
 extension ClockRange {
     func holds(_ ms: Int64) -> Bool { fromMs <= ms && ms < toMs }
+
+    func overlaps(_ other: ClockRange) -> Bool { fromMs < other.toMs && other.fromMs < toMs }
 
     /// Joins two sorted lists, where the second starts at the first one's end.
     fileprivate static func joined(_ a: [ClockRange], _ b: [ClockRange]) -> [ClockRange] {

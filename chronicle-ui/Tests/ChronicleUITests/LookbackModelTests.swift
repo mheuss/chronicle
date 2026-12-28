@@ -1959,8 +1959,8 @@ struct LookbackPanesTests {
         let hour: Int64 = 3_600_000
         w.runs = [range(-20 * hour, 600_000)]
         w.displays = [
-            "1": [range(-600_000, 600_000)], "2": [range(-11 * hour, -10 * hour)], "3": [range(-20 * hour, -13 * hour)],
-            "10": [range(-600_000, 600_000)],
+            "1": [range(-11 * hour, -10 * hour), range(-600_000, 600_000)], "2": [range(-11 * hour, -10 * hour)],
+            "3": [range(-20 * hour, -13 * hour)], "10": [range(-11 * hour, -10 * hour), range(-600_000, 600_000)],
         ]
         w.connected = ConnectedDisplays([.init(id: "10", name: "Left", minX: 0), .init(id: "1", name: "Right", minX: 9)])
         await w.openScreen()
@@ -2116,6 +2116,74 @@ struct LookbackPanesTests {
     func recordTwoOnlyLate() {
         w.runs = [range(-20 * hour, 600_000)]
         w.displays = ["1": w.runs, "2": [range(-1_000, 600_000)]]
+    }
+
+    /// A gets a new id, C, at a restart 50 minutes ago. B keeps its id.
+    func recordANewIdAfterARestart() {
+        w.runs = [range(-6 * hour, 600_000)]
+        w.displays = ["A": [range(-6 * hour, -hour)], "B": w.runs, "C": [range(-50 * 60_000, 600_000)]]
+    }
+
+    @Test func aDisplayWithANewIdShowsOnce() async {
+        recordANewIdAfterARestart()
+        await w.openScreen(display: "B")
+        w.model.setSideBySide(true)
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["B", "C"])
+        w.model.move(to: B - 3 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["A", "B"])
+    }
+
+    @Test func twoDisplaysWithNewIdsShowTwice() async {
+        w.runs = [range(-6 * hour, 600_000)]
+        let before = [range(-6 * hour, -hour)], after = [range(-50 * 60_000, 600_000)]
+        w.displays = ["A1": before, "A2": before, "C1": after, "C2": after]
+        await w.openScreen(display: "C1")
+        w.model.setSideBySide(true)
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["C1", "C2"])
+        w.model.move(to: B - 3 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["A1", "A2"])
+    }
+
+    @Test func bothDisplaysKeepTheirPanesThroughASleep() async {
+        w.runs = [range(-6 * hour, -2 * hour), range(-hour, 600_000)]
+        w.displays = ["1": w.runs, "2": w.runs]
+        await openBoth()
+        w.model.move(to: B - 90 * 60_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2"])
+        w.model.move(to: B - 3 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2"])
+    }
+
+    @Test func anOpenedResultKeepsItsPaneOnADisplayThatSharesOne() async {
+        recordANewIdAfterARestart()
+        await w.openScreen(display: "A")
+        w.model.setSideBySide(true)
+        await w.settle()
+        #expect(ids.contains("A"))
+        #expect(w.model.displayId == "A")
+    }
+
+    @Test func aChosenDisplayThatSharesAPaneComesBackWhereItWasRecorded() async {
+        recordANewIdAfterARestart()
+        await w.openScreen(-3 * hour, display: "A")
+        w.model.setSideBySide(true)
+        w.model.choose("A")
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["B", "C"])
+        #expect(w.model.displayId != "A")
+        w.model.move(to: B - 3 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["A", "B"])
+        #expect(w.model.displayId == "A")
     }
 
     @Test func theChosenDisplayComesBackIntoView() async {

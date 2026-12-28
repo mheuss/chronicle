@@ -263,6 +263,33 @@ struct LookbackFocusTests {
         window.contentView = nil
     }
 
+    /// Display A got the new id C at a restart, so A and C share the second pane.
+    @Test func theKeysWorkWhenASharedPaneChangesItsDisplay() async throws {
+        let hour: Int64 = 3_600_000, base = LookbackWorld.base
+        w.runs = [ClockRange(fromMs: base - 6 * hour, toMs: base + 600_000)]
+        w.displays = [
+            "A": [ClockRange(fromMs: base - 6 * hour, toMs: base - hour)], "B": w.runs,
+            "C": [ClockRange(fromMs: base - 50 * 60_000, toMs: base + 600_000)],
+        ]
+        await show()
+        state.wanted = .strip
+        await w.openScreen(display: "B")
+        w.model.setSideBySide(true)
+        await settle()
+        #expect(w.model.panes.map(\.id) == ["B", "C"])
+        try click(pane: 1)
+        await settle()
+        #expect(w.model.displayId == "C")
+        w.model.move(to: base - 3 * hour, scrubbing: true)
+        w.model.move(to: base - 3 * hour, scrubbing: false)
+        await settle()
+        #expect(w.model.panes.map(\.id) == ["A", "B"])
+        let at = w.at
+        try await pressRight()
+        #expect(await waitUntil { w.at == at + 2_000 })
+        window.contentView = nil
+    }
+
     @Test func escapeLeavesTheBoxAndCommandLGoesBack() async throws {
         await show()
         state.wanted = .strip
