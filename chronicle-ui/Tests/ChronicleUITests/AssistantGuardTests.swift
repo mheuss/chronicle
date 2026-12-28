@@ -213,10 +213,11 @@ struct AssistantGuardTests {
         #expect(try #require(files["ApprovalGate.swift"]).contains("final class ApprovalGate"))
         #expect(setup.contains("final class AssistantSetup"))
         #expect(setup.contains("init(gate:"))
-        // A row change shows its pick, then the stored limits, and is off while it can't be drawn.
+        // A row change shows its pick, then the stored limits, and is off while busy or disconnected.
         #expect(tab.contains("pending.pick(next, for: row.id)"))
         #expect(tab.contains("pending.settle(next, for: row.id)"))
-        #expect(tab.contains(".disabled(!Self.limitsEnabled("))
+        #expect(tab.contains(".disabled(!Self.limitsEnabled(busy: services.gate.isBusy,"))
+        #expect(tab.contains("connected: connection.state == .connected))"))
         #expect(G.matches(G.gateCallPatterns[0], in: setup))
         #expect(G.matches(G.gateCallPatterns[1], in: tab))
         #expect(G.matches(G.gateCallPatterns[2], in: tab))
