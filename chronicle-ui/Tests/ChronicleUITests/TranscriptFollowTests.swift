@@ -520,6 +520,13 @@ struct TranscriptKeyTests {
         #expect(Self.respond(.end, from: 0) == .edge(.bottom, animated: true))
     }
 
+    @Test func aMoveJustPastTheToleranceStillScrolls() {
+        #expect(Self.respond(.downArrow, from: 998) == .scroll(to: 1000, animated: false))
+        #expect(Self.respond(.upArrow, from: 2) == .scroll(to: 0, animated: false))
+        #expect(Self.respond(.home, from: 2) == .edge(.top, animated: true))
+        #expect(Self.respond(.end, from: 998) == .edge(.bottom, animated: true))
+    }
+
     @Test func homeAtTheTopAndEndAtTheBottomAreIgnored() {
         #expect(Self.respond(.home, from: 0.5) == .ignore)
         #expect(Self.respond(.end, from: 999.5) == .ignore)
