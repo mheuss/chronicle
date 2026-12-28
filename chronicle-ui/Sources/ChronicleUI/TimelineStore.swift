@@ -23,6 +23,8 @@ enum LookbackError: Error {
 final class TimelineStore {
     static let blockMs: Int64 = 86_400_000
     static let maxBlocks = 5
+    /// Time this close, before or after, is nearby.
+    static let nearbyMs = blockMs / 2
 
     private struct Block {
         let timeline: ScreenTimeline
@@ -52,6 +54,15 @@ final class TimelineStore {
         let n = Self.block(ms)
         center = n
         if opening { return try await fetch(n, opening: true) }
+        try await hold(n)
+    }
+
+    /// Loads what `isNearbyLoaded` needs. The blocks to keep stay the same.
+    func loadNearby(around ms: Int64) async throws {
+        for n in Self.nearbyBlocks(ms) { try await hold(n) }
+    }
+
+    private func hold(_ n: Int64) async throws {
         if blocks[n] != nil { return }
         if let task = loading[n] { return try await task.value }
         let task = Task { try await fetch(n, opening: false) }
@@ -126,7 +137,7 @@ final class TimelineStore {
     /// The runs that reach into the range, joined across the held blocks.
     func runs(fromMs: Int64, toMs: Int64) -> [ClockRange] {
         heldBlocks(fromMs: fromMs, toMs: toMs).reduce([]) { ClockRange.joined($0, $1.timeline.runs) }
-            .filter { $0.fromMs < toMs && fromMs < $0.toMs }
+            .filter { $0.overlaps(ClockRange(fromMs: fromMs, toMs: toMs)) }
     }
 
     /// The time around the range that held replies cover.
@@ -144,6 +155,47 @@ final class TimelineStore {
     /// The displays the block around `ms` knows of.
     func displayIds(around ms: Int64) -> [String] {
         timeline(Self.block(ms))?.displays.map(\.displayId) ?? []
+    }
+
+    /// The displays recorded in the 24 h around `ms`, and which kept display stands in for each
+    /// one left out.
+    struct Nearby: Equatable {
+        var ids: Set<String> = []
+        var standIns: [String: String] = [:]
+    }
+
+    /// The displays recorded in the 24 h around `ms`, as far as they are loaded. Of two that are
+    /// never recorded at the same time, only the one recorded nearer `ms` is kept.
+    func displaysRecorded(near ms: Int64) -> Nearby {
+        let near = ClockRange(fromMs: ms - Self.nearbyMs, toMs: ms + Self.nearbyMs)
+        var ranges: [String: [ClockRange]] = [:]
+        for display in Self.nearbyBlocks(ms).flatMap({ timeline($0)?.displays ?? [] }) {
+            ranges[display.displayId, default: []] += display.recorded.filter { $0.overlaps(near) }
+        }
+        ranges = ranges.filter { !$0.value.isEmpty }
+        func distance(_ id: String) -> Int64 {
+            ranges[id, default: []].map { range in
+                range.holds(ms) ? 0 : range.toMs <= ms ? ms - (range.toMs - 1) : range.fromMs - ms
+            }.min() ?? .max
+        }
+        func together(_ a: String, _ b: String) -> Bool {
+            ranges[a, default: []].contains { one in ranges[b, default: []].contains { one.overlaps($0) } }
+        }
+        // macOS can give a monitor a new id when it restarts, and the old id is never recorded again.
+        var kept: [String] = [], left: [String] = []
+        for id in ranges.keys.sorted(by: { (distance($0), $0) < (distance($1), $1) }) {
+            if kept.allSatisfy({ together(id, $0) }) { kept.append(id) } else { left.append(id) }
+        }
+        var standIns: [String: String] = [:]
+        for id in left.sorted() {
+            let apart = kept.filter { !together(id, $0) }
+            standIns[id] = apart.first { !standIns.values.contains($0) } ?? apart.first
+        }
+        return Nearby(ids: Set(kept), standIns: standIns)
+    }
+
+    func isNearbyLoaded(around ms: Int64) -> Bool {
+        Self.nearbyBlocks(ms).allSatisfy { timeline($0) != nil || Self.start($0) >= nowMs }
     }
 
     /// The newest picture of each display that has one, from the reply around `ms`.
@@ -227,6 +279,9 @@ final class TimelineStore {
     private var nowMs: Int64 { Int64(now().timeIntervalSince1970 * 1000) }
     static func isSameBlock(_ a: Int64, _ b: Int64) -> Bool { block(a) == block(b) }
     private static func block(_ ms: Int64) -> Int64 { ms / blockMs }
+    private static func nearbyBlocks(_ ms: Int64) -> ClosedRange<Int64> {
+        block(max(0, ms - nearbyMs))...block(ms + nearbyMs - 1)
+    }
     private static func start(_ n: Int64) -> Int64 { n * blockMs }
     private func timeline(_ n: Int64) -> ScreenTimeline? { blocks[n]?.timeline }
     private func display(_ id: String, in n: Int64) -> ScreenTimeline.Display? {
@@ -236,6 +291,8 @@ final class TimelineStore {
 
 extension ClockRange {
     func holds(_ ms: Int64) -> Bool { fromMs <= ms && ms < toMs }
+
+    func overlaps(_ other: ClockRange) -> Bool { fromMs < other.toMs && other.fromMs < toMs }
 
     /// Joins two sorted lists, where the second starts at the first one's end.
     fileprivate static func joined(_ a: [ClockRange], _ b: [ClockRange]) -> [ClockRange] {

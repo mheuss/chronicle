@@ -207,14 +207,20 @@ trigger does a delete-then-insert to replace the old entry.
 **Query path (`search::search`):**
 
 1. Split the query into terms. A term is one word or one quoted phrase. A word
-   outside quotes also matches longer words that start with it.
+   outside quotes also matches longer words that start with it. A last word
+   that is one cased letter or one digit waits for a second letter or digit.
+   Search leaves it out until then. If no term with a letter or digit is left,
+   search returns no results and runs no query. To search for a single letter,
+   put it in quotes, such as `"c"`.
 2. Count the terms that have a letter or digit. With two or more, look for "words
    together" matches first. In those, the counted terms are side by side in typed
    order. Only the last can be partly typed. The other words must still match,
    in any place. A quoted phrase with no letter or digit is ignored. If there are any
    "words together" matches, "words apart" matches fill the rest of the page. If
    there are none, or fewer than two terms count, run the plain "all words" query
-   and return one list with no sections.
+   and return one list with no sections. The "all words" and "words apart"
+   queries leave out repeated terms, and prefix terms that another term implies.
+   That changes no rows. Snippets and ranks can change.
 3. For each of these queries, read the ids newest first. Screenshots are read by row id.
    Audio is sorted by `start_timestamp` because a leftover segment can be saved
    long after it started. Merge the two by time.
@@ -238,9 +244,13 @@ Updating the text of an old row is safe because the row keeps its id.
 
 **Limits:**
 
-- A one-letter word is slow. FTS5 builds the whole match list for a prefix
-  before it returns a row. A pasted paragraph of about 100 words can take seconds.
-  CHR-241 tracks both.
+- A one-letter last word waits for a second letter or digit. A one-letter word
+  before other words can still match as a prefix and be slow. `c plan` is one
+  example. FTS5 builds the whole match list for a prefix before it returns a row.
+  One character from a script without upper and lower case can be slow too.
+  Chinese is one example.
+- A pasted paragraph with many one- and two-letter words can take a second or
+  two.
 - A rare symbol can put a result under the wrong header or list one that should not
   match. A circled letter is one example.
 - After the clock is set back, new screenshots have earlier times but still list
@@ -274,9 +284,11 @@ items never add up to more than the budget. A bad request is refused before the 
 time is applied. No read goes past the present.
 
 **`search_at`:** one list, newest first, with plain snippets. A sound's time is its start. It
-finds the same words as the app's search, with the same 10-minute blocks and the same
-merge. It has no sections. A block always gives its newest match. The range becomes a range
-of row ids for screenshots. Each row's own time is checked too. `next_offset` is set when
+finds the same words as the app's search, except that it doesn't wait for a second
+letter or digit. A last word of one letter or digit, not in closed quotes, is searched
+as a prefix. It uses the same 10-minute blocks and the same merge. It has no sections.
+A block always gives its newest match. The range becomes a range of row ids for
+screenshots. Each row's own time is checked too. `next_offset` is set when
 more matches exist. A snippet marks nothing. It looks for at most 5 terms and takes the
 longest first. The time to build a snippet grows fast with the number of terms.
 

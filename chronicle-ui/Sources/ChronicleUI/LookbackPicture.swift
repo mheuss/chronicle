@@ -17,6 +17,8 @@ final class PictureScrollView: NSScrollView {
     }
 
     private let picture = PictureDocumentView()
+    /// SwiftUI doesn't see the click, so it can't move the focus itself.
+    var pressed: @MainActor () -> Void = {}
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -37,6 +39,11 @@ final class PictureScrollView: NSScrollView {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    override func mouseDown(with event: NSEvent) {
+        pressed()
+        super.mouseDown(with: event)
+    }
 
     /// Keeps the scroll place when the new image has the same size.
     func show(_ image: CGImage, label: String) {
@@ -138,16 +145,33 @@ final class PictureScroller {
     func scroll(_ direction: PictureScrollView.Direction) { view?.scrollStep(direction) }
 }
 
+/// One scroller for each pane, so each keeps its own place.
+@MainActor
+final class PictureScrollers {
+    private var byPane: [String: PictureScroller] = [:]
+
+    subscript(pane: String) -> PictureScroller {
+        if let scroller = byPane[pane] { return scroller }
+        let scroller = PictureScroller()
+        byPane[pane] = scroller
+        return scroller
+    }
+
+    func forget() { byPane.values.forEach { $0.forget() } }
+}
+
 struct ActualSizePicture: NSViewRepresentable {
     let image: CGImage
     let label: String
     let scroller: PictureScroller
+    var pressed: @MainActor () -> Void = {}
 
     func makeCoordinator() -> PictureScroller { scroller }
 
     func makeNSView(context: Context) -> PictureScrollView {
         let view = PictureScrollView(frame: .zero)
         view.show(image, label: label)
+        view.pressed = pressed
         scroller.appeared(view)
         return view
     }
@@ -156,5 +180,8 @@ struct ActualSizePicture: NSViewRepresentable {
         coordinator.disappeared(view)
     }
 
-    func updateNSView(_ view: PictureScrollView, context: Context) { view.show(image, label: label) }
+    func updateNSView(_ view: PictureScrollView, context: Context) {
+        view.show(image, label: label)
+        view.pressed = pressed
+    }
 }

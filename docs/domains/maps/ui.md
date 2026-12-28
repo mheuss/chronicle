@@ -13,6 +13,7 @@
 - inside: the search field, its filter, its result list and its keys — `chronicle-ui/Sources/ChronicleUI/SearchPanel.swift` — `SearchPanel`
 - inside: the menu bar popover that holds the search panel, and the banners above it — `chronicle-ui/Sources/ChronicleUI/SearchPopoverView.swift` — `SearchPopoverView`
 - inside: which page of search results to ask for next, and which replies to show — `chronicle-ui/Sources/ChronicleUI/SearchPaging.swift` — `SearchPaging`
+- inside: which typed letter or digit waits for a second one, and the hint that says so — `chronicle-ui/Sources/ChronicleUI/SearchHold.swift` — `SearchHold`
 - inside: rendering one search hit, including bold runs parsed out of an FTS5 snippet — `chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift` — `snippetAttributedString`
 - inside: deciding whether a one-shot alert has already fired, and on which snapshot — `chronicle-ui/Sources/ChronicleUI/TranscriptionAlertState.swift` — `TranscriptionAlertState`
 - inside: what a banner or a settings row *says* about a daemon state, held apart from the view so the branches are testable — `chronicle-ui/Sources/ChronicleUI/TranscriptionBannerCopy.swift` — `TranscriptionBannerCopy`
@@ -39,6 +40,7 @@
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureListingWindow.swift
 - chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift
+- chronicle-ui/Sources/ChronicleUI/ConnectedDisplays.swift
 - chronicle-ui/Sources/ChronicleUI/DisplayChoice.swift
 - chronicle-ui/Sources/ChronicleUI/FrameList.swift
 - chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
@@ -73,6 +75,7 @@
 - chronicle-ui/Sources/ChronicleUI/ScreenRecordingPrompt.swift
 - chronicle-ui/Sources/ChronicleUI/ScreenTimeline.swift
 - chronicle-ui/Sources/ChronicleUI/SearchFilterState.swift
+- chronicle-ui/Sources/ChronicleUI/SearchHold.swift
 - chronicle-ui/Sources/ChronicleUI/SearchPaging.swift
 - chronicle-ui/Sources/ChronicleUI/SearchPanel.swift
 - chronicle-ui/Sources/ChronicleUI/SearchPopoverView.swift

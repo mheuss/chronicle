@@ -64,6 +64,21 @@ struct LookbackFocusTests {
 
     private func pressRight() async throws { try await press("\u{F703}", code: 124, [.numericPad, .function]) }
 
+    /// Counts the panes from the left.
+    private func click(pane index: Int) throws {
+        func panes(in view: NSView) -> [StripEventView] {
+            if let view = view as? StripEventView { return view.takesClicks ? [] : [view] }
+            return view.subviews.flatMap { panes(in: $0) }
+        }
+        let all = panes(in: try #require(window.contentView))
+            .sorted { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX }
+        let pane = all[index]
+        pane.mouseDown(with: try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: pane.convert(NSPoint(x: pane.bounds.midX, y: pane.bounds.midY), to: nil),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+            clickCount: 1, pressure: 1)))
+    }
+
     @Test func theKeysWorkRightAfterAResultOpens() async throws {
         await show()
         state.wanted = .strip
@@ -174,6 +189,7 @@ struct LookbackFocusTests {
         try await press("f", code: 3, .command)
         #expect(await waitUntil { isTyping })
         try await press("m", code: 46)
+        try await press("e", code: 14)
         #expect(await waitUntil { table(in: window.contentView)?.numberOfRows == 50 })
         await settle()
         #expect(offsets.withLock { $0 } == [0])
@@ -184,6 +200,95 @@ struct LookbackFocusTests {
         shutdown(pair.serverFD, SHUT_RDWR)
         await server.value
         Darwin.close(pair.serverFD)
+    }
+
+    @Test func aClickChoosesAPaneAndTheKeysWorkThere() async throws {
+        w.displays["2"] = w.runs
+        await show()
+        state.wanted = .strip
+        await w.openScreen()
+        w.model.setSideBySide(true)
+        await settle()
+        try await press("l", code: 37, .command)
+        #expect(await waitUntil { isTyping })
+        try click(pane: 1)
+        await settle()
+        #expect(w.model.displayId == "2")
+        try await pressRight()
+        #expect(await waitUntil { w.at == 2_000 })
+        try await press(" ", code: 49)
+        #expect(await waitUntil { w.model.phase == .playing })
+        #expect(!window.isVisible)
+        window.contentView = nil
+    }
+
+    @Test func theKeysWorkAfterTheFocusedPaneGoes() async throws {
+        let hour: Int64 = 3_600_000
+        w.runs = [ClockRange(fromMs: LookbackWorld.base - 20 * hour, toMs: LookbackWorld.base + 600_000)]
+        w.displays = ["1": w.runs, "2": [ClockRange(fromMs: LookbackWorld.base - 1_000, toMs: LookbackWorld.base + 600_000)]]
+        await show()
+        state.wanted = .strip
+        await w.openScreen()
+        w.model.setSideBySide(true)
+        await settle()
+        try click(pane: 1)
+        await settle()
+        #expect(w.model.displayId == "2")
+        w.model.move(to: LookbackWorld.base - 13 * hour, scrubbing: false)
+        await settle()
+        #expect(w.model.panes.map(\.id) == ["1"])
+        let at = w.at
+        try await pressRight()
+        #expect(await waitUntil { w.at == at + 2_000 })
+        window.contentView = nil
+    }
+
+    @Test func theKeysWorkWhenThePanesCollapseToOne() async throws {
+        let hour: Int64 = 3_600_000
+        w.runs = [ClockRange(fromMs: LookbackWorld.base - 20 * hour, toMs: LookbackWorld.base + 600_000)]
+        w.displays = ["1": w.runs, "2": [ClockRange(fromMs: LookbackWorld.base - 1_000, toMs: LookbackWorld.base + 600_000)]]
+        await show()
+        state.wanted = .strip
+        await w.openScreen()
+        w.model.setSideBySide(true)
+        await settle()
+        try click(pane: 0)
+        await settle()
+        #expect(w.model.displayId == "1")
+        w.model.move(to: LookbackWorld.base - 13 * hour, scrubbing: false)
+        await settle()
+        #expect(w.model.panes.map(\.id) == ["1"])
+        let at = w.at
+        try await pressRight()
+        #expect(await waitUntil { w.at == at + 2_000 })
+        window.contentView = nil
+    }
+
+    /// Display A got the new id C at a restart, so A and C share the first pane.
+    @Test func theKeysWorkWhenASharedPaneChangesItsDisplay() async throws {
+        let hour: Int64 = 3_600_000, base = LookbackWorld.base
+        w.runs = [ClockRange(fromMs: base - 6 * hour, toMs: base + 600_000)]
+        w.displays = [
+            "A": [ClockRange(fromMs: base - 6 * hour, toMs: base - hour)], "B": w.runs,
+            "C": [ClockRange(fromMs: base - 50 * 60_000, toMs: base + 600_000)],
+        ]
+        await show()
+        state.wanted = .strip
+        await w.openScreen(display: "B")
+        w.model.setSideBySide(true)
+        await settle()
+        #expect(w.model.panes.map(\.id) == ["C", "B"])
+        try click(pane: 0)
+        await settle()
+        #expect(w.model.displayId == "C")
+        w.model.move(to: base - 3 * hour, scrubbing: true)
+        w.model.move(to: base - 3 * hour, scrubbing: false)
+        await settle()
+        #expect(w.model.panes.map(\.id) == ["A", "B"])
+        let at = w.at
+        try await pressRight()
+        #expect(await waitUntil { w.at == at + 2_000 })
+        window.contentView = nil
     }
 
     @Test func escapeLeavesTheBoxAndCommandLGoesBack() async throws {
