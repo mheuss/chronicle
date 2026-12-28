@@ -12,12 +12,17 @@ final class FakeAssistantDaemon: AssistantDaemonClient {
     private(set) var changes: [(Int64, AssistantLimits)] = []
     private(set) var renews: [Int64] = []
     private(set) var removes: [Int64] = []
-    private(set) var readsCalls: [(Int64?, ReadCursor?)] = []
+    private(set) var readsCalls: [(id: Int64?, before: ReadCursor?, limit: UInt32)] = []
+    var readsError: Error?
+    /// When set, each `assistantReads` call waits until `releaseReads` answers it.
+    var holdReads = false
+    private var readsWaiters: [CheckedContinuation<[AssistantReadEntry], Never>] = []
+    var readsParked: Int { readsWaiters.count }
     var readsPages: [[AssistantReadEntry]] = []
     var removeError: Error?
     /// When set, `assistantList` waits until `releaseList()` runs.
     var holdList = false
-    private var listWaiters: [CheckedContinuation<Void, Never>] = []
+    private var listWaiters: [CheckedContinuation<[AssistantInfo]?, Never>] = []
     var listParked: Int { listWaiters.count }
     /// When set, `assistantAdd` waits until `releaseAdd()` runs.
     var holdAdd = false
@@ -41,12 +46,28 @@ final class FakeAssistantDaemon: AssistantDaemonClient {
     private(set) var removeStarted = false
     func releaseRemove() { removeWaiter?.resume(); removeWaiter = nil }
 
-    func releaseList() { if !listWaiters.isEmpty { listWaiters.removeFirst().resume() } }
+    /// Answers the parked list call at `index`, with `assistants` or else `list`.
+    func releaseList(at index: Int = 0, with assistants: [AssistantInfo]? = nil) {
+        guard listWaiters.indices.contains(index) else { return }
+        listWaiters.remove(at: index).resume(returning: assistants)
+    }
+
+    /// Answers the parked reads call at `index` with `entries`.
+    func releaseReads(at index: Int = 0, with entries: [AssistantReadEntry]) {
+        guard readsWaiters.indices.contains(index) else { return }
+        readsWaiters.remove(at: index).resume(returning: entries)
+    }
 
     func assistantList() async throws -> AssistantListReply {
-        if holdList { await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in listWaiters.append(c) } }
+        var answer = list
+        if holdList {
+            let chosen = await withCheckedContinuation { (c: CheckedContinuation<[AssistantInfo]?, Never>) in
+                listWaiters.append(c)
+            }
+            if let chosen { answer = chosen }
+        }
         if let listError { throw listError }
-        return AssistantListReply(ok: true, assistants: list, socketOpen: true, socketPathTooLong: nil)
+        return AssistantListReply(ok: true, assistants: answer, socketOpen: true, socketPathTooLong: nil)
     }
     func assistantChange(id: Int64, limits: AssistantLimits) async throws -> AssistantChangeReply {
         changes.append((id, limits)); return AssistantChangeReply(ok: true, limits: limits)
@@ -62,7 +83,14 @@ final class FakeAssistantDaemon: AssistantDaemonClient {
         return AssistantRemoveReply(ok: true)
     }
     func assistantReads(id: Int64?, before: ReadCursor?, limit: UInt32) async throws -> AssistantReadsReply {
-        readsCalls.append((id, before))
+        readsCalls.append((id, before, limit))
+        if holdReads {
+            let entries = await withCheckedContinuation { (c: CheckedContinuation<[AssistantReadEntry], Never>) in
+                readsWaiters.append(c)
+            }
+            return AssistantReadsReply(ok: true, entries: entries)
+        }
+        if let readsError { throw readsError }
         return AssistantReadsReply(ok: true, entries: readsPages.isEmpty ? [] : readsPages.removeFirst())
     }
 }
@@ -87,6 +115,11 @@ final class FakeApprover: Approver {
         cancels += 1
         if cancelReleases { release(.refused) }
     }
+}
+
+func readEntry(id: Int64, assistantId: Int64 = 1, atMs: Int64? = nil) -> AssistantReadEntry {
+    AssistantReadEntry(id: id, assistantId: assistantId, atMs: atMs ?? 10_000 - id, tool: "search",
+                       query: "q", resultCount: 1, fromMs: nil, toMs: nil, tokens: 10)
 }
 
 func info(id: Int64, name: String = "Claude", limits: AssistantLimits = .defaults,

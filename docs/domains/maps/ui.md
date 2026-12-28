@@ -39,6 +39,7 @@
 - chronicle-ui/Sources/ChronicleUI/AssistantServices.swift
 - chronicle-ui/Sources/ChronicleUI/AssistantSetup.swift
 - chronicle-ui/Sources/ChronicleUI/AssistantsCopy.swift
+- chronicle-ui/Sources/ChronicleUI/AssistantsModel.swift
 - chronicle-ui/Sources/ChronicleUI/BackgroundService.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailability.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
