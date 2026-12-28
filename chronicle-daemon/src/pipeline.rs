@@ -3004,7 +3004,6 @@ done"#,
         /// "speech" when the PCM carries signal, "" when it is silence.
         BySignal,
         WhisperErr,
-        /// A whisper failure carrying whisper.cpp's lines.
         WhisperErrWithLines,
         Panic,
     }

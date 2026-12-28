@@ -22,7 +22,6 @@ pub struct WhisperLine {
     pub text: String,
 }
 
-/// Maps a `ggml_log_level`. Every level but ERROR, WARN and INFO is Debug.
 fn map_level(raw: u32) -> log::Level {
     use whisper_rs::whisper_rs_sys as sys;
     match raw {
@@ -33,8 +32,7 @@ fn map_level(raw: u32) -> log::Level {
     }
 }
 
-/// Decodes lossily, trims, and caps at `LINE_CAP` bytes. A line that isn't
-/// UTF-8 is cleaned inside the `String` its decode made.
+/// Decodes lossily, trims, and caps at `LINE_CAP` bytes.
 fn clean(raw: &CStr) -> String {
     match raw.to_string_lossy() {
         Cow::Borrowed(text) => cut(text.trim(), LINE_CAP).to_owned(),
@@ -122,11 +120,8 @@ fn direct_one(latch: &Latch, now_ms: u64, line: &WhisperLine) {
     }
 }
 
-/// Logs a closed call's held lines in the order given. The caller puts ERROR
-/// lines first. `alerts` counts all of the call's WARN and ERROR lines, held
-/// or not. The first line that passes the filter and claims the period
-/// carries the count of the others. When the filter drops every line, none
-/// of them is counted, as in `direct_one`.
+/// Logs a closed call's held lines, ERRORs first. The first to pass the filter
+/// and claim the period carries the count of the rest of `alerts`.
 fn direct_burst(latch: &Latch, now_ms: u64, lines: Vec<WhisperLine>, alerts: u64) {
     let mut tried = false;
     let mut logged = false;
@@ -160,8 +155,7 @@ pub struct WhisperLines {
     pub more: u64,
 }
 
-/// A context entry is a line of its own or the index of a held WARN line.
-/// This way no WARN line is copied.
+/// Holds a WARN line by index so that it isn't copied.
 enum Context {
     Line(WhisperLine),
     Warn(usize),
@@ -261,9 +255,6 @@ fn hold(line: WhisperLine) -> Option<WhisperLine> {
     line
 }
 
-/// Sends one line where it belongs. INFO and DEBUG are logged at once, and
-/// INFO is also kept as context. WARN and ERROR go to the capture, or to the
-/// direct path when none is open.
 fn route(line: WhisperLine, latch: &Latch, now_ms: u64) {
     if line.level >= log::Level::Info {
         log::log!(target: TARGET, line.level, "{}", line.text);
@@ -277,8 +268,7 @@ fn route(line: WhisperLine, latch: &Latch, now_ms: u64) {
     }
 }
 
-/// Runs `f` and swallows its panic. The payload is dropped inside a second
-/// guard. If that drop panics too, its payload is forgotten, not dropped.
+/// Runs `f` and swallows its panic, even one from dropping a panic payload.
 fn guarded(f: impl FnOnce()) {
     if let Err(payload) = catch_unwind(AssertUnwindSafe(f))
         && let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload)))
@@ -399,9 +389,9 @@ pub(crate) fn open() -> CaptureGuard {
 /// 27.2 test VM stored 400-byte entries whole, so this is a safe bound.
 const RECORD_CAP: usize = 256;
 
-/// Logs a failed call's lines, each as its own record, in print order.
-/// `site` is the level of the site's own line. `admitted` is whether that
-/// line was logged at `site`; when it wasn't, these go to Debug.
+/// Logs a failed call's lines as separate records. `site` is the level of
+/// the site's own line. If that line wasn't `admitted` at `site`, these go
+/// to Debug.
 pub fn log_attached(lines: &WhisperLines, site: log::Level, admitted: bool) {
     let last = lines.lines.len().saturating_sub(1);
     for (i, line) in lines.lines.iter().enumerate() {
@@ -429,7 +419,6 @@ pub fn log_attached(lines: &WhisperLines, site: log::Level, admitted: bool) {
     }
 }
 
-/// Writes " (N more whisper lines)", or nothing when N is 0.
 struct More(u64);
 
 impl std::fmt::Display for More {

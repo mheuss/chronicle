@@ -111,7 +111,6 @@ impl Drop for Kept {
     }
 }
 
-/// The lines at `level` whose text starts with `prefix`.
 pub(crate) fn matching<'a>(lines: &'a [Line], level: log::Level, prefix: &str) -> Vec<&'a Line> {
     lines
         .iter()
