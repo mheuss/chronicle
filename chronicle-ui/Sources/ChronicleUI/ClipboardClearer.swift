@@ -42,6 +42,8 @@ final class ClipboardClearer {
     private let sleep: @MainActor (Duration) async -> Void
     private var owned: Int?
     private var timer: Task<Void, Never>?
+    /// Keeps App Nap from delaying the clear while it is pending.
+    private var awake: (any NSObjectProtocol)?
 
     init(pasteboard: any Pasteboard,
          sleep: @escaping @MainActor (Duration) async -> Void = { try? await Task.sleep(for: $0) }) {
@@ -52,6 +54,7 @@ final class ClipboardClearer {
     #if DEBUG
     var ownedCountForTesting: Int? { owned }
     var hasTimerForTesting: Bool { timer != nil }
+    var holdsAwakeForTesting: Bool { awake != nil }
     /// Timer runs that have ended, cancelled ones included.
     private(set) var timerEndsForTesting = 0
     #endif
@@ -62,6 +65,10 @@ final class ClipboardClearer {
         guard written else { return false }
         owned = count
         timer?.cancel()
+        if awake == nil {
+            awake = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep, reason: "Clearing a copied token")
+        }
         timer = Task { [weak self, sleep] in
             await sleep(Self.clearAfter)
             #if DEBUG
@@ -70,8 +77,14 @@ final class ClipboardClearer {
             guard !Task.isCancelled else { return }
             self?.clearIfStillOurs()
             self?.timer = nil
+            self?.endAwake()
         }
         return true
+    }
+
+    private func endAwake() {
+        if let awake { ProcessInfo.processInfo.endActivity(awake) }
+        awake = nil
     }
 
     /// Clears the clipboard when the item on it is still the one Chronicle wrote.

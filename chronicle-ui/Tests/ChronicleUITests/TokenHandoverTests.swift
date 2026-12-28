@@ -132,6 +132,16 @@ struct TokenHandoverTests {
         #expect(await waitUntil { pasteboard.clears == 1 })
     }
 
+    @Test("the app stays awake while a clear is pending")
+    func staysAwakeWhileAClearIsPending() async {
+        #expect(!clearer.holdsAwakeForTesting)
+        #expect(handover.copy(using: clearer))
+        #expect(clearer.holdsAwakeForTesting)
+        #expect(await waitUntil { sleep.started == 1 })
+        sleep.fire()
+        #expect(await waitUntil { !clearer.holdsAwakeForTesting })
+    }
+
     @Test("the timer leaves a newer item alone")
     func leavesANewerItemAlone() async {
         #expect(handover.copy(using: clearer))
@@ -209,6 +219,8 @@ struct ClipboardClearerReadScanTests {
         ("board.readFileContentsType(nil, toFile: \"\")", "readFileContentsType"),
         ("board.readFileWrapper()", "readFileWrapper"),
         ("board.detectPatterns(for: []) { _ in }", "detect"),
+        ("try await board.detectedPatterns(for: [])", "detect"),
+        ("try await board.detectedValues(for: [])", "detect"),
     ]
 
     @Test("every pattern catches a real read, and every pattern is tried")

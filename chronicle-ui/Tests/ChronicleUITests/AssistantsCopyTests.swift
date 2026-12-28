@@ -1,4 +1,5 @@
 #if CHRONICLE_ASSISTANTS
+import Foundation
 import Testing
 @testable import ChronicleUI
 
@@ -117,6 +118,10 @@ struct AssistantsCopyTests {
         #expect(AssistantFailure(IPCError.notConnected, sent: false) == .notConnected)
         #expect(AssistantFailure(IPCError.responseTooLarge, sent: true) == .unreadable)
         #expect(AssistantFailure(IPCError.invalidUTF8, sent: true) == .unreadable)
+        #expect(AssistantFailure(URLError(.badURL), sent: true) == .daemon(nil))
+        #expect(AssistantFailure(IPCError.daemonError("x", code: nil), sent: true) == .daemon(nil))
+        #expect(AssistantFailure(IPCError.notConnected, sent: true) == .mayHaveBeenAdded)
+        #expect(AssistantFailure(IPCError.connectionClosed, sent: false) == .notConnected)
         #expect(AssistantFailure(IPCError.encodingFailed, sent: false) == .daemon(nil))
     }
 

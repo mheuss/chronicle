@@ -66,8 +66,8 @@ struct AssistantsTab: View {
         state == .listUnavailable || state == .failed || state == .closed
     }
 
-    nonisolated static func addEnabled(name: String, limits: AssistantLimits, busy: Bool) -> Bool {
-        !name.trimmingCharacters(in: .whitespaces).isEmpty && (limits.screen || limits.audio) && !busy
+    nonisolated static func addEnabled(name: String, limits: AssistantLimits, busy: Bool, connected: Bool) -> Bool {
+        connected && !name.trimmingCharacters(in: .whitespaces).isEmpty && (limits.screen || limits.audio) && !busy
     }
 
     /// Failures that belong beside the name field.
@@ -106,7 +106,7 @@ struct AssistantsTab: View {
                     listSection(model)
                     readsSection(model)
                 } else {
-                    ProgressView()
+                    ProgressView().accessibilityLabel("Loading")
                 }
                 notesSection
             }
@@ -132,7 +132,9 @@ struct AssistantsTab: View {
         HStack {
             Text("Assistants").font(.headline)
             Spacer()
-            if refreshing || model.socketState == .loading { ProgressView().controlSize(.small) }
+            if refreshing || model.socketState == .loading {
+                ProgressView().controlSize(.small).accessibilityLabel("Loading")
+            }
             Button("Refresh") { Task { await refresh() } }
                 .disabled(refreshing)
             Button("Add Assistant…") { startAdd() }
@@ -164,7 +166,9 @@ struct AssistantsTab: View {
                         Button("Renew") { renew(row, model: model) }
                             .accessibilityLabel(Text(verbatim: "Renew \(row.name)"))
                     }
-                    if removing.contains(row.id) { ProgressView().controlSize(.small) }
+                    if removing.contains(row.id) {
+                        ProgressView().controlSize(.small).accessibilityLabel(Text(verbatim: "Removing \(row.name)"))
+                    }
                     Button("Remove") { remove(row, model: model) }
                         .disabled(removing.contains(row.id))
                         .accessibilityLabel(Text(verbatim: "Remove \(row.name)"))
@@ -310,13 +314,14 @@ struct AssistantsTab: View {
             Text(AssistantsCopy.busy).foregroundStyle(.secondary)
         }
         HStack {
-            if working { ProgressView().controlSize(.small) }
+            if working { ProgressView().controlSize(.small).accessibilityLabel("Waiting for approval") }
             Spacer()
-            Button("Cancel") { runAddSheetAction(AddSheet.escape(stage: setup.stage)) }
+            Button("Cancel") { presented = nil }
                 .keyboardShortcut(.cancelAction)
             Button("Add") { add(setup) }
                 .keyboardShortcut(.defaultAction)
-                .disabled(working || !Self.addEnabled(name: newName, limits: newLimits, busy: services.gate.isBusy))
+                .disabled(working || !Self.addEnabled(name: newName, limits: newLimits, busy: services.gate.isBusy,
+                                                     connected: connection.state == .connected))
         }
         .onAppear { focus = Self.initialAddFocus }
         // The name field was disabled while the add ran, which dropped its focus.
@@ -345,8 +350,8 @@ struct AssistantsTab: View {
             Spacer()
             if HandoverStep.showsCopy(handedOver: handedOver) {
                 Button("Copy Token") { runHandoverAction(.copy, setup) }
-                .keyboardShortcut(HandoverStep.defaultAction(handedOver: handedOver) == .copy ? .defaultAction : nil)
-                .focused($focus, equals: .copy)
+                    .keyboardShortcut(HandoverStep.defaultAction(handedOver: handedOver) == .copy ? .defaultAction : nil)
+                    .focused($focus, equals: .copy)
             }
             Button("Done") { runHandoverAction(.done, setup) }
                 .keyboardShortcut(HandoverStep.defaultAction(handedOver: handedOver) == .done ? .defaultAction : nil)
@@ -423,12 +428,6 @@ struct AssistantsTab: View {
             await setup.add(name: newName, limits: newLimits)
             if setup.abandonFailed { changeMessage = AssistantsCopy.abandonFailed }
             await reload()
-        }
-    }
-
-    private func runAddSheetAction(_ action: AddSheet.Action) {
-        switch action {
-        case .cancel: presented = nil
         }
     }
 

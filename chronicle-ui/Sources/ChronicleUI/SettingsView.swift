@@ -664,11 +664,11 @@ struct SettingsView: View {
     }
 }
 
-/// Runs `cancel` on Escape in a sheet while `isOpen`, whatever has keyboard focus. For sheets
+/// Runs `onEscape` on Escape in a sheet while `isOpen`, whatever has keyboard focus. For sheets
 /// where no button carries Escape.
 struct EscapeInSheet: ViewModifier {
     let isOpen: Bool
-    let cancel: @MainActor () -> Void
+    let onEscape: @MainActor () -> Void
     @State private var monitor: Any?
 
     func body(content: Content) -> some View {
@@ -683,11 +683,11 @@ struct EscapeInSheet: ViewModifier {
         remove()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             // Acts on Escape in any sheet while `isOpen`. If the retention alert opens
-            // under the add sheet, the alert takes the first Escape.
+            // under the add sheet, either sheet may take the first Escape.
             guard Self.isCancelKey(event), event.window?.sheetParent != nil else {
                 return event
             }
-            MainActor.assumeIsolated { cancel() }
+            MainActor.assumeIsolated { onEscape() }
             return nil
         }
     }

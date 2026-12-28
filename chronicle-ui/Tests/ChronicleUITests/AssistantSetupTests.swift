@@ -86,6 +86,7 @@ struct AssistantSetupTests {
 
     @Test("an abandoned add whose reply is lost is recorded", arguments: [
         IPCError.replyTimedOut, IPCError.connectionClosed, IPCError.malformedResponse("x"),
+        IPCError.responseTooLarge, IPCError.invalidUTF8,
     ])
     func abandonedAddWithALostReplyIsRecorded(error: IPCError) async {
         daemon.holdAdd = true
@@ -224,12 +225,6 @@ struct AssistantSetupTests {
         await settle.value
         #expect(daemon.removes == [1])
         #expect(!setup.cleanupPending)
-    }
-
-    @Test("Escape on the add sheet cancels")
-    func addSheetEscapeCancels() {
-        #expect(AddSheet.escape(stage: .editing) == .cancel)
-        #expect(AddSheet.escape(stage: .approving) == .cancel)
     }
 
     @Test("a failed copy keeps Cancel setup")

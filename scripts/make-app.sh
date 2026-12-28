@@ -6,6 +6,7 @@
 #   scripts/make-app.sh           # debug build (default)
 #   scripts/make-app.sh release   # release build
 #   scripts/make-app.sh dist      # release build, then a notarized DMG
+#   ASSISTANTS=1 scripts/make-app.sh release   # release build with the assistants feature
 #
 # Produces: dist/Chronicle.app, and for dist also dist/Chronicle-<version>.dmg
 # One-time setup: docs/guides/signing-and-notarization.md

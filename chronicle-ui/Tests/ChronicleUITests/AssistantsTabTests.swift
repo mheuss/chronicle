@@ -114,13 +114,14 @@ struct AssistantsTabTests {
 
     @Test("Add needs a name, a source and a free gate")
     func addEnabled() {
-        #expect(AssistantsTab.addEnabled(name: "Claude", limits: .defaults, busy: false))
-        #expect(!AssistantsTab.addEnabled(name: "  ", limits: .defaults, busy: false))
+        #expect(AssistantsTab.addEnabled(name: "Claude", limits: .defaults, busy: false, connected: true))
+        #expect(!AssistantsTab.addEnabled(name: "Claude", limits: .defaults, busy: false, connected: false))
+        #expect(!AssistantsTab.addEnabled(name: "  ", limits: .defaults, busy: false, connected: true))
         let noSource = AssistantLimits(maxAgeDays: nil, screen: false, audio: false, allowLocked: false)
-        #expect(!AssistantsTab.addEnabled(name: "Claude", limits: noSource, busy: false))
+        #expect(!AssistantsTab.addEnabled(name: "Claude", limits: noSource, busy: false, connected: true))
         let audioOnly = AssistantLimits(maxAgeDays: nil, screen: false, audio: true, allowLocked: false)
-        #expect(AssistantsTab.addEnabled(name: "Claude", limits: audioOnly, busy: false))
-        #expect(!AssistantsTab.addEnabled(name: "Claude", limits: .defaults, busy: true))
+        #expect(AssistantsTab.addEnabled(name: "Claude", limits: audioOnly, busy: false, connected: true))
+        #expect(!AssistantsTab.addEnabled(name: "Claude", limits: .defaults, busy: true, connected: true))
     }
 
     @Test("name errors show beside the name field")

@@ -148,6 +148,12 @@ struct AssistantGuardTests {
         #expect(!G.gatedWhole("#if CHRONICLE_ASSISTANTS\n  #endif\nlet leak = 1\n  #if CHRONICLE_ASSISTANTS\n#endif\n"))
         #expect(G.gatedWhole("#if CHRONICLE_ASSISTANTS\nfunc f() {\n    #if DEBUG\n    let a = 1\n    #else\n    let a = 2\n    #endif\n}\n#endif\n"))
         #expect(!G.hits(G.entryPoints, in: "DistributedNotificationCenter.default()").isEmpty)
+        #expect(!G.hits(G.entryPoints, in: "CFNotificationCenterGetDarwinNotifyCenter()").isEmpty)
+        #expect(!G.hits(G.entryPoints, in: "NSUserNotificationCenter.default.delegate = self").isEmpty)
+        #expect(!G.hits(G.entryPoints, in: "UNUserNotificationCenter.current().delegate = self").isEmpty)
+        #expect(!G.gatedWhole("#if CHRONICLE_ASSISTANTS\nlet x = 1\n#elseif DEBUG\nlet leak = 1\n#endif\n"))
+        #expect(G.callersOutside(["A.swift"], needle: "AssistantSetup.init(",
+                                 files: ["B.swift": "AssistantSetup.init(gate: g, clearer: c)"]) == ["B.swift"])
     }
 
     @Test("Info.plist has no outside entry point")
@@ -193,6 +199,7 @@ struct AssistantGuardTests {
         }
         #expect(G.callersOutside(["AssistantsTab.swift", "AssistantServices.swift"], needle: "startSetup(", files: files) == [])
         #expect(G.callersOutside(["AssistantServices.swift", "AssistantSetup.swift"], needle: "AssistantSetup(", files: files) == [])
+        #expect(G.callersOutside([], needle: "AssistantSetup.init(", files: files) == [])
         // Anchors: each needle still names a real call, so a rename can't leave a scan matching nothing.
         let setup = try #require(files["AssistantSetup.swift"])
         let tab = try #require(files["AssistantsTab.swift"])

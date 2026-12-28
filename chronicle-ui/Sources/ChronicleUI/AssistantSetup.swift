@@ -12,13 +12,6 @@ enum HandoverStep {
     static func defaultAction(handedOver: Bool) -> Action { handedOver ? .done : .copy }
 }
 
-/// The add sheet's Escape key, before any hand-over.
-enum AddSheet {
-    enum Action: Equatable { case cancel }
-
-    static func escape(stage: AssistantSetup.Stage) -> Action { .cancel }
-}
-
 /// One add, from the Add click to its end. Identifiable by object, so a sheet can show it.
 @MainActor @Observable
 final class AssistantSetup: Identifiable {

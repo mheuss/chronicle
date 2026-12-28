@@ -32,6 +32,15 @@ struct AssistantWireTests {
         #expect(reply.socketPathTooLong == nil)
     }
 
+    @Test("Status without assistant_reading decodes it as nil")
+    func statusWithoutReadingIsNil() throws {
+        let json = #"""
+        {"type":"status","ok":true,"data":{"uptime_secs":1,"version":"t","storage":{"db_size_bytes":0,"total_disk_usage_bytes":0,"screenshot_count":0,"audio_segment_count":0,"oldest_entry_ms":null,"retention":{"kind":"days","value":0}}}}
+        """#
+        let status = try decoder().decode(StatusResponse.self, from: Data(json.utf8))
+        #expect(status.data.assistantReading == nil)
+    }
+
     @Test("Status carries assistant_reading inside data, and the replacing helpers keep it")
     func statusKeepsAssistantReading() throws {
         let json = """

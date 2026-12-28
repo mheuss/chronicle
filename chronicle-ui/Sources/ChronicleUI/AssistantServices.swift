@@ -96,8 +96,8 @@ final class ChronicleAppDelegate: NSObject, NSApplicationDelegate {
         terminateReply { sender.reply(toApplicationShouldTerminate: $0) }
     }
 
-    /// The quit decision. For `.terminateLater`, `reply(true)` runs once, after the clean-up and the
-    /// disconnect. A call made while a quit is running returns `.terminateLater` and drops its `reply`.
+    /// The quit decision. For `.terminateLater`, `reply(true)` runs once, after the clean-up ends or
+    /// `quitLimit` runs out, and after the disconnect. A call made while a quit is running returns `.terminateLater` and drops its `reply`.
     func terminateReply(reply: @escaping @MainActor (Bool) -> Void) -> NSApplication.TerminateReply {
         guard !quitInFlight else { return .terminateLater }
         guard let assistants, assistants.prepareToQuit() == .later else {

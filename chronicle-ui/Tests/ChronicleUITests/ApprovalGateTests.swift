@@ -31,8 +31,7 @@ struct ApprovalGateTests {
 
     /// Runs one change or renewal and reports whether it ended `.cancelled`.
     private func cancelledCall(_ call: Call) -> Task<Bool, Never> {
-        let gate = gate
-        return Task {
+        Task {
             switch call {
             case .tighten:
                 let tighter = AssistantLimits(maxAgeDays: 7, screen: true, audio: true, allowLocked: false)
@@ -192,7 +191,7 @@ struct ApprovalGateTests {
         #expect(daemon.renews.isEmpty)
     }
 
-    @Test("an add approved after a cancel sends nothing")
+    @Test("an add approval that lands after a cancel sends nothing")
     func addApprovedAfterCancelSendsNothing() async {
         approver.hold = true
         approver.cancelReleases = false
