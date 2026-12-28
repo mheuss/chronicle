@@ -1,5 +1,6 @@
 //! Runs whisper.cpp's own C code through the installed hook. Its own test
-//! binary keeps the hook out of the crate's other tests.
+//! binary keeps the hook out of the crate's other tests. It must hold only
+//! this one test, because `log::set_logger` succeeds once per process.
 
 use std::sync::Mutex;
 

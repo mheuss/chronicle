@@ -180,7 +180,8 @@ pub struct Transcript {
 /// Errors from model loading, Opus decoding, or the whisper call.
 ///
 /// `Display` never prints the attached whisper lines. The app shows a model
-/// load error's `Display` text.
+/// load error's `Display` text. `Debug` does print them, and a load's lines
+/// can name the model path.
 #[derive(Debug, thiserror::Error)]
 pub enum TranscriptionError {
     #[error("model load failed: {message}")]
@@ -225,6 +226,7 @@ impl TranscriptionError {
         }
     }
 
+    /// A `Decode` error has no field for the lines, so it drops them.
     pub fn with_whisper_lines(mut self, lines: WhisperLines) -> Self {
         if let Self::ModelLoad { whisper, .. } | Self::Whisper { whisper, .. } = &mut self {
             *whisper = lines;

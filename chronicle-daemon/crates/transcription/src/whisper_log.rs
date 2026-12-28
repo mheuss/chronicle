@@ -120,8 +120,9 @@ fn direct_one(latch: &Latch, now_ms: u64, line: &WhisperLine) {
     }
 }
 
-/// Logs a closed call's held lines, ERRORs first. The first to pass the filter
-/// and claim the period carries the count of the rest of `alerts`.
+/// Logs a closed call's held lines in the order given. The caller puts ERRORs
+/// first. The first to pass the filter and claim the period carries the count
+/// of the rest of `alerts`.
 fn direct_burst(latch: &Latch, now_ms: u64, lines: Vec<WhisperLine>, alerts: u64) {
     let mut tried = false;
     let mut logged = false;
@@ -475,7 +476,8 @@ mod tests {
         assert_eq!(warns, ["a", "c (1 more whisper lines)"], "{lines:#?}");
         assert_eq!(
             crate::test_log::matching(&lines, Level::Debug, "b").len(),
-            1
+            1,
+            "{lines:#?}"
         );
         assert!(lines.iter().all(|l| l.target == TARGET));
     }
@@ -523,8 +525,22 @@ mod tests {
         assert_eq!(errors[0].text, "e1 (4 more whisper lines)");
         assert_eq!(
             crate::test_log::matching(&lines, Level::Debug, "w").len(),
-            2
+            2,
+            "{lines:#?}"
         );
+    }
+
+    #[test]
+    fn a_burst_carries_the_count_of_lines_skipped_before_it() {
+        let latch = Latch::new();
+        let log = crate::test_log::start(None);
+        direct_one(&latch, 0, &warn("first"));
+        direct_one(&latch, 1, &warn("skipped"));
+        direct_burst(&latch, 61_000, vec![error("e1"), warn("w1")], 3);
+        let lines = log.take();
+        let errors = crate::test_log::matching(&lines, Level::Error, "e1");
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert_eq!(errors[0].text, "e1 (3 more whisper lines)");
     }
 
     #[test]
@@ -594,6 +610,8 @@ mod tests {
         let cleaned = clean(&long);
         assert_eq!(cleaned.len(), LINE_CAP);
         assert!(cleaned.chars().all(|c| c == 'é'));
+        let odd = std::ffi::CString::new(format!("a{}", "é".repeat(LINE_CAP))).unwrap();
+        assert_eq!(clean(&odd).len(), LINE_CAP - 1);
         assert_eq!(cut("abc", 1), "a");
         assert_eq!(cut("é", 1), "");
     }
@@ -892,6 +910,7 @@ mod tests {
         assert_eq!(lines[0].text, "a\u{FFFD}b");
         assert_eq!(lines[1].text.len(), LINE_CAP);
     }
+
     fn attached(lines: Vec<WhisperLine>, more: u64) -> WhisperLines {
         WhisperLines { lines, more }
     }
@@ -931,8 +950,10 @@ mod tests {
             Level::Warn,
             true,
         );
+        let lines = log.take();
+        assert_eq!(lines[0].text, "whisper.cpp INFO: a", "{lines:#?}");
         assert_eq!(
-            log.take()[1].text,
+            lines[1].text,
             "whisper.cpp ERROR: b (19 more whisper lines)"
         );
     }
@@ -945,7 +966,8 @@ mod tests {
             text: "é".repeat(LINE_CAP),
         };
         log_attached(&attached(vec![long], u64::MAX), Level::Warn, true);
-        assert!(log.take()[0].text.len() <= RECORD_CAP);
+        // "é" is two bytes, so the cut leaves one byte of room unused.
+        assert_eq!(log.take()[0].text.len(), RECORD_CAP - 1);
     }
 
     #[test]
