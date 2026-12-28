@@ -30,9 +30,10 @@ final class AssistantSetup {
     private(set) var socketPathTooLong = false
     private(set) var addedName = ""
     private(set) var handover: TokenHandover?
-    /// True from an abandon during `.adding` or `.handingOver` until its remove has returned.
+    /// True after an abandon during `.adding`, or during `.handingOver` before the hand-over,
+    /// until the late add reply or the remove has been handled.
     private(set) var cleanupPending = false
-    /// True when an abandon's remove failed. The assistant is still on the list.
+    /// True when an abandon's remove failed. The assistant may still be on the list.
     private(set) var abandonFailed = false
 
     var isOpen: Bool { stage != .done && stage != .abandoned }
