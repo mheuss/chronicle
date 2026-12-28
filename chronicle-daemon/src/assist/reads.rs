@@ -89,6 +89,7 @@ mod tests {
             filter: SearchFilter::AudioOnly,
             limit: 20,
             offset: 0,
+            max_tokens: None,
         });
         assert_eq!(search.tool(), "search");
         assert_eq!(search.query_for_log(), Some("kettle"));
@@ -98,6 +99,7 @@ mod tests {
             to_ms: 3,
             at_ms: 2,
             filter: SearchFilter::ScreenOnly,
+            max_tokens: None,
         });
         assert_eq!(text.tool(), "read_text");
         assert_eq!(text.query_for_log(), None);
