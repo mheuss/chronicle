@@ -307,7 +307,6 @@ mod read_tests {
 
     use super::*;
     use crate::assist::layer::{LastReader, REPLY_TOKENS, Source};
-    use crate::assist::registry::Limits;
     use crate::assist::stub::*;
     use crate::assist::testing::{self, ALL, HOUR_MS, NOON_MS, TestToken};
     use crate::session_lock::LockReading;
@@ -389,6 +388,11 @@ mod read_tests {
             (NOON_MS - 10 * MINUTE_MS, "screen"),
         ];
         assert_eq!(found, expected);
+        for item in items {
+            let text = item["text"].as_str().unwrap();
+            assert!(text.contains("kettle"), "a snippet holds the word");
+        }
+        assert_eq!(value["data"]["sources"], "all");
         let covered = serde_json::json!({"from_ms": NOON_MS - HOUR_MS, "to_ms": NOON_MS});
         assert_eq!(value["data"]["covered"], covered);
         assert_eq!(value["data"]["rest"], serde_json::json!({"kind": "search"}));
@@ -433,6 +437,8 @@ mod read_tests {
             .map(|i| i["at_ms"].as_i64().unwrap())
             .collect();
         assert_eq!(heard, [NOON_MS - 5 * MINUTE_MS]);
+        let transcript = items.iter().find(|i| i["source"] == "mic").unwrap();
+        assert_eq!(transcript["text"], "the kettle boiled");
         let rest = serde_json::json!({"kind": "text", "before": false, "after": false});
         assert_eq!(value["data"]["rest"], rest);
         let log = h.log(id).await;
@@ -493,6 +499,7 @@ mod read_tests {
         let value = reply_value(&protocol, id, &line).await;
         assert_eq!(value["code"], "source_off");
         assert!(h.log(id).await.is_empty());
+        assert_eq!(h.layer.last_reader(), None, "no read ran");
     }
 
     #[tokio::test]
@@ -666,7 +673,7 @@ mod read_tests {
     #[tokio::test]
     async fn after_a_time_zone_change_the_first_read_corrects_whoami() {
         use crate::assist::registry::DAILY_TOKENS;
-        use crate::assist::testing::{DAY_MS, HOUR_MS};
+        use crate::assist::testing::DAY_MS;
 
         let setup = Setup::new().await;
         let id = setup.add_at(ALL, NOON_MS - DAY_MS).await;
@@ -732,8 +739,6 @@ mod read_tests {
 
     #[tokio::test]
     async fn a_change_and_a_removal_take_effect_on_the_next_read() {
-        use crate::assist::registry::Limits;
-
         let no_screen = Limits {
             screen: false,
             ..ALL

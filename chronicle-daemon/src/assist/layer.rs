@@ -71,9 +71,9 @@ impl ReadScope {
         }
     }
 
-    #[cfg(test)]
     /// The earliest time the read may return. None means everything
     /// Chronicle keeps.
+    #[cfg(test)]
     pub fn earliest_ms(&self) -> Option<i64> {
         self.earliest_ms
     }
@@ -448,14 +448,23 @@ impl From<AssistSource> for Source {
 
 impl From<AssistItem> for TextItem {
     fn from(item: AssistItem) -> Self {
+        let AssistItem {
+            source,
+            at_ms,
+            captured_ms,
+            text,
+            app,
+            window_title,
+            text_cut,
+        } = item;
         Self {
-            source: Source::from(item.source),
-            at_ms: item.at_ms,
-            captured_ms: item.captured_ms,
-            text: item.text,
-            app: item.app,
-            window_title: item.window_title,
-            text_cut: item.text_cut,
+            source: Source::from(source),
+            at_ms,
+            captured_ms,
+            text,
+            app,
+            window_title,
+            text_cut,
         }
     }
 }
@@ -981,7 +990,7 @@ mod tests {
                 let text = chronicle_storage::AssistText {
                     from_ms: NOON_MS - HOUR_MS,
                     to_ms: NOON_MS,
-                    at_ms: NOON_MS - random.below(HOUR_MS as u64) as i64,
+                    at_ms: NOON_MS - 1 - random.below(HOUR_MS as u64 - 1) as i64,
                     filter: SearchFilter::All,
                 };
                 for read in [store.search(&search), store.read_text(&text)] {
@@ -991,7 +1000,11 @@ mod tests {
                         Err(_) => panic!("only a too-small budget may fail"),
                     };
                     let reply = checked_reply(store.scope(), &output).expect("never dropped");
-                    assert!(tokens(&reply) <= reply_tokens);
+                    assert!(
+                        tokens(&reply) <= reply_tokens,
+                        "{} tokens over {reply_tokens}",
+                        tokens(&reply)
+                    );
                     checked += 1;
                     cut_items += output.items.iter().filter(|i| i.text_cut).count();
                     let partial = match output.rest {
@@ -1003,7 +1016,7 @@ mod tests {
             }
         }
         assert!(checked >= 300, "{checked} replies checked");
-        assert!(cut >= 30, "{cut} replies were cut to fit");
+        assert!(cut >= 30, "{cut} replies left something out");
         assert!(cut_items >= 10, "{cut_items} items had their text cut");
     }
 
@@ -1198,23 +1211,6 @@ mod tests {
             assert_eq!(view, serde_json::to_vec(&item).unwrap());
             assert_eq!(size, item_bytes(&item));
         }
-    }
-
-    #[tokio::test]
-    async fn a_read_scope_holds_the_present_its_earliest_time_came_from() {
-        let limits = Limits {
-            max_age_days: Some(1),
-            ..ALL
-        };
-        let setup = Setup::new().await;
-        let id = setup.add(limits).await;
-        let h = setup.load().await;
-        h.clock.set_now_ms(NOON_MS + HOUR_MS);
-        let stub = StubRead::new(SearchFilter::All, answer(vec![]));
-        h.layer.serve(id, stub.clone()).await;
-        let scope = stub.seen()[0].scope;
-        assert_eq!(scope.now_ms(), NOON_MS + HOUR_MS);
-        assert_eq!(scope.earliest_ms(), Some(NOON_MS + HOUR_MS - DAY_MS));
     }
 
     fn full_output() -> ReadOutput {
@@ -1474,6 +1470,24 @@ mod tests {
             item_budget_bytes: 176,
         };
         assert_eq!(stub.seen(), [seen]);
+    }
+
+    #[tokio::test]
+    async fn a_read_scope_holds_the_present_its_earliest_time_came_from() {
+        let limits = Limits {
+            max_age_days: Some(1),
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let id = setup.add(limits).await;
+        let h = setup.load().await;
+        h.clock.set_now_ms(NOON_MS + HOUR_MS);
+        let stub = StubRead::new(SearchFilter::All, answer(vec![]));
+        let reply = h.layer.serve(id, stub.clone()).await;
+        assert_eq!(reply_type(&reply), "read");
+        let scope = stub.seen()[0].scope;
+        assert_eq!(scope.now_ms(), NOON_MS + HOUR_MS);
+        assert_eq!(scope.earliest_ms(), Some(NOON_MS + HOUR_MS - DAY_MS));
     }
 
     #[tokio::test]
