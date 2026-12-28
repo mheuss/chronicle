@@ -55,7 +55,7 @@ enum LookbackKey: Equatable {
     }
 }
 
-/// The look-back player: the picture, what it shows, the strip and the controls.
+/// The look-back player: the pictures, what the one in view shows, the strip and the controls.
 struct LookbackView: View {
     let model: LookbackModel
     /// Nothing can load or play without the daemon.
@@ -67,9 +67,10 @@ struct LookbackView: View {
     let retry: @MainActor () -> Void
     let openTranscript: @MainActor (PlaybackSegment) -> Void
     @State private var strip: StripControl
-    @State private var scroller = PictureScroller()
+    @State private var scrollers = PictureScrollers()
     @State private var pictureSize = CGSize.zero
     @FocusState private var stripHasFocus: Bool
+    @FocusState private var paneFocus: LookbackModel.Pane.ID?
     @FocusState private var timeBoxHasFocus: Bool
     @FocusState private var searchFocus: SearchPanel.SearchFocus?
     @State private var selection: RowKey?
@@ -113,15 +114,7 @@ struct LookbackView: View {
 
     private var player: some View {
         VStack(spacing: 0) {
-            // The stack makes one overlay for every state. Without it each state gets
-            // its own, and a swipe or drag stops at a break.
-            ZStack { picture }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay { if !showsActualSize { timeEvents } }
-                .onGeometryChange(for: CGSize.self) { $0.size } action: {
-                    pictureSize = $0
-                    fit($0)
-                }
+            pictures
             Divider()
             line
             LookbackStripView(model: model, control: strip, pressed: focusStrip)
@@ -134,7 +127,8 @@ struct LookbackView: View {
         // Only here, so the boxes under the player keep every key.
         .onKeyPress(phases: [.down, .repeat]) { press in
             switch LookbackKey.response(
-                to: press.key, modifiers: press.modifiers, isRepeat: press.phase == .repeat, stripHasFocus: stripHasFocus) {
+                to: press.key, modifiers: press.modifiers, isRepeat: press.phase == .repeat,
+                stripHasFocus: stripHasFocus || paneFocus != nil) {
             case .ignore: return .ignored
             case .swallow: return .handled
             case .perform(let key):
@@ -143,7 +137,6 @@ struct LookbackView: View {
             }
         }
         .disabled(!model.isAtATime)
-        .defaultFocus($stripHasFocus, true)
     }
 
     /// Outside the player, which is disabled while it opens. A picked result must
@@ -204,52 +197,45 @@ struct LookbackView: View {
         if pixels > 0 { model.fitPixels = pixels }
     }
 
-    // MARK: The picture
+    // MARK: The pictures
 
-    private var pictureMessage: LookbackCopy.Message? {
-        LookbackCopy.message(for: model.picture, atMs: model.positionMs)
-    }
-
-    private var showsActualSize: Bool {
-        model.actualSize && model.imageIsFull && model.image != nil && pictureMessage == nil
-    }
-
-    @ViewBuilder private var picture: some View {
-        if let message = pictureMessage {
-            MessageView(message: message, systemImage: "photo") {}
-        } else if let image = model.image {
-            if showsActualSize {
-                ActualSizePicture(image: image, label: pictureLabel, scroller: scroller)
-            } else {
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityElement()
-                    .accessibilityAddTraits(.isImage)
-                    .accessibilityLabel(pictureLabel)
+    private var pictures: some View {
+        HStack(spacing: 0) {
+            ForEach(model.panes) { pane in
+                if pane.id != model.panes.first?.id { Divider() }
+                LookbackPaneView(
+                    model: model, pane: pane, isConnected: isConnected, scroller: scrollers[pane.id], strip: strip,
+                    resized: {
+                        pictureSize = $0
+                        fit($0)
+                    },
+                    pressed: { press(pane) })
+                    .focusable(showsPanes)
+                    .focused($paneFocus, equals: pane.id)
             }
-        } else {
-            ProgressView(LookbackCopy.loading(isConnected: isConnected))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onChange(of: paneFocus) { if let paneFocus { model.choose(paneFocus) } }
+        .onChange(of: model.panes.map(\.id)) { _, shown in
+            // Without a new place for the focus, the keys do nothing.
+            if Self.focusLeavesPanes(focused: paneFocus, shown: shown) { focusStrip() }
         }
     }
 
-    /// Moves through time over the picture too. A click there only gives the strip
-    /// the focus.
-    private var timeEvents: some View {
-        StripEvents(takesClicks: false, pressed: focusStrip, handle: strip.handle, dragEnded: strip.endPan)
-            .accessibilityHidden(true)
+    /// A lone pane can't take the focus, since it is focusable only beside another.
+    static func focusLeavesPanes(focused: String?, shown: [String]) -> Bool {
+        guard let focused else { return false }
+        return shown.count < 2 || !shown.contains(focused)
     }
 
-    private var frame: ScreenFrame? {
-        switch model.picture {
-        case .shown(let frame), .fileMissing(let frame): frame
-        case .loading, .removed, .notSaved, .notRecorded: nil
-        }
+    private var showsPanes: Bool { model.panes.count > 1 }
+
+    private func press(_ pane: LookbackModel.Pane) {
+        guard showsPanes else { return focusStrip() }
+        model.choose(pane.id)
+        paneFocus = pane.id
     }
 
-    private var pictureLabel: String { frame.map { LookbackCopy.pictureLabel($0) } ?? "Screenshot" }
+    private var frame: ScreenFrame? { model.pane.frame }
 
     private var line: some View {
         HStack {
@@ -258,7 +244,16 @@ struct LookbackView: View {
                 if let title = frame.windowTitle { Text(title).truncationMode(.middle) }
             }
             Spacer()
-            Text(LookbackCopy.dateText(model.positionMs)).monospacedDigit()
+            if model.nearbyDisplays.count > 1 {
+                Button(
+                    LookbackCopy.sideBySideTitle(isOn: model.isSideBySide, displays: model.nearbyDisplays.count),
+                    action: toggleSideBySide)
+                    .fixedSize()
+            }
+            if !showsPanes, model.displayNames.count > 1, let id = model.displayId, let name = model.displayNames[id] {
+                Text(name)
+            }
+            Text(LookbackCopy.dateText(model.positionMs)).monospacedDigit().fixedSize()
         }
         .lineLimit(1)
         .padding(8)
@@ -276,7 +271,7 @@ struct LookbackView: View {
             iconButton("Zoom out", "minus.magnifyingglass") { strip.zoom(by: 1 / StripControl.zoomStep) }
             iconButton("Zoom in", "plus.magnifyingglass") { strip.zoom(by: StripControl.zoomStep) }
             Button(model.actualSize ? "Fit" : "Actual size") {
-                scroller.forget()
+                scrollers.forget()
                 model.actualSize.toggle()
             }
                 .keyboardShortcut(model.actualSize ? "9" : "0", modifiers: .command)
@@ -318,6 +313,12 @@ struct LookbackView: View {
         }
     }
 
+    private func toggleSideBySide() {
+        let paneHadFocus = paneFocus != nil
+        model.setSideBySide(!model.isSideBySide)
+        if paneHadFocus { focusStrip() }
+    }
+
     private func playOrPause() {
         if isPlaying { model.pause() } else { model.play() }
     }
@@ -329,7 +330,92 @@ struct LookbackView: View {
         case .move(let tenths): strip.move(tenths: tenths)
         case .zoomIn: strip.zoom(by: StripControl.zoomStep)
         case .zoomOut: strip.zoom(by: 1 / StripControl.zoomStep)
-        case .scroll(let direction): scroller.scroll(direction)
+        case .scroll(let direction): scrollers[model.pane.id].scroll(direction)
+        }
+    }
+}
+
+/// One display's picture, or why there is none.
+private struct LookbackPaneView: View {
+    let model: LookbackModel
+    let pane: LookbackModel.Pane
+    let isConnected: Bool
+    let scroller: PictureScroller
+    let strip: StripControl
+    let resized: @MainActor (CGSize) -> Void
+    let pressed: @MainActor () -> Void
+
+    /// Nil with one pane. The line under the picture can name it then.
+    private var name: String? {
+        model.panes.count > 1 ? model.displayNames[pane.id] ?? "Display" : nil
+    }
+
+    private var isInView: Bool { pane.displayId == model.displayId }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let name {
+                Button(action: pressed) {
+                    Text(name).fontWeight(isInView ? .bold : .regular).lineLimit(1).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.plain)
+                // The pane itself takes the focus.
+                .focusable(false)
+                .accessibilityAddTraits(isInView ? .isSelected : [])
+                .padding(4)
+            }
+            // The stack makes one overlay for every state. Without it each state gets
+            // its own, and a swipe or drag stops at a break.
+            ZStack { picture }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay { if !showsActualSize { timeEvents } }
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { resized($0) }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(name ?? "Picture")
+    }
+
+    private var message: LookbackCopy.Message? { LookbackCopy.message(for: pane.picture, atMs: model.positionMs) }
+
+    private var showsActualSize: Bool {
+        model.actualSize && pane.imageIsFull && pane.image != nil && message == nil
+    }
+
+    @ViewBuilder private var picture: some View {
+        if let message {
+            MessageView(message: message, systemImage: "photo") {}
+        } else if let image = pane.image {
+            if showsActualSize {
+                ActualSizePicture(image: image, label: label, scroller: scroller, pressed: { if name != nil { pressed() } })
+            } else {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityElement()
+                    .accessibilityAddTraits(.isImage)
+                    .accessibilityLabel(label)
+            }
+        } else {
+            ProgressView(LookbackCopy.loading(isConnected: isConnected))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    /// Moves through time over the picture too. A click there doesn't move the time.
+    private var timeEvents: some View {
+        StripEvents(takesClicks: false, pressed: pressed, handle: strip.handle, dragEnded: strip.endPan)
+            .accessibilityHidden(true)
+    }
+
+    private var label: String { pane.frame.map { LookbackCopy.pictureLabel($0, display: name) } ?? "Screenshot" }
+}
+
+extension LookbackModel.Pane {
+    fileprivate var frame: ScreenFrame? {
+        switch picture {
+        case .shown(let frame), .fileMissing(let frame): frame
+        case .loading, .removed, .notSaved, .notRecorded: nil
         }
     }
 }

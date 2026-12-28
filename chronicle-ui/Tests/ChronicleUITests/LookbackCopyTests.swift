@@ -95,6 +95,21 @@ struct LookbackCopyTests {
             == "Nothing was recorded at 1:10:00 AM EDT. Showing 1:10:00 AM EST.")
     }
 
+    @Test func theButtonCountsTheDisplays() {
+        #expect(LookbackCopy.sideBySideTitle(isOn: false, displays: 2) == "Show both displays")
+        #expect(LookbackCopy.sideBySideTitle(isOn: false, displays: 3) == "Show all displays")
+        #expect(LookbackCopy.sideBySideTitle(isOn: true, displays: 2) == "Show one display")
+    }
+
+    @Test func aPictureNamesItsDisplayWhenThereAreSeveral() {
+        let frame = ScreenFrame(
+            path: "/p", mediaOffsetMs: 0, shownFromMs: 0, shownToMs: 1, capturedAtMs: Self.start, screenshotId: 1,
+            appName: "Safari", windowTitle: nil)
+        #expect(LookbackCopy.pictureLabel(frame).hasPrefix("Screenshot from Safari — "))
+        #expect(LookbackCopy.pictureLabel(frame, display: "Studio Display")
+            .hasPrefix("Screenshot of Studio Display from Safari — "))
+    }
+
     @Test func theTimeBoxSaysWhatItUnderstood() throws {
         let date = Date(timeIntervalSince1970: Double(Self.start) / 1000)
         #expect(try utc { LookbackCopy.understood("2:10 pm", as: date, timeZone: $0, locale: $1) ?? "" }

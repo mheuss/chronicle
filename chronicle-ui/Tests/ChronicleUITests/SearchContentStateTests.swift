@@ -42,6 +42,25 @@ struct SearchContentStateTests {
         #expect(state == .prompt)
     }
 
+    @Test("a held letter alone asks to keep typing, even with a stale error or a spinner")
+    func heldLetterAloneKeepsTyping() throws {
+        for c in try SearchHoldTests.cases() where c.result == "lone" {
+            for (isLoading, searchError) in [(false, false), (true, false), (false, true)] {
+                let state = SearchPanel.searchContent(
+                    connected: true, queryEmpty: false, isLoading: isLoading,
+                    searchError: searchError, hasResults: false,
+                    heldLone: SearchHold.of(c.typed) == .lone
+                )
+                #expect(state == .keepTyping, "typed: \(c.typed.debugDescription)")
+            }
+        }
+        let disconnected = SearchPanel.searchContent(
+            connected: false, queryEmpty: false, isLoading: false,
+            searchError: false, hasResults: false, heldLone: true
+        )
+        #expect(disconnected == .disconnected)
+    }
+
     @Test("a disconnected daemon shows nothing")
     func disconnectedShowsNothing() {
         let state = SearchPanel.searchContent(

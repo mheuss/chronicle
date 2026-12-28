@@ -12,7 +12,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/007_assistants.sql"),
 ];
 
-/// Configure connection-level PRAGMAs. Call on every new connection.
+/// Configure connection-level PRAGMAs. Call on every new connection that can
+/// write.
 pub(crate) fn setup_connection(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -152,6 +153,43 @@ pub(crate) fn migrate_with(conn: &Connection, migrations: &[&str]) -> Result<()>
     }
 
     Ok(())
+}
+
+/// Notes every statement that `conn` runs from now on.
+#[cfg(test)]
+pub(crate) fn trace(conn: &mut Connection) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let note = std::sync::Arc::clone(&seen);
+    let hook = move |event: TraceEvent<'_>| {
+        if let TraceEvent::Stmt(_, sql) = event {
+            note.lock().unwrap().push(sql.to_owned());
+        }
+    };
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(hook))
+        .unwrap();
+    seen
+}
+
+/// The query plans of the `statements` that read the screenshots or the sound.
+#[cfg(test)]
+pub(crate) fn plans(conn: &Connection, statements: &[String]) -> Vec<String> {
+    let ours = |sql: &&String| {
+        let sql = format!("{sql} ").replace('\n', " ");
+        ["screenshots", "audio_segments"]
+            .iter()
+            .any(|t| sql.contains(&format!("FROM {t} ")) || sql.contains(&format!("JOIN {t} ")))
+    };
+    let mut plans = Vec::new();
+    for sql in statements.iter().filter(ours) {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let mut rows = stmt.raw_query();
+        while let Some(row) = rows.next().unwrap() {
+            plans.push(row.get(3).unwrap());
+        }
+    }
+    plans
 }
 
 #[cfg(test)]

@@ -131,9 +131,17 @@ enum LookbackCopy {
             Date.FormatStyle(date: .abbreviated, time: .standard, locale: locale, timeZone: timeZone).weekday(.wide))
     }
 
-    static func pictureLabel(_ frame: ScreenFrame, timeZone: TimeZone = .current, locale: Locale = .current) -> String {
+    static func sideBySideTitle(isOn: Bool, displays: Int) -> String {
+        if isOn { return "Show one display" }
+        return displays > 2 ? "Show all displays" : "Show both displays"
+    }
+
+    /// `display` is the display's name, when the player shows several.
+    static func pictureLabel(
+        _ frame: ScreenFrame, display: String? = nil, timeZone: TimeZone = .current, locale: Locale = .current
+    ) -> String {
         let time = dateText(frame.capturedAtMs, timeZone: timeZone, locale: locale)
-        return "Screenshot from \([frame.appName, frame.windowTitle, time].compactMap { $0 }.joined(separator: " — "))"
+        return "Screenshot \(display.map { "of \($0) " } ?? "")from \([frame.appName, frame.windowTitle, time].compactMap { $0 }.joined(separator: " — "))"
     }
 
     /// `isRecorded` is nil while that isn't known yet.

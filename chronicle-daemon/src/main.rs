@@ -944,24 +944,18 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::clone(&assist_registry),
         Arc::clone(&assist_lock),
     ));
-    let mut assist_socket = assist::socket::AssistSocket::new(
+    let assist_socket = Arc::new(tokio::sync::Mutex::new(assist::socket::AssistSocket::new(
         socket_path.with_file_name(assist::socket::ASSIST_SOCKET_NAME),
         Arc::clone(&assist_registry),
         Arc::new(assist::protocol::AssistProtocol::new(
             Arc::clone(&assist_registry),
             assist_lock,
-            assist_layer,
+            Arc::clone(&assist_layer),
         )),
         cancel.clone(),
-    );
-    if let Err(e) = assist_socket.startup().await {
-        // A bind or permissions error names the full path, so log only its
-        // cause.
-        let (step, why) = match &e {
-            chronicle_ipc::ServerError::Bind { source, .. } => ("bind", source),
-            chronicle_ipc::ServerError::Permissions { source, .. } => ("permissions", source),
-            chronicle_ipc::ServerError::SecretInstall { source } => ("install", source),
-        };
+    )));
+    if let Err(e) = assist_socket.lock().await.startup().await {
+        let (step, why) = assist::socket::failed_step(&e);
         log::warn!(
             "assist.sock did not open at startup ({step} failed), and the daemon runs on without it: {why}"
         );
@@ -1080,7 +1074,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     .with_permissions(Arc::clone(&permissions_snapshot))
     .with_capture_phase(Arc::clone(&capture_phase_mirror))
     .with_ui_refresh(Arc::clone(&ui_refresh))
-    .with_retention_lock(Arc::clone(&retention_lock));
+    .with_retention_lock(Arc::clone(&retention_lock))
+    .with_assistants(
+        Arc::clone(&assist_registry),
+        Arc::clone(&assist_socket),
+        Arc::clone(&assist_layer),
+    );
     // Next to the socket, so the secret shares the socket's data root (§6).
     let secret_path = socket_path
         .parent()
@@ -1954,7 +1953,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // Stop the IPC server before the capture engine: stop accepting
     // requests and await socket cleanup.
     ipc_server.shutdown().await;
-    assist_socket.shutdown().await;
+    assist_socket.lock().await.shutdown().await;
 
     // Stop the capture runtime (if active) — stops SCStream and joins
     // the store loop for up to `STOP_JOIN_LIMIT`, detaching it if it is still

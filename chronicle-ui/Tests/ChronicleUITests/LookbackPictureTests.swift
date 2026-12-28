@@ -125,6 +125,13 @@ struct LookbackPictureTests {
 
 @Suite("Look-back keys", .watchdog)
 struct LookbackKeyTests {
+    @Test func theFocusLeavesThePanesWhenItsPaneGoesOrOnlyOneIsLeft() {
+        #expect(LookbackView.focusLeavesPanes(focused: "1", shown: ["1"]))
+        #expect(LookbackView.focusLeavesPanes(focused: "2", shown: ["1", "3"]))
+        #expect(!LookbackView.focusLeavesPanes(focused: "2", shown: ["1", "2"]))
+        #expect(!LookbackView.focusLeavesPanes(focused: nil, shown: ["1"]))
+    }
+
     @Test func eachKeyDoesWhatTheTableSays() {
         #expect(LookbackKey.action(for: .space, modifiers: []) == .playOrPause)
         #expect(LookbackKey.action(for: .leftArrow, modifiers: []) == .step(-1))

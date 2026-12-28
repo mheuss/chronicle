@@ -17,7 +17,7 @@ directory is the App Group container
 `StorageConfig::from_env()` resolves it with `data_root`. An absolute
 `CHRONICLE_DATA_DIR` overrides it.
 
-WAL mode is enabled on every connection so the UI can search while the daemon
+Every connection of the pool sets WAL mode. That lets the UI search while the daemon
 writes.
 
 ## Data flow
@@ -106,6 +106,9 @@ chronicle-daemon/crates/storage/src/
 ├── screen_rows.rs     Loads rows for the screen timeline and applies its rules
 ├── screen_timeline.rs  Pure screen rules: recorded time, the picture for a moment, breaks, runs (ADR-027)
 ├── search.rs          Unified FTS5 search across screenshots and audio
+├── assist_reader.rs   Reads for assistants: a read-only connection and time limits
+├── read_text.rs       The text around a time, nearest first, up to a size budget or time limit
+├── line_repeats.rs    Pure rules for which screen lines are repeats
 ├── media.rs           Path allocation, canonicalization, recursive walk, delete
 ├── retention.rs       Batch cleanup, orphan file sweep
 ├── playback_cache.rs  Decoded WAV cache for playback: segments and mixed ranges, a 64 MB cap, wipe, reconcile
@@ -121,19 +124,21 @@ chronicle-daemon/crates/storage/src/
     └── 007_assistants.sql
 ```
 
-`lib.rs` is the public API surface. Every public method is `async` and uses
-`tokio::task::spawn_blocking` to run synchronous rusqlite calls on the blocking
-thread pool.
+`lib.rs` is the public API surface. Every method that reads or writes the database is
+`async`. It uses `tokio::task::spawn_blocking` to run synchronous rusqlite calls on the
+blocking thread pool. The reads behind `assist_reader()` are the exception. They block
+the caller.
 
 The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`,
-`schema`, `playback_cache`, `capture_spans`, `screen_rows`) are all `pub(crate)`.
-Callers interact through the `Storage` struct. Beside `error`, `media`, and
-`models`, three more modules are public. `playback_timeline` and
-`screen_timeline` hold pure rules and no I/O. The daemon reads their types
-for wire replies. `assistants` holds the assistant tables' types and queries.
+`schema`, `playback_cache`, `capture_spans`, `screen_rows`, `assist_reader`,
+`read_text`) are all `pub(crate)`. Callers interact through the `Storage` struct.
+Beside `error`, `media`, and `models`, four more modules are public.
+`playback_timeline`, `screen_timeline` and `line_repeats` hold pure rules and no
+I/O. The daemon reads the types of the first two when it converts a result to a
+wire reply. `assistants` holds the assistant tables' types and queries.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs
-`setup_connection()` on every new connection to set PRAGMAs: `journal_mode=WAL`,
+`setup_connection()` on every new pool connection to set PRAGMAs: `journal_mode=WAL`,
 `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`.
 
 ## How the screen timeline works
@@ -202,14 +207,20 @@ trigger does a delete-then-insert to replace the old entry.
 **Query path (`search::search`):**
 
 1. Split the query into terms. A term is one word or one quoted phrase. A word
-   outside quotes also matches longer words that start with it.
+   outside quotes also matches longer words that start with it. A last word
+   that is one cased letter or one digit waits for a second letter or digit.
+   Search leaves it out until then. If no term with a letter or digit is left,
+   search returns no results and runs no query. To search for a single letter,
+   put it in quotes, such as `"c"`.
 2. Count the terms that have a letter or digit. With two or more, look for "words
    together" matches first. In those, the counted terms are side by side in typed
    order. Only the last can be partly typed. The other words must still match,
    in any place. A quoted phrase with no letter or digit is ignored. If there are any
    "words together" matches, "words apart" matches fill the rest of the page. If
    there are none, or fewer than two terms count, run the plain "all words" query
-   and return one list with no sections.
+   and return one list with no sections. The "all words" and "words apart"
+   queries leave out repeated terms, and prefix terms that another term implies.
+   That changes no rows. Snippets and ranks can change.
 3. For each of these queries, read the ids newest first. Screenshots are read by row id.
    Audio is sorted by `start_timestamp` because a leftover segment can be saved
    long after it started. Merge the two by time.
@@ -233,9 +244,13 @@ Updating the text of an old row is safe because the row keeps its id.
 
 **Limits:**
 
-- A one-letter word is slow. FTS5 builds the whole match list for a prefix
-  before it returns a row. A pasted paragraph of about 100 words can take seconds.
-  CHR-241 tracks both.
+- A one-letter last word waits for a second letter or digit. A one-letter word
+  before other words can still match as a prefix and be slow. `c plan` is one
+  example. FTS5 builds the whole match list for a prefix before it returns a row.
+  One character from a script without upper and lower case can be slow too.
+  Chinese is one example.
+- A pasted paragraph with many one- and two-letter words can take a second or
+  two.
 - A rare symbol can put a result under the wrong header or list one that should not
   match. A circled letter is one example.
 - After the clock is set back, new screenshots have earlier times but still list
@@ -248,6 +263,106 @@ Updating the text of an old row is safe because the row keeps its id.
 **Snippets:** Generated by `snippet(fts_table, -1, '<b>', '</b>', '...', 32)`.
 The caller gets an HTML-ish string with bold markers around matched terms and
 ellipsis for context trimming.
+
+## How reads for assistants work
+
+`Storage::assist_reader()` gives an `AssistReader` with two reads. `search` finds
+matches in a time range. `read_text` gives the screen text and transcripts around a
+time. Both calls block, so run them away from the async workers.
+
+**The connection:** both reads share one read-only connection that is not in the pool.
+It is opened at the first read. One read runs at a time, in one transaction. A read
+stops after 5 seconds with `TooSlow`. SQLite checks the clock as it works. `read_text`
+also checks it between moments and inside them. After 4 seconds it takes no more moments
+and returns what it has.
+
+**What the caller passes:** the earliest time that may be read, a budget, and a function
+that gives the size of one item. It also passes the number of attempts after which sound
+without a transcript is given up, and the time between two pictures. The sizes of all
+items never add up to more than the budget. A bad request is refused before the earliest
+time is applied. No read goes past the present.
+
+**`search`:** one list, newest first, with plain snippets. A sound's time is its start. It
+finds the same words as the app's search, except that it doesn't wait for a second
+letter or digit. A last word of one letter or digit, not in closed quotes, is searched
+as a prefix. It uses the same 10-minute blocks and the same merge. It has no sections.
+A block always gives its newest match. The range becomes a range of row ids for
+screenshots. Each row's own time is checked too. `next_offset` is set when
+more matches exist. A snippet marks nothing. It looks for at most 5 terms and takes the
+longest first. The time to build a snippet grows fast with the number of terms.
+
+**`read_text`:** starts at `at_ms`. It takes the nearest moment on either side. It stops
+when the next one doesn't fit or the 4 seconds are over. A moment is everything with the
+same millisecond. A still screen stores no new pictures. So `read_text` also reads the
+picture that stood on each display at `at_ms`. It does the same for the start of the range.
+`captured_ms` says when such a picture was captured.
+
+**A first moment that is too large:** its texts are shortened until it fits. The text with
+the most bytes loses its last line. A text of one line loses at most half of its characters
+at a time. `text_cut` marks each item that lost text. When one character of each text is
+still too much, the read returns `BudgetTooSmall`.
+
+**Repeated lines (`line_repeats.rs`):** a picture gives nothing only if its lines already
+stood on screen as one unbroken block. The exception is a half-typed line, as below. Each
+new picture is lined up with pictures that were already taken, the way a text diff does it.
+A run of lines is left out when two things are true. It matches one of those pictures
+without a gap. It was also gone from that place for at most a minute. When one run starts
+right after another, its first line is given.
+
+A new picture is first compared with the nearest one of its display. If at least half of
+the lines of the larger of the two match, all pictures of that display count. Otherwise
+only the ones with the same app and title do. So a title that changes by itself gives
+nothing again. The same is true for a window that comes back unchanged. A window that was
+not taken before is compared with all pictures of the display.
+
+Each run of new lines comes with the line above it, even when that one is a repeat. "…"
+marks lines that are left out after a run. A half-typed line of 10 or more letters and
+digits is replaced by its longer version. It can stay when it was taken first and the
+longer version is a repeat itself. A number that got longer is a new value. Both lines are
+given. A half-typed line can still show as the line above a new one.
+
+**Asking for the rest:** `covered` is the stretch that was read. When `before` or `after` is
+true, ask again from that edge of `covered`.
+
+**`not_ready`** counts the rows in `covered` that still wait for text. Rows that were given
+up or that finished without text are not counted. `read_text` also looks at the pictures
+that stood on a display at `at_ms` and at the start of the range. One that still waits is
+counted when that time is in `covered`, even if it was captured before `covered`. Don't add
+up the counts of several replies. Two of them can count the same picture. Sound on its last
+attempt is not counted while it is being transcribed. The picture count names its index.
+Without it, SQLite reads every picture of the range.
+
+**Limits:**
+
+- Near the present, up to about the last 30 seconds of sound can be missing. Nothing in the
+  reply shows it. A sound segment gets its row only when it ends, after up to 30 seconds
+  (`AudioConfig::segment_duration_secs`). To get it, ask again later from about 30 seconds
+  before the end of `covered`. Items can then come twice. The row can come much later after
+  sleep or when the microphone stops by itself. Asking again this way doesn't catch that.
+- Take a first moment that is far over the budget and has a text of about 20,000 lines. It
+  ends as `TooSlow`. Cutting it line by line takes over 5 seconds.
+- A capture span that opened at the moment of the read can look like one that a crash left,
+  for that one reply.
+- A value that changes and is back within a minute may not be given again. When lines only
+  disappear at the top or the bottom of a screen, the reply does not show it. When a value
+  keeps flipping, the last state given may not be the last one on screen. A read with
+  `at_ms` at the moment in question gives the whole screen, unless the item is marked as cut.
+  A line that was still being typed can be missing there too. Its longer version is then in
+  a later item.
+- Say a window comes back right after a different screen. It gives nothing if it looks as
+  it did when it was last in front. This holds even if the pictures in between showed
+  another state.
+- When text recognition reads the parts of a screen in another order, the moved lines are
+  given again.
+- `search` finds a screen only by its capture time. A still screen that was captured
+  before the range is not found.
+- A screen captured before the earliest time is left out, even if it was still on
+  display.
+- After the clock was set back, the list of a search can be out of time order. A block may
+  then not give its newest match.
+- Text that arrives late can shift the list between two pages of a search. A match can
+  then come twice or be skipped. After the clock was set back, a cleanup can shift it
+  too.
 
 ## How to add a new column
 
