@@ -17,17 +17,20 @@ use r2d2_sqlite::SqliteConnectionManager;
 
 use crate::media::{MediaManager, MediaTotal, StaleOnDrop};
 
+pub(crate) mod assist_reader;
 pub mod assistants;
 pub(crate) mod audio;
 pub(crate) mod capture_spans;
 /// Error types for storage operations.
 pub mod error;
 pub(crate) mod files;
+pub mod line_repeats;
 pub mod media;
 /// Data models, configuration, and query types.
 pub mod models;
 pub(crate) mod playback_cache;
 pub mod playback_timeline;
+pub(crate) mod read_text;
 pub(crate) mod retention;
 pub(crate) mod schema;
 pub(crate) mod screen_rows;
@@ -35,6 +38,10 @@ pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
 
+pub use assist_reader::{
+    AssistError, AssistItem, AssistOutput, AssistReader, AssistScope, AssistSearch, AssistSource,
+    AssistText, NotReady, Rest,
+};
 pub use assistants::{
     AssistPruneStats, AssistantRow, CommitOutcome, NewReadLogEntry, ReadLogEntry,
 };
@@ -68,6 +75,9 @@ const MEDIA_BYTES_KEY: &str = "media_bytes";
 
 /// SQLite-backed storage engine for screenshots, audio, and full-text search.
 pub struct Storage {
+    /// Before the pool, so that it closes first. SQLite clears the write log
+    /// only when the last connection to close can write.
+    assist: AssistReader,
     pub(crate) pool: Pool<SqliteConnectionManager>,
     pub(crate) base_dir: PathBuf,
     media_mgr: MediaManager,
@@ -188,13 +198,16 @@ impl Storage {
         let base_dir = config.base_dir;
         let media_mgr = MediaManager::new(base_dir.clone())?;
         let playback = Arc::new(playback_cache::PlaybackCache::new(media_mgr.clone()));
+        let open_spans = Arc::default();
+        let assist = AssistReader::new(base_dir.join("chronicle.db"), Arc::clone(&open_spans));
         Ok(Self {
             pool,
             base_dir,
             media_mgr,
             media_total: Arc::default(),
             playback,
-            open_spans: Arc::default(),
+            open_spans,
+            assist,
             metadata_failure_logged: Arc::default(),
         })
     }
@@ -632,6 +645,11 @@ impl Storage {
             search::search(&conn, &query, &filter, limit, offset)
         })
         .await?
+    }
+
+    /// Reads for assistants. They use none of the pool's connections.
+    pub fn assist_reader(&self) -> &AssistReader {
+        &self.assist
     }
 
     // --- Playback operations ---

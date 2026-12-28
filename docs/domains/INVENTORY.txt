@@ -22,12 +22,14 @@ chronicle-daemon/crates/ipc/src/lib.rs
 chronicle-daemon/crates/ipc/src/retention.rs
 chronicle-daemon/crates/ipc/src/server.rs
 chronicle-daemon/crates/ocr/src/lib.rs
+chronicle-daemon/crates/storage/src/assist_reader.rs
 chronicle-daemon/crates/storage/src/assistants.rs
 chronicle-daemon/crates/storage/src/audio.rs
 chronicle-daemon/crates/storage/src/capture_spans.rs
 chronicle-daemon/crates/storage/src/error.rs
 chronicle-daemon/crates/storage/src/files.rs
 chronicle-daemon/crates/storage/src/lib.rs
+chronicle-daemon/crates/storage/src/line_repeats.rs
 chronicle-daemon/crates/storage/src/media.rs
 chronicle-daemon/crates/storage/src/migrations/001_initial_schema.sql
 chronicle-daemon/crates/storage/src/migrations/002_path_indexes.sql
@@ -39,6 +41,7 @@ chronicle-daemon/crates/storage/src/migrations/007_assistants.sql
 chronicle-daemon/crates/storage/src/models.rs
 chronicle-daemon/crates/storage/src/playback_cache.rs
 chronicle-daemon/crates/storage/src/playback_timeline.rs
+chronicle-daemon/crates/storage/src/read_text.rs
 chronicle-daemon/crates/storage/src/retention.rs
 chronicle-daemon/crates/storage/src/schema.rs
 chronicle-daemon/crates/storage/src/screen_rows.rs
