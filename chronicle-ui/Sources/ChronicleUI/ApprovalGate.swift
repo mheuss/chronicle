@@ -2,7 +2,7 @@
 import Foundation
 import LocalAuthentication
 
-/// The assistant requests that the approval path and the tab send. Tests use a fake.
+/// The assistant requests, behind a protocol so tests can use a fake.
 @MainActor
 protocol AssistantDaemonClient: AnyObject {
     func assistantAdd(name: String, limits: AssistantLimits) async throws -> AssistantAddReply
