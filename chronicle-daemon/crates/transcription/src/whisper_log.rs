@@ -558,11 +558,13 @@ mod tests {
         );
         assert_eq!(
             crate::test_log::matching(&lines, Level::Debug, "e1").len(),
-            1
+            1,
+            "{lines:#?}"
         );
         assert_eq!(
             crate::test_log::matching(&lines, Level::Debug, "w1").len(),
-            1
+            1,
+            "{lines:#?}"
         );
         let next = crate::test_log::matching(&lines, Level::Warn, "next");
         assert_eq!(
@@ -615,6 +617,7 @@ mod tests {
         assert_eq!(cut("abc", 1), "a");
         assert_eq!(cut("é", 1), "");
     }
+
     #[test]
     fn the_cause_survives_a_warn_burst_before_the_error() {
         let mut capture = Capture::default();
