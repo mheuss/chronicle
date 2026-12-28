@@ -150,9 +150,8 @@ final class LookbackModel {
     @ObservationIgnored private let now: @MainActor () -> Date
 
     @ObservationIgnored private var clock = LookbackClock(positionMs: 0)
-    /// The display last opened, clicked, focused, stepped through, or kept when side
-    /// by side was turned off. Side by side, another can be in view from when this one
-    /// has nothing recorded nearby until it is recorded again.
+    /// The display last opened, clicked, focused, stepped through, or kept on leaving side by side.
+    /// Side by side, another can be in view after this one has nothing nearby, until it is recorded again.
     @ObservationIgnored private var chosen: String?
     /// The display of the last opening. It keeps its pane until the next move.
     @ObservationIgnored private var opened: String?
@@ -832,7 +831,7 @@ final class LookbackModel {
 
     // MARK: Displays
 
-    /// Shows several displays, at most four, or only the one in view.
+    /// Shows several displays, at most `maxPanes`, or only the one in view.
     func setSideBySide(_ on: Bool) {
         guard isAtATime, on != isSideBySide else { return }
         isSideBySide = on
