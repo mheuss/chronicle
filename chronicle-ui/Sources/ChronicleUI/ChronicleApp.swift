@@ -10,6 +10,7 @@ struct ChronicleApp: App {
     @State private var searchFilter = SearchFilterState()
     @State private var lookback = LookbackRequests()
     @State private var lookbackMemory = LookbackMemory()
+    @State private var textFetches = TextFetchGate()
     @State private var background: BackgroundService
     @State private var onboarding: OnboardingWindowController
 
@@ -87,6 +88,7 @@ struct ChronicleApp: App {
             if let ref {
                 TranscriptDetailView(ref: ref)
                     .environment(connection)
+                    .environment(textFetches)
                     .frame(minWidth: 480, minHeight: 320)
             }
         }

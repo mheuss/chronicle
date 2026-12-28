@@ -8,7 +8,7 @@ use std::path::Path;
 
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
 
-use crate::{AudioError, Result, SAMPLE_RATE};
+use crate::{AudioError, CHANNEL_COUNT, Result, SAMPLE_RATE};
 
 /// 20ms frame at 48kHz.
 const FRAME_SIZE: usize = 960;
@@ -19,25 +19,23 @@ const MAX_PACKET_SIZE: usize = 4000;
 /// Serial number for the single logical bitstream.
 const STREAM_SERIAL: u32 = 1;
 
-/// Encodes raw f32 PCM samples to Ogg/Opus files.
+/// Encodes mono f32 PCM samples to Ogg/Opus files.
 ///
 /// Always operates at 48kHz (Opus native rate). The sample rate
 /// parameter is not configurable — Opus internally resamples if
 /// the input differs, but we standardize on 48kHz throughout.
 pub struct OggOpusEncoder {
-    channels: u8,
     bitrate: u32,
     application: opus::Application,
 }
 
 impl OggOpusEncoder {
-    /// Create a new encoder with the given channel count, bitrate, and application mode.
+    /// Create a mono encoder with the given bitrate and application mode.
     ///
     /// Use `opus::Application::Voip` for speech (microphone) and
     /// `opus::Application::Audio` for general audio (system audio).
-    pub fn new(channels: u8, bitrate: u32, application: opus::Application) -> Self {
+    pub fn new(bitrate: u32, application: opus::Application) -> Self {
         Self {
-            channels,
             bitrate,
             application,
         }
@@ -57,21 +55,11 @@ impl OggOpusEncoder {
 
     /// Encode f32 PCM samples and write Ogg/Opus data to the given writer.
     fn encode_to_writer<W: Write>(&self, samples: &[f32], writer: W) -> Result<()> {
-        let channels = match self.channels {
-            1 => opus::Channels::Mono,
-            2 => opus::Channels::Stereo,
-            n => {
-                return Err(AudioError::Encoding(format!(
-                    "unsupported channel count: {n}"
-                )));
-            }
-        };
-
-        let mut opus_enc = opus::Encoder::new(SAMPLE_RATE, channels, self.application)
+        let mut opus_enc = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, self.application)
             .map_err(|e| AudioError::Encoding(format!("opus encoder create: {e}")))?;
 
         // Query the encoder's lookahead for RFC 7845 pre-skip.
-        let pre_skip = opus_enc.get_lookahead().map(|v| v as u16).unwrap_or(0);
+        let pre_skip = pre_skip_from(opus_enc.get_lookahead())?;
 
         opus_enc
             .set_bitrate(opus::Bitrate::Bits(self.bitrate as i32))
@@ -89,39 +77,40 @@ impl OggOpusEncoder {
         pw.write_packet(opus_tags, STREAM_SERIAL, PacketWriteEndInfo::EndPage, 0)
             .map_err(|e| AudioError::Encoding(format!("write opus tags: {e}")))?;
 
-        // Encode audio frames.
+        if samples.is_empty() {
+            return Ok(());
+        }
+
+        // The input ends with at least one lookahead of zeros. This lets the
+        // encoder's delayed tail come out.
         let total_samples = samples.len();
-        let num_full_frames = total_samples / FRAME_SIZE;
-        let remaining = total_samples % FRAME_SIZE;
-        let total_frames = if remaining > 0 {
-            num_full_frames + 1
-        } else {
-            num_full_frames
-        };
+        let pre_skip = usize::from(pre_skip);
+        let total_frames = (total_samples + pre_skip).div_ceil(FRAME_SIZE);
 
         let mut encoded_buf = vec![0u8; MAX_PACKET_SIZE];
-        // RFC 7845 Section 4: initial granule position includes pre-skip.
-        let mut granule_pos: u64 = pre_skip as u64;
+        let mut frame = vec![0.0f32; FRAME_SIZE];
 
         for frame_idx in 0..total_frames {
             let is_last = frame_idx + 1 == total_frames;
             let offset = frame_idx * FRAME_SIZE;
 
-            // Build the frame, padding the last one with silence if needed.
-            let frame: Vec<f32> = if offset + FRAME_SIZE <= total_samples {
-                samples[offset..offset + FRAME_SIZE].to_vec()
-            } else {
-                let mut padded = vec![0.0f32; FRAME_SIZE];
-                let available = total_samples - offset;
-                padded[..available].copy_from_slice(&samples[offset..]);
-                padded
-            };
+            frame.fill(0.0);
+            if offset < total_samples {
+                let end = (offset + FRAME_SIZE).min(total_samples);
+                frame[..end - offset].copy_from_slice(&samples[offset..end]);
+            }
 
             let encoded_len = opus_enc
                 .encode_float(&frame, &mut encoded_buf)
                 .map_err(|e| AudioError::Encoding(format!("encode frame {frame_idx}: {e}")))?;
 
-            granule_pos += FRAME_SIZE as u64;
+            // RFC 7845 section 4: granules count decoded samples, pre-skip
+            // included. The last counts only pre-skip and real samples, trimming the padding.
+            let granule_pos = if is_last {
+                (pre_skip + total_samples) as u64
+            } else {
+                ((frame_idx + 1) * FRAME_SIZE) as u64
+            };
 
             let end_info = if is_last {
                 PacketWriteEndInfo::EndStream
@@ -146,7 +135,7 @@ impl OggOpusEncoder {
         let mut head = Vec::with_capacity(19);
         head.extend_from_slice(b"OpusHead"); // Magic signature
         head.push(1); // Version
-        head.push(self.channels); // Channel count
+        head.push(CHANNEL_COUNT as u8); // Channel count
         head.extend_from_slice(&pre_skip.to_le_bytes()); // Pre-skip (encoder lookahead)
         head.extend_from_slice(&SAMPLE_RATE.to_le_bytes()); // Input sample rate
         head.extend_from_slice(&0u16.to_le_bytes()); // Output gain
@@ -166,12 +155,30 @@ impl OggOpusEncoder {
     }
 }
 
+/// The encoder's lookahead as an RFC 7845 pre-skip.
+fn pre_skip_from<E: std::fmt::Display>(lookahead: std::result::Result<i32, E>) -> Result<u16> {
+    let value = lookahead.map_err(|e| AudioError::Encoding(format!("get lookahead: {e}")))?;
+    u16::try_from(value)
+        .map_err(|_| AudioError::Encoding(format!("lookahead out of range: {value}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn make_silence(num_samples: usize) -> Vec<f32> {
         vec![0.0_f32; num_samples]
+    }
+
+    #[test]
+    fn a_failed_or_out_of_range_lookahead_is_an_encoding_error() {
+        assert_eq!(pre_skip_from::<&str>(Ok(312)).unwrap(), 312);
+        for bad in [Err("no lookahead"), Ok(-1), Ok(i32::from(u16::MAX) + 1)] {
+            assert!(
+                matches!(pre_skip_from(bad), Err(AudioError::Encoding(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     fn make_tone(num_samples: usize, freq_hz: f32, sample_rate: f32) -> Vec<f32> {
@@ -187,7 +194,7 @@ mod tests {
     fn encode_silence_produces_valid_ogg_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("silence.opus");
-        let encoder = OggOpusEncoder::new(1, 64_000, opus::Application::Voip);
+        let encoder = OggOpusEncoder::new(64_000, opus::Application::Voip);
         let samples = make_silence(48_000); // 1 second
 
         encoder.encode_to_file(&samples, &path).unwrap();
@@ -206,7 +213,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let silence_path = dir.path().join("silence.opus");
         let tone_path = dir.path().join("tone.opus");
-        let encoder = OggOpusEncoder::new(1, 64_000, opus::Application::Voip);
+        let encoder = OggOpusEncoder::new(64_000, opus::Application::Voip);
 
         let silence = make_silence(48_000);
         let tone = make_tone(48_000, 440.0, 48_000.0);
@@ -227,7 +234,7 @@ mod tests {
     fn encode_decode_round_trip_preserves_sample_count() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("round_trip.opus");
-        let encoder = OggOpusEncoder::new(1, 64_000, opus::Application::Voip);
+        let encoder = OggOpusEncoder::new(64_000, opus::Application::Voip);
         let samples = make_silence(48_000); // 1 second = 50 frames of 960
 
         encoder.encode_to_file(&samples, &path).unwrap();
@@ -242,10 +249,11 @@ mod tests {
             packet_count += 1;
         }
 
-        // 2 header packets (OpusHead + OpusTags) + 50 audio packets
+        // 2 header packets (OpusHead + OpusTags) + 51 audio packets: 50 frames
+        // of audio and one more for the encoder's 312-sample tail.
         assert_eq!(
-            packet_count, 52,
-            "expected 2 header packets + 50 audio packets, got {packet_count}"
+            packet_count, 53,
+            "expected 2 header packets + 51 audio packets, got {packet_count}"
         );
     }
 
@@ -253,7 +261,7 @@ mod tests {
     fn encode_short_segment_works() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("short.opus");
-        let encoder = OggOpusEncoder::new(1, 64_000, opus::Application::Voip);
+        let encoder = OggOpusEncoder::new(64_000, opus::Application::Voip);
         let samples = make_silence(500); // less than one frame
 
         encoder.encode_to_file(&samples, &path).unwrap();

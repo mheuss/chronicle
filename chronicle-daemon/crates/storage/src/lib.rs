@@ -3,6 +3,11 @@
 //! SQLite database with FTS5 full-text search indexes for OCR text and
 //! audio transcripts. Manages on-disk media files (screenshots, audio).
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "the guard covers the daemon only; a library crate limits its own per-item lines (ADR-029)"
+)]
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,6 +17,7 @@ use r2d2_sqlite::SqliteConnectionManager;
 
 use crate::media::{MediaManager, MediaTotal, StaleOnDrop};
 
+pub mod assistants;
 pub(crate) mod audio;
 pub(crate) mod capture_spans;
 /// Error types for storage operations.
@@ -29,6 +35,9 @@ pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
 
+pub use assistants::{
+    AssistPruneStats, AssistantRow, CommitOutcome, NewReadLogEntry, ReadLogEntry,
+};
 pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
 pub use models::{
@@ -67,6 +76,69 @@ pub struct Storage {
     /// Rows of `capture_spans` this process has open. A row a crash left open
     /// is not one of them.
     open_spans: Arc<Mutex<HashSet<i64>>>,
+    /// A db, WAL or SHM metadata failure was logged, and no `status` call has
+    /// read all three since.
+    metadata_failure_logged: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The database file's size and its WAL and SHM sidecars' sizes, with the
+/// first failed read and the file it names. A missing sidecar is normal.
+fn db_file_sizes(
+    db_path: &std::path::Path,
+) -> (u64, u64, u64, Option<(&'static str, std::io::Error)>) {
+    let mut failure: Option<(&'static str, std::io::Error)> = None;
+    let db_size_bytes = match std::fs::metadata(db_path) {
+        Ok(m) => m.len(),
+        Err(e) => {
+            failure.get_or_insert(("database", e));
+            0
+        }
+    };
+    let wal_size = match std::fs::metadata(db_path.with_extension("db-wal")) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            failure.get_or_insert(("WAL", e));
+            0
+        }
+        Err(_) => 0,
+    };
+    let shm_size = match std::fs::metadata(db_path.with_extension("db-shm")) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            failure.get_or_insert(("SHM", e));
+            0
+        }
+        Err(_) => 0,
+    };
+    (db_size_bytes, wal_size, shm_size, failure)
+}
+
+/// Logs a metadata failure unless one is logged already, and the recovery once
+/// every read works. Returns whether it logged.
+fn note_metadata(
+    logged: &std::sync::atomic::AtomicBool,
+    failure: Option<(&str, &std::io::Error)>,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    match failure {
+        Some((file, e)) => {
+            let first = !logged.swap(true, Ordering::Relaxed);
+            if first {
+                log::warn!(
+                    "failed to read {file} file metadata: {e}; later failures aren't logged \
+                     until every read works"
+                );
+            }
+            first
+        }
+        None => {
+            let was = logged.swap(false, Ordering::Relaxed);
+            if was {
+                log::info!("database, WAL and SHM metadata reads again");
+            }
+            was
+        }
+    }
 }
 
 impl Storage {
@@ -123,6 +195,7 @@ impl Storage {
             media_total: Arc::default(),
             playback,
             open_spans: Arc::default(),
+            metadata_failure_logged: Arc::default(),
         })
     }
 
@@ -599,6 +672,128 @@ impl Storage {
         tokio::task::spawn_blocking(move || cache.wipe()).await?
     }
 
+    // --- Assistant operations ---
+
+    /// Store a new assistant and return its id. A token hash that is already
+    /// stored is refused.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_assistant(
+        &self,
+        name: &str,
+        token_hash: [u8; 32],
+        added_at_ms: i64,
+        max_age_days: Option<u32>,
+        screen: bool,
+        audio: bool,
+        allow_locked: bool,
+    ) -> Result<i64> {
+        let pool = self.pool.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::insert(
+                &conn,
+                &name,
+                &token_hash,
+                added_at_ms,
+                max_age_days,
+                screen,
+                audio,
+                allow_locked,
+            )
+        })
+        .await?
+    }
+
+    /// Store new limits for an assistant. False when no assistant on the list
+    /// has this id.
+    pub async fn set_assistant_limits(
+        &self,
+        id: i64,
+        max_age_days: Option<u32>,
+        screen: bool,
+        audio: bool,
+        allow_locked: bool,
+    ) -> Result<bool> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::set_limits(&conn, id, max_age_days, screen, audio, allow_locked)
+        })
+        .await?
+    }
+
+    /// Store `at_ms` as an assistant's renewal time. False when no assistant on
+    /// the list has this id.
+    pub async fn renew_assistant(&self, id: i64, at_ms: i64) -> Result<bool> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::renew(&conn, id, at_ms)
+        })
+        .await?
+    }
+
+    /// Mark an assistant removed at `at_ms`. False when no assistant on the
+    /// list has this id.
+    pub async fn remove_assistant(&self, id: i64, at_ms: i64) -> Result<bool> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::remove(&conn, id, at_ms)
+        })
+        .await?
+    }
+
+    /// Every stored assistant, removed ones included, in id order.
+    pub async fn load_assistants(&self) -> Result<Vec<AssistantRow>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::load(&conn)
+        })
+        .await?
+    }
+
+    /// Log a read and store its time as the assistant's last use, in one
+    /// transaction. [`CommitOutcome::Gone`] when no assistant on the list has
+    /// the entry's id, and then nothing is written.
+    pub async fn commit_read(&self, entry: NewReadLogEntry) -> Result<CommitOutcome> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::commit_read(&conn, &entry)
+        })
+        .await?
+    }
+
+    /// The tokens of an assistant's logged reads at or after `since_ms`.
+    pub async fn read_tokens_since(&self, assistant_id: i64, since_ms: i64) -> Result<u64> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::read_tokens_since(&conn, assistant_id, since_ms)
+        })
+        .await?
+    }
+
+    /// Up to `limit` read-log entries, newest first, and never more than 200.
+    /// `assistant_id` keeps one assistant's entries. `before` is the
+    /// `(at_ms, id)` of the last entry on the previous page.
+    pub async fn read_log_page(
+        &self,
+        assistant_id: Option<i64>,
+        before: Option<(i64, i64)>,
+        limit: u32,
+    ) -> Result<Vec<ReadLogEntry>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            assistants::read_log_page(&conn, assistant_id, before, limit)
+        })
+        .await?
+    }
+
     // --- Retention operations ---
 
     /// The configured retention, parsed. `Storage::run_cleanup_interruptible`
@@ -750,6 +945,19 @@ impl Storage {
         .await?
     }
 
+    /// Prune read-log entries older than the retention cutoff, but none at or
+    /// after `day_start_ms`. Then delete the removed assistants that have no
+    /// entries left, and return their ids. Keeping everything, or an invalid
+    /// setting, prunes nothing.
+    pub async fn prune_assist(&self, now_ms: i64, day_start_ms: i64) -> Result<AssistPruneStats> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            retention::prune_assist(&conn, now_ms, day_start_ms)
+        })
+        .await?
+    }
+
     // --- Status operations ---
 
     /// Walk the media folders and correct the disk use that
@@ -806,6 +1014,7 @@ impl Storage {
         let media_bytes = self.media_bytes().await?;
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
+        let metadata_failure_logged = Arc::clone(&self.metadata_failure_logged);
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
 
@@ -840,29 +1049,11 @@ impl Storage {
 
             // DB file size (include WAL and SHM sidecars)
             let db_path = media_mgr.base_dir().join("chronicle.db");
-            let db_size_bytes = match std::fs::metadata(&db_path) {
-                Ok(m) => m.len(),
-                Err(e) => {
-                    log::warn!("failed to read db metadata at {}: {}", db_path.display(), e);
-                    0
-                }
-            };
-            let wal_size = match std::fs::metadata(db_path.with_extension("db-wal")) {
-                Ok(m) => m.len(),
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    log::warn!("failed to read WAL metadata: {}", e);
-                    0
-                }
-                Err(_) => 0, // WAL file not existing is normal
-            };
-            let shm_size = match std::fs::metadata(db_path.with_extension("db-shm")) {
-                Ok(m) => m.len(),
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    log::warn!("failed to read SHM metadata: {}", e);
-                    0
-                }
-                Err(_) => 0,
-            };
+            let (db_size_bytes, wal_size, shm_size, failure) = db_file_sizes(&db_path);
+            note_metadata(
+                &metadata_failure_logged,
+                failure.as_ref().map(|(file, e)| (*file, e)),
+            );
             let db_size_bytes = db_size_bytes + wal_size + shm_size;
 
             let total_disk_usage_bytes = db_size_bytes.saturating_add(media_bytes);
@@ -967,6 +1158,40 @@ mod tests {
     use super::*;
     use crate::screen_timeline::EndReason;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_missing_database_file_names_the_database() {
+        let dir = tempdir().unwrap();
+        let (db_size, _, _, failure) = db_file_sizes(&dir.path().join("chronicle.db"));
+        assert_eq!(db_size, 0);
+        assert_eq!(failure.map(|(file, _)| file), Some("database"));
+    }
+
+    #[test]
+    fn a_failed_sidecar_read_names_its_file() {
+        for (ext, label) in [("db-wal", "WAL"), ("db-shm", "SHM")] {
+            let dir = tempdir().unwrap();
+            let db = dir.path().join("chronicle.db");
+            std::fs::write(&db, b"x").unwrap();
+            // A link to itself fails to read with a loop error, not NotFound.
+            let side = db.with_extension(ext);
+            std::os::unix::fs::symlink(&side, &side).unwrap();
+            let (db_size, _, _, failure) = db_file_sizes(&db);
+            assert_eq!(db_size, 1);
+            assert_eq!(failure.map(|(file, _)| file), Some(label));
+        }
+    }
+
+    #[test]
+    fn metadata_failures_log_once_until_a_read_works() {
+        let logged = std::sync::atomic::AtomicBool::new(false);
+        let e = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(note_metadata(&logged, Some(("WAL", &e()))));
+        assert!(!note_metadata(&logged, Some(("WAL", &e()))));
+        assert!(note_metadata(&logged, None));
+        assert!(!note_metadata(&logged, None));
+        assert!(note_metadata(&logged, Some(("WAL", &e()))));
+    }
 
     fn span_write(id: Option<i64>, end: i64, reason: Option<EndReason>) -> SpanWrite {
         SpanWrite {

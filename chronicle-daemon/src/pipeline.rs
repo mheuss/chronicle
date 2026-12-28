@@ -12,10 +12,58 @@ use chronicle_capture::{CapturedFrame, encode_heif};
 use chronicle_storage::{AudioSegmentMetadata, ScreenshotMetadata, Storage};
 use tokio::sync::mpsc;
 
+use crate::limited_log::LimitedLog;
 use crate::ocr_worker::{OcrClient, OcrFailure, Reply};
 use crate::pipeline::sinks::LiveOcr;
 
 const HEIF_QUALITY: f64 = 0.65;
+
+/// Limiters for the capture path's per-frame and per-segment lines (ADR-029).
+pub struct PipelineLogs {
+    frame: LimitedLog,
+    staged_delete: LimitedLog,
+    ocr_full: LimitedLog,
+    ocr_closed: LimitedLog,
+    audio_store: LimitedLog,
+    transcription_full: LimitedLog,
+}
+
+impl Default for PipelineLogs {
+    fn default() -> Self {
+        Self {
+            frame: LimitedLog::new(module_path!()),
+            staged_delete: LimitedLog::new(module_path!()),
+            ocr_full: LimitedLog::new(module_path!()),
+            ocr_closed: LimitedLog::new(module_path!()),
+            audio_store: LimitedLog::new(module_path!()),
+            transcription_full: LimitedLog::new(module_path!()),
+        }
+    }
+}
+
+/// A failure's cause for a log line. A storage error's own text can hold a path.
+fn cause(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<chronicle_storage::StorageError>() {
+        Some(storage) => storage.for_log(),
+        None => e.to_string(),
+    }
+}
+
+/// Logs one frame's outcome through the frame limiter.
+fn note_frame(logs: &PipelineLogs, display_id: u32, timestamp: i64, result: &anyhow::Result<()>) {
+    match result {
+        Ok(()) => logs
+            .frame
+            .recovered(format_args!("frames are stored again")),
+        Err(e) => logs.frame.failed(
+            log::Level::Error,
+            format_args!(
+                "Failed to process frame (display={display_id}, ts={timestamp}): {}",
+                cause(e)
+            ),
+        ),
+    }
+}
 
 /// Receive captured frames, encode to HEIF, store metadata in the database,
 /// and forward (row_id, image_path) to the OCR task.
@@ -33,31 +81,30 @@ pub async fn capture_store_loop<M>(
     use std::sync::atomic::Ordering;
 
     while let Some(frame) = frame_rx.recv().await {
-        if let Err(e) = process_frame(
+        let result = process_frame(
             &storage,
             &frame,
             ocr.as_ref(),
             meta.as_ref(),
             counters.as_ref(),
         )
-        .await
-        {
+        .await;
+        if result.is_err() {
             // Counted here so every `process_frame` failure edge
             // (allocate_path, encode_heif, harden_file, DB insert) is
             // reflected in `capture.frames_failed`, not just the DB path.
             counters.frames_failed.fetch_add(1, Ordering::Relaxed);
-            log::error!(
-                "Failed to process frame (display={}, ts={}): {e}",
-                frame.display_id,
-                frame.timestamp
-            );
         }
+        note_frame(&counters.logs, frame.display_id, frame.timestamp, &result);
     }
     #[cfg(debug_assertions)]
     if crate::fault_hook::take(crate::fault_hook::HANG_STOP_JOIN) {
         std::future::pending::<()>().await;
     }
-    log::info!("Capture→store loop exiting (frame channel closed)");
+    #[expect(clippy::disallowed_macros, reason = "once per loop end")]
+    {
+        log::info!("Capture→store loop exiting (frame channel closed)");
+    }
 }
 
 async fn process_frame<M>(
@@ -85,11 +132,18 @@ where
 
     // Harden file permissions (encode_heif writes directly, bypassing MediaManager)
     if let Err(e) = storage.media_manager().harden_file(&image_path) {
-        if let Err(del_err) = storage.media_manager().delete_file(&image_path) {
-            log::error!(
-                "failed to harden {} and cleanup also failed: {del_err}",
-                image_path.display()
-            );
+        match storage.media_manager().delete_file(&image_path) {
+            Ok(_) => counters
+                .logs
+                .staged_delete
+                .recovered(format_args!("staged screenshots are deleted again")),
+            Err(del_err) => counters.logs.staged_delete.failed(
+                log::Level::Error,
+                format_args!(
+                    "failed to harden a new screenshot, and failed to delete it: {}",
+                    del_err.for_log()
+                ),
+            ),
         }
         return Err(e.into());
     }
@@ -129,7 +183,16 @@ where
     let row_id = match sink.insert(record).await {
         Ok(id) => id,
         Err(e) => {
-            sink.delete_file(&image_path);
+            match sink.delete_file(&image_path) {
+                Ok(()) => counters
+                    .logs
+                    .staged_delete
+                    .recovered(format_args!("staged screenshots are deleted again")),
+                Err(del) => counters.logs.staged_delete.failed(
+                    log::Level::Warn,
+                    format_args!("failed to delete a staged screenshot: {}", del.for_log()),
+                ),
+            }
             // `frames_failed` is incremented in the caller
             // (`capture_store_loop`) so that earlier failures (encode,
             // harden, path allocation) are counted on the same edge.
@@ -142,16 +205,24 @@ where
     match ocr.try_enqueue(OcrJob { row_id, image_path }) {
         OcrEnqueueResult::Enqueued => {
             counters.ocr_enqueued.fetch_add(1, Ordering::Relaxed);
+            counters
+                .logs
+                .ocr_full
+                .recovered(format_args!("the OCR queue takes jobs again"));
         }
         OcrEnqueueResult::ChannelFull => {
             let n = counters.ocr_dropped.fetch_add(1, Ordering::Relaxed) + 1;
-            if n.is_multiple_of(100) {
-                log::warn!("OCR channel full; shedding load (total drops: {n})");
-            }
+            counters.logs.ocr_full.failed(
+                log::Level::Warn,
+                format_args!("OCR channel full; shedding load (total drops: {n})"),
+            );
         }
         OcrEnqueueResult::ChannelClosed => {
-            counters.ocr_dropped.fetch_add(1, Ordering::Relaxed);
-            log::warn!("OCR channel closed; enqueue dropped");
+            let n = counters.ocr_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            counters.logs.ocr_closed.failed(
+                log::Level::Warn,
+                format_args!("OCR channel closed; enqueue dropped (total drops: {n})"),
+            );
         }
     }
     Ok(())
@@ -175,22 +246,44 @@ pub(crate) enum OcrOutcome {
     Stop,
 }
 
+/// Limiters for `record_ocr`'s lines. Live OCR and the backfill each own one.
+pub(crate) struct OcrLogs {
+    failed: LimitedLog,
+    store: LimitedLog,
+}
+
+impl Default for OcrLogs {
+    fn default() -> Self {
+        Self {
+            failed: LimitedLog::new(module_path!()),
+            store: LimitedLog::new(module_path!()),
+        }
+    }
+}
+
 /// Turn one OCR result into a change to the row at `row_id`. An attempt is
 /// counted after it fails, so a job that shutdown cancels costs none.
 pub(crate) async fn record_ocr(
     storage: &Storage,
+    logs: &OcrLogs,
     row_id: i64,
     image_path: &Path,
     result: Result<Reply, OcrFailure>,
 ) -> OcrOutcome {
     let media = storage.media_manager();
+    let failed = |why: &dyn std::fmt::Display| {
+        logs.failed.failed(
+            log::Level::Warn,
+            format_args!("OCR failed for screenshot {row_id}: {why}"),
+        )
+    };
     let (written, outcome) = match result {
         Ok(Reply::Text(text)) => (
             storage.complete_ocr(row_id, image_path, text).await,
             OcrOutcome::Completed,
         ),
         Err(e @ OcrFailure::Launch(_)) => {
-            log::warn!("OCR failed for screenshot {row_id}: {e}");
+            failed(&e);
             return OcrOutcome::Stop;
         }
         _ if !media.is_screenshot_path(image_path) => {
@@ -199,7 +292,7 @@ pub(crate) async fn record_ocr(
         }
         Err(OcrFailure::ReadImage(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             if !media.screenshots_dir_exists() {
-                log::warn!("OCR failed for screenshot {row_id}: the screenshots folder is missing");
+                failed(&"the screenshots folder is missing");
                 return OcrOutcome::Stop;
             }
             log::debug!("screenshot {row_id} has no image file; giving up on its text");
@@ -214,7 +307,7 @@ pub(crate) async fn record_ocr(
                 Ok(Reply::Text(_)) => String::new(),
                 Err(e) => e.to_string(),
             };
-            log::warn!("OCR failed for screenshot {row_id}: {why}");
+            failed(&why);
             (
                 storage.record_failed_ocr(row_id, image_path).await,
                 OcrOutcome::Failed,
@@ -222,13 +315,25 @@ pub(crate) async fn record_ocr(
         }
     };
     match written {
-        Ok(true) => outcome,
-        Ok(false) => {
-            log::debug!("OCR outcome for screenshot {row_id} not stored: the row has changed");
+        Ok(stored) => {
+            logs.store
+                .recovered(format_args!("OCR outcomes are stored again"));
+            if outcome == OcrOutcome::Completed {
+                logs.failed.recovered(format_args!("OCR works again"));
+            }
+            if !stored {
+                log::debug!("OCR outcome for screenshot {row_id} not stored: the row has changed");
+            }
             outcome
         }
         Err(e) => {
-            log::error!("Failed to store the OCR outcome for screenshot {row_id}: {e}");
+            logs.store.failed(
+                log::Level::Error,
+                format_args!(
+                    "Failed to store the OCR outcome for screenshot {row_id}: {}",
+                    e.for_log()
+                ),
+            );
             OcrOutcome::Stop
         }
     }
@@ -244,6 +349,7 @@ pub async fn ocr_loop(
     mut ocr: OcrClient,
     live: Arc<LiveOcr>,
 ) {
+    let logs = OcrLogs::default();
     live.finish();
     loop {
         ocr.ready().await;
@@ -251,20 +357,45 @@ pub async fn ocr_loop(
             break;
         };
         let result = ocr.extract(&image_path).await;
-        record_ocr(&storage, row_id, &image_path, result).await;
+        record_ocr(&storage, &logs, row_id, &image_path, result).await;
         live.finish();
     }
-    log::info!("OCR loop exiting (channel closed)");
+    #[expect(clippy::disallowed_macros, reason = "once per loop end")]
+    {
+        log::info!("OCR loop exiting (channel closed)");
+    }
 }
 
 /// Warning for a shutdown that gives up on queued segments. Shared by both of
 /// `transcribe_loop`'s `stop_after_current` breaks so the two cannot drift.
 fn warn_abandoned_queue(abandoned: usize) {
-    log::warn!(
-        "shutdown grace expired; stopping after the current segment — \
-         {abandoned} queued segment(s) left untranscribed \
-         (transcript = NULL, recoverable by backfill)"
-    );
+    #[expect(clippy::disallowed_macros, reason = "once per shutdown")]
+    {
+        log::warn!(
+            "shutdown grace expired; stopping after the current segment — \
+             {abandoned} queued segment(s) left untranscribed \
+             (transcript = NULL, recoverable by backfill)"
+        );
+    }
+}
+
+/// Limiters for the transcription lines. One per operation (ADR-029).
+pub(crate) struct TranscribeLogs {
+    attempt_write: LimitedLog,
+    result_write: LimitedLog,
+    engine: LimitedLog,
+    check: LimitedLog,
+}
+
+impl Default for TranscribeLogs {
+    fn default() -> Self {
+        Self {
+            attempt_write: LimitedLog::new(module_path!()),
+            result_write: LimitedLog::new(module_path!()),
+            engine: LimitedLog::new(module_path!()),
+            check: LimitedLog::new(module_path!()),
+        }
+    }
 }
 
 /// Decode, transcribe and write one segment with `engine`. A backfill job
@@ -272,6 +403,7 @@ fn warn_abandoned_queue(abandoned: usize) {
 async fn process_job(
     engine: Arc<dyn chronicle_transcription::Transcriber>,
     storage: &Storage,
+    logs: &TranscribeLogs,
     row_id: i64,
     audio_path: PathBuf,
     cancel: Option<&chronicle_ipc::CancellationToken>,
@@ -281,11 +413,20 @@ async fn process_job(
     // Counted before decode and whisper run, not after they fail: a call that
     // kills the process never returns, and the row would otherwise be retried
     // on every start. A successful write then stamps the row anyway.
-    if let Err(e) = storage
+    match storage
         .record_transcription_attempt(row_id, &audio_path)
         .await
     {
-        log::error!("failed to record transcription attempt for segment {row_id}: {e}");
+        Ok(()) => logs
+            .attempt_write
+            .recovered(format_args!("transcription attempts are recorded again")),
+        Err(e) => logs.attempt_write.failed(
+            log::Level::Error,
+            format_args!(
+                "failed to record transcription attempt for segment {row_id}: {}",
+                e.for_log()
+            ),
+        ),
     }
     // The write above can wait on the database, and cancel can fire meanwhile.
     // The row keeps that attempt, which the cap absorbs.
@@ -307,6 +448,8 @@ async fn process_job(
 
     match result {
         Ok(Ok(transcript)) => {
+            logs.engine
+                .recovered(format_args!("transcription works again"));
             // Whitespace normalization only, and deliberately only that: trim
             // once and use it for both the check and the write, so a sloppy
             // impl returning "  hi  " can land neither a padded nor a
@@ -356,7 +499,11 @@ async fn process_job(
                 )
                 .await
             {
-                Ok(()) => outcome,
+                Ok(()) => {
+                    logs.result_write
+                        .recovered(format_args!("transcription results are stored again"));
+                    outcome
+                }
                 // No cap here: this run already counted, so on a row's last
                 // attempt the capped check would read a failed write as a skip.
                 Err(e) => match storage
@@ -371,8 +518,12 @@ async fn process_job(
                         BackfillOutcome::Skipped
                     }
                     _ => {
-                        log::error!(
-                            "failed to record transcription result for segment {row_id}: {e}"
+                        logs.result_write.failed(
+                            log::Level::Error,
+                            format_args!(
+                                "failed to record transcription result for segment {row_id}: {}",
+                                e.for_log()
+                            ),
                         );
                         BackfillOutcome::EngineFailed
                     }
@@ -380,18 +531,28 @@ async fn process_job(
             }
         }
         Ok(Err(e)) => {
-            log::warn!("transcription failed for segment {row_id}: {e}");
+            logs.engine.failed(
+                log::Level::Warn,
+                format_args!("transcription failed for segment {row_id}: {e}"),
+            );
             if matches!(e, chronicle_transcription::TranscriptionError::Decode(_)) {
                 BackfillOutcome::DecodeFailed
             } else {
                 BackfillOutcome::EngineFailed
             }
         }
-        // Neutral "failed": `JoinError`'s Display names the cause ("panicked
-        // with message …" / "was cancelled"), and the shutdown contract on
-        // `transcribe_loop` means a cancellation is never observed here.
+        // A panic's message can hold a path, so the line names only the kind.
+        // The process panic hook already logged the full panic.
         Err(e) => {
-            log::error!("transcription task failed for segment {row_id}: {e}");
+            let why = if e.is_panic() {
+                "panicked"
+            } else {
+                "was cancelled"
+            };
+            logs.engine.failed(
+                log::Level::Error,
+                format_args!("transcription task failed for segment {row_id}: it {why}"),
+            );
             BackfillOutcome::EngineFailed
         }
     }
@@ -407,6 +568,7 @@ enum Next {
 async fn run_backfill(
     handle: &crate::provisioning::EngineHandle,
     storage: &Storage,
+    logs: &TranscribeLogs,
     cancel: &chronicle_ipc::CancellationToken,
     row_id: i64,
     audio_path: PathBuf,
@@ -422,11 +584,26 @@ async fn run_backfill(
         .await
     {
         // Cancel can fire during the check above. Nothing starts after it.
-        Ok(true) if cancel.is_cancelled() => BackfillOutcome::Skipped,
-        Ok(true) => process_job(engine, storage, row_id, audio_path, Some(cancel)).await,
-        Ok(false) => BackfillOutcome::Skipped,
+        Ok(true) if cancel.is_cancelled() => {
+            logs.check
+                .recovered(format_args!("segments can be checked again"));
+            BackfillOutcome::Skipped
+        }
+        Ok(true) => {
+            logs.check
+                .recovered(format_args!("segments can be checked again"));
+            process_job(engine, storage, logs, row_id, audio_path, Some(cancel)).await
+        }
+        Ok(false) => {
+            logs.check
+                .recovered(format_args!("segments can be checked again"));
+            BackfillOutcome::Skipped
+        }
         Err(e) => {
-            log::warn!("backfill could not check segment {row_id}: {e}");
+            logs.check.failed(
+                log::Level::Warn,
+                format_args!("backfill could not check segment {row_id}: {}", e.for_log()),
+            );
             BackfillOutcome::Skipped
         }
     }
@@ -495,6 +672,7 @@ pub async fn transcribe_loop(
     use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
     use std::sync::atomic::Ordering;
 
+    let logs = TranscribeLogs::default();
     loop {
         let next = tokio::select! {
             biased;
@@ -542,17 +720,24 @@ pub async fn transcribe_loop(
                 let pending = storage
                     .needs_transcription(job.row_id, &job.audio_path, MAX_TRANSCRIBE_ATTEMPTS)
                     .await;
-                if let Err(e) = &pending {
+                match &pending {
+                    Ok(_) => logs
+                        .check
+                        .recovered(format_args!("segments can be checked again")),
                     // A failed read must not cost live work, so transcribe anyway.
-                    log::warn!(
-                        "could not check segment {} before transcribing: {e}",
-                        job.row_id
-                    );
+                    Err(e) => logs.check.failed(
+                        log::Level::Warn,
+                        format_args!(
+                            "could not check segment {} before transcribing: {}",
+                            job.row_id,
+                            e.for_log()
+                        ),
+                    ),
                 }
                 if matches!(pending, Ok(false)) {
                     log::debug!("segment {} is no longer pending; skipping", job.row_id);
                 } else {
-                    process_job(engine, &storage, job.row_id, job.audio_path, None).await;
+                    process_job(engine, &storage, &logs, job.row_id, job.audio_path, None).await;
                 }
             }
             Next::Backfill(job) => {
@@ -562,9 +747,15 @@ pub async fn transcribe_loop(
                         job.row_id
                     );
                 } else {
-                    let outcome =
-                        run_backfill(&engine, &storage, &job.cancel, job.row_id, job.audio_path)
-                            .await;
+                    let outcome = run_backfill(
+                        &engine,
+                        &storage,
+                        &logs,
+                        &job.cancel,
+                        job.row_id,
+                        job.audio_path,
+                    )
+                    .await;
                     let _ = job.reply.send(outcome);
                 }
             }
@@ -580,7 +771,10 @@ pub async fn transcribe_loop(
             break;
         }
     }
-    log::info!("Transcribe loop exiting");
+    #[expect(clippy::disallowed_macros, reason = "once per loop end")]
+    {
+        log::info!("Transcribe loop exiting");
+    }
 }
 
 /// Bridge std::sync::mpsc to tokio::mpsc for audio segments.
@@ -602,11 +796,17 @@ pub fn bridge_audio_segments(
 ) {
     while let Ok(segment) = sync_rx.recv() {
         if async_tx.blocking_send(segment).is_err() {
-            log::info!("Audio bridge: tokio channel closed, stopping");
+            #[expect(clippy::disallowed_macros, reason = "once per bridge end")]
+            {
+                log::info!("Audio bridge: tokio channel closed, stopping");
+            }
             break;
         }
     }
-    log::info!("Audio bridge thread exiting (sync channel closed)");
+    #[expect(clippy::disallowed_macros, reason = "once per bridge end")]
+    {
+        log::info!("Audio bridge thread exiting (sync channel closed)");
+    }
 }
 
 /// Receive completed audio segments, move files from staging to permanent
@@ -630,6 +830,10 @@ pub async fn audio_store_loop(
         match process_audio_segment(&storage, &segment).await {
             Ok((row_id, dest_path)) => {
                 counters
+                    .logs
+                    .audio_store
+                    .recovered(format_args!("audio segments are stored again"));
+                counters
                     .audio_segments_persisted
                     .fetch_add(1, Ordering::Relaxed);
                 match transcription.try_enqueue(TranscriptionJob {
@@ -640,15 +844,20 @@ pub async fn audio_store_loop(
                         counters
                             .transcription_enqueued
                             .fetch_add(1, Ordering::Relaxed);
+                        counters
+                            .logs
+                            .transcription_full
+                            .recovered(format_args!("the transcription queue takes jobs again"));
                     }
                     TranscriptionEnqueueResult::ChannelFull => {
                         let n = counters
                             .transcription_dropped
                             .fetch_add(1, Ordering::Relaxed)
                             + 1;
-                        if n.is_multiple_of(100) {
-                            log::warn!("transcription channel full; shedding (total drops: {n})");
-                        }
+                        counters.logs.transcription_full.failed(
+                            log::Level::Warn,
+                            format_args!("transcription channel full; shedding (total drops: {n})"),
+                        );
                     }
                     TranscriptionEnqueueResult::ChannelClosed => {
                         counters
@@ -663,25 +872,38 @@ pub async fn audio_store_loop(
                         // identical ERROR lines a day.
                         if !worker_gone_reported {
                             worker_gone_reported = true;
-                            log::error!(
-                                "transcription worker is gone; segment {row_id} and every \
-                                 later segment will go untranscribed (logged once)"
-                            );
+                            #[expect(
+                                clippy::disallowed_macros,
+                                reason = "latched, once per process"
+                            )]
+                            {
+                                log::error!(
+                                    "transcription worker is gone; segment {row_id} and every \
+                                     later segment will go untranscribed (logged once)"
+                                );
+                            }
                         }
                     }
                     TranscriptionEnqueueResult::Disabled => {} // no model — idle, not a drop
                 }
             }
             Err(e) => {
-                log::error!(
-                    "Failed to store audio segment (source={}, ts={}): {e}",
-                    segment.source.as_str(),
-                    segment.start_timestamp
+                counters.logs.audio_store.failed(
+                    log::Level::Error,
+                    format_args!(
+                        "Failed to store audio segment (source={}, ts={}): {}",
+                        segment.source.as_str(),
+                        segment.start_timestamp,
+                        cause(&e)
+                    ),
                 );
             }
         }
     }
-    log::info!("Audio store loop exiting (channel closed)");
+    #[expect(clippy::disallowed_macros, reason = "once per loop end")]
+    {
+        log::info!("Audio store loop exiting (channel closed)");
+    }
 }
 
 async fn process_audio_segment(
@@ -735,6 +957,109 @@ mod tests {
     use chronicle_storage::StorageConfig;
     use std::time::{Duration, Instant};
     use tempfile::tempdir;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_audio_store_failure_logs_once_without_a_path() {
+        use crate::pipeline::counters::PipelineCounters;
+        use chronicle_audio::{AudioSource, CompletedSegment};
+        let (storage, dir) = temp_storage().await;
+        let staging = dir.path().join("audio-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let good = staging.join("good.opus");
+        std::fs::write(&good, b"good data").unwrap();
+        let (tx, rx) = mpsc::channel(256);
+        for i in 0..200 {
+            tx.send(CompletedSegment {
+                source: AudioSource::System,
+                path: PathBuf::from("/nonexistent/bad.opus"),
+                start_timestamp: 1_700_000_000_000 + i * 30_000,
+                end_timestamp: 1_700_000_030_000 + i * 30_000,
+            })
+            .await
+            .unwrap();
+        }
+        tx.send(CompletedSegment {
+            source: AudioSource::Microphone,
+            path: good,
+            start_timestamp: 1_800_000_000_000,
+            end_timestamp: 1_800_000_030_000,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        let log = crate::test_log::start();
+        audio_store_loop(storage, rx, disabled_sink(), PipelineCounters::new()).await;
+        let lines = log.take();
+        let errors =
+            crate::test_log::matching(&lines, log::Level::Error, "Failed to store audio segment");
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert_eq!(
+            errors[0].text,
+            "Failed to store audio segment (source=system, ts=1700000000000): NotFound"
+        );
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "audio segments are stored again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "audio segments are stored again after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transcription_shedding_logs_its_first_drop() {
+        use crate::pipeline::counters::PipelineCounters;
+        struct FullFor(std::sync::atomic::AtomicUsize);
+        impl sinks::TranscriptionSink for FullFor {
+            fn try_enqueue(&self, _: sinks::TranscriptionJob) -> sinks::TranscriptionEnqueueResult {
+                if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                    sinks::TranscriptionEnqueueResult::ChannelFull
+                } else {
+                    sinks::TranscriptionEnqueueResult::Enqueued
+                }
+            }
+        }
+        let (storage, dir) = temp_storage().await;
+        let staging = dir.path().join("audio-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let (tx, rx) = mpsc::channel(256);
+        for i in 0..201 {
+            let file = staging.join(format!("{i}.opus"));
+            std::fs::write(&file, b"data").unwrap();
+            tx.send(chronicle_audio::CompletedSegment {
+                source: chronicle_audio::AudioSource::System,
+                path: file,
+                start_timestamp: 1_700_000_000_000 + i * 30_000,
+                end_timestamp: 1_700_000_030_000 + i * 30_000,
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        let log = crate::test_log::start();
+        let sink = Arc::new(FullFor(std::sync::atomic::AtomicUsize::new(0)));
+        audio_store_loop(storage, rx, sink, PipelineCounters::new()).await;
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "transcription channel full");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            "transcription channel full; shedding (total drops: 1)"
+        );
+        let infos = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "the transcription queue takes jobs again",
+        );
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "the transcription queue takes jobs again after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
 
     /// A transcription sink that reports `Disabled` for every job, which is
     /// what these tests want: they exercise the audio-store path, not
@@ -947,12 +1272,12 @@ done"#,
         let away = storage.base_dir().join("away");
 
         std::fs::rename(&screenshots, &away).unwrap();
-        let outcome = record_ocr(&storage, row, &path, not_found()).await;
+        let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, not_found()).await;
         assert_eq!(outcome, OcrOutcome::Stop);
         assert_eq!(ocr_state(&storage, row), (false, None, 0));
 
         std::fs::rename(&away, &screenshots).unwrap();
-        let outcome = record_ocr(&storage, row, &path, not_found()).await;
+        let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, not_found()).await;
         assert_eq!(outcome, OcrOutcome::GaveUp);
         assert_eq!(ocr_state(&storage, row), (false, None, 3));
     }
@@ -962,7 +1287,7 @@ done"#,
         let (storage, _dir) = temp_storage().await;
         let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
         let result = Err(OcrFailure::ReadImage(std::io::ErrorKind::TimedOut.into()));
-        let outcome = record_ocr(&storage, row, &path, result).await;
+        let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, result).await;
         assert_eq!(outcome, OcrOutcome::Failed);
         assert_eq!(ocr_state(&storage, row), (false, None, 1));
     }
@@ -974,17 +1299,115 @@ done"#,
         let path = Path::new("/elsewhere/a.heif");
         let row = insert_test_screenshot(&storage, "/elsewhere/a.heif", 1).await;
         for result in [not_found(), Ok(Reply::Error("no".into()))] {
-            let outcome = record_ocr(&storage, row, path, result).await;
+            let outcome = record_ocr(&storage, &OcrLogs::default(), row, path, result).await;
             assert_eq!(outcome, OcrOutcome::Skipped);
         }
         let launch = Err(OcrFailure::Launch(std::io::Error::other("gone")));
-        let outcome = record_ocr(&storage, row, path, launch).await;
+        let outcome = record_ocr(&storage, &OcrLogs::default(), row, path, launch).await;
         assert_eq!(outcome, OcrOutcome::Stop);
         assert_eq!(ocr_state(&storage, row), (false, None, 0));
 
-        let outcome = record_ocr(&storage, row, path, Ok(Reply::Text("t".into()))).await;
+        let outcome = record_ocr(
+            &storage,
+            &OcrLogs::default(),
+            row,
+            path,
+            Ok(Reply::Text("t".into())),
+        )
+        .await;
         assert_eq!(outcome, OcrOutcome::Completed);
         assert_eq!(ocr_state(&storage, row), (true, Some("t".into()), 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_ocr_failure_logs_once_then_its_recovery() {
+        let (storage, _dir) = temp_storage().await;
+        let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
+        let logs = OcrLogs::default();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            let result = Err(OcrFailure::ReadImage(std::io::ErrorKind::TimedOut.into()));
+            record_ocr(&storage, &logs, row, &path, result).await;
+        }
+        record_ocr(&storage, &logs, row, &path, Ok(Reply::Text("t".into()))).await;
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "OCR failed for screenshot");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert!(!warns[0].text.contains('/'), "{}", warns[0].text);
+        let infos = crate::test_log::matching(&lines, log::Level::Info, "OCR works again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(infos[0].text, "OCR works again after 200 failures");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ocr_failure_lines_hold_no_path() {
+        let (storage, _dir) = temp_storage().await;
+        let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
+        let log = crate::test_log::start();
+        let results = [
+            Err(OcrFailure::Launch(std::io::Error::other("gone"))),
+            Err(OcrFailure::Pipe(std::io::ErrorKind::BrokenPipe.into())),
+            Err(OcrFailure::Exited),
+            Ok(Reply::Error("vision failed".into())),
+        ];
+        for result in results {
+            record_ocr(&storage, &OcrLogs::default(), row, &path, result).await;
+        }
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "OCR failed");
+        assert_eq!(warns.len(), 4, "{lines:#?}");
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_ocr_store_failure_logs_once_then_its_recovery() {
+        let (storage, dir) = temp_storage().await;
+        let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
+        let logs = OcrLogs::default();
+        let log = crate::test_log::start();
+        // Two OCR failures first, so `logs.failed` owes a recovery line.
+        for _ in 0..2 {
+            let result = Err(OcrFailure::ReadImage(std::io::ErrorKind::TimedOut.into()));
+            record_ocr(&storage, &logs, row, &path, result).await;
+        }
+        let db = raw_connection(&dir);
+        db.execute_batch(
+            "CREATE TRIGGER no_writes BEFORE UPDATE ON screenshots
+             BEGIN SELECT RAISE(ABORT, 'no writes'); END",
+        )
+        .unwrap();
+        for _ in 0..200 {
+            record_ocr(&storage, &logs, row, &path, Ok(Reply::Text("t".into()))).await;
+        }
+        let while_failing = log.take();
+        assert!(
+            crate::test_log::matching(&while_failing, log::Level::Info, "OCR works again")
+                .is_empty(),
+            "{while_failing:#?}"
+        );
+        db.execute_batch("DROP TRIGGER no_writes").unwrap();
+        record_ocr(&storage, &logs, row, &path, Ok(Reply::Text("t".into()))).await;
+        let mut lines = while_failing;
+        lines.extend(log.take());
+        let errors =
+            crate::test_log::matching(&lines, log::Level::Error, "Failed to store the OCR outcome");
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        assert_eq!(
+            errors[0].text,
+            format!("Failed to store the OCR outcome for screenshot {row}: ConstraintViolation")
+        );
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "OCR outcomes are stored again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "OCR outcomes are stored again after 200 failures"
+        );
+        let works = crate::test_log::matching(&lines, log::Level::Info, "OCR works again");
+        assert_eq!(works.len(), 1, "{lines:#?}");
+        assert_eq!(works[0].text, "OCR works again after 2 failures");
     }
 
     #[tokio::test]
@@ -992,7 +1415,7 @@ done"#,
         let (storage, _dir) = temp_storage().await;
         let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
         let result = Err(OcrFailure::Launch(std::io::Error::other("gone")));
-        let outcome = record_ocr(&storage, row, &path, result).await;
+        let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, result).await;
         assert_eq!(outcome, OcrOutcome::Stop);
         assert_eq!(ocr_state(&storage, row), (false, None, 0));
     }
@@ -1005,13 +1428,20 @@ done"#,
             .execute("DELETE FROM screenshots", [])
             .unwrap();
         let text = || Ok(Reply::Text("stale".into()));
-        let outcome = record_ocr(&storage, row, &path, text()).await;
+        let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, text()).await;
         assert_eq!(outcome, OcrOutcome::Completed);
 
         let (reused, _) = store_image(&storage, 1_700_000_000_001, b"y").await;
         assert_eq!(reused, row, "SQLite reuses the id");
-        record_ocr(&storage, row, &path, text()).await;
-        record_ocr(&storage, row, &path, Ok(Reply::Error("no".into()))).await;
+        record_ocr(&storage, &OcrLogs::default(), row, &path, text()).await;
+        record_ocr(
+            &storage,
+            &OcrLogs::default(),
+            row,
+            &path,
+            Ok(Reply::Error("no".into())),
+        )
+        .await;
         assert_eq!(ocr_state(&storage, row), (false, None, 0));
     }
 
@@ -1026,7 +1456,7 @@ done"#,
             )
             .unwrap();
         for result in [Ok(Reply::Text("t".into())), Ok(Reply::Error("no".into()))] {
-            let outcome = record_ocr(&storage, row, &path, result).await;
+            let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, result).await;
             assert_eq!(outcome, OcrOutcome::Stop);
         }
         assert_eq!(ocr_state(&storage, row), (false, None, 0));
@@ -1661,18 +2091,27 @@ done"#,
     struct FakeSink {
         insert_returns: std::sync::Mutex<Option<anyhow::Result<i64>>>,
         deletes: std::sync::Mutex<Vec<PathBuf>>,
+        delete_fails: bool,
     }
     impl FakeSink {
         fn ok(id: i64) -> Self {
             Self {
                 insert_returns: std::sync::Mutex::new(Some(Ok(id))),
                 deletes: std::sync::Mutex::new(Vec::new()),
+                delete_fails: false,
             }
         }
         fn failing() -> Self {
             Self {
                 insert_returns: std::sync::Mutex::new(Some(Err(anyhow::anyhow!("db down")))),
                 deletes: std::sync::Mutex::new(Vec::new()),
+                delete_fails: false,
+            }
+        }
+        fn failing_with_undeletable_file() -> Self {
+            Self {
+                delete_fails: true,
+                ..Self::failing()
             }
         }
         fn deletes(&self) -> Vec<PathBuf> {
@@ -1691,8 +2130,14 @@ done"#,
                 .take()
                 .unwrap_or_else(|| Err(anyhow::anyhow!("no prepared result")))
         }
-        fn delete_file(&self, path: &std::path::Path) {
+        fn delete_file(&self, path: &std::path::Path) -> chronicle_storage::Result<()> {
             self.deletes.lock().unwrap().push(path.to_path_buf());
+            if self.delete_fails {
+                let e =
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "/staging/a.heif");
+                return Err(chronicle_storage::StorageError::Io(e));
+            }
+            Ok(())
         }
     }
 
@@ -1728,6 +2173,167 @@ done"#,
             phash: None,
             resolution: None,
         }
+    }
+
+    fn path_error() -> anyhow::Error {
+        let e = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "/Users/x/a.heif");
+        chronicle_storage::StorageError::Io(e).into()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_frame_failure_logs_once_then_its_recovery() {
+        let logs = PipelineLogs::default();
+        let log = crate::test_log::start();
+        for i in 0..200 {
+            note_frame(&logs, 1, i, &Err(path_error()));
+        }
+        note_frame(&logs, 1, 200, &Ok(()));
+        let lines = log.take();
+        let errors =
+            crate::test_log::matching(&lines, log::Level::Error, "Failed to process frame");
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        assert_eq!(
+            errors[0].text,
+            "Failed to process frame (display=1, ts=0): PermissionDenied"
+        );
+        assert_eq!(errors[0].target, "chronicle_daemon::pipeline");
+        let infos = crate::test_log::matching(&lines, log::Level::Info, "frames are stored again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(infos[0].text, "frames are stored again after 200 failures");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_staged_delete_failure_logs_once_without_a_path() {
+        use crate::pipeline::counters::PipelineCounters;
+        let counters = PipelineCounters::new();
+        let sink = FakeSink::failing_with_undeletable_file();
+        let ocr = FakeOcr(crate::pipeline::sinks::OcrEnqueueResult::Enqueued);
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            let _ = insert_and_enqueue(
+                sample_metadata(),
+                "/staging/a.heif".into(),
+                &sink,
+                &ocr,
+                &counters,
+            )
+            .await;
+        }
+        let ok = FakeSink::failing();
+        let _ = insert_and_enqueue(
+            sample_metadata(),
+            "/staging/a.heif".into(),
+            &ok,
+            &ocr,
+            &counters,
+        )
+        .await;
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "staged screenshot");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert!(!warns[0].text.contains('/'), "{}", warns[0].text);
+        assert_eq!(
+            warns[0].text,
+            "failed to delete a staged screenshot: PermissionDenied"
+        );
+        let infos = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "staged screenshots are deleted again",
+        );
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "staged screenshots are deleted again after 200 failures"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ocr_shedding_logs_its_first_drop_then_once_a_period() {
+        use crate::pipeline::counters::PipelineCounters;
+        use crate::pipeline::sinks::OcrEnqueueResult;
+        let counters = PipelineCounters::new();
+        let full = FakeOcr(OcrEnqueueResult::ChannelFull);
+        let log = crate::test_log::start();
+        for _ in 0..250 {
+            insert_and_enqueue(
+                sample_metadata(),
+                "/s/a.heif".into(),
+                &FakeSink::ok(1),
+                &full,
+                &counters,
+            )
+            .await
+            .unwrap();
+        }
+        tokio::time::advance(crate::limited_log::PERIOD).await;
+        insert_and_enqueue(
+            sample_metadata(),
+            "/s/a.heif".into(),
+            &FakeSink::ok(1),
+            &full,
+            &counters,
+        )
+        .await
+        .unwrap();
+        let open = FakeOcr(OcrEnqueueResult::Enqueued);
+        insert_and_enqueue(
+            sample_metadata(),
+            "/s/a.heif".into(),
+            &FakeSink::ok(1),
+            &open,
+            &counters,
+        )
+        .await
+        .unwrap();
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "OCR channel full");
+        assert_eq!(warns.len(), 2, "{lines:#?}");
+        assert!(
+            warns[0].text.contains("total drops: 1"),
+            "{}",
+            warns[0].text
+        );
+        assert!(
+            warns[1].text.contains("249 more since the last line"),
+            "{}",
+            warns[1].text
+        );
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "the OCR queue takes jobs again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "the OCR queue takes jobs again after 251 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_ocr_channel_logs_once() {
+        use crate::pipeline::counters::PipelineCounters;
+        let counters = PipelineCounters::new();
+        let closed = FakeOcr(crate::pipeline::sinks::OcrEnqueueResult::ChannelClosed);
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            insert_and_enqueue(
+                sample_metadata(),
+                "/s/a.heif".into(),
+                &FakeSink::ok(1),
+                &closed,
+                &counters,
+            )
+            .await
+            .unwrap();
+        }
+        let lines = log.take();
+        assert_eq!(
+            crate::test_log::matching(&lines, log::Level::Warn, "OCR channel closed").len(),
+            1,
+            "{lines:#?}"
+        );
+        crate::test_log::assert_no_path(&lines);
     }
 
     #[tokio::test]
@@ -1985,6 +2591,386 @@ done"#,
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_transcribe_loop_limits_lines_across_jobs() {
+        let (storage, good_row, good_path, dir) = persist_segment_with_opus().await;
+        let storage = Arc::new(storage);
+        let mut missing = Vec::new();
+        for i in 0..200 {
+            let path = dir.path().join(format!("missing-{i}.opus"));
+            missing.push((insert_pending_row(&storage, &path).await, path));
+        }
+        let handle = handle_with(base_engine("hi"));
+        let (tx, rx) = mpsc::channel(256);
+        let log = crate::test_log::start();
+        let loop_handle = tokio::spawn(transcribe_loop(
+            Arc::clone(&handle),
+            Arc::clone(&storage),
+            rx,
+            no_backfill(),
+            never_stop(),
+        ));
+        for (row_id, audio_path) in missing {
+            tx.send(crate::pipeline::sinks::TranscriptionJob { row_id, audio_path })
+                .await
+                .unwrap();
+        }
+        tx.send(crate::pipeline::sinks::TranscriptionJob {
+            row_id: good_row,
+            audio_path: good_path,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        loop_handle.await.unwrap();
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "transcription failed for segment");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        exact_info(
+            &lines,
+            "transcription works again",
+            "transcription works again after 200 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_live_check_logs_once_and_recovers_on_the_next_check() {
+        let (storage, row, path, dir) = persist_segment_with_opus().await;
+        let storage = Arc::new(storage);
+        let handle = handle_with(base_engine("hi"));
+        let db = raw_connection(&dir);
+        db.execute_batch("ALTER TABLE audio_segments RENAME TO hidden_segments")
+            .unwrap();
+        let (tx, rx) = mpsc::channel(256);
+        let (backfill_tx, backfill_rx) = mpsc::channel(1);
+        let log = crate::test_log::start();
+        let loop_handle = tokio::spawn(transcribe_loop(
+            Arc::clone(&handle),
+            Arc::clone(&storage),
+            rx,
+            backfill_rx,
+            never_stop(),
+        ));
+        for _ in 0..200 {
+            tx.send(crate::pipeline::sinks::TranscriptionJob {
+                row_id: row,
+                audio_path: path.clone(),
+            })
+            .await
+            .unwrap();
+        }
+        // The loop takes a backfill job only once no live job waits and the
+        // current one is done. This one is cancelled, so the loop drops it
+        // without a check, and its reply closes after the 200th live job.
+        let (reply, done) = tokio::sync::oneshot::channel();
+        let cancel = chronicle_ipc::CancellationToken::new();
+        cancel.cancel();
+        backfill_tx
+            .send(crate::pipeline::sinks::BackfillJob {
+                row_id: row,
+                audio_path: path.clone(),
+                reply,
+                cancel,
+            })
+            .await
+            .unwrap();
+        assert!(done.await.is_err());
+        let while_failing = log.take();
+        db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
+            .unwrap();
+        tx.send(crate::pipeline::sinks::TranscriptionJob {
+            row_id: row,
+            audio_path: path.clone(),
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        loop_handle.await.unwrap();
+        let mut lines = while_failing;
+        lines.extend(log.take());
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "before transcribing");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            format!("could not check segment {row} before transcribing: Unknown")
+        );
+        exact_info(
+            &lines,
+            "segments can be checked again",
+            "segments can be checked again after 200 failures",
+        );
+    }
+
+    fn exact_info(lines: &[crate::test_log::Line], needle: &str, text: &str) {
+        let infos = crate::test_log::matching(lines, log::Level::Info, needle);
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(infos[0].text, text);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_engine_failure_logs_once_then_its_recovery() {
+        let (storage, good_row, good_path, dir) = persist_segment_with_opus().await;
+        let missing = dir.path().join("missing.opus");
+        let row = insert_pending_row(&storage, &missing).await;
+        let engine: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(base_engine("hi"));
+        let logs = TranscribeLogs::default();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            process_job(
+                Arc::clone(&engine),
+                &storage,
+                &logs,
+                row,
+                missing.clone(),
+                None,
+            )
+            .await;
+        }
+        process_job(
+            Arc::clone(&engine),
+            &storage,
+            &logs,
+            good_row,
+            good_path,
+            None,
+        )
+        .await;
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "transcription failed for segment");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert!(!warns[0].text.contains('/'), "{}", warns[0].text);
+        exact_info(
+            &lines,
+            "transcription works again",
+            "transcription works again after 200 failures",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_with_a_path_in_it_is_logged_without_the_path() {
+        struct PanicsWithAPath;
+        impl chronicle_transcription::Transcriber for PanicsWithAPath {
+            fn transcribe(
+                &self,
+                _pcm: &[f32],
+            ) -> Result<
+                chronicle_transcription::Transcript,
+                chronicle_transcription::TranscriptionError,
+            > {
+                panic!("cannot read /Users/someone/secret.opus");
+            }
+            fn variant(&self) -> &str {
+                "panics"
+            }
+        }
+        let (storage, row, path, _dir) = persist_segment_with_opus().await;
+        let engine: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(PanicsWithAPath);
+        let logs = TranscribeLogs::default();
+        let log = crate::test_log::start();
+        process_job(engine, &storage, &logs, row, path.clone(), None).await;
+        let good: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(base_engine("hi"));
+        process_job(good, &storage, &logs, row, path, None).await;
+        let lines = log.take();
+        let errors =
+            crate::test_log::matching(&lines, log::Level::Error, "transcription task failed");
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert_eq!(
+            errors[0].text,
+            format!("transcription task failed for segment {row}: it panicked")
+        );
+        exact_info(
+            &lines,
+            "transcription works again",
+            "transcription works again after 1 failures",
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_attempt_write_failure_logs_once() {
+        let (storage, dir) = temp_storage().await;
+        let missing = dir.path().join("audio/missing.opus");
+        let row = insert_pending_row(&storage, &missing).await;
+        raw_connection(&dir)
+            .execute_batch(
+                "CREATE TRIGGER no_attempts BEFORE UPDATE OF transcribe_attempts ON audio_segments
+                 BEGIN SELECT RAISE(ABORT, 'forced write failure'); END;",
+            )
+            .unwrap();
+        let engine: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(base_engine("hi"));
+        let logs = TranscribeLogs::default();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            process_job(
+                Arc::clone(&engine),
+                &storage,
+                &logs,
+                row,
+                missing.clone(),
+                None,
+            )
+            .await;
+        }
+        raw_connection(&dir)
+            .execute_batch("DROP TRIGGER no_attempts")
+            .unwrap();
+        process_job(
+            Arc::clone(&engine),
+            &storage,
+            &logs,
+            row,
+            missing.clone(),
+            None,
+        )
+        .await;
+        let lines = log.take();
+        let errors = crate::test_log::matching(
+            &lines,
+            log::Level::Error,
+            "failed to record transcription attempt",
+        );
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        assert_eq!(
+            errors[0].text,
+            format!(
+                "failed to record transcription attempt for segment {row}: ConstraintViolation"
+            )
+        );
+        exact_info(
+            &lines,
+            "transcription attempts are recorded again",
+            "transcription attempts are recorded again after 200 failures",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_result_write_failure_logs_once() {
+        let (storage, row, path, dir) = persist_segment_with_opus().await;
+        raw_connection(&dir)
+            .execute_batch(
+                "CREATE TRIGGER fail_result BEFORE UPDATE OF transcript ON audio_segments
+                 BEGIN SELECT RAISE(ABORT, 'forced write failure'); END;",
+            )
+            .unwrap();
+        let engine: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(base_engine("hi"));
+        let logs = TranscribeLogs::default();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            process_job(
+                Arc::clone(&engine),
+                &storage,
+                &logs,
+                row,
+                path.clone(),
+                None,
+            )
+            .await;
+        }
+        raw_connection(&dir)
+            .execute_batch("DROP TRIGGER fail_result")
+            .unwrap();
+        process_job(
+            Arc::clone(&engine),
+            &storage,
+            &logs,
+            row,
+            path.clone(),
+            None,
+        )
+        .await;
+        let lines = log.take();
+        let errors = crate::test_log::matching(
+            &lines,
+            log::Level::Error,
+            "failed to record transcription result",
+        );
+        assert_eq!(errors.len(), 1, "{lines:#?}");
+        assert!(!errors[0].text.contains('/'), "{}", errors[0].text);
+        assert_eq!(
+            errors[0].text,
+            format!("failed to record transcription result for segment {row}: ConstraintViolation")
+        );
+        exact_info(
+            &lines,
+            "transcription results are stored again",
+            "transcription results are stored again after 200 failures",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_check_failure_logs_once_then_its_recovery() {
+        let (storage, row, path, dir) = persist_segment_with_opus().await;
+        let handle = handle_with(base_engine("hi"));
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let db = raw_connection(&dir);
+        db.execute_batch("ALTER TABLE audio_segments RENAME TO hidden_segments")
+            .unwrap();
+        let logs = TranscribeLogs::default();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            run_backfill(&handle, &storage, &logs, &cancel, row, path.clone()).await;
+        }
+        db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
+            .unwrap();
+        run_backfill(&handle, &storage, &logs, &cancel, row, path.clone()).await;
+        let lines = log.take();
+        let warns = crate::test_log::matching(&lines, log::Level::Warn, "could not check segment");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert!(!warns[0].text.contains('/'), "{}", warns[0].text);
+        assert_eq!(
+            warns[0].text,
+            format!("backfill could not check segment {row}: Unknown")
+        );
+        exact_info(
+            &lines,
+            "segments can be checked again",
+            "segments can be checked again after 200 failures",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_failure_recovers_on_a_skip_and_on_cancel() {
+        for cancelled in [false, true] {
+            let (storage, row, path, dir) = persist_segment_with_opus().await;
+            let handle = handle_with(base_engine("hi"));
+            let cancel = chronicle_ipc::CancellationToken::new();
+            let db = raw_connection(&dir);
+            db.execute_batch("ALTER TABLE audio_segments RENAME TO hidden_segments")
+                .unwrap();
+            let logs = TranscribeLogs::default();
+            let log = crate::test_log::start();
+            for _ in 0..3 {
+                run_backfill(&handle, &storage, &logs, &cancel, row, path.clone()).await;
+            }
+            db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
+                .unwrap();
+            // A cancelled check skips a row that needs work. A missing row
+            // needs none.
+            let target = if cancelled {
+                cancel.cancel();
+                row
+            } else {
+                row + 1_000
+            };
+            let outcome =
+                run_backfill(&handle, &storage, &logs, &cancel, target, path.clone()).await;
+            assert!(
+                matches!(outcome, crate::pipeline::sinks::BackfillOutcome::Skipped),
+                "cancelled={cancelled}"
+            );
+            let lines = log.take();
+            exact_info(
+                &lines,
+                "segments can be checked again",
+                "segments can be checked again after 3 failures",
+            );
+        }
+    }
+
     /// A `FakeTranscriber` already installed in an `EngineHandle` — the shape
     /// `transcribe_loop` takes now that it resolves per segment.
     fn handle_with(engine: FakeTranscriber) -> Arc<crate::provisioning::EngineHandle> {
@@ -2097,7 +3083,7 @@ done"#,
         let samples: Vec<f32> = (0..48_000)
             .map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * amplitude)
             .collect();
-        OggOpusEncoder::new(1, 24_000, opus::Application::Voip)
+        OggOpusEncoder::new(24_000, opus::Application::Voip)
             .encode_to_file(&samples, path)
             .unwrap();
     }
@@ -2414,7 +3400,15 @@ done"#,
         }
 
         let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
-        process_job(Arc::new(SaysItsQos), &storage, row_id, opus_path, None).await;
+        process_job(
+            Arc::new(SaysItsQos),
+            &storage,
+            &TranscribeLogs::default(),
+            row_id,
+            opus_path,
+            None,
+        )
+        .await;
 
         let seg = storage.get_audio_segment(row_id).await.unwrap();
         let utility = libc::qos_class_t::QOS_CLASS_UTILITY as u32;
@@ -2717,7 +3711,15 @@ done"#,
         let fired = chronicle_ipc::CancellationToken::new();
         fired.cancel();
 
-        let outcome = run_backfill(&handle, &storage, &fired, row_id, opus_path).await;
+        let outcome = run_backfill(
+            &handle,
+            &storage,
+            &TranscribeLogs::default(),
+            &fired,
+            row_id,
+            opus_path,
+        )
+        .await;
 
         assert_eq!(outcome, BackfillOutcome::Skipped);
         assert_eq!(engine.calls(), 0);
@@ -2778,7 +3780,17 @@ done"#,
         let task = tokio::spawn({
             let storage = Arc::clone(&storage);
             let cancel = cancel.clone();
-            async move { run_backfill(&handle, &storage, &cancel, row_id, opus_path).await }
+            async move {
+                run_backfill(
+                    &handle,
+                    &storage,
+                    &TranscribeLogs::default(),
+                    &cancel,
+                    row_id,
+                    opus_path,
+                )
+                .await
+            }
         });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         cancel.cancel();

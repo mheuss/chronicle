@@ -17,10 +17,12 @@ chronicle-daemon/crates/capture/src/handler.rs
 chronicle-daemon/crates/capture/src/lib.rs
 chronicle-daemon/crates/capture/src/metadata.rs
 chronicle-daemon/crates/capture/src/pixel_buffer.rs
+chronicle-daemon/crates/ipc/src/assist.rs
 chronicle-daemon/crates/ipc/src/lib.rs
 chronicle-daemon/crates/ipc/src/retention.rs
 chronicle-daemon/crates/ipc/src/server.rs
 chronicle-daemon/crates/ocr/src/lib.rs
+chronicle-daemon/crates/storage/src/assistants.rs
 chronicle-daemon/crates/storage/src/audio.rs
 chronicle-daemon/crates/storage/src/capture_spans.rs
 chronicle-daemon/crates/storage/src/error.rs
@@ -33,6 +35,7 @@ chronicle-daemon/crates/storage/src/migrations/003_null_marker_transcripts.sql
 chronicle-daemon/crates/storage/src/migrations/004_transcribe_attempts.sql
 chronicle-daemon/crates/storage/src/migrations/005_ocr_completion.sql
 chronicle-daemon/crates/storage/src/migrations/006_capture_spans.sql
+chronicle-daemon/crates/storage/src/migrations/007_assistants.sql
 chronicle-daemon/crates/storage/src/models.rs
 chronicle-daemon/crates/storage/src/playback_cache.rs
 chronicle-daemon/crates/storage/src/playback_timeline.rs
@@ -43,6 +46,14 @@ chronicle-daemon/crates/storage/src/screen_timeline.rs
 chronicle-daemon/crates/storage/src/screenshots.rs
 chronicle-daemon/crates/storage/src/search.rs
 chronicle-daemon/crates/transcription/src/lib.rs
+chronicle-daemon/src/assist/clock.rs
+chronicle-daemon/src/assist/layer.rs
+chronicle-daemon/src/assist/mod.rs
+chronicle-daemon/src/assist/protocol.rs
+chronicle-daemon/src/assist/registry.rs
+chronicle-daemon/src/assist/socket.rs
+chronicle-daemon/src/assist/stub.rs
+chronicle-daemon/src/assist/token.rs
 chronicle-daemon/src/capture_runtime.rs
 chronicle-daemon/src/capture_supervisor.rs
 chronicle-daemon/src/child_process.rs
@@ -50,6 +61,7 @@ chronicle-daemon/src/drop_reporter.rs
 chronicle-daemon/src/fault_hook.rs
 chronicle-daemon/src/instance_lock.rs
 chronicle-daemon/src/ipc_handler.rs
+chronicle-daemon/src/limited_log.rs
 chronicle-daemon/src/logging.rs
 chronicle-daemon/src/loop_watchdog.rs
 chronicle-daemon/src/main.rs
@@ -74,6 +86,7 @@ chronicle-daemon/src/session_lock.rs
 chronicle-daemon/src/settings.rs
 chronicle-daemon/src/span_recorder.rs
 chronicle-daemon/src/stall_watch.rs
+chronicle-daemon/src/test_log.rs
 chronicle-ui/Sources/ChronicleUI/BackgroundService.swift
 chronicle-ui/Sources/ChronicleUI/CaptureAvailability.swift
 chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
@@ -129,5 +142,6 @@ chronicle-ui/Sources/ChronicleUI/TimeEntryBox.swift
 chronicle-ui/Sources/ChronicleUI/TimelineStore.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptDetailModel.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptDetailView.swift
+chronicle-ui/Sources/ChronicleUI/TranscriptFollow.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptionAlertState.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptionBannerCopy.swift

@@ -1411,6 +1411,86 @@ struct PlaybackControllerTests {
         await h.waitUntil { h.prepareCalls == 1 && h.controller.state != .preparing }
         #expect(h.controller.state == .idle)
     }
+
+    @Test func aPausedLoadMakesItsRangeCurrent() async {
+        let h = Harness()
+        h.replies = [Harness.reply(Harness.first)]
+        h.controller.load(at: Harness.start)
+        await h.waitUntil { h.controller.state == .ready }
+        #expect(h.controller.currentRange == Harness.first)
+        #expect(!h.controller.isPlaying)
+    }
+
+    @Test func aPausedSeekOutsideTheQueueMakesItsRangeCurrent() async throws {
+        let h = Harness()
+        _ = try await h.playToReady()
+        h.controller.pause()
+        let far = Harness.range(Harness.start + 300_000, Harness.start + 360_000)
+        h.replies = [Harness.reply(far)]
+        h.controller.seek(toMs: far.fromMs)
+        await h.waitUntil { h.controller.currentRange == far }
+        #expect(!h.controller.isPlaying)
+    }
+
+    @Test func aPrefetchedRangeIsNotCurrentUntilItPlays() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(Harness.second)]
+        player.send(.progressed(41))
+        await h.waitUntil { player.queue.count == 2 }
+        #expect(h.controller.currentRange == Harness.first)
+        player.send(.ended)
+        #expect(h.controller.currentRange == Harness.second)
+    }
+
+    @Test func aSeekIntoTheSecondItemMakesItCurrent() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(Harness.second)]
+        player.send(.progressed(41))
+        await h.waitUntil { player.queue.count == 2 }
+        h.controller.seek(toMs: Harness.second.fromMs + 5_000)
+        #expect(h.controller.currentRange == Harness.second)
+    }
+
+    @Test func aStopClearsTheCurrentRange() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        h.replies = [Harness.reply(nil, stop: PlaybackStop(kind: .gap, resumeAtMs: nil, resumeFound: false))]
+        player.send(.progressed(41))
+        await h.waitUntil { h.prepareCalls == 2 }
+        player.send(.ended)
+        await h.waitUntil { if case .stopped = h.controller.state { true } else { false } }
+        #expect(h.controller.currentRange == nil)
+    }
+
+    @Test func anItemEndingBeforeTheNextRangeClearsTheCurrentRange() async throws {
+        let h = Harness()
+        let player = try await h.playToReady()
+        let hold = HeldRead()
+        h.held = hold
+        h.replies = [Harness.reply(Harness.second)]
+        player.send(.progressed(41))
+        await h.waitUntil { h.prepareCalls == 2 }
+        player.send(.ended)
+        #expect(h.controller.currentRange == nil)
+        await hold.release()
+        await h.waitUntil { h.controller.currentRange == Harness.second }
+    }
+
+    @Test func playAndAnAllowedSeekCountAsUserActions() async throws {
+        let h = Harness()
+        #expect(h.controller.userActions == 0)
+        h.controller.seek(toMs: Harness.start + 1_000)
+        #expect(h.controller.userActions == 0)
+        _ = try await h.playToReady()
+        #expect(h.controller.userActions == 1)
+        h.controller.seek(toMs: Harness.start + 2_000)
+        #expect(h.controller.userActions == 2)
+        h.controller.pause()
+        h.controller.continuePlaying()
+        #expect(h.controller.userActions == 3)
+    }
 }
 
 @Suite("Queue player seeks", .watchdog)

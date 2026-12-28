@@ -2,6 +2,8 @@ import SwiftUI
 
 struct PlayerBar: View {
     let controller: PlaybackController
+    let segmentStartMs: Int64
+    var playFocused: FocusState<Bool>.Binding
     @State private var scrub = ScrubState()
 
     var body: some View {
@@ -13,10 +15,11 @@ struct PlayerBar: View {
                     Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                 }
                 .buttonStyle(.borderless)
+                .focused(playFocused)
                 .disabled(controller.state == .preparing)
                 .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
 
-                Text(PlaybackTime.clockTime(Int64(shown))).monospacedDigit()
+                Text(label(Int64(shown))).monospacedDigit()
                 Slider(
                     value: Binding(
                         get: { shown },
@@ -29,11 +32,11 @@ struct PlayerBar: View {
                 )
                 .disabled(!controller.canSeek)
                 .accessibilityLabel("Position")
-                .accessibilityValue(PlaybackTime.clockTime(Int64(shown)))
-                Text(PlaybackTime.clockTime(span.upperBound)).monospacedDigit()
+                .accessibilityValue(label(Int64(shown)))
+                Text(label(span.upperBound)).monospacedDigit()
             }
             if case .stopped(let stop) = controller.state {
-                StopNoticeRow(stop: stop) { controller.continuePlaying() }
+                StopNoticeRow(stop: stop, fromMs: controller.positionMs) { controller.continuePlaying() }
             }
             if let text = controller.state.errorText {
                 Label(text, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
@@ -48,10 +51,17 @@ struct PlayerBar: View {
     }
 
     private var shown: Double { scrub.shown(playHead: Double(controller.positionMs)) }
+
+    private func label(_ ms: Int64) -> String {
+        let withDate = PlaybackTime.showsDate(
+            span: span, positionMs: controller.positionMs, segmentStartMs: segmentStartMs)
+        return PlaybackTime.clockTime(ms, withDate: withDate)
+    }
 }
 
 struct StopNoticeRow: View {
     let stop: PlaybackStop
+    let fromMs: Int64
     let resume: () -> Void
 
     var body: some View {
@@ -59,7 +69,7 @@ struct StopNoticeRow: View {
             Label(StopNotice.text(stop.kind), systemImage: StopNotice.symbol(stop.kind))
                 .foregroundStyle(.secondary)
             Spacer()
-            if let title = StopNotice.action(stop) {
+            if let title = StopNotice.action(stop, fromMs: fromMs) {
                 Button(title, action: resume)
             }
         }
