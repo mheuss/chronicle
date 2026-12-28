@@ -208,6 +208,10 @@ struct AssistantGuardTests {
         #expect(G.callersOutside(["ApprovalGate.swift"], needle: "extension ApprovalGate", files: files) == [])
         #expect(G.callersOutside(["AssistantSetup.swift"], needle: "extension AssistantSetup", files: files) == [])
         // Anchors: each needle still names a real call, so a rename can't leave a scan matching nothing.
+        let gateFile = try #require(files["ApprovalGate.swift"])
+        #expect(gateFile.contains("final class ApprovalGate"))
+        #expect(try #require(files["AssistantSetup.swift"]).contains("final class AssistantSetup"))
+        #expect(try #require(files["AssistantSetup.swift"]).contains("init(gate:"))
         let setup = try #require(files["AssistantSetup.swift"])
         let tab = try #require(files["AssistantsTab.swift"])
         #expect(G.matches(G.gateCallPatterns[0], in: setup))

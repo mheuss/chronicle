@@ -28,6 +28,31 @@ struct AssistantsTabTests {
         #expect(AssistantsTab.storedLimits(.unknownAssistant) == nil)
     }
 
+    @Test("a refused pick shows the stored limits again")
+    func refusedPickShowsStored() {
+        let picked = AssistantsTab.edited(base) { $0.allowLocked = true }
+        var pending = PendingLimits()
+        #expect(pending.shown(id: 3, stored: base) == base)
+        pending.pick(picked, for: 3)
+        #expect(pending.shown(id: 3, stored: base) == picked)
+        #expect(pending.shown(id: 4, stored: base) == base)
+        pending.settle(picked, for: 3)
+        #expect(pending.shown(id: 3, stored: base) == base)
+    }
+
+    @Test("an older request's end leaves a newer pick in place")
+    func olderEndKeepsNewerPick() {
+        let first = AssistantsTab.edited(base) { $0.allowLocked = true }
+        let second = AssistantsTab.edited(base) { $0.maxAgeDays = nil }
+        var pending = PendingLimits()
+        pending.pick(first, for: 3)
+        pending.pick(second, for: 3)
+        pending.settle(first, for: 3)
+        #expect(pending.shown(id: 3, stored: base) == second)
+        pending.settle(second, for: 3)
+        #expect(pending.shown(id: 3, stored: base) == base)
+    }
+
     @Test("the add sheet focuses the name")
     func addSheetFocusesTheName() {
         #expect(AssistantsTab.initialAddFocus == .name)

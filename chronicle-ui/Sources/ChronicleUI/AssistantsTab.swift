@@ -1,6 +1,22 @@
 #if CHRONICLE_ASSISTANTS
 import SwiftUI
 
+/// Limits the user picked on a row while the change request is out. The row shows them, then the
+/// stored limits once the request ends. Ending is a real change of the shown value, so the control
+/// is set again even when the stored limits came back the same.
+struct PendingLimits: Equatable {
+    private var picks: [Int64: AssistantLimits] = [:]
+
+    func shown(id: Int64, stored: AssistantLimits) -> AssistantLimits { picks[id] ?? stored }
+
+    mutating func pick(_ limits: AssistantLimits, for id: Int64) { picks[id] = limits }
+
+    /// Ends the request that picked `limits`. A newer pick on the row stays.
+    mutating func settle(_ limits: AssistantLimits, for id: Int64) {
+        if picks[id] == limits { picks[id] = nil }
+    }
+}
+
 /// The Assistants tab in Settings: the list, the limits, the add sheet, the read log and the notes.
 struct AssistantsTab: View {
     enum Field: Hashable { case name, copy, done }
@@ -85,6 +101,7 @@ struct AssistantsTab: View {
     @State private var newName = ""
     @State private var newLimits = AssistantLimits.defaults
     @State private var changeMessage: String?
+    @State private var pending = PendingLimits()
     @State private var refreshing = false
     @State private var removing: Set<Int64> = []
     @State private var retryingReads = false
@@ -166,7 +183,8 @@ struct AssistantsTab: View {
                 }
                 Text(verbatim: row.lastUse).foregroundStyle(.secondary)
                 Text(verbatim: row.approval).foregroundStyle(.secondary)
-                limitControls(Binding(get: { row.limits }, set: { change(row, to: $0, model: model) }),
+                limitControls(Binding(get: { pending.shown(id: row.id, stored: row.limits) },
+                                      set: { change(row, to: $0, model: model) }),
                               name: row.name)
             }
         }
@@ -380,13 +398,18 @@ struct AssistantsTab: View {
     }
 
     private func change(_ row: AssistantsModel.Row, to next: AssistantLimits, model: AssistantsModel) {
+        pending.pick(next, for: row.id)
         Task {
             let outcome = await services.gate.change(id: row.id, to: next)
             if let stored = Self.storedLimits(outcome) { model.storeLimits(stored, for: row.id) }
+            pending.settle(next, for: row.id)
             changeMessage = Self.message(for: outcome)
-            // A switch or menu shows the user's click until the row is set again, so every outcome
-            // reloads the row from the daemon's limits.
-            await reload()
+            if Self.storedLimits(outcome) != nil {
+                await reload()
+            } else {
+                await model.loadList()
+                await resetStaleFilter(model)
+            }
         }
     }
 
