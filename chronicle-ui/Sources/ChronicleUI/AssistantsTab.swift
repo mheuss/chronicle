@@ -1,9 +1,8 @@
 #if CHRONICLE_ASSISTANTS
 import SwiftUI
 
-/// Limits the user picked on a row while the change request is out. When the request ends, the row
-/// shows the stored limits. The controls are off while the gate is busy or Chronicle is disconnected,
-/// because those requests fail before the pick is drawn.
+/// A row's picked limits while the change request is out. The stored limits show once it ends.
+/// Controls are off when busy or disconnected, since those requests fail before the pick draws.
 struct PendingLimits: Equatable {
     private var picks: [Int64: AssistantLimits] = [:]
 
