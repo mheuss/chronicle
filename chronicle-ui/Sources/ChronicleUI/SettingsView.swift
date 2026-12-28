@@ -77,7 +77,7 @@ struct SettingsView: View {
         ) { asked in
             // Return cancels. A click reaches the other button. So do Tab and
             // Space when macOS's Keyboard navigation setting is on. Setting
-            // Return takes Escape away from Cancel, so `EscapeCancelsAlert`
+            // Return takes Escape away from Cancel, so `EscapeInSheet`
             // puts it back.
             Button("Cancel", role: .cancel) { retention.cancel() }
                 .keyboardShortcut(.defaultAction)
@@ -88,7 +88,7 @@ struct SettingsView: View {
         } message: { asked in
             Text(RetentionCopy.question(days: asked.days, loss: asked.loss).message)
         }
-        .modifier(EscapeCancelsAlert(isOpen: retention.isAsking) { retention.cancel() })
+        .modifier(EscapeInSheet(isOpen: retention.isAsking) { retention.cancel() })
     }
 
     private var retentionQuestion: RetentionCopy.Question? {
@@ -664,9 +664,11 @@ struct SettingsView: View {
     }
 }
 
-/// Lets Escape cancel an alert whose Cancel button has Return as its key. A
-/// SwiftUI alert button keeps only one of the two.
-private struct EscapeCancelsAlert: ViewModifier {
+/// Runs `cancel` on Escape in a sheet while `isOpen`, whatever has keyboard focus. The
+/// retention alert uses it because its Cancel button has Return as its key, and a SwiftUI
+/// alert button keeps only one of the two. The add sheet uses it for Escape after a
+/// hand-over, when no button carries Escape.
+struct EscapeInSheet: ViewModifier {
     let isOpen: Bool
     let cancel: @MainActor () -> Void
     @State private var monitor: Any?
@@ -682,8 +684,8 @@ private struct EscapeCancelsAlert: ViewModifier {
     private func install() {
         remove()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // The retention alert's monitor runs only while that alert is open,
-            // so Escape in another sheet is not ours.
+            // The monitor runs only while its owner's sheet is open, and one tab
+            // shows at a time, so Escape in another sheet is not ours.
             guard Self.isCancelKey(event), event.window?.sheetParent != nil else {
                 return event
             }

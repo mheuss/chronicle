@@ -46,6 +46,8 @@ final class DeviceOwnerApprover: Approver {
             }
         }
         // The prompt leaves another app in front. Bring Chronicle's window back so the user can go on.
+        // The first call covers a launch macOS treats as expired, as `SearchPopoverView.comeForward` does.
+        NSRunningApplication.current.activate(options: .activateAllWindows)
         NSApp.activate(ignoringOtherApps: true)
         return ok ? .approved : .refused
     }

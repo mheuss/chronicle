@@ -111,7 +111,9 @@ struct SearchPopoverView: View {
                     #if CHRONICLE_ASSISTANTS
                     Task {
                         await assistants.quitClosingSheet(
-                            sheetOpen: { NSApp.windows.contains { $0.attachedSheet != nil } },
+                            sheetOpen: {
+                                NSApp.windows.contains { $0.attachedSheet?.preventsApplicationTerminationWhenModal == true }
+                            },
                             terminate: { NSApp.terminate(nil) })
                     }
                     #else

@@ -34,9 +34,9 @@ final class AssistantServices {
         return fresh
     }
 
-    /// Chronicle's Quit. AppKit won't quit while a window shows a sheet, so this first asks the
-    /// tab to close the add sheet, which ends its setup the way Cancel Setup does. It waits at most
-    /// `quitLimit` for the sheet to go, then terminates.
+    /// Chronicle's Quit. AppKit won't quit while a window shows a sheet that blocks termination, as
+    /// the add sheet does. So this first asks the tab to close the add sheet, which ends its setup
+    /// the way Cancel Setup does. It waits at most `quitLimit` for the sheet to go, then terminates.
     func quitClosingSheet(sheetOpen: @MainActor () -> Bool, terminate: @MainActor () -> Void) async {
         if sheetOpen() {
             closeSheetRequests += 1

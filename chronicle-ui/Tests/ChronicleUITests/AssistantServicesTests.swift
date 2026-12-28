@@ -65,6 +65,7 @@ struct AssistantServicesTests {
         let terminated = Flag()
         await services.quitClosingSheet(sheetOpen: { false }, terminate: { terminated.value = true })
         #expect(terminated.value)
+        #expect(services.closeSheetRequests == 0)
     }
 
     @Test("Quit still terminates after the limit if the sheet stays")
@@ -75,6 +76,7 @@ struct AssistantServicesTests {
         let start = clock.now
         await services.quitClosingSheet(sheetOpen: { true }, terminate: { terminated.value = true })
         #expect(terminated.value)
+        #expect(services.closeSheetRequests == 1)
         #expect(start.duration(to: clock.now) < .seconds(2))
     }
 

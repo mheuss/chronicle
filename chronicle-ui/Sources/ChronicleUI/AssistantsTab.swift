@@ -270,12 +270,11 @@ struct AssistantsTab: View {
         }
         .padding()
         .frame(width: 420)
-        // After a hand-over there is no Cancel button to carry Escape, so it is handled here.
-        .onExitCommand {
-            if setup.stage == .handingOver && setup.handedOver {
-                runHandoverAction(HandoverStep.escape(handedOver: true), setup)
-            }
-        }
+        // After a hand-over no button carries Escape. A key monitor handles it, since nothing
+        // in the sheet may hold focus when Keyboard navigation is off.
+        .modifier(EscapeInSheet(isOpen: setup.stage == .handingOver && setup.handedOver) {
+            runHandoverAction(HandoverStep.escape(handedOver: true), setup)
+        })
     }
 
     @ViewBuilder
@@ -448,5 +447,4 @@ struct AssistantsTab: View {
         }
     }
 }
-extension AssistantSetup: Identifiable {}
 #endif

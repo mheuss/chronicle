@@ -19,9 +19,9 @@ enum AddSheet {
     static func escape(stage: AssistantSetup.Stage) -> Action { .cancel }
 }
 
-/// One add, from the Add click to its end.
+/// One add, from the Add click to its end. Identifiable by object, so a sheet can show it.
 @MainActor @Observable
-final class AssistantSetup {
+final class AssistantSetup: Identifiable {
     enum Stage: Equatable { case editing, approving, adding, handingOver, done, abandoned }
 
     private(set) var stage: Stage = .editing
