@@ -422,8 +422,9 @@ struct ScrollMetrics: Equatable {
 
 extension ScrollMetrics {
     /// From `ScrollGeometry`. Its container height already leaves out the
-    /// scroll view's insets, and its content offset runs from 0 at the top to
-    /// the content height less the container height at the end.
+    /// scroll view's insets. With no top inset, as in the Transcript window, its
+    /// content offset runs from 0 at the top to the content height less the
+    /// container height at the end.
     init(contentOffsetY: CGFloat, containerHeight: CGFloat, contentHeight: CGFloat) {
         self.init(offset: contentOffsetY, viewport: containerHeight, content: contentHeight)
     }

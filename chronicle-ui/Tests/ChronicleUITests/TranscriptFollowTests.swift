@@ -633,6 +633,13 @@ struct TranscriptKeyTests {
         #expect(Self.respond(.upArrow, from: from, metrics: midway) == .scroll(to: 960, animated: false))
     }
 
+    @Test func atTheLoggedEndPageDownIsIgnoredAndUpMovesAtOnce() {
+        let end = ScrollMetrics(contentOffsetY: 212, containerHeight: 287, contentHeight: 499)
+        let fromEnd = TranscriptKey.origin(keyTarget: .bottom, metrics: end)
+        #expect(Self.respond(.pageDown, from: end.offset, metrics: end) == .ignore)
+        #expect(Self.respond(.upArrow, from: fromEnd, metrics: end) == .scroll(to: 172, animated: false))
+    }
+
     @Test func endWhileTheContentGrowsKeepsGoingToTheNewEnd() {
         let target = TranscriptKey.keyTarget(after: Self.respond(.end))
         let grown = ScrollMetrics(offset: 1000, viewport: 200, content: 1400)
