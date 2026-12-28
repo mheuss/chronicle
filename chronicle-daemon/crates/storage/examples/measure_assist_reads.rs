@@ -404,8 +404,7 @@ async fn measure_hard_screens(folder: &Path, start: i64) -> Fallible<()> {
     Ok(())
 }
 
-/// The time of each picture insert. It inserts one every 100 ms for 60 s,
-/// through the connection pool as capture does.
+/// The time of each picture insert, through the connection pool as capture does.
 async fn insert_times(storage: &Storage, from: i64) -> Fallible<Vec<Duration>> {
     let mut words = Words::new();
     let mut times = Vec::new();

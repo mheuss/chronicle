@@ -1285,7 +1285,6 @@ mod tests {
         assert!(free.get());
     }
 
-    /// A size function that takes a while for each item.
     fn slow_size(item: &AssistItem) -> usize {
         std::thread::sleep(Duration::from_millis(60));
         text_size(item)

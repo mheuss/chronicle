@@ -17,7 +17,7 @@ directory is the App Group container
 `StorageConfig::from_env()` resolves it with `data_root`. An absolute
 `CHRONICLE_DATA_DIR` overrides it.
 
-Every connection of the pool sets WAL mode, so the UI can search while the daemon
+Every connection of the pool sets WAL mode. That lets the UI search while the daemon
 writes.
 
 ## Data flow
@@ -272,17 +272,17 @@ without a transcript is given up, and the time between two pictures. The sizes o
 items never add up to more than the budget. A bad request is refused before the earliest
 time is applied. No read goes past the present.
 
-**`search`:** one list, newest first, with plain snippets. A sound's time is its start.
-It finds the same words as the app's search, with the same 10-minute blocks and the same
-merge. It has no sections, so a block always gives its newest match. The range becomes a
-range of row ids for screenshots, and each row's own time is checked too.
-`next_offset` is set when more matches exist. A snippet marks nothing and looks for at most
-5 terms, the longest first, because its time grows fast with their number.
+**`search`:** one list, newest first, with plain snippets. A sound's time is its start. It
+finds the same words as the app's search, with the same 10-minute blocks and the same
+merge. It has no sections. A block always gives its newest match. The range becomes a range
+of row ids for screenshots. Each row's own time is checked too. `next_offset` is set when
+more matches exist. A snippet marks nothing. It looks for at most 5 terms and takes the
+longest first. The time to build a snippet grows fast with the number of terms.
 
-**`read_text`:** starts at `at_ms` and takes the nearest moment on either side until the
-next one doesn't fit or the 4 seconds are over. A moment is everything with the same
-millisecond. A still screen stores no new pictures. So `read_text` also reads the picture
-that stood on each display at `at_ms`. It does the same for the start of the range.
+**`read_text`:** starts at `at_ms`. It takes the nearest moment on either side. It stops
+when the next one doesn't fit or the 4 seconds are over. A moment is everything with the
+same millisecond. A still screen stores no new pictures. So `read_text` also reads the
+picture that stood on each display at `at_ms`. It does the same for the start of the range.
 `captured_ms` says when such a picture was captured.
 
 **A first moment that is too large:** its texts are shortened until it fits. The text with
@@ -291,44 +291,44 @@ at a time. `text_cut` marks each item that lost text. When one character of each
 still too much, the read returns `BudgetTooSmall`.
 
 **Repeated lines (`line_repeats.rs`):** a picture gives nothing only if its lines already
-stood on screen as one unbroken block. The exception is a half-typed line, as below.
-Each new picture is lined up with pictures that were already taken, the way a text diff
-does it. A run of lines is left out when it matches one of those pictures without a gap, and
-was gone from that place for at most a minute. When one run starts right after another, its
-first line is given.
+stood on screen as one unbroken block. The exception is a half-typed line, as below. Each
+new picture is lined up with pictures that were already taken, the way a text diff does it.
+A run of lines is left out when two things are true. It matches one of those pictures
+without a gap. It was also gone from that place for at most a minute. When one run starts
+right after another, its first line is given.
 
 A new picture is first compared with the nearest one of its display. If at least half of
 the lines of the larger of the two match, all pictures of that display count. Otherwise
 only the ones with the same app and title do. So a title that changes by itself gives
-nothing again, and neither does a window that comes back unchanged. A window that was not
-taken before is compared with all pictures of the display.
+nothing again. The same is true for a window that comes back unchanged. A window that was
+not taken before is compared with all pictures of the display.
 
 Each run of new lines comes with the line above it, even when that one is a repeat. "…"
 marks lines that are left out after a run. A half-typed line of 10 or more letters and
 digits is replaced by its longer version. It can stay when it was taken first and the
-longer version is a repeat itself. A number that got longer is a new value, so both lines
-are given. A half-typed line can still show as the line above a new one.
+longer version is a repeat itself. A number that got longer is a new value. Both lines are
+given. A half-typed line can still show as the line above a new one.
 
 **Asking for the rest:** `covered` is the stretch that was read. When `before` or `after` is
 true, ask again from that edge of `covered`.
 
-**`not_ready`** counts the rows in `covered` that still wait for text. Rows that were
-given up, or that finished without text, are not counted. `read_text` also looks at the
-pictures that stood on a display at `at_ms` and at the start of the range. One that still
-waits is counted when that time is in `covered`, even if it was captured before `covered`.
-Don't add up the counts of several replies, because two of them can count the same picture.
-Sound on its last attempt is not counted while it is being transcribed. The picture count
-names its index. Without it, SQLite reads every picture of the range.
+**`not_ready`** counts the rows in `covered` that still wait for text. Rows that were given
+up or that finished without text are not counted. `read_text` also looks at the pictures
+that stood on a display at `at_ms` and at the start of the range. One that still waits is
+counted when that time is in `covered`, even if it was captured before `covered`. Don't add
+up the counts of several replies. Two of them can count the same picture. Sound on its last
+attempt is not counted while it is being transcribed. The picture count names its index.
+Without it, SQLite reads every picture of the range.
 
 **Limits:**
 
-- Near the present, the newest sound is missing, and nothing in the reply shows it. A sound
-  segment gets its row only when it ends, after up to 30 seconds
+- Near the present, up to about the last 30 seconds of sound can be missing. Nothing in the
+  reply shows it. A sound segment gets its row only when it ends, after up to 30 seconds
   (`AudioConfig::segment_duration_secs`). To get it, ask again later from about 30 seconds
-  before the end of `covered`. Items can then come twice. After sleep, or when the
-  microphone stops by itself, the row can come much later, and this doesn't catch it.
-- A first moment with a text of about 20,000 lines that is far over the budget ends as
-  `TooSlow`, because cutting it line by line takes over 5 seconds.
+  before the end of `covered`. Items can then come twice. The row can come much later after
+  sleep or when the microphone stops by itself. Asking again this way doesn't catch that.
+- Take a first moment that is far over the budget and has a text of about 20,000 lines. It
+  ends as `TooSlow`. Cutting it line by line takes over 5 seconds.
 - A capture span that opened at the moment of the read can look like one that a crash left,
   for that one reply.
 - A value that changes and is back within a minute may not be given again. When lines only
@@ -337,8 +337,9 @@ names its index. Without it, SQLite reads every picture of the range.
   `at_ms` at the moment in question gives the whole screen, unless the item is marked as cut.
   A line that was still being typed can be missing there too. Its longer version is then in
   a later item.
-- A window that comes back right after a different screen gives nothing if it looks as it did
-  when it was last in front, even if the pictures in between showed another state.
+- Say a window comes back right after a different screen. It gives nothing if it looks as
+  it did when it was last in front. This holds even if the pictures in between showed
+  another state.
 - When text recognition reads the parts of a screen in another order, the moved lines are
   given again.
 - `search` finds a screen only by its capture time. A still screen that was captured
