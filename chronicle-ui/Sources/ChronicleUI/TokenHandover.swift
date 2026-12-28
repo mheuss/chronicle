@@ -8,6 +8,7 @@ final class TokenHandover {
     private(set) var handedOver = false
     @ObservationIgnored private var token: AssistantToken?
     @ObservationIgnored private var abandoned = false
+    @ObservationIgnored private var removeFailed = false
     @ObservationIgnored private let daemon: any AssistantDaemonClient
 
     init(id: Int64, token: AssistantToken, daemon: any AssistantDaemonClient) {
@@ -33,17 +34,18 @@ final class TokenHandover {
     }
 
     /// Removes the assistant when its token was never handed over. Runs at most once.
-    /// Returns false when this call's remove request failed. The assistant may
-    /// then still be on the list. Later calls send nothing and return true.
+    /// Returns false when the remove request failed, so the assistant may still be on
+    /// the list. Later calls send nothing and give the same answer.
     @discardableResult
     func abandon() async -> Bool {
-        guard !handedOver, !abandoned else { return true }
+        guard !handedOver, !abandoned else { return !removeFailed }
         abandoned = true
         token = nil
         do {
             _ = try await daemon.assistantRemove(id: id)
             return true
         } catch {
+            removeFailed = true
             return false
         }
     }

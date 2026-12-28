@@ -176,6 +176,8 @@ struct TokenHandoverTests {
     func failedAbandonReturnsFalse() async {
         daemon.removeError = IPCError.connectionClosed
         #expect(!(await handover.abandon()))
+        #expect(!(await handover.abandon()))
+        #expect(daemon.removes.count == 1)
     }
 }
 
