@@ -600,7 +600,10 @@ where
     let acked = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
-        _ = closer.cancelled() => return,
+        _ = closer.cancelled() => {
+            shared.log_closed(log::Level::Info, "its peer was closed");
+            return;
+        }
         acked = shared.send(&mut writer, ack) => acked,
     };
     if !acked {
@@ -2416,7 +2419,7 @@ mod tests {
     }
 
     #[test]
-    fn the_app_socket_never_closes_a_peer() {
+    fn the_app_protocol_has_no_peer_closer() {
         let protocol = AppProtocol {
             handler: MockHandler,
             authenticator: Arc::new(FixedSecret("s".into())),

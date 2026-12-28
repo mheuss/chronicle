@@ -241,6 +241,12 @@ fn checked_limits(wire: AssistantLimitsWire) -> Result<Limits, ErrorCode> {
     })
 }
 
+/// Full case folding by upper then lower case, so "Straße" and "STRASSE"
+/// match. It is not Unicode normalization.
+fn fold_case(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
 fn wire_limits(limits: Limits) -> AssistantLimitsWire {
     AssistantLimitsWire {
         max_age_days: limits.max_age_days,
@@ -894,11 +900,11 @@ impl DaemonHandler {
             Err(code) => return assistant_error(code),
         };
         let held = a.registry.write().await;
-        let folded = name.as_str().to_lowercase();
+        let folded = fold_case(name.as_str());
         if a.registry
             .listed()
             .iter()
-            .any(|e| e.row.name.to_lowercase() == folded)
+            .any(|e| fold_case(&e.row.name) == folded)
         {
             return assistant_error(ErrorCode::NameTaken);
         }
@@ -907,10 +913,21 @@ impl DaemonHandler {
             return assistant_error(ErrorCode::TooManyAssistants);
         }
         let first = on_list == 0;
-        if first && let Err(e) = a.socket.lock().await.open().await {
-            let (step, why) = crate::assist::socket::failed_step(&e);
-            log::warn!("assist.sock did not open ({step} failed), so no assistant is added: {why}");
-            return assistant_error(ErrorCode::AssistSocketFailed);
+        if first {
+            let mut socket = a.socket.lock().await;
+            if let Err(e) = socket.open().await {
+                let (step, why) = crate::assist::socket::failed_step(&e);
+                log::warn!(
+                    "assist.sock did not open ({step} failed), so no assistant is added: {why}"
+                );
+                return assistant_error(ErrorCode::AssistSocketFailed);
+            }
+            if !socket.is_open() && !socket.path_too_long() {
+                log::info!(
+                    "assist.sock stays closed while the daemon stops, so no assistant is added"
+                );
+                return assistant_error(ErrorCode::AssistSocketFailed);
+            }
         }
         let token = Token::generate();
         let hash = token.hash();
@@ -962,13 +979,19 @@ impl DaemonHandler {
                 },
             );
         });
-        if !first && let Err(e) = a.socket.lock().await.sync().await {
+        let mut socket = a.socket.lock().await;
+        if !first && let Err(e) = socket.sync().await {
             let (step, why) = crate::assist::socket::failed_step(&e);
             log::warn!(
                 "assist.sock did not open after assistant {id} was added ({step} failed): {why}"
             );
         }
-        let socket_path_too_long = a.socket.lock().await.path_too_long();
+        if socket.is_open() {
+            a.reopen_log
+                .recovered(format_args!("assist.sock opened on a later try"));
+        }
+        let socket_path_too_long = socket.path_too_long();
+        drop(socket);
         drop(held);
         log::info!("assistant {id} added");
         Response::AssistantAdded {
@@ -5224,6 +5247,15 @@ mod tests {
             Response::AssistantRemoved { ok: true }
         ));
         added(add(&handler, "helper"));
+
+        for (stored, other) in [("Straße", "STRASSE"), ("ΣΑΣ", "σασ")] {
+            added(add(&handler, stored));
+            assert_eq!(
+                refused(add(&handler, other)),
+                ErrorCode::NameTaken,
+                "{other:?} against {stored:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5272,6 +5304,11 @@ mod tests {
         assert_eq!(
             refused(add_with("C", with(Some(3_651), true, true))),
             ErrorCode::BadLimits
+        );
+        assert_eq!(
+            refused(add_with("G", with(Some(0), false, false))),
+            ErrorCode::BadLimits,
+            "a bad age is named before a missing source"
         );
         assert!(registry.listed().is_empty(), "a refused add stores nothing");
 
@@ -6225,6 +6262,102 @@ mod tests {
         assert_eq!(recovered.len(), 1, "{lines:?}");
     }
 
+    /// A handler over a socket at `<dir>/<folder>/assist.sock` that `cancel`
+    /// stops. With `one_listed`, the list starts with one assistant. The
+    /// socket's startup hasn't run.
+    async fn handler_over_socket_in(
+        folder: &str,
+        cancel: chronicle_ipc::CancellationToken,
+        one_listed: bool,
+    ) -> (
+        DaemonHandler,
+        Arc<Registry>,
+        std::path::PathBuf,
+        tempfile::TempDir,
+    ) {
+        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let storage = handler.storage_for_test();
+        if one_listed {
+            storage
+                .insert_assistant("Helper", [7; 32], T0, None, true, true, false)
+                .await
+                .unwrap();
+        }
+        let clock: Arc<dyn crate::assist::clock::Clock> =
+            Arc::new(crate::assist::clock::TestClock::new(T0, 0));
+        let registry = Registry::load(storage, clock).await.unwrap();
+        let lock: crate::assist::protocol::LockProbe =
+            Arc::new(|| crate::session_lock::LockReading::Unlocked);
+        let layer = Arc::new(crate::assist::layer::Layer::new(
+            Arc::clone(&registry),
+            Arc::clone(&lock),
+        ));
+        let protocol = Arc::new(crate::assist::protocol::AssistProtocol::new(
+            Arc::clone(&registry),
+            lock,
+            Arc::clone(&layer),
+        ));
+        let folder = dir.path().join(folder);
+        let socket = Arc::new(tokio::sync::Mutex::new(AssistSocket::new(
+            folder.join("assist.sock"),
+            Arc::clone(&registry),
+            protocol,
+            cancel,
+        )));
+        let handler = handler.with_assistants(Arc::clone(&registry), socket, layer);
+        (handler, registry, folder, dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_first_add_after_shutdown_starts_saves_nothing() {
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let (handler, registry, folder, _dir) =
+            handler_over_socket_in(".", cancel.clone(), false).await;
+        cancel.cancel();
+
+        assert_eq!(
+            refused(add(&handler, "Helper")),
+            ErrorCode::AssistSocketFailed
+        );
+        assert_eq!(registry.list_len(), 0, "no map entry");
+        assert!(registry.listed().is_empty());
+        assert!(
+            handler
+                .storage_for_test()
+                .load_assistants()
+                .await
+                .unwrap()
+                .is_empty(),
+            "no row"
+        );
+        assert!(
+            !folder.join("assist.sock").exists(),
+            "the socket stays closed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_add_that_opens_the_socket_logs_the_owed_recovery() {
+        let (handler, _registry, folder, _dir) =
+            handler_over_socket_in("later", chronicle_ipc::CancellationToken::new(), true).await;
+
+        let log = crate::test_log::start();
+        for _ in 0..3 {
+            handler.handle(Request::AssistantList);
+        }
+        std::fs::create_dir(&folder).unwrap();
+        added(add(&handler, "Second"));
+        let lines = log.take();
+        assert!(folder.join("assist.sock").exists(), "the add opened it");
+        let recovered = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "assist.sock opened on a later try after 3 failures",
+        );
+        assert_eq!(recovered.len(), 1, "{lines:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn assistants_list_logs_a_failed_load_once_and_then_its_recovery() {
         let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, dir) =
@@ -6334,6 +6467,15 @@ mod tests {
         assert!(
             !reply.contains(r#""type":"error""#),
             "the read is served: {reply}"
+        );
+        assert_eq!(
+            storage
+                .read_log_page(Some(id), None, 10)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the served read wrote its log row"
         );
         assert!(matches!(
             handler.handle(Request::AssistantRemove { id }),
