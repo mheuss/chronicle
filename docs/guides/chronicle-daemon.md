@@ -386,7 +386,7 @@ it. If the read never comes, the `RESUME_READ_WAIT` deadline answers it.
 After its hello, an assistant sends one JSON line for each read. Both reads go
 through the scope layer in `src/assist/layer.rs`. The layer narrows the
 sources, sets the earliest time and the budget, and logs the read before it
-answers. `src/assist/reads.rs` turns each line into its storage read.
+answers. `src/assist/reads.rs` turns each request into its storage read.
 
 ```json
 {"type":"search","query":"deploy failed","from_ms":1798150000000,"to_ms":1798236400000,"filter":"all","limit":20,"offset":0}
