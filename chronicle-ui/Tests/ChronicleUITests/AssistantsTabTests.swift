@@ -31,12 +31,6 @@ struct AssistantsTabTests {
         #expect(!AssistantsTab.refreshesAfter(ApprovalGate.ChangeOutcome.refused))
     }
 
-    @Test("a refused change snaps the control back")
-    func controlSnapsBack() {
-        #expect(AssistantsTab.shownLimits(stored: .defaults, outcome: .refused) == .defaults)
-        #expect(AssistantsTab.shownLimits(stored: .defaults, outcome: .stored(base)) == base)
-    }
-
     @Test("a read row is one sentence")
     func readRowIsOneSentence() {
         let query = String(repeating: "q", count: 100)

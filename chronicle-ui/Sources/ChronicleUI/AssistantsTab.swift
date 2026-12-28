@@ -24,12 +24,6 @@ struct AssistantsTab: View {
         return false
     }
 
-    /// The limits a row shows after a change: the new ones if the change was stored, and the old ones if not.
-    nonisolated static func shownLimits(stored: AssistantLimits, outcome: ApprovalGate.ChangeOutcome) -> AssistantLimits {
-        if case .stored(let limits) = outcome { return limits }
-        return stored
-    }
-
     nonisolated static func message(for outcome: ApprovalGate.ChangeOutcome) -> String? {
         switch outcome {
         case .failed(let f): AssistantsCopy.message(for: f)
@@ -91,6 +85,7 @@ struct AssistantsTab: View {
     @State private var changeMessage: String?
     @State private var refreshing = false
     @State private var removing: Set<Int64> = []
+    @State private var retryingReads = false
     @FocusState private var focus: Field?
 
     var body: some View {
@@ -222,8 +217,15 @@ struct AssistantsTab: View {
         if model.readsFailed {
             HStack {
                 Text(AssistantsCopy.readsFailed).foregroundStyle(.secondary)
-                Button("Retry") { Task { await model.loadFirstReads() } }
-                    .accessibilityLabel("Retry loading the read log")
+                Button("Retry") {
+                    retryingReads = true
+                    Task {
+                        await model.loadFirstReads()
+                        retryingReads = false
+                    }
+                }
+                .disabled(retryingReads)
+                .accessibilityLabel("Retry loading the read log")
             }
         } else if !model.readsEnd {
             Button("Show more") { Task { await model.showMoreReads() } }
