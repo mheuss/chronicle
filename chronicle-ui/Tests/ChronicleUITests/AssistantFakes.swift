@@ -35,6 +35,11 @@ final class FakeAssistantDaemon: AssistantDaemonClient {
         return try d.decode(AssistantAddReply.self, from: Data(json.utf8))
     }
     func releaseAdd() { addWaiter?.resume(); addWaiter = nil }
+    /// When set, `assistantRemove` waits until `releaseRemove()` runs.
+    var holdRemove = false
+    private var removeWaiter: CheckedContinuation<Void, Never>?
+    private(set) var removeStarted = false
+    func releaseRemove() { removeWaiter?.resume(); removeWaiter = nil }
 
     func releaseList() { if !listWaiters.isEmpty { listWaiters.removeFirst().resume() } }
 
@@ -51,6 +56,8 @@ final class FakeAssistantDaemon: AssistantDaemonClient {
     }
     func assistantRemove(id: Int64) async throws -> AssistantRemoveReply {
         removes.append(id)
+        removeStarted = true
+        if holdRemove { await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in removeWaiter = c } }
         if let removeError { throw removeError }
         return AssistantRemoveReply(ok: true)
     }

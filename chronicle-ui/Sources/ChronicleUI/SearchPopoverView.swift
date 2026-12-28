@@ -105,7 +105,9 @@ struct SearchPopoverView: View {
                 .buttonStyle(.borderless)
                 Spacer()
                 Button {
+                    #if !CHRONICLE_ASSISTANTS
                     connection.disconnect()
+                    #endif
                     NSApp.terminate(nil)
                 } label: {
                     Label("Quit", systemImage: "power")

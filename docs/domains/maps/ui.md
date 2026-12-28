@@ -36,6 +36,7 @@
 ## Owned Files
 
 - chronicle-ui/Sources/ChronicleUI/ApprovalGate.swift
+- chronicle-ui/Sources/ChronicleUI/AssistantServices.swift
 - chronicle-ui/Sources/ChronicleUI/AssistantSetup.swift
 - chronicle-ui/Sources/ChronicleUI/AssistantsCopy.swift
 - chronicle-ui/Sources/ChronicleUI/BackgroundService.swift
