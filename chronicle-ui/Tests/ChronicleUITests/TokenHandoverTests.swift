@@ -159,6 +159,7 @@ struct ClipboardClearerReadScanTests {
     static let readAPIs = [
         "string(forType", "data(forType", "propertyList(forType", "readObjects",
         "pasteboardItems", ".types", "availableType", "canReadItem", "canReadObject",
+        "readFileContentsType", "readFileWrapper", "detect",
     ]
 
     static func reads(in text: String) -> [String] {
@@ -169,6 +170,8 @@ struct ClipboardClearerReadScanTests {
     func scanCatchesAPlantedRead() {
         #expect(!Self.reads(in: "let s = board.string(forType: .string)").isEmpty)
         #expect(!Self.reads(in: "_ = board.pasteboardItems").isEmpty)
+        #expect(!Self.reads(in: "board.detectPatterns(for: [.probableWebURL]) { _ in }").isEmpty)
+        #expect(!Self.reads(in: "_ = board.readFileWrapper()").isEmpty)
         #expect(Self.reads(in: "_ = board.changeCount").isEmpty)
     }
 

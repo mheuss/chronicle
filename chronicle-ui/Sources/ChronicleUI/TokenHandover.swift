@@ -16,7 +16,7 @@ final class TokenHandover {
         self.daemon = daemon
     }
 
-    /// The token, once. `AssistantSetup` is the only caller.
+    /// The token, once.
     func take() -> AssistantToken? {
         guard !abandoned, let token else { return nil }
         self.token = nil
@@ -33,7 +33,8 @@ final class TokenHandover {
     }
 
     /// Removes the assistant when its token was never handed over. Runs at most once.
-    /// Returns false when the remove failed. The assistant then stays on the list.
+    /// Returns false when this call's remove request failed. The assistant may
+    /// then still be on the list. Later calls send nothing and return true.
     @discardableResult
     func abandon() async -> Bool {
         guard !handedOver, !abandoned else { return true }
