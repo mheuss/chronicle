@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, watch};
 #[async_trait]
 pub trait ScreenshotSink: Send + Sync {
     async fn insert(&self, meta: ScreenshotMetadata) -> anyhow::Result<i64>;
-    fn delete_file(&self, path: &Path);
+    fn delete_file(&self, path: &Path) -> chronicle_storage::Result<()>;
 }
 
 /// Forwards OCR jobs downstream. Implementations must not block.
@@ -184,10 +184,8 @@ impl ScreenshotSink for Storage {
         Ok(self.insert_screenshot(meta).await?)
     }
 
-    fn delete_file(&self, path: &Path) {
-        if let Err(e) = self.media_manager().delete_file(path) {
-            log::warn!("failed to delete staged screenshot {}: {e}", path.display());
-        }
+    fn delete_file(&self, path: &Path) -> chronicle_storage::Result<()> {
+        self.media_manager().delete_file(path).map(|_| ())
     }
 }
 

@@ -1,3 +1,4 @@
+mod assist;
 mod capture_runtime;
 mod capture_supervisor;
 mod child_process;
@@ -6,6 +7,7 @@ mod drop_reporter;
 mod fault_hook;
 mod instance_lock;
 mod ipc_handler;
+mod limited_log;
 mod logging;
 mod loop_watchdog;
 mod media_presence;
@@ -24,6 +26,8 @@ mod session_lock;
 mod settings;
 mod span_recorder;
 mod stall_watch;
+#[cfg(test)]
+mod test_log;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -60,25 +64,52 @@ use crate::stall_watch::StallCheck;
 async fn retention_for_snapshot(
     storage: &Storage,
     previous: Option<chronicle_ipc::Retention>,
+    limit: &crate::limited_log::LimitedLog,
 ) -> Option<chronicle_ipc::Retention> {
     match storage.retention().await {
-        Ok(r) => Some(r),
+        Ok(r) => {
+            limit.recovered(format_args!("status: retention_days reads again"));
+            Some(r)
+        }
         Err(e) => match previous {
             Some(known) => {
-                log::warn!(
-                    "status: reading retention_days failed, keeping the last \
-                     known value ({known:?}): {e}"
+                limit.failed(
+                    log::Level::Warn,
+                    format_args!(
+                        "status: reading retention_days failed, keeping the last \
+                         known value ({known:?}): {}",
+                        e.for_log()
+                    ),
                 );
                 Some(known)
             }
             None => {
-                log::warn!(
-                    "status: reading retention_days failed with no previous \
-                     value; reporting it as unknown: {e}"
+                limit.failed(
+                    log::Level::Warn,
+                    format_args!(
+                        "status: reading retention_days failed with no previous \
+                         value; reporting it as unknown: {}",
+                        e.for_log()
+                    ),
                 );
                 None
             }
         },
+    }
+}
+
+/// Limiters for the 30 s status refresh (ADR-029).
+struct StatusLogs {
+    refresh: crate::limited_log::LimitedLog,
+    retention: crate::limited_log::LimitedLog,
+}
+
+impl Default for StatusLogs {
+    fn default() -> Self {
+        Self {
+            refresh: crate::limited_log::LimitedLog::new(module_path!()),
+            retention: crate::limited_log::LimitedLog::new(module_path!()),
+        }
     }
 }
 
@@ -87,6 +118,10 @@ async fn retention_for_snapshot(
 ///
 /// The sweep goes first, so the first walk in this task already sees what it
 /// deleted and the two never read the disk at once.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "the orphan sweep's result, once per start"
+)]
 async fn sweep_then_refresh_status(
     storage: Arc<Storage>,
     snapshot: Arc<ArcSwap<ipc_handler::StorageStatusSnapshot>>,
@@ -110,13 +145,14 @@ async fn sweep_then_refresh_status(
         Err(e) => log::error!("Startup orphan sweep failed: {e}"),
     }
 
+    let logs = StatusLogs::default();
     let mut ticker = tokio::time::interval(Duration::from_secs(30));
     loop {
         tokio::select! {
             // So a shutdown during the sweep doesn't start a walk.
             biased;
             _ = cancel.cancelled() => break,
-            _ = ticker.tick() => refresh_storage_status(&storage, &snapshot, &retention_lock).await,
+            _ = ticker.tick() => refresh_storage_status(&storage, &snapshot, &retention_lock, &logs).await,
         }
     }
 }
@@ -126,11 +162,19 @@ async fn refresh_storage_status(
     storage: &Storage,
     snapshot: &ArcSwap<ipc_handler::StorageStatusSnapshot>,
     retention_lock: &tokio::sync::Mutex<()>,
+    logs: &StatusLogs,
 ) {
     storage.refresh_media_total().await;
     match storage.status().await {
-        Ok(s) => publish_storage_status(storage, snapshot, retention_lock, s).await,
-        Err(e) => log::warn!("storage status refresh failed: {e}"),
+        Ok(s) => {
+            logs.refresh
+                .recovered(format_args!("storage status refreshes again"));
+            publish_storage_status(storage, snapshot, retention_lock, s, &logs.retention).await
+        }
+        Err(e) => logs.refresh.failed(
+            log::Level::Warn,
+            format_args!("storage status refresh failed: {}", e.for_log()),
+        ),
     }
 }
 
@@ -144,13 +188,14 @@ async fn publish_storage_status(
     snapshot: &ArcSwap<ipc_handler::StorageStatusSnapshot>,
     retention_lock: &tokio::sync::Mutex<()>,
     s: chronicle_storage::StorageStatus,
+    retention_log: &crate::limited_log::LimitedLog,
 ) {
     let _held = retention_lock.lock().await;
     // Fall back to what is already published rather than to the default: a
     // transient read failure must not flip a configured 90 to 30 and back on
     // the next tick.
     let previous = snapshot.load().retention;
-    let retention = retention_for_snapshot(storage, previous).await;
+    let retention = retention_for_snapshot(storage, previous, retention_log).await;
     snapshot.store(Arc::new(ipc_handler::StorageStatusSnapshot {
         db_size_bytes: s.db_size_bytes,
         total_disk_usage_bytes: s.total_disk_usage_bytes,
@@ -229,6 +274,10 @@ fn spawn_poison_exit_watchdog(grace: std::time::Duration) {
 }
 
 /// Exit with `code` after `grace` if the shutdown has not finished.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "once, if the watchdog can't start"
+)]
 fn spawn_exit_watchdog(grace: std::time::Duration, code: u8) {
     let spawned = std::thread::Builder::new()
         .name("exit-watchdog".into())
@@ -297,6 +346,10 @@ fn cancellation_stop_signal(
 /// Assumes the caller has already raised the task's stop signal. Called
 /// without that, the post-grace wait runs out the whole remaining run rather
 /// than the batch it is already on.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "once per cleanup task end, at shutdown"
+)]
 async fn join_cleanup_task(
     mut handle: tokio::task::JoinHandle<Result<(), chronicle_storage::StorageError>>,
     grace: std::time::Duration,
@@ -335,6 +388,7 @@ async fn join_cleanup_task(
 /// the time is up, updates that are still queued are dropped. A write that is
 /// running goes on in the blocking pool and holds up the runtime's teardown. The
 /// loop watchdog ends the process if it never returns.
+#[allow(clippy::disallowed_macros, reason = "once, at shutdown")]
 async fn join_span_writer(mut handle: tokio::task::JoinHandle<()>, grace: Duration) -> bool {
     match tokio::time::timeout(grace, &mut handle).await {
         Ok(Ok(())) => false,
@@ -368,6 +422,10 @@ async fn join_span_writer(mut handle: tokio::task::JoinHandle<()>, grace: Durati
 /// and the UI is now reporting the new variant as active, so a silent failure
 /// here means the daemon quietly reverts on next start — exactly the
 /// divergence AD-10 exists to prevent.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "one line per model provisioning event"
+)]
 fn handle_provision_event(base_dir: &std::path::Path, evt: provisioning::ProvisionEvent) {
     match evt {
         provisioning::ProvisionEvent::Ready { variant } => {
@@ -401,6 +459,7 @@ fn handle_provision_event(base_dir: &std::path::Path, evt: provisioning::Provisi
 /// that arm — the handler tests supply their own fake loop, so an `await`
 /// there would stall the real event loop for the length of a download with
 /// the whole suite still green.
+#[allow(clippy::disallowed_macros, reason = "one line per user model command")]
 fn begin_model_switch(
     provisioner: &Arc<provisioning::ProvisionerContext>,
     variant: chronicle_transcription::ModelVariant,
@@ -444,6 +503,10 @@ fn begin_model_switch(
 /// Arm or clear the start-retry schedule from a reconcile outcome (CHR-136):
 /// `StartFailed` arms the next backoff or fallback step; every other outcome
 /// ends the incident and restores the schedule.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "one line per capture start retry, paced by the retry back-off"
+)]
 fn note_reconcile_outcome(
     outcome: &ReconcileOutcome,
     start_retry: &mut StartRetry,
@@ -546,6 +609,10 @@ async fn lock_recheck_due(locked: bool, tick: &mut tokio::time::Interval) {
 
 /// The recheck arm's test. A screen recorded as locked that now reads
 /// unlocked is an unlock nothing has acted on yet.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "one line per unlock that the 60 s re-read finds"
+)]
 fn recheck_finds_unlock<M>(supervisor: &mut CaptureSupervisor<'_, M>) -> bool
 where
     M: crate::pipeline::sinks::AppMetadataProvider + 'static + ?Sized,
@@ -674,6 +741,8 @@ const SOCKET_NAME: &str = "ipc.sock";
 
 /// [`SOCKET_NAME`] under `base_dir`. A longer path would fail only at `bind`,
 /// after the preflight and storage open, and without naming the limit.
+/// `assist.sock` checks its own length when it starts, and a path too long for
+/// it leaves only that socket closed.
 fn checked_socket_path(base_dir: &std::path::Path) -> Result<std::path::PathBuf> {
     let path = base_dir.join(SOCKET_NAME);
     let len = path.as_os_str().len();
@@ -700,6 +769,7 @@ fn startup(
     }
 }
 
+#[allow(clippy::disallowed_macros, reason = "once per start")]
 fn main() -> std::process::ExitCode {
     // The permission helper (design §1.3) exits before logging, IPC or capture.
     if let Some(code) = permissions::run_status_command(
@@ -766,6 +836,7 @@ fn create_group_container() {
         NSFileManager::defaultManager().containerURLForSecurityApplicationGroupIdentifier(&group);
 }
 
+#[allow(clippy::disallowed_macros, reason = "once per start")]
 fn run_main() -> Result<u8> {
     let storage_config = StorageConfig::from_env()?;
     create_group_container();
@@ -786,6 +857,10 @@ fn run_main() -> Result<u8> {
     instance_lock::run_holding(lock, runtime, run(storage_config, socket_path))
 }
 
+#[allow(
+    clippy::disallowed_macros,
+    reason = "startup, shutdown, and one line per main-loop event, paced by the death budget and the retry back-off; the mic tick logs through note_mic_tick, and a new per-tick line here needs LimitedLog"
+)]
 async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> Result<u8> {
     // --- Permission preflight ---
     let boot = permissions::preflight();
@@ -802,6 +877,13 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     if let Err(e) = storage.wipe_playback_cache().await {
         log::error!("Startup playback cache wipe failed: {e}");
     }
+
+    // --- Assistant list: a failed load leaves it empty, and the daemon runs on ---
+    let assist_registry = assist::registry::Registry::open(
+        Arc::clone(&storage),
+        Arc::new(assist::clock::SystemClock),
+    )
+    .await;
 
     // --- Pipeline observability primitives (constructed before IPC server
     // so `DaemonHandler::new` can borrow them). The metadata provider is
@@ -827,6 +909,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // use is the total saved by an earlier run, and the refresher corrects it.
     // With none saved, or a saved 0, this walks the media folders once.
     {
+        let retention_log = crate::limited_log::LimitedLog::new(module_path!());
         let snapshot = match storage.status().await {
             Ok(s) => crate::ipc_handler::StorageStatusSnapshot {
                 db_size_bytes: s.db_size_bytes,
@@ -834,7 +917,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 screenshot_count: s.screenshot_count,
                 audio_segment_count: s.audio_segment_count,
                 oldest_entry_ms: s.oldest_entry,
-                retention: retention_for_snapshot(&storage, None).await,
+                retention: retention_for_snapshot(&storage, None, &retention_log).await,
             },
             Err(e) => {
                 // `status()` failing says nothing about the retention setting,
@@ -844,7 +927,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 // otherwise be served that claim for up to one refresh period.
                 log::warn!("initial storage status read failed: {e}");
                 crate::ipc_handler::StorageStatusSnapshot {
-                    retention: retention_for_snapshot(&storage, None).await,
+                    retention: retention_for_snapshot(&storage, None, &retention_log).await,
                     ..Default::default()
                 }
             }
@@ -852,8 +935,38 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         storage_status_snapshot.store(Arc::new(snapshot));
     }
 
-    // --- IPC server ---
     let cancel = CancellationToken::new();
+
+    // --- Assistant socket: open only while the list holds an assistant ---
+    let assist_lock: assist::protocol::LockProbe = Arc::new(session_lock::read);
+    let assist_layer = Arc::new(assist::layer::Layer::new(
+        Arc::clone(&assist_registry),
+        Arc::clone(&assist_lock),
+    ));
+    let mut assist_socket = assist::socket::AssistSocket::new(
+        socket_path.with_file_name(assist::socket::ASSIST_SOCKET_NAME),
+        Arc::clone(&assist_registry),
+        Arc::new(assist::protocol::AssistProtocol::new(
+            Arc::clone(&assist_registry),
+            assist_lock,
+            assist_layer,
+        )),
+        cancel.clone(),
+    );
+    if let Err(e) = assist_socket.startup().await {
+        // A bind or permissions error names the full path, so log only its
+        // cause.
+        let (step, why) = match &e {
+            chronicle_ipc::ServerError::Bind { source, .. } => ("bind", source),
+            chronicle_ipc::ServerError::Permissions { source, .. } => ("permissions", source),
+            chronicle_ipc::ServerError::SecretInstall { source } => ("install", source),
+        };
+        log::warn!(
+            "assist.sock did not open at startup ({step} failed), and the daemon runs on without it: {why}"
+        );
+    }
+
+    // --- IPC server ---
     // Control channel: the IPC handler forwards mic toggles to the event loop
     // below; the shared atom carries the latest result back for `Status`.
     let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<ipc_handler::MicCommand>(8);
@@ -1220,10 +1333,13 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // An in-flight run ends at its next batch boundary rather than running to
     // completion — see `cancellation_stop_signal` for why `cancel` alone
     // drives that.
-    let cleanup_ops = Arc::new(retention_task::StorageCleanupOps::new(
-        Arc::clone(&storage),
-        cancellation_stop_signal(&cancel),
-    ));
+    let cleanup_ops = Arc::new(
+        retention_task::StorageCleanupOps::new(
+            Arc::clone(&storage),
+            cancellation_stop_signal(&cancel),
+        )
+        .with_assist(Arc::clone(&assist_registry)),
+    );
     let cleanup_handle = tokio::spawn(retention_task::run_cleanup_loop(
         cleanup_ops,
         cancel.clone(),
@@ -1263,6 +1379,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     capture_ready.store(true, Ordering::Release);
     // Adds 1 after each mic command and each capture start (design §3, AD20).
     let mut mic_generation: u64 = 0;
+    let mic_tick_log = crate::limited_log::LimitedLog::new(module_path!());
+    let mut mic_dropped_unavailable = false;
     // Permission monitor (design §2). Started after the readiness flags are set.
     // The first read then lands on a loop that drains it. The two arms below are the
     // only code that acts on its reads (N5).
@@ -1422,18 +1540,19 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let atom = chronicle_ipc::MicState::from_u8(mic_state_atom.load(Ordering::Acquire));
                 let intent_on = settings::read_mic_setting(storage.base_dir());
                 let capture_running = supervisor.is_running() && !supervisor.gates().sr_denied;
-                if permission_gate::mic_tick_calls_gate(t.read, atom, intent_on, capture_running) {
-                    let state = mic_gate::reapply_mic_gate(
-                        &audio_pipeline,
-                        storage.base_dir(),
-                        || t.read,
-                        capture_running,
-                        &mic_state_atom,
-                    );
-                    if state != atom {
-                        log::info!("permission tick: mic read={:?}, result={state:?}", t.read);
-                    }
-                }
+                let state =
+                    if permission_gate::mic_tick_calls_gate(t.read, atom, intent_on, capture_running) {
+                        mic_gate::reapply_mic_gate(
+                            &audio_pipeline,
+                            storage.base_dir(),
+                            || t.read,
+                            capture_running,
+                            &mic_state_atom,
+                        )
+                    } else {
+                        atom
+                    };
+                note_mic_tick(&mic_tick_log, &mut mic_dropped_unavailable, t.read, atom, state);
                 let mut next = (**permissions_snapshot.load()).clone();
                 next.microphone = ipc_handler::wire_permission(t.read);
                 next.microphone_checked_at_ms = Some(t.at_ms);
@@ -1834,6 +1953,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // Stop the IPC server before the capture engine: stop accepting
     // requests and await socket cleanup.
     ipc_server.shutdown().await;
+    assist_socket.shutdown().await;
 
     // Stop the capture runtime (if active) — stops SCStream and joins
     // the store loop for up to `STOP_JOIN_LIMIT`, detaching it if it is still
@@ -2006,8 +2126,52 @@ fn fresh_process_reason(poisoned: bool, stopped: Option<&'static str>) -> Option
 
 const OCR_STOPPED: &str = "OCR loop stopped";
 
+/// An `Unavailable` drop and the `Authorized` restart after it go through
+/// `limit`, so a flapping helper can't flood the log (ADR-029). Any other
+/// change logs its own line.
+#[expect(
+    clippy::disallowed_macros,
+    reason = "one line per real mic permission change; an unavailable flap goes through the limiter"
+)]
+fn note_mic_tick(
+    limit: &crate::limited_log::LimitedLog,
+    dropped_unavailable: &mut bool,
+    read: permissions::PermissionRead,
+    before: chronicle_ipc::MicState,
+    state: chronicle_ipc::MicState,
+) {
+    use permissions::PermissionRead;
+    let changed = state != before;
+    match read {
+        PermissionRead::Unavailable => {
+            if changed {
+                *dropped_unavailable = true;
+                limit.failed(
+                    log::Level::Info,
+                    format_args!("permission tick: mic read={read:?}, result={state:?}"),
+                );
+            }
+        }
+        PermissionRead::Authorized if *dropped_unavailable => {
+            if changed {
+                *dropped_unavailable = false;
+                limit.recovered(format_args!(
+                    "permission tick: mic read={read:?}, result={state:?}"
+                ));
+            }
+        }
+        _ => {
+            *dropped_unavailable = false;
+            if changed {
+                log::info!("permission tick: mic read={read:?}, result={state:?}");
+            }
+        }
+    }
+}
+
 /// Waits for `ocr_loop` to end. The supervisor holds the queue's sender until
 /// shutdown, so ending while the event loop runs means it panicked.
+#[allow(clippy::disallowed_macros, reason = "once, before the process exits")]
 async fn ocr_loop_stopped(handle: &mut tokio::task::JoinHandle<()>) -> &'static str {
     // The panic hook has already logged the message.
     let panicked = handle.await.is_err_and(|e| e.is_panic());
@@ -2017,6 +2181,7 @@ async fn ocr_loop_stopped(handle: &mut tokio::task::JoinHandle<()>) -> &'static 
 
 /// Ends `ocr_loop`, which kills the OCR worker and drops the queued jobs.
 /// Returns true if the loop had panicked.
+#[allow(clippy::disallowed_macros, reason = "once, at shutdown")]
 async fn stop_ocr(handle: tokio::task::JoinHandle<()>) -> bool {
     handle.abort();
     match handle.await {
@@ -2045,6 +2210,80 @@ fn after_drain(loop_exit: Option<u8>, shutdown_failed: bool) -> Result<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_flapping_mic_helper_stores_at_most_two_lines_a_period() {
+        use crate::permissions::PermissionRead as R;
+        use chronicle_ipc::MicState as S;
+        let limit = crate::limited_log::LimitedLog::new(module_path!());
+        let mut dropped = false;
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            super::note_mic_tick(&limit, &mut dropped, R::Unavailable, S::On, S::Off);
+            super::note_mic_tick(&limit, &mut dropped, R::Authorized, S::Off, S::On);
+        }
+        let lines = log.take();
+        let stored: Vec<_> = lines
+            .iter()
+            .filter(|l| l.level <= log::Level::Info && l.text.starts_with("permission tick"))
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                "permission tick: mic read=Unavailable, result=Off",
+                "permission tick: mic read=Authorized, result=On after 1 failures",
+            ],
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn real_mic_permission_changes_each_log_their_own_line() {
+        use crate::permissions::PermissionRead as R;
+        use chronicle_ipc::MicState as S;
+        let limit = crate::limited_log::LimitedLog::new(module_path!());
+        let mut dropped = false;
+        let log = crate::test_log::start();
+        for _ in 0..2 {
+            super::note_mic_tick(&limit, &mut dropped, R::Denied, S::On, S::Off);
+            super::note_mic_tick(&limit, &mut dropped, R::Authorized, S::Off, S::On);
+        }
+        let lines = log.take();
+        let infos = crate::test_log::matching(&lines, log::Level::Info, "permission tick");
+        let texts: Vec<_> = infos.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "permission tick: mic read=Denied, result=Off",
+                "permission tick: mic read=Authorized, result=On",
+                "permission tick: mic read=Denied, result=Off",
+                "permission tick: mic read=Authorized, result=On",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_denied_read_after_an_unavailable_drop_makes_the_restart_a_real_change() {
+        use crate::permissions::PermissionRead as R;
+        use chronicle_ipc::MicState as S;
+        let limit = crate::limited_log::LimitedLog::new(module_path!());
+        let mut dropped = false;
+        let log = crate::test_log::start();
+        super::note_mic_tick(&limit, &mut dropped, R::Unavailable, S::On, S::Off);
+        super::note_mic_tick(&limit, &mut dropped, R::Denied, S::Off, S::Off);
+        super::note_mic_tick(&limit, &mut dropped, R::Authorized, S::Off, S::On);
+        let lines = log.take();
+        let infos = crate::test_log::matching(&lines, log::Level::Info, "permission tick");
+        let texts: Vec<_> = infos.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "permission tick: mic read=Unavailable, result=Off",
+                "permission tick: mic read=Authorized, result=On",
+            ]
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_stuck_span_writer_costs_the_grace_and_no_more() {
         let started = tokio::time::Instant::now();
@@ -2173,6 +2412,126 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_status_failure_logs_once_then_its_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = super::Storage::open(config).await.unwrap();
+        let snapshot =
+            super::ArcSwap::from_pointee(super::ipc_handler::StorageStatusSnapshot::default());
+        let lock = tokio::sync::Mutex::new(());
+        let logs = StatusLogs::default();
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE screenshots RENAME TO hidden_shots")
+            .unwrap();
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            super::refresh_storage_status(&storage, &snapshot, &lock, &logs).await;
+        }
+        db.execute_batch("ALTER TABLE hidden_shots RENAME TO screenshots")
+            .unwrap();
+        super::refresh_storage_status(&storage, &snapshot, &lock, &logs).await;
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "storage status refresh failed");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(warns[0].text, "storage status refresh failed: Unknown");
+        let infos =
+            crate::test_log::matching(&lines, log::Level::Info, "storage status refreshes again");
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "storage status refreshes again after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_retention_read_failure_keeps_the_known_value_and_logs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = super::Storage::open(config).await.unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE config RENAME TO hidden_config")
+            .unwrap();
+        let known = chronicle_ipc::Retention::Days { value: 90 };
+        let limit = crate::limited_log::LimitedLog::new(module_path!());
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            let read = super::retention_for_snapshot(&storage, Some(known), &limit).await;
+            assert_eq!(read, Some(known));
+        }
+        db.execute_batch("ALTER TABLE hidden_config RENAME TO config")
+            .unwrap();
+        super::retention_for_snapshot(&storage, Some(known), &limit).await;
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "reading retention_days failed");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            "status: reading retention_days failed, keeping the last known value \
+             (Days { value: 90 }): Unknown"
+        );
+        let infos = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "status: retention_days reads again",
+        );
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "status: retention_days reads again after 200 failures"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_retention_read_failure_logs_once_then_its_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = super::Storage::open(config).await.unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE config RENAME TO hidden_config")
+            .unwrap();
+        let limit = crate::limited_log::LimitedLog::new(module_path!());
+        let log = crate::test_log::start();
+        for _ in 0..200 {
+            super::retention_for_snapshot(&storage, None, &limit).await;
+        }
+        db.execute_batch("ALTER TABLE hidden_config RENAME TO config")
+            .unwrap();
+        super::retention_for_snapshot(&storage, None, &limit).await;
+        let lines = log.take();
+        let warns =
+            crate::test_log::matching(&lines, log::Level::Warn, "reading retention_days failed");
+        assert_eq!(warns.len(), 1, "{lines:#?}");
+        assert_eq!(
+            warns[0].text,
+            "status: reading retention_days failed with no previous value; \
+             reporting it as unknown: Unknown"
+        );
+        let infos = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "status: retention_days reads again",
+        );
+        assert_eq!(infos.len(), 1, "{lines:#?}");
+        assert_eq!(
+            infos[0].text,
+            "status: retention_days reads again after 200 failures"
+        );
+        crate::test_log::assert_no_path(&lines);
+    }
+
     #[tokio::test]
     async fn a_status_refresh_corrects_the_disk_use_after_a_cleanup() {
         let dir = tempfile::tempdir().unwrap();
@@ -2189,15 +2548,15 @@ mod tests {
             s.total_disk_usage_bytes - s.db_size_bytes
         };
 
-        super::refresh_storage_status(&storage, &snapshot, &lock).await;
+        super::refresh_storage_status(&storage, &snapshot, &lock, &StatusLogs::default()).await;
         assert_eq!(media_bytes(), 0);
         let path = storage.allocate_screenshot_path(1_000, "1").await.unwrap();
         std::fs::write(path, [0u8; 50]).unwrap();
-        super::refresh_storage_status(&storage, &snapshot, &lock).await;
+        super::refresh_storage_status(&storage, &snapshot, &lock, &StatusLogs::default()).await;
         assert_eq!(media_bytes(), 0, "nothing was stale");
 
         storage.run_cleanup().await.unwrap();
-        super::refresh_storage_status(&storage, &snapshot, &lock).await;
+        super::refresh_storage_status(&storage, &snapshot, &lock, &StatusLogs::default()).await;
         assert_eq!(media_bytes(), 50);
     }
 
@@ -2226,7 +2585,16 @@ mod tests {
                 Arc::clone(&snapshot),
                 Arc::clone(&lock),
             );
-            async move { super::publish_storage_status(&storage, &snapshot, &lock, status).await }
+            async move {
+                super::publish_storage_status(
+                    &storage,
+                    &snapshot,
+                    &lock,
+                    status,
+                    &crate::limited_log::LimitedLog::new(module_path!()),
+                )
+                .await
+            }
         });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!refresh.is_finished(), "the refresh must wait for the lock");
@@ -2269,7 +2637,16 @@ mod tests {
                 Arc::clone(&snapshot),
                 Arc::clone(&lock),
             );
-            async move { super::publish_storage_status(&storage, &snapshot, &lock, status).await }
+            async move {
+                super::publish_storage_status(
+                    &storage,
+                    &snapshot,
+                    &lock,
+                    status,
+                    &crate::limited_log::LimitedLog::new(module_path!()),
+                )
+                .await
+            }
         });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         snapshot.store(Arc::new(with(90)));
@@ -2488,6 +2865,19 @@ mod tests {
         );
         assert!(err.contains("is 104 bytes"), "{err}");
         assert!(err.contains("103-byte limit"), "{err}");
+    }
+
+    #[test]
+    fn the_check_passes_a_root_too_long_only_for_assist_sock() {
+        let base = base_for_socket_len(MAX_SOCKET_PATH_BYTES);
+        assert!(
+            base.join(crate::assist::socket::ASSIST_SOCKET_NAME)
+                .as_os_str()
+                .len()
+                > MAX_SOCKET_PATH_BYTES,
+            "assist.sock alone is too long"
+        );
+        assert_eq!(checked_socket_path(&base).unwrap(), base.join(SOCKET_NAME));
     }
 
     #[test]

@@ -3,6 +3,11 @@
 //! Updates go out on an unbounded channel, so a slow or stuck disk never holds up
 //! a capture stop.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "one line per clock jump, capture stop or writer exit; a write failure run logs its first line and its recovery"
+)]
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

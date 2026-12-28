@@ -26,6 +26,7 @@
 
 - storage — `chronicle-daemon/src/retention_task.rs` — `Storage`
 - IPC — the scheduler names no wire type; this is `chronicle-ipc`'s re-export of `tokio_util`'s cancellation token, which the daemon has no other path to — `chronicle-daemon/src/retention_task.rs` — `CancellationToken`
+- IPC — the read-log prune holds the assistant list's write lock and drops pruned assistants from it — `chronicle-daemon/src/retention_task.rs` — `Registry`
 
 ## Depended On By
 

@@ -67,6 +67,12 @@ final class PlaybackController {
     /// True when a seek to `ms` stays inside the loaded sound.
     func holds(_ ms: Int64) -> Bool { state == .ready && items.contains { $0.range.covers(ms) } }
 
+    var currentRange: PlaybackRange? { items.first?.range }
+
+    /// Raised by each `play()` call and each `seek(toMs:)` that `canSeek`
+    /// allows. `continuePlaying()` goes through `play()`.
+    private(set) var userActions = 0
+
     /// The stored segments that sound at `ms`, from the loaded ranges.
     func segments(at ms: Int64) -> [PlaybackSegment] {
         let range = items.first { $0.range.covers(ms) }?.range
@@ -122,6 +128,7 @@ final class PlaybackController {
     }
 
     func play() {
+        userActions += 1
         wantsPlaying = true
         switch state {
         case .preparing:
@@ -167,6 +174,7 @@ final class PlaybackController {
     /// restores the retry.
     func seek(toMs target: Int64) {
         guard canSeek else { return }
+        userActions += 1
         if case .ready = state, let current = items.first {
             if current.range.covers(target) {
                 player?.seek(id: current.id, to: Self.seconds(target - current.range.fromMs))

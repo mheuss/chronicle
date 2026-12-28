@@ -2,6 +2,11 @@
 //! a fresh one (CHR-198). The event loop records each `select!` arm it enters
 //! in `LoopBeacon`, and a std thread reads it every `WATCHDOG_POLL`.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "once, at startup, if the watchdog thread can't start"
+)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
