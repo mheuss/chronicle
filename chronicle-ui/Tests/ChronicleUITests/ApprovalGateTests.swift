@@ -5,15 +5,44 @@ import Testing
 @Suite("Assistant approval gate", .timeLimit(.minutes(1)), .watchdog)
 @MainActor
 struct ApprovalGateTests {
-    let daemon = FakeAssistantDaemon()
-    let approver = FakeApprover()
-    var gate: ApprovalGate { ApprovalGate(daemon: daemon, approver: approver) }
+    let daemon: FakeAssistantDaemon
+    let approver: FakeApprover
+    let gate: ApprovalGate
+
+    init() {
+        daemon = FakeAssistantDaemon()
+        approver = FakeApprover()
+        gate = ApprovalGate(daemon: daemon, approver: approver)
+    }
 
     private static let thirtyDays = AssistantLimits(maxAgeDays: 30, screen: true, audio: true, allowLocked: false)
 
     private func isAdded(_ outcome: ApprovalGate.AddOutcome) -> Bool {
         if case .added = outcome { return true }
         return false
+    }
+
+    private func isCancelled(_ outcome: ApprovalGate.AddOutcome) -> Bool {
+        if case .cancelled = outcome { return true }
+        return false
+    }
+
+    enum Call: Sendable { case tighten, loosen, renew }
+
+    /// Runs one change or renewal and reports whether it ended `.cancelled`.
+    private func cancelledCall(_ call: Call) -> Task<Bool, Never> {
+        let gate = gate
+        return Task {
+            switch call {
+            case .tighten:
+                let tighter = AssistantLimits(maxAgeDays: 7, screen: true, audio: true, allowLocked: false)
+                return await gate.change(id: 3, to: tighter) == .cancelled
+            case .loosen:
+                return await gate.change(id: 3, to: .defaults) == .cancelled
+            case .renew:
+                return await gate.renew(id: 3) == .cancelled
+            }
+        }
     }
 
     @Test("an add is sent only after approval")
@@ -38,7 +67,6 @@ struct ApprovalGateTests {
     @Test("a second approval while one runs is busy")
     func secondApprovalIsBusy() async {
         approver.hold = true
-        let gate = self.gate
         daemon.list = [info(id: 3, expired: true)]
         let first = Task { await gate.add(name: "Claude", limits: .defaults) }
         #expect(await waitUntil { approver.reasons.count == 1 })
@@ -135,26 +163,52 @@ struct ApprovalGateTests {
         #expect(daemon.renews.isEmpty)
     }
 
-    @Test("a cancel during the fresh read sends nothing", arguments: ["tighten", "loosen", "renew"])
-    func cancelDuringTheFreshReadSendsNothing(kind: String) async {
+    @Test("a cancel during the fresh read sends nothing", arguments: [Call.tighten, .loosen, .renew])
+    func cancelDuringTheFreshReadSendsNothing(call: Call) async {
         daemon.holdList = true
         daemon.list = [info(id: 3, limits: Self.thirtyDays, expired: true)]
-        let gate = self.gate
-        let call = Task { () -> String in
-            switch kind {
-            case "tighten":
-                let tighter = AssistantLimits(maxAgeDays: 7, screen: true, audio: true, allowLocked: false)
-                return "\(await gate.change(id: 3, to: tighter))"
-            case "loosen":
-                return "\(await gate.change(id: 3, to: .defaults))"
-            default:
-                return "\(await gate.renew(id: 3))"
-            }
-        }
+        let task = cancelledCall(call)
         #expect(await waitUntil { daemon.listParked == 1 })
         gate.cancel()
         daemon.releaseList()
-        #expect(await call.value == "cancelled")
+        #expect(await task.value)
+        #expect(approver.reasons.isEmpty)
+        #expect(daemon.changes.isEmpty)
+        #expect(daemon.renews.isEmpty)
+    }
+
+    @Test("an approval that lands after a cancel sends nothing", arguments: [Call.loosen, .renew])
+    func approvalAfterCancelSendsNothing(call: Call) async {
+        approver.hold = true
+        approver.cancelReleases = false
+        daemon.list = [info(id: 3, limits: Self.thirtyDays, expired: true)]
+        let task = cancelledCall(call)
+        #expect(await waitUntil { approver.reasons.count == 1 })
+        gate.cancel()
+        approver.release(.approved)
+        #expect(await task.value)
+        #expect(approver.cancels == 1)
+        #expect(daemon.changes.isEmpty)
+        #expect(daemon.renews.isEmpty)
+    }
+
+    @Test("an add approved after a cancel sends nothing")
+    func addApprovedAfterCancelSendsNothing() async {
+        approver.hold = true
+        approver.cancelReleases = false
+        let call = Task { await gate.add(name: "Claude", limits: .defaults) }
+        #expect(await waitUntil { approver.reasons.count == 1 })
+        gate.cancel()
+        approver.release(.approved)
+        #expect(isCancelled(await call.value))
+        #expect(daemon.adds.isEmpty)
+    }
+
+    @Test("a failed fresh read sends nothing")
+    func failedFreshReadSendsNothing() async {
+        daemon.listError = IPCError.notConnected
+        #expect(await gate.change(id: 3, to: Self.thirtyDays) == .failed(.notConnected))
+        #expect(await gate.renew(id: 3) == .failed(.notConnected))
         #expect(approver.reasons.isEmpty)
         #expect(daemon.changes.isEmpty)
         #expect(daemon.renews.isEmpty)
@@ -163,14 +217,10 @@ struct ApprovalGateTests {
     @Test("a cancel before the send sends nothing")
     func cancelBeforeTheSendSendsNothing() async {
         approver.hold = true
-        let gate = self.gate
         let call = Task { await gate.add(name: "Claude", limits: .defaults) }
         #expect(await waitUntil { approver.reasons.count == 1 })
         gate.cancel()
-        guard case .cancelled = await call.value else {
-            Issue.record("a cancelled add was not .cancelled")
-            return
-        }
+        #expect(isCancelled(await call.value))
         #expect(approver.cancels == 1)
         #expect(daemon.adds.isEmpty)
     }

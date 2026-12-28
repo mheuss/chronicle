@@ -73,7 +73,7 @@ final class ApprovalGate {
     }
 
     private(set) var isBusy = false
-    private var cancelled = false
+    @ObservationIgnored private var cancelled = false
     private let daemon: any AssistantDaemonClient
     private let approver: any Approver
 

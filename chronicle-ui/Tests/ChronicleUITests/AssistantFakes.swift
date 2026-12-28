@@ -64,6 +64,8 @@ final class FakeAssistantDaemon: AssistantDaemonClient {
 final class FakeApprover: Approver {
     var answer: ApprovalAnswer = .approved
     var hold = false
+    /// When false, `cancel()` only counts, so a test can answer after a cancel.
+    var cancelReleases = true
     private(set) var reasons: [String] = []
     private(set) var cancels = 0
     private var waiter: CheckedContinuation<ApprovalAnswer, Never>?
@@ -74,7 +76,10 @@ final class FakeApprover: Approver {
         return await withCheckedContinuation { (c: CheckedContinuation<ApprovalAnswer, Never>) in waiter = c }
     }
     func release(_ answer: ApprovalAnswer) { waiter?.resume(returning: answer); waiter = nil }
-    func cancel() { cancels += 1; release(.refused) }
+    func cancel() {
+        cancels += 1
+        if cancelReleases { release(.refused) }
+    }
 }
 
 func info(id: Int64, name: String = "Claude", limits: AssistantLimits = .defaults,
