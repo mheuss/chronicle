@@ -323,6 +323,36 @@ struct SearchPagingTests {
         #expect(!paging.searchFailed)
     }
 
+    @Test("a retry runs a failed search again, without changing the words")
+    func failedFirstPageRetries() throws {
+        var paging = loaded(hits(0..<50))
+        paging.fail(paging.newSearch(for: "deploy"))
+        let retry = try takeRetry(&paging)
+        #expect(retry.kind == .first)
+        #expect(retry.offset == 0)
+        let search = try #require(retry.search as? String)
+        #expect(search == "deploy")
+        #expect(!paging.searchFailed)
+        #expect(paging.isSearching)
+        _ = paging.receive(hits(0..<10), for: retry)
+        #expect(ids(paging) == Array(0..<10))
+        let again = paging.retry()
+        #expect(again == nil, "nothing failed")
+    }
+
+    @Test("a cleared or replaced failed search has nothing to retry")
+    func noRetryAfterTheFailureIsGone() {
+        var paging = SearchPaging()
+        paging.fail(paging.newSearch(for: "a"))
+        paging.clear()
+        let afterClear = paging.retry()
+        #expect(afterClear == nil)
+        paging.fail(paging.newSearch(for: "a"))
+        paging.cancel(paging.newSearch(for: "b"))
+        let afterNew = paging.retry()
+        #expect(afterNew == nil)
+    }
+
     @Test("clearing drops the hits and the pending request")
     func clearDropsEverything() {
         var paging = loaded(hits(0..<50))

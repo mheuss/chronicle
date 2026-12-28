@@ -31,6 +31,8 @@ struct SearchPaging {
 
     private var pending: Request?
     private var failed: Request.Kind?
+    /// What the failed first page was asked for.
+    private var failedSearch: AnyHashable?
     /// The search that `hits` belongs to.
     private var listed: AnyHashable?
     private var lastID = 0
@@ -51,6 +53,7 @@ struct SearchPaging {
     /// Start a new search. The old hits stay until its first page arrives.
     mutating func newSearch(for search: AnyHashable? = nil) -> Request {
         searchFailed = false
+        failedSearch = nil
         failed = nil
         // The old list belongs to another search, so it can't get more pages.
         reachedEnd = true
@@ -61,6 +64,7 @@ struct SearchPaging {
         hits = []
         listed = nil
         searchFailed = false
+        failedSearch = nil
         pending = nil
         failed = nil
     }
@@ -71,8 +75,9 @@ struct SearchPaging {
         return request(.next)
     }
 
-    /// The page request that failed, asked again.
+    /// The request that failed, asked again.
     mutating func retry() -> Request? {
+        if searchFailed { return newSearch(for: failedSearch) }
         guard let kind = failed else { return nil }
         failed = nil
         return request(kind)
@@ -117,6 +122,7 @@ struct SearchPaging {
             hits = []
             listed = nil
             searchFailed = true
+            failedSearch = request.search
         } else {
             failed = request.kind
         }
