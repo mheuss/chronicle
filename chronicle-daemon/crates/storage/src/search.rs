@@ -1,6 +1,7 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, ToSql, Transaction, params};
 
 use crate::error::{Result, StorageError};
 use crate::models::{AudioSegment, Screenshot, SearchFilter, SearchResult, SearchSource};
@@ -8,6 +9,8 @@ use crate::models::{AudioSegment, Screenshot, SearchFilter, SearchResult, Search
 /// Length of one block. Screenshots of one display, app and window title in one
 /// block share a result. Blocks are fixed to the clock.
 const BLOCK_MS: i64 = 10 * 60 * 1000;
+/// The most terms that the snippets of a range search look for at once.
+const SNIPPET_TERMS: usize = 5;
 
 #[derive(PartialEq, Eq, Hash)]
 struct BlockKey {
@@ -37,7 +40,24 @@ struct Section {
     hits: Vec<Hit>,
 }
 
+/// What a snippet puts around a matched word.
+#[derive(Clone, Copy)]
+enum Marks {
+    Bold,
+    None,
+}
+
+impl Marks {
+    fn sql(self) -> &'static str {
+        match self {
+            Marks::Bold => "'<b>', '</b>'",
+            Marks::None => "'', ''",
+        }
+    }
+}
+
 /// One search term: a word outside quotes, or a quoted phrase.
+#[derive(Clone)]
 struct Term {
     /// Holds no double quote and no NUL.
     text: String,
@@ -82,6 +102,54 @@ pub(crate) fn search(
     find_page(&tx, &terms, filter, limit, offset)
         .and_then(|sections| load_page(&tx, &sections))
         .map_err(|e| map_fts5_error(e, query.chars().count()))
+}
+
+/// The matches whose time is in `[from, to)`, in one list, newest first, with
+/// plain snippets. A block gives its newest match. A sound's time is its start.
+/// Pictures are ordered by row id, so both can be off after the clock was set
+/// back. The caller holds the transaction.
+pub(crate) fn search_range(
+    conn: &Connection,
+    query: &str,
+    filter: &SearchFilter,
+    range: (i64, i64),
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<SearchResult>> {
+    if !query.chars().any(char::is_alphanumeric) {
+        return Ok(Vec::new());
+    }
+    let terms = sanitize_fts5_query(query);
+    let match_query = all_words(&terms);
+    let want = offset + limit;
+    hits_in(
+        conn,
+        &match_query,
+        filter,
+        Some(range),
+        want,
+        &mut HashSet::new(),
+    )
+    .and_then(|mut hits| {
+        hits.drain(..offset.min(hits.len()));
+        let mut section = Section {
+            match_query,
+            words_together: None,
+            hits,
+        };
+        let mut found = Vec::new();
+        for few in snippet_terms(&terms).chunks(SNIPPET_TERMS) {
+            section.match_query = all_words(few);
+            found = load_results(conn, &section, Marks::None)?;
+            // Some terms hold only symbols in which FTS5 finds no word. If all
+            // of these do, they match nothing. Otherwise they match every hit.
+            if found.len() == section.hits.len() {
+                break;
+            }
+        }
+        Ok(found)
+    })
+    .map_err(|e| map_fts5_error(e, query.chars().count()))
 }
 
 /// The hits at `offset..offset + limit`, counted across both sections.
@@ -138,27 +206,41 @@ fn find_page(
 fn load_page(tx: &Transaction, sections: &[Section]) -> rusqlite::Result<Vec<SearchResult>> {
     let mut page = Vec::new();
     for section in sections {
-        page.extend(load_results(tx, section)?);
+        page.extend(load_results(tx, section, Marks::Bold)?);
     }
     Ok(page)
 }
 
-/// The newest `want` results, with screen and audio merged by time. Skips
-/// screenshots whose block is in `seen`, and adds each new block it reads.
+/// [`hits_in`] over all time.
 fn find_hits(
-    tx: &Transaction,
+    tx: &Connection,
     match_query: &str,
     filter: &SearchFilter,
     want: usize,
     seen: &mut HashSet<BlockKey>,
 ) -> rusqlite::Result<Vec<Hit>> {
+    hits_in(tx, match_query, filter, None, want, seen)
+}
+
+/// The newest `want` results in `range`, with screen and audio merged by time.
+/// Skips screenshots whose block is in `seen`, and adds each new block it reads.
+fn hits_in(
+    tx: &Connection,
+    match_query: &str,
+    filter: &SearchFilter,
+    range: Option<(i64, i64)>,
+    want: usize,
+    seen: &mut HashSet<BlockKey>,
+) -> rusqlite::Result<Vec<Hit>> {
     // A page can come entirely from one source, so each one is read up to `want`.
     let screen = match filter {
-        SearchFilter::All | SearchFilter::ScreenOnly => screen_hits(tx, match_query, want, seen)?,
+        SearchFilter::All | SearchFilter::ScreenOnly => {
+            screen_hits(tx, match_query, range, want, seen)?
+        }
         SearchFilter::AudioOnly => Vec::new(),
     };
     let audio = match filter {
-        SearchFilter::All | SearchFilter::AudioOnly => audio_hits(tx, match_query, want)?,
+        SearchFilter::All | SearchFilter::AudioOnly => audio_hits(tx, match_query, range, want)?,
         SearchFilter::ScreenOnly => Vec::new(),
     };
     let mut hits = merge_by_time(screen, audio);
@@ -172,23 +254,41 @@ fn find_hits(
 /// Row id stands in for capture time, so the read can stop early. A new code
 /// path that inserts old screenshots would break this order.
 fn screen_hits(
-    tx: &Transaction,
+    tx: &Connection,
     match_query: &str,
+    range: Option<(i64, i64)>,
     want: usize,
     seen: &mut HashSet<BlockKey>,
 ) -> rusqlite::Result<Vec<Hit>> {
-    let mut stmt = tx.prepare(
+    let ids = match range {
+        Some((from, to)) => match ids_between(tx, from, to)? {
+            Some(ids) => Some(ids),
+            None => return Ok(Vec::new()),
+        },
+        None => None,
+    };
+    let mut values: Vec<&dyn ToSql> = vec![&match_query];
+    let mut within = "";
+    if let Some((low, high)) = &ids {
+        within = "AND screenshots_fts.rowid BETWEEN ?2 AND ?3";
+        values.extend([low as &dyn ToSql, high]);
+    }
+    let mut stmt = tx.prepare(&format!(
         "SELECT s.id, s.timestamp, s.display_id, s.app_name, s.window_title
          FROM screenshots_fts
          JOIN screenshots s ON s.id = screenshots_fts.rowid
-         WHERE screenshots_fts MATCH ?1
-         ORDER BY screenshots_fts.rowid DESC",
-    )?;
-    let mut rows = stmt.query(params![match_query])?;
+         WHERE screenshots_fts MATCH ?1 {within}
+         ORDER BY screenshots_fts.rowid DESC"
+    ))?;
+    let mut rows = stmt.query(values.as_slice())?;
     let mut hits = Vec::new();
     while hits.len() < want {
         let Some(row) = rows.next()? else { break };
         let time: i64 = row.get(1)?;
+        // After the clock was set back, an id in between can be out of range.
+        if range.is_some_and(|(from, to)| time < from || time >= to) {
+            continue;
+        }
         let key = BlockKey {
             display_id: row.get(2)?,
             app_name: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
@@ -203,18 +303,39 @@ fn screen_hits(
     Ok(hits)
 }
 
+/// The lowest and highest row id of the screenshots in `[from, to)`.
+fn ids_between(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<Option<(i64, i64)>> {
+    tx.query_row(
+        "SELECT MIN(id), MAX(id) FROM screenshots WHERE timestamp >= ?1 AND timestamp < ?2",
+        params![from, to],
+        |r| Ok(r.get::<_, Option<i64>>(0)?.zip(r.get(1)?)),
+    )
+}
+
 /// Matching audio segments, newest first. Sorted by start time, because a
 /// leftover segment can be saved long after it started.
-fn audio_hits(tx: &Transaction, match_query: &str, want: usize) -> rusqlite::Result<Vec<Hit>> {
-    let mut stmt = tx.prepare(
+fn audio_hits(
+    tx: &Connection,
+    match_query: &str,
+    range: Option<(i64, i64)>,
+    want: usize,
+) -> rusqlite::Result<Vec<Hit>> {
+    let want = want as i64;
+    let mut values: Vec<&dyn ToSql> = vec![&match_query, &want];
+    let mut within = "";
+    if let Some((from, to)) = &range {
+        within = "AND a.start_timestamp >= ?3 AND a.start_timestamp < ?4";
+        values.extend([from as &dyn ToSql, to]);
+    }
+    let mut stmt = tx.prepare(&format!(
         "SELECT a.id, a.start_timestamp
          FROM audio_fts
          JOIN audio_segments a ON a.id = audio_fts.rowid
-         WHERE audio_fts MATCH ?1
+         WHERE audio_fts MATCH ?1 {within}
          ORDER BY a.start_timestamp DESC, a.id DESC
-         LIMIT ?2",
-    )?;
-    stmt.query_map(params![match_query, want as i64], |row| {
+         LIMIT ?2"
+    ))?;
+    stmt.query_map(values.as_slice(), |row| {
         Ok(Hit {
             id: HitId::Audio(row.get(0)?),
             time: row.get(1)?,
@@ -242,7 +363,11 @@ fn merge_by_time(screen: Vec<Hit>, audio: Vec<Hit>) -> Vec<Hit> {
 }
 
 /// Load the rows and snippets for a section's hits, in the same order.
-fn load_results(tx: &Transaction, section: &Section) -> rusqlite::Result<Vec<SearchResult>> {
+fn load_results(
+    tx: &Connection,
+    section: &Section,
+    marks: Marks,
+) -> rusqlite::Result<Vec<SearchResult>> {
     let mut screen_ids = Vec::new();
     let mut audio_ids = Vec::new();
     for hit in &section.hits {
@@ -252,8 +377,8 @@ fn load_results(tx: &Transaction, section: &Section) -> rusqlite::Result<Vec<Sea
         }
     }
     let mut loaded = HashMap::with_capacity(section.hits.len());
-    load_screens(tx, section, &screen_ids, &mut loaded)?;
-    load_audio(tx, section, &audio_ids, &mut loaded)?;
+    load_screens(tx, section, marks, &screen_ids, &mut loaded)?;
+    load_audio(tx, section, marks, &audio_ids, &mut loaded)?;
     Ok(section
         .hits
         .iter()
@@ -270,19 +395,21 @@ fn id_list(ids: &[i64]) -> Option<(String, i64, i64)> {
 }
 
 fn load_screens(
-    tx: &Transaction,
+    tx: &Connection,
     section: &Section,
+    marks: Marks,
     ids: &[i64],
     out: &mut HashMap<HitId, SearchResult>,
 ) -> rusqlite::Result<()> {
     let Some((list, low, high)) = id_list(ids) else {
         return Ok(());
     };
+    let marks = marks.sql();
     let mut stmt = tx.prepare(&format!(
         "SELECT s.id, s.timestamp, s.display_id, s.app_name, s.app_bundle_id,
                 s.window_title, s.image_path, s.ocr_text, s.phash, s.resolution,
                 s.created_at,
-                snippet(screenshots_fts, -1, '<b>', '</b>', '...', 32) AS snip,
+                snippet(screenshots_fts, -1, {marks}, '...', 32) AS snip,
                 rank
          FROM screenshots_fts
          JOIN screenshots s ON s.id = screenshots_fts.rowid
@@ -319,18 +446,20 @@ fn load_screens(
 }
 
 fn load_audio(
-    tx: &Transaction,
+    tx: &Connection,
     section: &Section,
+    marks: Marks,
     ids: &[i64],
     out: &mut HashMap<HitId, SearchResult>,
 ) -> rusqlite::Result<()> {
     let Some((list, low, high)) = id_list(ids) else {
         return Ok(());
     };
+    let marks = marks.sql();
     let mut stmt = tx.prepare(&format!(
         "SELECT a.id, a.start_timestamp, a.end_timestamp, a.source, a.audio_path,
                 a.transcript, a.whisper_model, a.language, a.created_at,
-                snippet(audio_fts, -1, '<b>', '</b>', '...', 32) AS snip,
+                snippet(audio_fts, -1, {marks}, '...', 32) AS snip,
                 rank
          FROM audio_fts
          JOIN audio_segments a ON a.id = audio_fts.rowid
@@ -424,6 +553,22 @@ fn push_phrase(terms: &mut Vec<Term>, phrase: &str, prefix: bool) {
 fn all_words(terms: &[Term]) -> String {
     let quoted: Vec<String> = terms.iter().map(Term::quoted).collect();
     quoted.join(" ")
+}
+
+/// The terms without those that another one starts with, the longest first.
+/// FTS5's `snippet` compares all matches of a row with each other and can't be
+/// stopped, so many terms for the same words would take very long.
+fn snippet_terms(terms: &[Term]) -> Vec<Term> {
+    let mut sorted: Vec<(String, &Term)> =
+        terms.iter().map(|t| (t.text.to_lowercase(), t)).collect();
+    sorted.sort_by_key(|(text, _)| Reverse(text.len()));
+    let mut kept: Vec<(String, &Term)> = Vec::new();
+    for (text, term) in sorted {
+        if !kept.iter().any(|(k, _)| k.starts_with(&text)) {
+            kept.push((text, term));
+        }
+    }
+    kept.into_iter().map(|(_, term)| term.clone()).collect()
 }
 
 /// Every counted term next to the one before it, in typed order. Only the last
@@ -1360,5 +1505,99 @@ mod tests {
         let results = search(&conn, "kubernetes.deployment", &SearchFilter::All, 10, 0).unwrap();
         assert_eq!(results.len(), 1);
         assert!(matches!(results[0].source, SearchSource::Audio(_)));
+    }
+
+    #[test]
+    fn the_plans_of_a_search_of_all_time() {
+        let mut conn = setup_db();
+        screen_at(&conn, T0, "w", "kubernetes cluster");
+        audio_at(&conn, T0, "kubernetes cluster");
+        let seen = schema::trace(&mut conn);
+        search(&conn, "kubernetes cluster", &SearchFilter::All, 10, 0).unwrap();
+        let ran = seen.lock().unwrap().clone();
+        let plans = schema::plans(&conn, &ran);
+        assert_eq!(
+            plans,
+            [
+                "SCAN screenshots_fts VIRTUAL TABLE INDEX 192:M3",
+                "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)",
+                "SCAN audio_fts VIRTUAL TABLE INDEX 0:M1",
+                "SEARCH a USING INTEGER PRIMARY KEY (rowid=?)",
+                "USE TEMP B-TREE FOR ORDER BY",
+                "SCAN screenshots_fts VIRTUAL TABLE INDEX 192:M3",
+                "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)",
+                "SCAN audio_fts VIRTUAL TABLE INDEX 0:M1",
+                "SEARCH a USING INTEGER PRIMARY KEY (rowid=?)",
+                "USE TEMP B-TREE FOR ORDER BY",
+                "SCAN screenshots_fts VIRTUAL TABLE INDEX 0:M3><",
+                "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)",
+                "SCAN audio_fts VIRTUAL TABLE INDEX 0:M1><",
+                "SEARCH a USING INTEGER PRIMARY KEY (rowid=?)",
+            ]
+        );
+    }
+
+    #[test]
+    fn snippets_look_for_different_terms() {
+        for (query, kept) in [
+            ("0 0 0", "\"0\"*"),
+            ("al alpha ALP beta", "\"alpha\"* \"beta\"*"),
+            ("-- red kettle", "\"kettle\"* \"red\"* \"--\"*"),
+            ("a b c d e alpha", "\"alpha\"* \"b\"* \"c\"* \"d\"* \"e\"*"),
+        ] {
+            let terms = snippet_terms(&sanitize_fts5_query(query));
+            assert_eq!(all_words(&terms), kept, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_range_search_gives_every_row_that_matches() {
+        let mut state = 7_u64;
+        let mut below = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let words = [
+            "a", "al", "alp", "b", "be", "A", "é", "a.b", "al-be", "be—a", "一", "al.—", "Ⓐ", "Ⓑ",
+        ];
+        let conn = setup_db();
+        for i in 0..200 {
+            let text: Vec<_> = (0..1 + below(8)).map(|_| words[below(14)]).collect();
+            screen_at(&conn, T0 + i, &format!("w{i}"), &text.join(" "));
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT rowid FROM screenshots_fts WHERE screenshots_fts MATCH ?1
+                 ORDER BY rowid DESC",
+            )
+            .unwrap();
+        let mut found = 0;
+        for _ in 0..1_000 {
+            let mut query = "Ⓐ Ⓑ Ⓒ Ⓓ Ⓔ ".repeat(below(2));
+            for _ in 0..1 + below(7) {
+                let quote = ["", "\""][below(2)];
+                query.push_str(&format!("{quote}{}{quote} ", words[below(14)]));
+            }
+            let all = all_words(&sanitize_fts5_query(&query));
+            let want: Vec<i64> = stmt
+                .query_map([all], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            let range = (T0, T0 + MINUTE);
+            let given = search_range(&conn, &query, &SearchFilter::All, range, 500, 0).unwrap();
+            let given: Vec<i64> = given
+                .iter()
+                .map(|result| match &result.source {
+                    SearchSource::Screen(s) => s.id,
+                    SearchSource::Audio(a) => panic!("sound {}", a.id),
+                })
+                .collect();
+            assert_eq!(given, want, "{query}");
+            found += want.len();
+        }
+        assert!(found > 1_000, "{found}");
     }
 }
