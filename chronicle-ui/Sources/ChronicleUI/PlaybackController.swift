@@ -148,7 +148,7 @@ final class PlaybackController {
         play()
     }
 
-    /// The Play button's action.
+    /// Plays or pauses, as the Play button and Space on the transcript text do.
     func togglePlaying() {
         if isPlaying { pause() } else { continuePlaying() }
     }
