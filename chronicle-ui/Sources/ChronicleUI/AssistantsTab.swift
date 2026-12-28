@@ -7,7 +7,6 @@ struct AssistantsTab: View {
 
     static let initialAddFocus: Field = .name
 
-    /// A row's limits with one field changed.
     nonisolated static func edited(_ base: AssistantLimits, _ change: (inout AssistantLimits) -> Void) -> AssistantLimits {
         var next = base
         change(&next)
@@ -62,7 +61,6 @@ struct AssistantsTab: View {
         state == .listUnavailable || state == .failed || state == .closed
     }
 
-    /// Add needs a name and at least one source, and no other approval may be open.
     nonisolated static func addEnabled(name: String, limits: AssistantLimits, busy: Bool) -> Bool {
         !name.trimmingCharacters(in: .whitespaces).isEmpty && (limits.screen || limits.audio) && !busy
     }

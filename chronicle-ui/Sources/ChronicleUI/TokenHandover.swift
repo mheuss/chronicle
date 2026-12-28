@@ -33,9 +33,8 @@ final class TokenHandover {
         return true
     }
 
-    /// Removes the assistant when its token was never handed over. Runs at most once.
-    /// Returns false when the remove request failed, so the assistant may still be on
-    /// the list. Calls after it returns send nothing and give the same answer.
+    /// Removes the assistant if its token was never handed over. Runs at most once.
+    /// False means the remove failed. Calls after it returns give the same answer.
     @discardableResult
     func abandon() async -> Bool {
         guard !handedOver, !abandoned else { return !removeFailed }

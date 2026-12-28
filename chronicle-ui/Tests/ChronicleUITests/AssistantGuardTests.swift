@@ -25,7 +25,6 @@ enum AssistantGuards {
         "CommandLine.unsafeArgv", "onContinueUserActivity", "AEInstallEventHandler",
     ]
 
-    /// The refused keys that `plist` has.
     static func refusedKeys(in plist: [String: Any]) -> [String] {
         refusedPlistKeys.filter { plist[$0] != nil }
     }
@@ -57,24 +56,20 @@ enum AssistantGuards {
         try FileManager.default.contentsOfDirectory(atPath: sources.path).filter { $0.hasSuffix(".swift") }.sorted()
     }
 
-    /// The needles found in `text`.
     static func hits(_ needles: [String], in text: String) -> [String] {
         needles.filter { text.contains($0) }
     }
 
-    /// True when the regular expression matches anywhere in `text`.
     static func matches(_ pattern: String, in text: String) -> Bool {
         text.range(of: pattern, options: .regularExpression) != nil
     }
 
-    /// Files other than `allowed` whose text matches `pattern`.
     static func matchersOutside(_ allowed: Set<String>, pattern: String, files: [String: String]) -> [String] {
         files.filter { !allowed.contains($0.key) && matches(pattern, in: $0.value) }.map(\.key).sorted()
     }
 
-    /// True when the file is gated whole: `#if CHRONICLE_ASSISTANTS` first and its `#endif` last,
-    /// with no `#else` of its own. Swift ignores a directive's indent, so depth is tracked on trimmed
-    /// lines. Nested blocks such as `#if DEBUG` inside the gate are fine.
+    /// True when `#if CHRONICLE_ASSISTANTS` is first and its `#endif` last, with no `#else` of its own.
+    /// Lines are trimmed because Swift ignores a directive's indent.
     static func gatedWhole(_ text: String) -> Bool {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -93,7 +88,6 @@ enum AssistantGuards {
         return depth == 0
     }
 
-    /// Files other than `allowed` whose text holds `needle`.
     static func callersOutside(_ allowed: Set<String>, needle: String, files: [String: String]) -> [String] {
         files.filter { !allowed.contains($0.key) && $0.value.contains(needle) }.map(\.key).sorted()
     }

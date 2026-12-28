@@ -664,10 +664,8 @@ struct SettingsView: View {
     }
 }
 
-/// Runs `cancel` on Escape in a sheet while `isOpen`, whatever has keyboard focus. The
-/// retention alert uses it because its Cancel button has Return as its key, and a SwiftUI
-/// alert button keeps only one of the two. The add sheet uses it for Escape after a
-/// hand-over, when no button carries Escape.
+/// Runs `cancel` on Escape in a sheet while `isOpen`, whatever has keyboard focus. For sheets
+/// where no button carries Escape.
 struct EscapeInSheet: ViewModifier {
     let isOpen: Bool
     let cancel: @MainActor () -> Void
@@ -684,9 +682,8 @@ struct EscapeInSheet: ViewModifier {
     private func install() {
         remove()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // This acts on Escape in any sheet while `isOpen`. The retention alert
-            // and the add sheet rarely overlap, but if the alert opens under the
-            // add sheet, the alert takes the first Escape.
+            // Acts on Escape in any sheet while `isOpen`. If the retention alert opens
+            // under the add sheet, the alert takes the first Escape.
             guard Self.isCancelKey(event), event.window?.sheetParent != nil else {
                 return event
             }

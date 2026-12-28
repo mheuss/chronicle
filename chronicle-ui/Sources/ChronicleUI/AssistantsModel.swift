@@ -75,7 +75,6 @@ final class AssistantsModel {
         assistants.first { $0.id == assistantId }?.name ?? AssistantsCopy.removedAssistant
     }
 
-    /// Reloads the list and the first read-log page.
     func refresh() async {
         await loadList()
         await loadFirstReads()

@@ -117,7 +117,6 @@ enum AssistantsCopy {
     static let copied = "Copied. It clears from the clipboard in 1 minute."
     static let copyFailed = "Couldn't copy the token. Try again."
 
-    /// A read's time range, when it has both ends.
     static func rangeText(fromMs: Int64?, toMs: Int64?, dateText: (Int64) -> String) -> String? {
         guard let fromMs, let toMs else { return nil }
         return "\(dateText(fromMs)) – \(dateText(toMs))"
