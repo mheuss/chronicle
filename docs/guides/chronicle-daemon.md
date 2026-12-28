@@ -400,12 +400,24 @@ answers. `src/assist/reads.rs` turns each request into its storage read.
   The range is at most 4 hours.
 - A field that either request doesn't know is refused as `bad_request`, and so
   is a missing or mistyped one. `whoami` keeps ignoring extra fields.
-- The answer is one `read` line with `items`, `covered`, `rest`, `not_ready` and
-  `sources`. The storage guide's "How reads for assistants work" says what the
-  first four mean. `sources` is the request's filter after the assistant's
-  limits narrow it.
+- The answer is one line whose `type` is `read`. Its `data` holds `items`,
+  `covered`, `rest`, `not_ready` and `sources`. The storage guide's "How reads
+  for assistants work" says what the first four mean. `sources` is the request's
+  filter after the assistant's limits narrow it.
 - A read that takes too long gets `read_timed_out`. A request out of bounds gets
   `bad_request`. Every asked-for source switched off gets `source_off`.
+
+A `read_text` answer looks like this, with made-up text:
+
+```json
+{"type":"read","ok":true,"data":{"items":[{"source":"screen","at_ms":1000,"captured_ms":900,"text":"Total\n150","app":"Mail","window_title":"Inbox","text_cut":true},{"source":"system","at_ms":2000,"text":"heard"}],"covered":{"from_ms":500,"to_ms":3000},"rest":{"kind":"text","before":true,"after":false},"not_ready":{"pictures":2,"sound":1},"sources":"all"}}
+```
+
+An item leaves out `captured_ms`, `app` and `window_title` when they have no
+value, and `text_cut` when it is false. A `search` answer's `rest` is
+`{"kind":"search"}`, with `next_offset` added when more matches exist. The test
+`encode_writes_the_documented_reply_line` in `src/assist/layer.rs` pins this
+shape.
 
 ## Diagnosing a Microphone
 
