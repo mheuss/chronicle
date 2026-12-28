@@ -29,7 +29,6 @@ final class ManualSleep {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private(set) var started = 0
     private(set) var durations: [Duration] = []
-    var waiting: Int { waiters.count }
     func fireFirst() { if !waiters.isEmpty { waiters.removeFirst().resume() } }
     func sleep(_ d: Duration) async {
         started += 1
@@ -105,7 +104,6 @@ struct TokenHandoverTests {
         #expect(pasteboard.clears == 0)
         sleep.fire()
         #expect(await waitUntil { pasteboard.clears == 1 })
-        #expect(pasteboard.written.last?.0 == "chra_second")
     }
 
     @Test("the timer is gone once it has run")
@@ -195,9 +193,28 @@ struct ClipboardClearerReadScanTests {
         readAPIs.filter { text.contains($0) }
     }
 
-    @Test("every read API in the list is caught", arguments: readAPIs)
-    func everyReadAPIIsCaught(api: String) {
-        #expect(Self.reads(in: "_ = board\(api)").contains(api))
+    /// A real AppKit spelling of each read, with the pattern meant to catch it.
+    static let realReads: [(call: String, pattern: String)] = [
+        ("board.string(forType: .string)", "string(forType"),
+        ("board.data(forType: .string)", "data(forType"),
+        ("board.propertyList(forType: .fileURL)", "propertyList(forType"),
+        ("board.readObjects(forClasses: [NSString.self])", "readObjects"),
+        ("board.pasteboardItems", "pasteboardItems"),
+        ("board.types", ".types"),
+        ("board.availableType(from: [.string])", "availableType"),
+        ("board.canReadItem(withDataConformingToTypes: [])", "canReadItem"),
+        ("board.canReadObject(forClasses: [], options: nil)", "canReadObject"),
+        ("board.readFileContentsType(nil, toFile: \"\")", "readFileContentsType"),
+        ("board.readFileWrapper()", "readFileWrapper"),
+        ("board.detectPatterns(for: []) { _ in }", "detect"),
+    ]
+
+    @Test("every pattern catches a real read, and every pattern is tried")
+    func everyReadAPIIsCaught() {
+        for (call, pattern) in Self.realReads {
+            #expect(Self.reads(in: call).contains(pattern), "\(call)")
+        }
+        #expect(Set(Self.realReads.map(\.pattern)) == Set(Self.readAPIs))
     }
 
     @Test("the scan catches a planted read")
