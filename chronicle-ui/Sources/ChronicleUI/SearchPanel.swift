@@ -181,7 +181,9 @@ struct SearchPanel: View {
     /// What the list does when it gets focus. The user can have scrolled the
     /// selected row away. A click focuses the list before it selects a row, so
     /// a click moves nothing. Any other event can be current when Tab moves
-    /// focus, such as a scroll that is still running.
+    /// focus, such as a scroll that is still running. A button's mouse-up also
+    /// counts as the keyboard. So when "Try again" returns focus to the list,
+    /// the list shows the selected row.
     nonisolated static func focusAction(
         _ selection: RowKey?, in results: [SearchHit], event: NSEvent.EventType?
     ) -> FocusAction {
