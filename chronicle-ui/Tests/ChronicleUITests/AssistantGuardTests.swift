@@ -25,9 +25,6 @@ enum AssistantGuards {
         "CommandLine.unsafeArgv", "onContinueUserActivity", "AEInstallEventHandler",
     ]
 
-    /// What no view file may hold.
-    static let viewTokenNeedles = ["AssistantToken", "withSecret", "takeToken("]
-
     /// The refused keys that `plist` has.
     static func refusedKeys(in plist: [String: Any]) -> [String] {
         refusedPlistKeys.filter { plist[$0] != nil }
@@ -75,13 +72,25 @@ enum AssistantGuards {
         files.filter { !allowed.contains($0.key) && matches(pattern, in: $0.value) }.map(\.key).sorted()
     }
 
-    /// True when the file is gated whole: `#if CHRONICLE_ASSISTANTS` first, `#endif` last, and no
-    /// other directive in column 0. Indented blocks such as `#if DEBUG` inside the gate are fine.
+    /// True when the file is gated whole: `#if CHRONICLE_ASSISTANTS` first and its `#endif` last,
+    /// with no `#else` of its own. Swift ignores a directive's indent, so depth is tracked on trimmed
+    /// lines. Nested blocks such as `#if DEBUG` inside the gate are fine.
     static func gatedWhole(_ text: String) -> Bool {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
-        let directives = lines.filter { $0.hasPrefix("#if") || $0.hasPrefix("#else") || $0.hasPrefix("#elseif") || $0 == "#endif" }
-        return lines.first == "#if CHRONICLE_ASSISTANTS" && lines.last == "#endif"
-            && directives == ["#if CHRONICLE_ASSISTANTS", "#endif"]
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard lines.first == "#if CHRONICLE_ASSISTANTS", lines.last == "#endif" else { return false }
+        var depth = 0
+        for (index, line) in lines.enumerated() {
+            if line.hasPrefix("#if") {
+                depth += 1
+            } else if line.hasPrefix("#else") {
+                if depth == 1 { return false }
+            } else if line.hasPrefix("#endif") {
+                depth -= 1
+                if depth == 0 && index != lines.count - 1 { return false }
+            }
+        }
+        return depth == 0
     }
 
     /// Files other than `allowed` whose text holds `needle`.
@@ -139,7 +148,11 @@ struct AssistantGuardTests {
         #expect(!Self.tokenTakes("let t = services.setup?.handover?.take()").isEmpty)
         #expect(!Self.tokenTakes("let t = setup.takeToken()").isEmpty)
         #expect(G.refusedKeys(in: ["CFBundleURLTypes": [Any](), "CFBundleName": "x"]) == ["CFBundleURLTypes"])
-        #expect(G.hits(G.viewTokenNeedles, in: "let t: AssistantToken? = nil") == ["AssistantToken"])
+        #expect(G.callersOutside(G.tokenHolders, needle: "AssistantToken",
+                                 files: ["V.swift": "let t: AssistantToken? = nil"]) == ["V.swift"])
+        #expect(!G.gatedWhole("#if CHRONICLE_ASSISTANTS\nlet x = 1\n    #else\nlet leak = 1\n#endif\n"))
+        #expect(!G.gatedWhole("#if CHRONICLE_ASSISTANTS\n  #endif\nlet leak = 1\n  #if CHRONICLE_ASSISTANTS\n#endif\n"))
+        #expect(G.gatedWhole("#if CHRONICLE_ASSISTANTS\nfunc f() {\n    #if DEBUG\n    let a = 1\n    #else\n    let a = 2\n    #endif\n}\n#endif\n"))
         #expect(!G.hits(G.entryPoints, in: "DistributedNotificationCenter.default()").isEmpty)
     }
 
@@ -204,7 +217,13 @@ struct AssistantGuardTests {
                     "\(needle)")
         }
         let gate = try #require(files["ApprovalGate.swift"])
-        #expect(G.hits(["assistantAdd(", "assistantChange(", "assistantRenew("], in: gate).count == 3)
+        for call in ["daemon.assistantAdd(", "daemon.assistantChange(", "daemon.assistantRenew("] {
+            #expect(gate.contains(call), "\(call)")
+        }
+        let connection = try #require(files["DaemonConnection.swift"])
+        for needle in G.approvedRequests {
+            #expect(connection.contains(needle), "\(needle)")
+        }
     }
 
     @Test("only the setup takes the token")
@@ -217,7 +236,9 @@ struct AssistantGuardTests {
         let lookback = try #require(files["LookbackWindow.swift"])
         #expect(lookback.components(separatedBy: "requests.take()").count == 2)
         // Anchors: the scans still name the real calls.
-        #expect(!Self.tokenTakes(try #require(files["AssistantSetup.swift"]), file: "AssistantSetup.swift").isEmpty)
+        let setup = try #require(files["AssistantSetup.swift"])
+        #expect(setup.contains("func takeToken("))
+        #expect(setup.contains("handover?.take()"))
     }
 
     @Test("only the clearer reads the secret")
@@ -232,13 +253,6 @@ struct AssistantGuardTests {
         let files = try Self.allFiles()
         #expect(G.callersOutside(G.tokenHolders, needle: "AssistantToken", files: files) == [])
         #expect(try #require(files["AssistantWire.swift"]).contains("AssistantToken"))
-    }
-
-    @Test("no view holds the token")
-    func noViewHoldsTheToken() throws {
-        for name in ["AssistantsTab.swift", "SettingsView.swift", "MenuBarIcon.swift"] {
-            #expect(G.hits(G.viewTokenNeedles, in: try G.text(name)) == [], "\(name)")
-        }
     }
 }
 #endif
