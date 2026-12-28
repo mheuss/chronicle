@@ -14,8 +14,9 @@ the current time in its own pane, up to four, left to right.
 This guide covers how the player decides which panes to show and in what order.
 It covers four rules:
 
-- **The shared-pane rule.** Two displays never recorded at the same time share
-  one pane.
+- **The shared-pane rule.** A display never recorded at the same time as a
+  nearer kept one is left out. A kept display it was never recorded with takes its
+  pane.
 - **Each monitor keeps its side.** A display left out by that rule hands its
   place to the one that stands in for it.
 - **One pane follows a new id.** With side by side off, the view moves from a
@@ -106,8 +107,10 @@ since they still overlap before and after it.
 
 For each display left out, `displaysRecorded(near:)` picks one kept display
 that it was never recorded with. It prefers one that isn't already standing in
-for another id, so two monitors that both changed ids pair one to one. That
-pairing is the `standIns` map: left-out id → kept id.
+for another id, so two monitors that both changed ids pair one to one when they
+can. If every such display already stands in for another id, it takes the first
+one anyway, so one kept display can stand in for several ids. That pairing is
+the `standIns` map: left-out id → kept id.
 
 `updateDisplays()` stores it in `LookbackModel.standIns` when the nearby answer
 is known. Three
