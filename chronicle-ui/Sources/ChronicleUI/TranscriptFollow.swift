@@ -437,3 +437,43 @@ extension ScrollMetrics {
             topInset: topInset)
     }
 }
+
+/// What a key does to the Transcript window's text while the text has focus.
+enum TranscriptKey {
+    static let step: CGFloat = 40
+    static let tolerance: CGFloat = 1
+
+    enum Response: Equatable {
+        case scroll(to: CGFloat, animated: Bool)
+        case edge(VerticalEdge, animated: Bool)
+        case playPause
+        /// The text takes the key, but nothing happens.
+        case swallow
+        /// The key goes on to others.
+        case ignore
+    }
+
+    /// `from` is the offset the key starts from.
+    static func response(
+        to key: KeyEquivalent, modifiers: EventModifiers, isRepeat: Bool,
+        metrics: ScrollMetrics, from: CGFloat, canPlay: Bool, preparing: Bool
+    ) -> Response {
+        // Page keys, Home and End carry .function, and arrows carry .numericPad too.
+        guard modifiers.intersection([.shift, .command, .option, .control]).isEmpty else { return .ignore }
+        let page = max(step, metrics.viewport - step)
+        switch key {
+        case .pageDown: return move(from: from, to: from + page, animated: true, metrics)
+        case .pageUp: return move(from: from, to: from - page, animated: true, metrics)
+        case .downArrow: return move(from: from, to: from + step, animated: false, metrics)
+        case .upArrow: return move(from: from, to: from - step, animated: false, metrics)
+        case .home: return from <= tolerance ? .ignore : .edge(.top, animated: true)
+        case .end: return from >= metrics.maxOffset - tolerance ? .ignore : .edge(.bottom, animated: true)
+        default: return .ignore
+        }
+    }
+
+    private static func move(from: CGFloat, to target: CGFloat, animated: Bool, _ metrics: ScrollMetrics) -> Response {
+        let clamped = min(max(0, target), metrics.maxOffset)
+        return abs(clamped - from) <= tolerance ? .ignore : .scroll(to: clamped, animated: animated)
+    }
+}

@@ -466,6 +466,87 @@ struct ScrollMetricsTests {
     }
 }
 
+@Suite("Transcript keys", .watchdog)
+struct TranscriptKeyTests {
+    /// The text is 1,200 pt tall in a 200 pt viewport, so the largest offset is 1,000.
+    static let metrics = ScrollMetrics(offset: 500, viewport: 200, content: 1200)
+
+    static func respond(
+        _ key: KeyEquivalent, from: CGFloat = 500, modifiers: EventModifiers = [],
+        isRepeat: Bool = false, metrics: ScrollMetrics = metrics,
+        canPlay: Bool = true, preparing: Bool = false
+    ) -> TranscriptKey.Response {
+        TranscriptKey.response(
+            to: key, modifiers: modifiers, isRepeat: isRepeat, metrics: metrics,
+            from: from, canPlay: canPlay, preparing: preparing)
+    }
+
+    @Test func pageDownMovesAViewportLessOneStep() {
+        #expect(Self.respond(.pageDown) == .scroll(to: 660, animated: true))
+    }
+
+    @Test func pageUpMovesBackTheSameAmount() {
+        #expect(Self.respond(.pageUp) == .scroll(to: 340, animated: true))
+    }
+
+    @Test func theArrowsMoveOneStepWithoutAnimation() {
+        #expect(Self.respond(.downArrow) == .scroll(to: 540, animated: false))
+        #expect(Self.respond(.upArrow) == .scroll(to: 460, animated: false))
+    }
+
+    @Test func targetsStayInsideTheText() {
+        #expect(Self.respond(.pageDown, from: 950) == .scroll(to: 1000, animated: true))
+        #expect(Self.respond(.pageUp, from: 50) == .scroll(to: 0, animated: true))
+    }
+
+    @Test func aViewportShorterThanTwoStepsStillPagesOneStep() {
+        let short = ScrollMetrics(offset: 500, viewport: 30, content: 1200)
+        #expect(Self.respond(.pageDown, metrics: short) == .scroll(to: 540, animated: true))
+        #expect(Self.respond(.pageUp, metrics: short) == .scroll(to: 460, animated: true))
+    }
+
+    @Test("a key that cannot move the text is ignored", arguments: [
+        (KeyEquivalent.downArrow, CGFloat(1000)), (.pageDown, 1000), (.upArrow, 0), (.pageUp, 0),
+        (.downArrow, 999.5), (.upArrow, 0.5),
+    ])
+    func aKeyThatCannotMoveTheTextIsIgnored(key: KeyEquivalent, from: CGFloat) {
+        #expect(Self.respond(key, from: from) == .ignore)
+    }
+
+    @Test func homeAndEndGoToTheEdges() {
+        #expect(Self.respond(.home) == .edge(.top, animated: true))
+        #expect(Self.respond(.end) == .edge(.bottom, animated: true))
+        #expect(Self.respond(.home, from: 1000) == .edge(.top, animated: true))
+        #expect(Self.respond(.end, from: 0) == .edge(.bottom, animated: true))
+    }
+
+    @Test func homeAtTheTopAndEndAtTheBottomAreIgnored() {
+        #expect(Self.respond(.home, from: 0.5) == .ignore)
+        #expect(Self.respond(.end, from: 999.5) == .ignore)
+    }
+
+    @Test func theFunctionAndNumericPadFlagsStillScroll() {
+        #expect(Self.respond(.pageDown, modifiers: .function) == .scroll(to: 660, animated: true))
+        #expect(Self.respond(.downArrow, modifiers: [.function, .numericPad]) == .scroll(to: 540, animated: false))
+        #expect(Self.respond(.end, modifiers: .function) == .edge(.bottom, animated: true))
+    }
+
+    @Test("a held modifier passes the key on", arguments: [
+        EventModifiers.shift, .command, .option, .control,
+    ])
+    func aHeldModifierPassesTheKeyOn(modifier: EventModifiers) {
+        #expect(Self.respond(.downArrow, modifiers: modifier) == .ignore)
+        #expect(Self.respond(.pageDown, modifiers: [modifier, .function]) == .ignore)
+    }
+
+    @Test("other keys pass on", arguments: [
+        KeyEquivalent.leftArrow, .rightArrow, .tab, .return, "a",
+    ])
+    func otherKeysPassOn(key: KeyEquivalent) {
+        #expect(Self.respond(key) == .ignore)
+    }
+}
+
 @MainActor
 final class FakeTexts {
     var calls: [Int64] = []
