@@ -10,3 +10,9 @@ license = "MIT"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 chrono-tz = "=0.10.4"
 iana-time-zone = "=0.1.65"
+chronicle-ipc = { path = "../ipc" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "io-util", "net", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"

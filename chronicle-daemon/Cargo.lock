@@ -324,9 +324,13 @@ dependencies = [
 name = "chronicle-mcp"
 version = "0.1.0"
 dependencies = [
+ "chronicle-ipc",
  "chrono",
  "chrono-tz",
  "iana-time-zone",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
