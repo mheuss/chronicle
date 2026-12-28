@@ -381,6 +381,32 @@ held Resume reply. A newer capture command answers the old held reply first.
 An arm that ends the loop leaves the reply to `HeldSlot::drain`. Drain drops
 it. If the read never comes, the `RESUME_READ_WAIT` deadline answers it.
 
+### Reads on `assist.sock`
+
+After its hello, an assistant sends one JSON line for each read. Both reads go
+through the scope layer in `src/assist/layer.rs`. The layer narrows the
+sources, sets the earliest time and the budget, and logs the read before it
+answers. `src/assist/reads.rs` turns each line into its storage read.
+
+```json
+{"type":"search","query":"deploy failed","from_ms":1798150000000,"to_ms":1798236400000,"filter":"all","limit":20,"offset":0}
+{"type":"read_text","from_ms":1798199550000,"to_ms":1798200450000,"at_ms":1798200000000,"filter":"all"}
+```
+
+- `search` needs `query`, `from_ms` and `to_ms`. `filter` is `all`, `screen`
+  or `audio`, and it defaults to `all`. `limit` defaults to 20 and is held to
+  50. `offset` defaults to 0.
+- `read_text` needs `from_ms`, `to_ms` and `at_ms`. `filter` defaults to `all`.
+  The range is at most 4 hours.
+- A field that either request doesn't know is refused as `bad_request`, and so
+  is a missing or mistyped one. `whoami` keeps ignoring extra fields.
+- The answer is one `read` line with `items`, `covered`, `rest`, `not_ready` and
+  `sources`. The storage guide's "How reads for assistants work" says what the
+  first four mean. `sources` is the request's filter after the assistant's
+  limits narrow it.
+- A read that takes too long gets `read_timed_out`. A request out of bounds gets
+  `bad_request`. Every asked-for source switched off gets `source_off`.
+
 ## Diagnosing a Microphone
 
 Start here when a microphone records silence, near-silence, or empty
