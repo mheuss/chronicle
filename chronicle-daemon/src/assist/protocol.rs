@@ -301,6 +301,200 @@ mod read_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    async fn reply_value(protocol: &AssistProtocol, id: i64, line: &str) -> serde_json::Value {
+        let reply = protocol.handle_line(&id, line.as_bytes()).await;
+        let text = String::from_utf8(reply).unwrap();
+        assert!(!text.contains("/made-up/"), "a reply holds no file path");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_search_line_returns_the_matches_in_its_range() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        insert_shot(
+            &setup.storage,
+            NOON_MS - 10 * MINUTE_MS,
+            Some("kettle on the stove"),
+        )
+        .await;
+        insert_sound(
+            &setup.storage,
+            NOON_MS - 5 * MINUTE_MS,
+            Some("the kettle boiled"),
+        )
+        .await;
+        insert_shot(
+            &setup.storage,
+            NOON_MS - 3 * HOUR_MS,
+            Some("kettle long ago"),
+        )
+        .await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let line = format!(
+            r#"{{"type":"search","query":"kettle","from_ms":{},"to_ms":{NOON_MS}}}"#,
+            NOON_MS - HOUR_MS
+        );
+        let value = reply_value(&protocol, id, &line).await;
+        assert_eq!(value["type"], "read");
+        let items = value["data"]["items"].as_array().unwrap();
+        let found: Vec<(i64, &str)> = items
+            .iter()
+            .map(|i| (i["at_ms"].as_i64().unwrap(), i["source"].as_str().unwrap()))
+            .collect();
+        let expected = [
+            (NOON_MS - 5 * MINUTE_MS, "mic"),
+            (NOON_MS - 10 * MINUTE_MS, "screen"),
+        ];
+        assert_eq!(found, expected);
+        let covered = serde_json::json!({"from_ms": NOON_MS - HOUR_MS, "to_ms": NOON_MS});
+        assert_eq!(value["data"]["covered"], covered);
+        assert_eq!(value["data"]["rest"], serde_json::json!({"kind": "search"}));
+        let log = h.log(id).await;
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].tool, "search");
+        assert_eq!(log[0].query.as_deref(), Some("kettle"));
+    }
+
+    #[tokio::test]
+    async fn a_read_text_line_returns_the_text_around_its_time() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        insert_shot(
+            &setup.storage,
+            NOON_MS - 10 * MINUTE_MS,
+            Some("kettle on the stove"),
+        )
+        .await;
+        insert_sound(
+            &setup.storage,
+            NOON_MS - 5 * MINUTE_MS,
+            Some("the kettle boiled"),
+        )
+        .await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let line = format!(
+            r#"{{"type":"read_text","from_ms":{},"to_ms":{NOON_MS},"at_ms":{}}}"#,
+            NOON_MS - 15 * MINUTE_MS,
+            NOON_MS - 7 * MINUTE_MS
+        );
+        let value = reply_value(&protocol, id, &line).await;
+        assert_eq!(value["type"], "read");
+        let items = value["data"]["items"].as_array().unwrap();
+        let screen: Vec<_> = items.iter().filter(|i| i["source"] == "screen").collect();
+        assert_eq!(screen.len(), 1, "the picture's text comes once");
+        assert_eq!(screen[0]["text"], "kettle on the stove");
+        let heard: Vec<i64> = items
+            .iter()
+            .filter(|i| i["source"] == "mic")
+            .map(|i| i["at_ms"].as_i64().unwrap())
+            .collect();
+        assert_eq!(heard, [NOON_MS - 5 * MINUTE_MS]);
+        let rest = serde_json::json!({"kind": "text", "before": false, "after": false});
+        assert_eq!(value["data"]["rest"], rest);
+        let log = h.log(id).await;
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].tool, "read_text");
+        assert_eq!(log[0].query, None);
+    }
+
+    #[tokio::test]
+    async fn a_scope_without_audio_reads_only_screen_text() {
+        let setup = Setup::new().await;
+        let id = setup
+            .add(Limits {
+                audio: false,
+                ..ALL
+            })
+            .await;
+        insert_shot(
+            &setup.storage,
+            NOON_MS - 10 * MINUTE_MS,
+            Some("kettle on the stove"),
+        )
+        .await;
+        insert_sound(
+            &setup.storage,
+            NOON_MS - 5 * MINUTE_MS,
+            Some("the kettle boiled"),
+        )
+        .await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let line = format!(
+            r#"{{"type":"search","query":"kettle","from_ms":{},"to_ms":{NOON_MS}}}"#,
+            NOON_MS - HOUR_MS
+        );
+        let value = reply_value(&protocol, id, &line).await;
+        assert_eq!(value["data"]["sources"], "screen");
+        let items = value["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["source"], "screen");
+    }
+
+    #[tokio::test]
+    async fn a_search_for_a_switched_off_source_gets_source_off() {
+        let setup = Setup::new().await;
+        let id = setup
+            .add(Limits {
+                audio: false,
+                ..ALL
+            })
+            .await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let line = format!(
+            r#"{{"type":"search","query":"kettle","from_ms":{},"to_ms":{NOON_MS},"filter":"audio"}}"#,
+            NOON_MS - HOUR_MS
+        );
+        let value = reply_value(&protocol, id, &line).await;
+        assert_eq!(value["code"], "source_off");
+        assert!(h.log(id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_read_line_out_of_bounds_gets_bad_request_and_logs_nothing() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let from = NOON_MS - HOUR_MS;
+        let lines = [
+            format!(
+                r#"{{"type":"search","query":"kettle","from_ms":{from},"to_ms":{NOON_MS},"limit":0}}"#
+            ),
+            format!(r#"{{"type":"search","query":"kettle","from_ms":{from},"to_ms":{from}}}"#),
+            format!(r#"{{"type":"search","query":"!!!","from_ms":{from},"to_ms":{NOON_MS}}}"#),
+            format!(r#"{{"type":"search","query":"kettle","from_ms":-1,"to_ms":{NOON_MS}}}"#),
+            format!(
+                r#"{{"type":"search","query":"kettle","from_ms":{from},"to_ms":{NOON_MS},"limt":5}}"#
+            ),
+            format!(
+                r#"{{"type":"read_text","from_ms":{},"to_ms":{NOON_MS},"at_ms":{from}}}"#,
+                NOON_MS - 5 * HOUR_MS
+            ),
+            format!(
+                r#"{{"type":"read_text","from_ms":{from},"to_ms":{NOON_MS},"at_ms":{}}}"#,
+                NOON_MS + 1
+            ),
+            format!(r#"{{"type":"read_text","from_ms":{from},"to_ms":{NOON_MS}}}"#),
+            format!(
+                r#"{{"type":"search","query":"kettle","from_ms":{from},"to_ms":253402300800001}}"#
+            ),
+            format!(
+                r#"{{"type":"read_text","from_ms":{from},"to_ms":{NOON_MS},"at_ms":{}}}"#,
+                from - 1
+            ),
+        ];
+        for line in &lines {
+            let value = reply_value(&protocol, id, line).await;
+            assert_eq!(value["code"], "bad_request", "{line}");
+        }
+        assert!(h.log(id).await.is_empty(), "a refused read logs nothing");
+    }
+
     use chronicle_ipc::{
         CancellationToken, LineProtocol, SearchFilter, ServerLimits, StreamServer,
     };
@@ -308,8 +502,9 @@ mod read_tests {
 
     use super::*;
     use crate::assist::layer::{LastReader, REPLY_TOKENS, Source};
+    use crate::assist::registry::Limits;
     use crate::assist::stub::*;
-    use crate::assist::testing::{self, ALL, NOON_MS, TestToken};
+    use crate::assist::testing::{self, ALL, HOUR_MS, NOON_MS, TestToken};
     use crate::session_lock::LockReading;
 
     fn protocol_for(h: &Harness) -> Arc<AssistProtocol> {
