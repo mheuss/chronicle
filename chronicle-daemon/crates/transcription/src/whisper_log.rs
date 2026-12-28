@@ -1,5 +1,6 @@
 //! Routes whisper.cpp and ggml log lines into the `log` facade (ADR-030).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
@@ -32,9 +33,18 @@ fn map_level(raw: u32) -> log::Level {
     }
 }
 
-/// Decodes lossily, trims, and caps at `LINE_CAP` bytes.
+/// Decodes lossily, trims, and caps at `LINE_CAP` bytes. A line that isn't
+/// UTF-8 is cleaned inside the `String` its decode made.
 fn clean(raw: &CStr) -> String {
-    cut(raw.to_string_lossy().trim(), LINE_CAP).to_owned()
+    match raw.to_string_lossy() {
+        Cow::Borrowed(text) => cut(text.trim(), LINE_CAP).to_owned(),
+        Cow::Owned(mut text) => {
+            text.truncate(text.trim_end().len());
+            text.drain(..text.len() - text.trim_start().len());
+            text.truncate(cut(&text, LINE_CAP).len());
+            text
+        }
+    }
 }
 
 /// The longest prefix of `s` of at most `max` bytes that ends on a
@@ -385,8 +395,8 @@ pub(crate) fn open() -> CaptureGuard {
     open_with(&DIRECT, now_ms)
 }
 
-/// The unified log stores at most this many bytes of an error or fault
-/// entry (SDK `os/log.h`).
+/// The cap `os/log.h` documents for a stored error or fault entry. The macOS
+/// 27.2 test VM stored 400-byte entries whole, so this is a safe bound.
 const RECORD_CAP: usize = 256;
 
 /// Logs a failed call's lines, each as its own record, in print order.
@@ -576,6 +586,17 @@ mod tests {
     fn clean_trims_and_decodes_lossily() {
         assert_eq!(clean(c"  ggml_metal_init: hi \n"), "ggml_metal_init: hi");
         assert_eq!(clean(c"a\xffb"), "a\u{FFFD}b");
+    }
+
+    #[test]
+    fn clean_trims_and_caps_a_line_that_is_not_utf8() {
+        assert_eq!(clean(c" \t a\xffb \n"), "a\u{FFFD}b");
+        let mut raw = vec![b' ', b'x', 0xff];
+        raw.extend(std::iter::repeat_n(b'y', LINE_CAP));
+        let long = std::ffi::CString::new(raw).unwrap();
+        let cleaned = clean(&long);
+        assert!(cleaned.starts_with("x\u{FFFD}y"), "{cleaned:?}");
+        assert_eq!(cleaned.len(), LINE_CAP);
     }
 
     #[test]
