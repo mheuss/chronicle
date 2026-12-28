@@ -1697,7 +1697,6 @@ mod tests {
         }
     }
 
-    /// Joins every term and drops none.
     fn all_words_unreduced(terms: &[Term]) -> String {
         terms.iter().map(Term::quoted).collect::<Vec<_>>().join(" ")
     }
