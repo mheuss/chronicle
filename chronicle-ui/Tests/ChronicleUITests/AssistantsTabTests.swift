@@ -18,6 +18,16 @@ struct AssistantsTabTests {
             == AssistantLimits(maxAgeDays: 30, screen: true, audio: true, allowLocked: true))
     }
 
+    @Test("only a stored change gives limits to show at once")
+    func onlyAStoredChangeGivesLimits() {
+        #expect(AssistantsTab.storedLimits(.stored(base)) == base)
+        #expect(AssistantsTab.storedLimits(.refused) == nil)
+        #expect(AssistantsTab.storedLimits(.cancelled) == nil)
+        #expect(AssistantsTab.storedLimits(.busy) == nil)
+        #expect(AssistantsTab.storedLimits(.unchanged) == nil)
+        #expect(AssistantsTab.storedLimits(.unknownAssistant) == nil)
+    }
+
     @Test("the add sheet focuses the name")
     func addSheetFocusesTheName() {
         #expect(AssistantsTab.initialAddFocus == .name)

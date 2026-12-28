@@ -34,6 +34,16 @@ struct AssistantsModelTests {
         #expect(rows.map(\.limits) == [.defaults, tight, .defaults])
     }
 
+    @Test("stored limits show at once, before any reload")
+    func storedLimitsShowAtOnce() async {
+        daemon.list = [info(id: 1), info(id: 2)]
+        await model.refresh()
+        let tight = AssistantLimits(maxAgeDays: 7, screen: true, audio: false, allowLocked: false)
+        model.storeLimits(tight, for: 2)
+        #expect(model.rows.map(\.limits) == [.defaults, tight])
+        #expect(model.rows.map(\.id) == [1, 2])
+    }
+
     @Test("remove sends one remove and reloads the list")
     func removeSendsOneRemoveAndRefreshes() async {
         daemon.list = [info(id: 3)]

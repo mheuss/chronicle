@@ -71,6 +71,16 @@ final class AssistantsModel {
         }
     }
 
+    /// Shows a stored change at once, so the next edit starts from it. A list request already
+    /// in flight is dropped, since it may hold the old limits.
+    func storeLimits(_ limits: AssistantLimits, for id: Int64) {
+        guard let i = assistants.firstIndex(where: { $0.id == id }) else { return }
+        let a = assistants[i]
+        assistants[i] = AssistantInfo(id: a.id, name: a.name, limits: limits, addedAtMs: a.addedAtMs,
+                                      lastUsedAtMs: a.lastUsedAtMs, expiresAtMs: a.expiresAtMs, expired: a.expired)
+        listGeneration += 1
+    }
+
     func name(for assistantId: Int64) -> String {
         assistants.first { $0.id == assistantId }?.name ?? AssistantsCopy.removedAssistant
     }
