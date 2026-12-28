@@ -509,7 +509,7 @@ enum TranscriptKey {
         case .scroll(let y, true): .offset(y)
         case .edge(.top, true): .top
         case .edge(.bottom, true): .bottom
-        default: nil
+        case .scroll(_, false), .edge(_, false), .playPause, .swallow, .ignore: nil
         }
     }
 

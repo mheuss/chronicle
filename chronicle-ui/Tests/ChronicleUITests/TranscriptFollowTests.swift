@@ -628,6 +628,7 @@ struct TranscriptKeyTests {
     @Test("only the end of an animation clears the key target", arguments: [
         (ScrollPhase.animating, ScrollPhase.idle, true), (.idle, .animating, false),
         (.animating, .animating, false), (.decelerating, .idle, false), (.idle, .idle, false),
+        (.animating, .interacting, false), (.animating, .decelerating, false),
     ])
     func onlyTheEndOfAnAnimationClearsTheKeyTarget(old: ScrollPhase, new: ScrollPhase, clears: Bool) {
         let result = TranscriptKey.clearsTarget(from: old, to: new)
@@ -640,6 +641,16 @@ struct TranscriptKeyTests {
         let kept = TranscriptKey.pending(keyTarget: target, metrics: midway)
         let from = TranscriptKey.origin(keyTarget: kept, metrics: midway)
         #expect(Self.respond(.upArrow, from: from, metrics: midway) == .scroll(to: 960, animated: false))
+    }
+
+    @Test func endWhileTheContentGrowsKeepsGoingToTheNewEnd() {
+        let target = TranscriptKey.keyTarget(after: Self.respond(.end))
+        let grown = ScrollMetrics(offset: 1000, viewport: 200, content: 1400)
+        let kept = TranscriptKey.pending(keyTarget: target, metrics: grown)
+        let from = TranscriptKey.origin(keyTarget: kept, metrics: grown)
+        #expect(kept == .bottom)
+        #expect(Self.respond(.downArrow, from: from, metrics: grown) == .ignore)
+        #expect(Self.respond(.upArrow, from: from, metrics: grown) == .scroll(to: 1160, animated: false))
     }
 
     @Test func pageDownThenHomeGoesToTheTop() {
