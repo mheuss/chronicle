@@ -441,7 +441,8 @@ fn range_reply(p: chronicle_storage::PreparedRange) -> Response {
 
 /// The time between two pictures, which decides how long a crash's last one
 /// stands.
-const CAPTURE_INTERVAL_MS: i64 = (chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS * 1_000.0) as i64;
+pub(crate) const CAPTURE_INTERVAL_MS: i64 =
+    (chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS * 1_000.0) as i64;
 
 /// Longest reply to a screen request, in bytes of JSON. ChronicleUI ends the
 /// connection on a line longer than its `maxResponseSize`, so that has to

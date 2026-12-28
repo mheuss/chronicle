@@ -8,12 +8,17 @@ use std::time::Duration;
 use chronicle_ipc::assist::{AssistErrorCode, AssistReply};
 use chronicle_ipc::{LogLimiter, SearchFilter};
 use chronicle_storage::assistants::{CommitOutcome, NewReadLogEntry};
-use chronicle_storage::{AssistItem, AssistSource, Storage, StorageError};
+use chronicle_storage::{
+    AssistError, AssistItem, AssistOutput, AssistScope, AssistSearch, AssistSource, AssistText,
+    Storage, StorageError,
+};
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::protocol::{LockProbe, warn_limited};
 use super::registry::{DAILY_TOKENS, Entry, Limits, MIN_TOKENS_LEFT, Registry};
+use crate::ipc_handler::CAPTURE_INTERVAL_MS;
+use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
 use crate::session_lock::LockReading;
 
 /// The most text tokens one reply may hold.
@@ -134,9 +139,44 @@ impl ScopedStore {
     /// The bytes the read may spend on `items`: the reply limit in bytes, less
     /// the envelope allowance.
     pub fn item_budget_bytes(&self) -> usize {
-        (self.scope.reply_tokens as usize)
+        (self.scope.reply_tokens() as usize)
             .saturating_mul(4)
             .saturating_sub(ENVELOPE_ALLOWANCE_BYTES)
+    }
+
+    /// A search inside the scope. The scope's sources replace the request's.
+    pub fn search(&self, request: &AssistSearch<'_>) -> Result<ReadOutput, ReadError> {
+        let request = AssistSearch {
+            filter: self.sources(),
+            ..*request
+        };
+        let size = |item: &AssistItem| view_bytes(&ItemView::from(item));
+        let reader = self.storage.assist_reader();
+        let output = reader.search_at(&request, &self.storage_scope(&size), self.scope.now_ms())?;
+        Ok(output.into())
+    }
+
+    /// A text read inside the scope. The scope's sources replace the request's.
+    pub fn read_text(&self, request: &AssistText) -> Result<ReadOutput, ReadError> {
+        let request = AssistText {
+            filter: self.sources(),
+            ..*request
+        };
+        let size = |item: &AssistItem| view_bytes(&ItemView::from(item));
+        let reader = self.storage.assist_reader();
+        let output =
+            reader.read_text_at(&request, &self.storage_scope(&size), self.scope.now_ms())?;
+        Ok(output.into())
+    }
+
+    fn storage_scope<'a>(&self, item_size: &'a dyn Fn(&AssistItem) -> usize) -> AssistScope<'a> {
+        AssistScope {
+            earliest_ms: self.earliest_ms(),
+            budget: self.item_budget_bytes(),
+            item_size,
+            max_transcribe_attempts: MAX_TRANSCRIBE_ATTEMPTS,
+            capture_interval_ms: CAPTURE_INTERVAL_MS,
+        }
     }
 }
 
@@ -194,6 +234,36 @@ pub enum ReadError {
     /// Not even one cut item fits the budget.
     BudgetTooSmall,
     Storage(StorageError),
+}
+
+impl From<AssistError> for ReadError {
+    fn from(e: AssistError) -> Self {
+        match e {
+            AssistError::BadRequest(_) => ReadError::BadRequest,
+            AssistError::TooSlow => ReadError::TimedOut,
+            AssistError::BudgetTooSmall => ReadError::BudgetTooSmall,
+            AssistError::Storage(e) => ReadError::Storage(e),
+        }
+    }
+}
+
+impl From<AssistOutput> for ReadOutput {
+    fn from(output: AssistOutput) -> Self {
+        let rest = match output.rest {
+            chronicle_storage::Rest::Search { next_offset } => Rest::Search { next_offset },
+            chronicle_storage::Rest::Text { before, after } => Rest::Text { before, after },
+        };
+        Self {
+            items: output.items.into_iter().map(TextItem::from).collect(),
+            covered: output.covered,
+            rest,
+            not_ready: NotReady {
+                pictures: output.not_ready.pictures,
+                sound: output.not_ready.sound,
+            },
+            sources: output.sources,
+        }
+    }
 }
 
 /// The refusal for a failed read. `cap_set_budget` is true when today's cap,
@@ -856,6 +926,134 @@ mod tests {
     use crate::assist::stub::*;
     use crate::assist::testing::{self, ALL, HOUR_MS, MIDNIGHT_MS, NOON_MS};
     use chronicle_storage::{AssistItem, AssistSource};
+
+    fn scoped(
+        storage: &Arc<Storage>,
+        earliest: Option<i64>,
+        sources: SearchFilter,
+        reply_tokens: u32,
+    ) -> ScopedStore {
+        let scope = ReadScope::new(earliest, sources, reply_tokens, NOON_MS);
+        ScopedStore::new(Arc::clone(storage), scope)
+    }
+
+    fn kettle(from_ms: i64, to_ms: i64) -> chronicle_storage::AssistSearch<'static> {
+        chronicle_storage::AssistSearch {
+            query: "kettle",
+            from_ms,
+            to_ms,
+            filter: SearchFilter::All,
+            limit: 20,
+            offset: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_reads_count_waiting_rows_only_for_the_scope_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let t = NOON_MS - 30 * MINUTE_MS;
+        insert_shot(&storage, t, None).await;
+        let given_up = insert_shot(&storage, t + 1_000, None).await;
+        let empty = insert_shot(&storage, t + 2_000, None).await;
+        let twice = insert_shot(&storage, t + 3_000, None).await;
+        insert_shot(&storage, t + 4_000, Some("kettle on the stove")).await;
+        insert_sound(&storage, t, None).await;
+        let tried = insert_sound(&storage, t + 1_000, None).await;
+        let silent = insert_sound(&storage, t + 2_000, None).await;
+        let retried = insert_sound(&storage, t + 3_000, None).await;
+        insert_sound(&storage, t + 4_000, Some("the kettle boiled")).await;
+        run_sql(
+            &storage,
+            &format!(
+                "UPDATE screenshots SET ocr_attempts = 3 WHERE id = {given_up};
+                 UPDATE screenshots SET ocr_completed_at = 1 WHERE id = {empty};
+                 UPDATE screenshots SET ocr_attempts = 2 WHERE id = {twice};
+                 UPDATE audio_segments SET transcribe_attempts = 3 WHERE id = {tried};
+                 UPDATE audio_segments SET whisper_model = 'base' WHERE id = {silent};
+                 UPDATE audio_segments SET transcribe_attempts = 2 WHERE id = {retried};"
+            ),
+        );
+        let cases = [
+            (SearchFilter::All, 2, 2),
+            (SearchFilter::ScreenOnly, 2, 0),
+            (SearchFilter::AudioOnly, 0, 2),
+        ];
+        for (sources, pictures, sound) in cases {
+            let store = scoped(&storage, None, sources, REPLY_TOKENS);
+            let waiting = NotReady { pictures, sound };
+            let Ok(found) = store.search(&kettle(NOON_MS - HOUR_MS, NOON_MS)) else {
+                panic!("the search runs");
+            };
+            assert_eq!(found.not_ready, waiting, "search over {sources:?}");
+            assert_eq!(found.sources, sources);
+            let text = chronicle_storage::AssistText {
+                from_ms: NOON_MS - HOUR_MS,
+                to_ms: NOON_MS,
+                at_ms: t,
+                filter: SearchFilter::All,
+            };
+            let Ok(read) = store.read_text(&text) else {
+                panic!("the text read runs");
+            };
+            assert_eq!(read.not_ready, waiting, "text read over {sources:?}");
+            assert_eq!(read.sources, sources);
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_reads_keep_to_the_scope_time_and_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        insert_shot(&storage, NOON_MS - 2 * HOUR_MS, Some("kettle early")).await;
+        insert_shot(&storage, NOON_MS - 10 * MINUTE_MS, Some("kettle inside")).await;
+        // After the scope's present, though before the wall clock.
+        insert_shot(&storage, NOON_MS + MINUTE_MS, Some("kettle later")).await;
+        let store = scoped(
+            &storage,
+            Some(NOON_MS - HOUR_MS),
+            SearchFilter::All,
+            REPLY_TOKENS,
+        );
+        let Ok(found) = store.search(&kettle(NOON_MS - 3 * HOUR_MS, NOON_MS + HOUR_MS)) else {
+            panic!("the search runs");
+        };
+        let times: Vec<i64> = found.items.iter().map(|i| i.at_ms).collect();
+        assert_eq!(times, [NOON_MS - 10 * MINUTE_MS]);
+        assert_eq!(found.covered, (NOON_MS - HOUR_MS, NOON_MS + 1));
+        assert!(checked_reply(store.scope(), &found).is_ok());
+        let text = chronicle_storage::AssistText {
+            from_ms: NOON_MS - 2 * HOUR_MS - MINUTE_MS,
+            to_ms: NOON_MS + HOUR_MS,
+            at_ms: NOON_MS - 10 * MINUTE_MS,
+            filter: SearchFilter::All,
+        };
+        let Ok(read) = store.read_text(&text) else {
+            panic!("the text read runs");
+        };
+        let times: Vec<i64> = read.items.iter().map(|i| i.at_ms).collect();
+        assert_eq!(times, [NOON_MS - 10 * MINUTE_MS]);
+        assert!(read.covered.0 >= NOON_MS - HOUR_MS && read.covered.1 <= NOON_MS + 1);
+        assert!(checked_reply(store.scope(), &read).is_ok());
+    }
+
+    #[tokio::test]
+    async fn scoped_read_errors_map_to_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        insert_shot(&storage, NOON_MS - MINUTE_MS, Some("kettle")).await;
+        let store = scoped(&storage, None, SearchFilter::All, REPLY_TOKENS);
+        let none = chronicle_storage::AssistSearch {
+            limit: 0,
+            ..kettle(NOON_MS - HOUR_MS, NOON_MS)
+        };
+        assert!(matches!(store.search(&none), Err(ReadError::BadRequest)));
+        let tiny = scoped(&storage, None, SearchFilter::All, 256);
+        let found = tiny.search(&kettle(NOON_MS - HOUR_MS, NOON_MS));
+        assert!(matches!(found, Err(ReadError::BudgetTooSmall)));
+        let stopped = ReadError::from(chronicle_storage::AssistError::TooSlow);
+        assert!(matches!(stopped, ReadError::TimedOut));
+    }
 
     /// Made-up numbers for the random tests.
     struct Lcg(u64);

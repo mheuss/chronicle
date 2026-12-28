@@ -347,19 +347,56 @@ impl Harness {
     }
 
     fn read_log_sql(&self, sql: &str) {
-        let path = self.storage.base_dir().join("chronicle.db");
-        let db = rusqlite::Connection::open(path).unwrap();
-        db.execute_batch(sql).unwrap();
+        run_sql(&self.storage, sql);
     }
 
     /// Makes every read-log insert fail, through a second connection.
     pub fn fail_commits(&self) {
-        let path = self.storage.base_dir().join("chronicle.db");
-        let db = rusqlite::Connection::open(path).unwrap();
-        db.execute_batch(
+        run_sql(
+            &self.storage,
             "CREATE TRIGGER fail_reads BEFORE INSERT ON assist_reads
              BEGIN SELECT RAISE(ABORT, 'stub'); END;",
-        )
-        .unwrap();
+        );
     }
+}
+
+/// A picture of display 1 at `at_ms`. `None` leaves it waiting for text.
+pub async fn insert_shot(storage: &Storage, at_ms: i64, text: Option<&str>) -> i64 {
+    storage
+        .insert_screenshot(chronicle_storage::ScreenshotMetadata {
+            timestamp: at_ms,
+            display_id: "1".into(),
+            app_name: Some("Notes".into()),
+            app_bundle_id: None,
+            window_title: Some("Notes".into()),
+            image_path: format!("/made-up/{at_ms}.heif"),
+            ocr_text: text.map(str::to_owned),
+            phash: None,
+            resolution: None,
+        })
+        .await
+        .unwrap()
+}
+
+/// A microphone segment from `at_ms`. `None` leaves it waiting for a transcript.
+pub async fn insert_sound(storage: &Storage, at_ms: i64, transcript: Option<&str>) -> i64 {
+    storage
+        .insert_audio_segment(chronicle_storage::AudioSegmentMetadata {
+            start_timestamp: at_ms,
+            end_timestamp: at_ms + 30_000,
+            source: "mic".into(),
+            audio_path: format!("/made-up/{at_ms}.opus"),
+            transcript: transcript.map(str::to_owned),
+            whisper_model: transcript.map(|_| "base".to_owned()),
+            language: None,
+        })
+        .await
+        .unwrap()
+}
+
+/// Runs `statement` on the store through a second connection.
+pub fn run_sql(storage: &Storage, statement: &str) {
+    let path = storage.base_dir().join("chronicle.db");
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(statement).unwrap();
 }
