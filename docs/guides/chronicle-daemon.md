@@ -12,7 +12,7 @@ Unix socket. It asks for status and search results, screenshots and
 transcripts, playable audio, capture and microphone changes, and the Whisper
 model.
 
-The daemon is a Cargo workspace with six crates, each owning one concern. The
+The daemon is a Cargo workspace with seven crates, each owning one concern. The
 root binary (`chronicle-daemon`) orchestrates startup, wires crates into
 pipelines, and handles shutdown.
 
