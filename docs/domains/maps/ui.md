@@ -2,7 +2,7 @@
 
 **Status:** Decided 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-06, revised 2026-11-21, revised 2026-12-24
 **Owns:** Everything the person sees and interacts with — the menu bar app's scenes, its views, the state that decides when an alert fires, the copy that describes a wire value, and the bundle keys that make the process a menu bar agent.
-**Code:** `chronicle-ui/Sources/ChronicleUI/`, less `DaemonConnection.swift` and `ConnectionSession.swift`
+**Code:** `chronicle-ui/Sources/ChronicleUI/`, less `DaemonConnection.swift`, `ConnectionSession.swift` and `AssistantWire.swift`
 
 ## Boundary
 
@@ -35,6 +35,7 @@
 
 ## Owned Files
 
+- chronicle-ui/Sources/ChronicleUI/AssistantsCopy.swift
 - chronicle-ui/Sources/ChronicleUI/BackgroundService.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailability.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
