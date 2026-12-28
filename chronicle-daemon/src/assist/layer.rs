@@ -910,6 +910,84 @@ mod tests {
     use crate::assist::testing::{self, ALL, HOUR_MS, MIDNIGHT_MS, NOON_MS};
     use chronicle_storage::{AssistItem, AssistSource};
 
+    #[tokio::test]
+    async fn no_scoped_read_reply_is_over_its_token_limit() {
+        const TEXTS: [&str; 8] = [
+            "kettle",
+            "a \"quote\" kettle",
+            "kettle \u{1}\u{1f}\u{7f}",
+            "\u{1F600} kettle \u{1F680}",
+            "中文 kettle 文字",
+            "kettle\nline two\nline three",
+            "back\\slash kettle",
+            "kettle </script> & <b>",
+        ];
+        let mut random = Lcg(7);
+        let (mut checked, mut cut, mut cut_items) = (0, 0, 0);
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = testing::open_storage(dir.path()).await;
+            for i in 0..1 + random.below(40) as i64 {
+                let at = NOON_MS - HOUR_MS + i * MINUTE_MS;
+                let text = match random.below(6) {
+                    0 => "kettle ".repeat(1_000),
+                    1 => (0..400)
+                        .map(|n| format!("kettle line {n}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => {
+                        let count = 1 + random.below(30);
+                        let parts: Vec<&str> = (0..count)
+                            .map(|_| TEXTS[random.below(8) as usize])
+                            .collect();
+                        parts.join("\n")
+                    }
+                };
+                let kind = random.below(3);
+                if kind != 1 {
+                    insert_shot(&storage, at, Some(&text)).await;
+                }
+                if kind != 0 {
+                    insert_sound(&storage, at, Some(&text)).await;
+                }
+            }
+            for _ in 0..10 {
+                let reply_tokens = [1_000, 2_500, 5_000, REPLY_TOKENS][random.below(4) as usize];
+                let store = scoped(&storage, None, SearchFilter::All, reply_tokens);
+                let search = chronicle_storage::AssistSearch {
+                    limit: 50,
+                    offset: random.below(5) as u32,
+                    ..kettle(NOON_MS - HOUR_MS, NOON_MS)
+                };
+                let text = chronicle_storage::AssistText {
+                    from_ms: NOON_MS - HOUR_MS,
+                    to_ms: NOON_MS,
+                    at_ms: NOON_MS - random.below(HOUR_MS as u64) as i64,
+                    filter: SearchFilter::All,
+                };
+                for read in [store.search(&search), store.read_text(&text)] {
+                    let output = match read {
+                        Ok(output) => output,
+                        Err(ReadError::BudgetTooSmall) => continue,
+                        Err(_) => panic!("only a too-small budget may fail"),
+                    };
+                    let reply = checked_reply(store.scope(), &output).expect("never dropped");
+                    assert!(tokens(&reply) <= reply_tokens);
+                    checked += 1;
+                    cut_items += output.items.iter().filter(|i| i.text_cut).count();
+                    let partial = match output.rest {
+                        Rest::Search { next_offset } => next_offset.is_some(),
+                        Rest::Text { before, after } => before || after,
+                    };
+                    cut += usize::from(partial || output.items.iter().any(|i| i.text_cut));
+                }
+            }
+        }
+        assert!(checked >= 300, "{checked} replies checked");
+        assert!(cut >= 30, "{cut} replies were cut to fit");
+        assert!(cut_items >= 10, "{cut_items} items had their text cut");
+    }
+
     fn scoped(
         storage: &Arc<Storage>,
         earliest: Option<i64>,
