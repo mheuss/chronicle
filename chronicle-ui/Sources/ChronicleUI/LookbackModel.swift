@@ -156,7 +156,7 @@ final class LookbackModel {
     /// The display last opened, clicked, focused, stepped through, or kept on leaving side by side.
     /// Side by side, another can be in view after this one has nothing nearby, until it is recorded again.
     @ObservationIgnored private var chosen: String?
-    /// The display of the last opening. It keeps its pane until the next move.
+    /// The display of the last opening. It keeps its pane until the next move or Play.
     @ObservationIgnored private var opened: String?
     /// By display, one for each pane once a display is chosen.
     @ObservationIgnored private var frameLists: [String: FrameList] = [:]
