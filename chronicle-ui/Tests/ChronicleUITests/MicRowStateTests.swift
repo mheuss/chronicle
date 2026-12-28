@@ -118,7 +118,7 @@ struct MicRowStateTests {
     @Test(arguments: [
         (MicState.on, true, nil as String?),
         (.off, false, nil),
-        (.error, false, "The microphone couldn't start."),
+        (.error, false, "The microphone hit an error."),
         (.permissionDenied, false, nil),
     ])
     func authorized(micState: MicState, isOn: Bool, caption: String?) {

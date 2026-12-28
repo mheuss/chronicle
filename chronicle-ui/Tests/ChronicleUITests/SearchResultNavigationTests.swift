@@ -1,3 +1,4 @@
+import AppKit
 import Testing
 
 @testable import ChronicleUI
@@ -261,13 +262,40 @@ struct SearchResultNavigationTests {
     func focusPicksTheFirstRow() {
         let results = [hit(.unknown, id: 9), hit(.screen, id: 1), hit(.screen, id: 2)]
         #expect(
-            SearchPanel.firstRowOnFocus(nil, in: results, byKeyboard: true)
-                == RowKey(source: .screen, id: 1))
-        // The list must not jump away from a row the user clicks.
-        #expect(SearchPanel.firstRowOnFocus(nil, in: results, byKeyboard: false) == nil)
-        let selected = RowKey(source: .screen, id: 2)
-        #expect(SearchPanel.firstRowOnFocus(selected, in: results, byKeyboard: true) == nil)
-        #expect(SearchPanel.firstRowOnFocus(nil, in: [], byKeyboard: true) == nil)
+            SearchPanel.focusAction(nil, in: results, event: .keyDown)
+                == .select(RowKey(source: .screen, id: 1)))
+        #expect(SearchPanel.focusAction(nil, in: [], event: .keyDown) == .none)
+        let gone = RowKey(source: .screen, id: 7)
+        #expect(
+            SearchPanel.focusAction(gone, in: results, event: .keyDown)
+                == .select(RowKey(source: .screen, id: 1)))
+    }
+
+    @Test(
+        "only a mouse-down counts as a click, so Tab picks a row while the list or pointer moves",
+        arguments: [nil, .keyDown, .scrollWheel, .mouseMoved, .leftMouseDragged] as [NSEvent.EventType?]
+    )
+    func focusDuringOtherEvents(event: NSEvent.EventType?) {
+        let results = [hit(.screen, id: 1)]
+        #expect(SearchPanel.focusAction(nil, in: results, event: event) == .select(results[0].rowKey))
+    }
+
+    @Test(
+        "a click never moves the list, so the clicked row is the one that opens",
+        arguments: [.leftMouseDown, .rightMouseDown, .otherMouseDown] as [NSEvent.EventType]
+    )
+    func clickLeavesTheList(event: NSEvent.EventType) {
+        let results = [hit(.screen, id: 1), hit(.screen, id: 2)]
+        #expect(SearchPanel.focusAction(nil, in: results, event: event) == .none)
+        #expect(SearchPanel.focusAction(results[1].rowKey, in: results, event: event) == .none)
+    }
+
+    @Test("a list that gets focus from the keyboard shows its selected row and keeps it")
+    func focusRevealsTheSelection() {
+        let results = [hit(.screen, id: 1), hit(.screen, id: 2)]
+        #expect(
+            SearchPanel.focusAction(results[1].rowKey, in: results, event: .keyDown)
+                == .reveal(results[1].rowKey))
     }
 
     @Test("losing the connection clears the selection")
