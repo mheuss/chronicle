@@ -456,18 +456,19 @@ enum TranscriptKey {
     /// `from` is the offset the key starts from.
     static func response(
         to key: KeyEquivalent, modifiers: EventModifiers, isRepeat: Bool,
-        metrics: ScrollMetrics, from: CGFloat, canPlay: Bool, preparing: Bool
+        metrics: ScrollMetrics, from: CGFloat, canPlay: Bool, preparing: Bool, reduceMotion: Bool
     ) -> Response {
         // Page keys, Home and End carry .function, and arrows carry .numericPad too.
         guard modifiers.intersection([.shift, .command, .option, .control]).isEmpty else { return .ignore }
         let page = max(step, metrics.viewport - step)
+        let animates = !reduceMotion
         switch key {
-        case .pageDown: return move(from: from, to: from + page, animated: true, metrics)
-        case .pageUp: return move(from: from, to: from - page, animated: true, metrics)
+        case .pageDown: return move(from: from, to: from + page, animated: animates, metrics)
+        case .pageUp: return move(from: from, to: from - page, animated: animates, metrics)
         case .downArrow: return move(from: from, to: from + step, animated: false, metrics)
         case .upArrow: return move(from: from, to: from - step, animated: false, metrics)
-        case .home: return from <= tolerance ? .ignore : .edge(.top, animated: true)
-        case .end: return from >= metrics.maxOffset - tolerance ? .ignore : .edge(.bottom, animated: true)
+        case .home: return from <= tolerance ? .ignore : .edge(.top, animated: animates)
+        case .end: return from >= metrics.maxOffset - tolerance ? .ignore : .edge(.bottom, animated: animates)
         case .space:
             guard canPlay else { return .ignore }
             return isRepeat || preparing ? .swallow : .playPause
@@ -501,14 +502,20 @@ enum TranscriptKey {
         return arrived ? nil : keyTarget
     }
 
-    /// The key target an answer sets. Nil for answers that do not scroll.
+    /// The key target an animated scroll sets. Nil for every other answer: a
+    /// scroll without animation lands at once, so nothing is on its way.
     static func keyTarget(after response: Response) -> KeyTarget? {
         switch response {
-        case .scroll(let y, _): .offset(y)
-        case .edge(.top, _): .top
-        case .edge(.bottom, _): .bottom
-        case .playPause, .swallow, .ignore: nil
+        case .scroll(let y, true): .offset(y)
+        case .edge(.top, true): .top
+        case .edge(.bottom, true): .bottom
+        default: nil
         }
+    }
+
+    /// True when an animated scroll ends.
+    static func clearsTarget(from old: ScrollPhase, to new: ScrollPhase) -> Bool {
+        old == .animating && new == .idle
     }
 
     static func takesFocusOnLoad(playFocused: Bool, backFocused: Bool) -> Bool {

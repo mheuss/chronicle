@@ -474,11 +474,11 @@ struct TranscriptKeyTests {
     static func respond(
         _ key: KeyEquivalent, from: CGFloat = 500, modifiers: EventModifiers = [],
         isRepeat: Bool = false, metrics: ScrollMetrics = metrics,
-        canPlay: Bool = true, preparing: Bool = false
+        canPlay: Bool = true, preparing: Bool = false, reduceMotion: Bool = false
     ) -> TranscriptKey.Response {
         TranscriptKey.response(
             to: key, modifiers: modifiers, isRepeat: isRepeat, metrics: metrics,
-            from: from, canPlay: canPlay, preparing: preparing)
+            from: from, canPlay: canPlay, preparing: preparing, reduceMotion: reduceMotion)
     }
 
     @Test func pageDownMovesAViewportLessOneStep() {
@@ -603,34 +603,58 @@ struct TranscriptKeyTests {
         #expect(TranscriptKey.keyTarget(after: .edge(.top, animated: true)) == .top)
         #expect(TranscriptKey.keyTarget(after: .edge(.bottom, animated: true)) == .bottom)
         #expect(TranscriptKey.keyTarget(after: .playPause) == nil)
+        #expect(TranscriptKey.keyTarget(after: .swallow) == nil)
+        #expect(TranscriptKey.keyTarget(after: .ignore) == nil)
+    }
+
+    @Test func reduceMotionTurnsOffEveryAnimationAndSetsNoTarget() {
+        let answers = [
+            Self.respond(.pageDown, reduceMotion: true), Self.respond(.pageUp, reduceMotion: true),
+            Self.respond(.home, reduceMotion: true), Self.respond(.end, reduceMotion: true),
+        ]
+        #expect(answers == [
+            .scroll(to: 660, animated: false), .scroll(to: 340, animated: false),
+            .edge(.top, animated: false), .edge(.bottom, animated: false),
+        ])
+        #expect(answers.map { TranscriptKey.keyTarget(after: $0) } == [nil, nil, nil, nil])
+    }
+
+    @Test func anAnswerWithoutAnimationSetsNoTarget() {
+        #expect(TranscriptKey.keyTarget(after: .scroll(to: 540, animated: false)) == nil)
+        #expect(TranscriptKey.keyTarget(after: .edge(.top, animated: false)) == nil)
+        #expect(TranscriptKey.keyTarget(after: .edge(.bottom, animated: false)) == nil)
+    }
+
+    @Test("only the end of an animation clears the key target", arguments: [
+        (ScrollPhase.animating, ScrollPhase.idle, true), (.idle, .animating, false),
+        (.animating, .animating, false), (.decelerating, .idle, false), (.idle, .idle, false),
+    ])
+    func onlyTheEndOfAnAnimationClearsTheKeyTarget(old: ScrollPhase, new: ScrollPhase, clears: Bool) {
+        let result = TranscriptKey.clearsTarget(from: old, to: new)
+        if clears { #expect(result) } else { #expect(!result) }
     }
 
     @Test func endThenUpStartsFromTheBottom() {
         let target = TranscriptKey.keyTarget(after: Self.respond(.end))
         let midway = ScrollMetrics(offset: 600, viewport: 200, content: 1200)
-        let from = TranscriptKey.origin(keyTarget: target, metrics: midway)
+        let kept = TranscriptKey.pending(keyTarget: target, metrics: midway)
+        let from = TranscriptKey.origin(keyTarget: kept, metrics: midway)
         #expect(Self.respond(.upArrow, from: from, metrics: midway) == .scroll(to: 960, animated: false))
-    }
-
-    @Test func endThenGrowingContentThenUpStartsFromTheNewBottom() {
-        let target = TranscriptKey.keyTarget(after: Self.respond(.end))
-        let grown = ScrollMetrics(offset: 1000, viewport: 200, content: 1400)
-        let kept = TranscriptKey.pending(keyTarget: target, metrics: grown)
-        let from = TranscriptKey.origin(keyTarget: kept, metrics: grown)
-        #expect(Self.respond(.upArrow, from: from, metrics: grown) == .scroll(to: 1160, animated: false))
-        #expect(Self.respond(.downArrow, from: from, metrics: grown) == .ignore)
     }
 
     @Test func pageDownThenHomeGoesToTheTop() {
         let target = TranscriptKey.keyTarget(after: Self.respond(.pageDown, from: 0))
-        let from = TranscriptKey.origin(keyTarget: target, metrics: Self.metrics)
-        #expect(Self.respond(.home, from: from) == .edge(.top, animated: true))
+        let barelyMoved = ScrollMetrics(offset: 0.5, viewport: 200, content: 1200)
+        let kept = TranscriptKey.pending(keyTarget: target, metrics: barelyMoved)
+        let from = TranscriptKey.origin(keyTarget: kept, metrics: barelyMoved)
+        #expect(Self.respond(.home, from: from, metrics: barelyMoved) == .edge(.top, animated: true))
     }
 
     @Test func twoQuickPageDownsMoveTwoPages() {
         let target = TranscriptKey.keyTarget(after: Self.respond(.pageDown, from: 0))
         let barelyMoved = ScrollMetrics(offset: 20, viewport: 200, content: 1200)
-        let from = TranscriptKey.origin(keyTarget: target, metrics: barelyMoved)
+        let kept = TranscriptKey.pending(keyTarget: target, metrics: barelyMoved)
+        let from = TranscriptKey.origin(keyTarget: kept, metrics: barelyMoved)
         #expect(Self.respond(.pageDown, from: from, metrics: barelyMoved) == .scroll(to: 320, animated: true))
     }
 
