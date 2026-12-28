@@ -35,6 +35,11 @@ BUILD_CONFIG="$CONFIG"
 if [ "$CONFIG" = "dist" ]; then
     BUILD_CONFIG="release"
 fi
+ASSISTANTS="${ASSISTANTS:-0}"
+if [ "$ASSISTANTS" = 1 ] && [ "$CONFIG" = "dist" ]; then
+    echo "ASSISTANTS=1 can't be used with dist: the assistants feature stays out of shipped builds until CHR-265's checks pass." >&2
+    exit 2
+fi
 
 GUIDE="docs/guides/signing-and-notarization.md"
 DAEMON_ID="dev.heuss.chronicle.daemon"
@@ -138,6 +143,9 @@ SWIFT_ARGS=(-c "$BUILD_CONFIG")
 if [ "$CONFIG" = "dist" ]; then
     CARGO_ARGS+=(--locked)
     SWIFT_ARGS+=(--only-use-versions-from-resolved-file)
+fi
+if [ "$ASSISTANTS" = 1 ] && [ "$CONFIG" = "release" ]; then
+    SWIFT_ARGS+=(-Xswiftc -DCHRONICLE_ASSISTANTS)
 fi
 METADATA="$(cargo metadata --no-deps --format-version 1 --manifest-path "$MANIFEST")"
 VERSION="$(/usr/bin/python3 -c 'import json, sys

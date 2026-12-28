@@ -15,6 +15,9 @@ let package = Package(
             name: "ChronicleUI",
             path: "Sources/ChronicleUI",
             exclude: ["Info.plist"],
+            swiftSettings: [
+                .define("CHRONICLE_ASSISTANTS", .when(configuration: .debug)),
+            ],
             linkerSettings: [
                 .unsafeFlags([
                     "-Xlinker", "-sectcreate",
@@ -30,7 +33,10 @@ let package = Package(
                 "ChronicleUI",
                 .product(name: "Testing", package: "swift-testing"),
             ],
-            path: "Tests/ChronicleUITests"
+            path: "Tests/ChronicleUITests",
+            swiftSettings: [
+                .define("CHRONICLE_ASSISTANTS", .when(configuration: .debug)),
+            ]
         ),
     ]
 )
