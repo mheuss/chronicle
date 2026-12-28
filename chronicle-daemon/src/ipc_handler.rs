@@ -211,7 +211,7 @@ fn assistant_error(code: ErrorCode) -> Response {
         ErrorCode::TooManyAssistants => "the list already holds 16 assistants",
         ErrorCode::UnknownAssistant => "no assistant on the list has this id",
         ErrorCode::AssistSocketFailed => {
-            "the assistants' socket did not open, so nothing was added"
+            "assist.sock did not open, or the daemon is stopping, so nothing was added"
         }
         ErrorCode::AssistantsUnavailable => "the assistant list did not load",
         _ => "the assistant request failed",
@@ -918,9 +918,8 @@ impl DaemonHandler {
         let first = on_list == 0;
         {
             let mut socket = a.socket.lock().await;
-            // An add that lands while the daemon is exiting may still be
-            // saved and answered ok, when the stop comes after this check.
-            // The user can remove it later.
+            // A cancel that lands after this check can still let the add be
+            // saved and answered ok. The user can remove it later.
             if socket.stopping() {
                 log::info!("the daemon is stopping, so no assistant is added");
                 return assistant_error(ErrorCode::AssistSocketFailed);
@@ -985,6 +984,7 @@ impl DaemonHandler {
         });
         let mut socket = a.socket.lock().await;
         if !first && let Err(e) = socket.sync().await {
+            a.reopen_log.count();
             let (step, why) = crate::assist::socket::failed_step(&e);
             log::warn!(
                 "assist.sock did not open after assistant {id} was added ({step} failed): {why}"
@@ -1105,6 +1105,7 @@ impl DaemonHandler {
         note_open(a, &socket);
         drop(socket);
         if let Err(e) = synced {
+            a.reopen_log.count();
             let (step, why) = crate::assist::socket::failed_step(&e);
             log::warn!(
                 "assist.sock did not open after assistant {id} was removed ({step} failed): {why}"
@@ -6346,8 +6347,20 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn assistants_later_add_after_shutdown_starts_saves_nothing() {
         let cancel = chronicle_ipc::CancellationToken::new();
-        let (handler, registry, _folder, _dir) =
+        let (handler, registry, folder, _dir) =
             handler_over_socket_in(".", cancel.clone(), true).await;
+        assert!(
+            matches!(
+                handler.handle(Request::AssistantList),
+                Response::AssistantList {
+                    ok: true,
+                    socket_open: Some(true),
+                    ..
+                }
+            ),
+            "the list opens the socket before the cancel"
+        );
+        assert!(folder.join("assist.sock").exists());
         cancel.cancel();
 
         assert_eq!(
@@ -6395,9 +6408,13 @@ mod tests {
     async fn assistants_remove_that_opens_the_socket_logs_the_owed_recovery() {
         let (handler, _registry, folder, _dir) =
             handler_over_socket_in("later", chronicle_ipc::CancellationToken::new(), true).await;
-        let (second, _) = added(add(&handler, "Second"));
-
         let log = crate::test_log::start();
+        let (second, _) = added(add(&handler, "Second"));
+        let (third, _) = added(add(&handler, "Third"));
+        assert!(matches!(
+            handler.handle(Request::AssistantRemove { id: third }),
+            Response::AssistantRemoved { ok: true }
+        ));
         for _ in 0..3 {
             handler.handle(Request::AssistantList);
         }
@@ -6411,7 +6428,7 @@ mod tests {
         let recovered = crate::test_log::matching(
             &lines,
             log::Level::Info,
-            "assist.sock opened on a later try after 3 failures",
+            "assist.sock opened on a later try after 6 failures",
         );
         assert_eq!(recovered.len(), 1, "{lines:?}");
     }

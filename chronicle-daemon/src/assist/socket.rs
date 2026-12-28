@@ -118,7 +118,7 @@ impl AssistSocket {
         self.protocol.close(id);
     }
 
-    /// Whether the daemon has started to stop, so the socket stays closed.
+    /// Whether the daemon's shutdown token is cancelled, so the socket stays closed.
     pub fn stopping(&self) -> bool {
         self.cancel.is_cancelled()
     }

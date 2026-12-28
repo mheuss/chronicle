@@ -189,7 +189,7 @@ pub enum ErrorCode {
     TooManyAssistants,
     /// No assistant on the list has this id.
     UnknownAssistant,
-    /// The assistants' socket didn't open, so nothing was added.
+    /// `assist.sock` didn't open, or the daemon is stopping. Nothing was added.
     AssistSocketFailed,
     /// The assistant list didn't load from the database.
     AssistantsUnavailable,
