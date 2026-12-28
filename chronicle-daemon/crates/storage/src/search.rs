@@ -1962,4 +1962,14 @@ mod tests {
         }
         assert!(found > 1_000, "{found}");
     }
+
+    #[test]
+    fn a_range_search_keeps_a_one_letter_last_word() {
+        let conn = setup_db();
+        let both = screen_at(&conn, T0, "w1", "harbor cabin");
+        screen_at(&conn, T0 + 1, "w2", "harbor only");
+        let range = (T0, T0 + MINUTE);
+        let found = search_range(&conn, "harbor c", &SearchFilter::All, range, 10, 0).unwrap();
+        assert_eq!(hit_keys(&found), [("screen", both)]);
+    }
 }
