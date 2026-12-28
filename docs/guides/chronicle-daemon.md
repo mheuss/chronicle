@@ -447,8 +447,8 @@ and `read_around`. Its code is in `crates/mcp`.
 - **The socket.** The helper finds `assist.sock` in the data folder by the
   daemon's own rule, `chronicle_ipc::data_root`. It reads nothing else in that
   folder. For development, set `CHRONICLE_DATA_DIR` in the assistant's server
-  config, next to the token. The assistant starts the helper, so a value set
-  only in your shell doesn't reach it. A helper and a daemon with the same
+  config, next to the token. The assistant starts the helper. A value set
+  only in your shell may not reach it. A helper and a daemon with the same
   setting meet.
 - **One call at a time.** Each call opens a connection, sends the hello and one
   request, and reads one reply. A call waits for the one before it. The wait

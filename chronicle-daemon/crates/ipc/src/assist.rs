@@ -232,13 +232,15 @@ enum WireLine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
     NotJson,
-    /// JSON this side doesn't know, such as a new type, error code or field.
+    /// JSON this side doesn't know, such as a new type or error code, or a
+    /// missing field. A new field is ignored.
     Shape,
     /// A hello or read line with `ok` false.
     NotOk,
 }
 
 impl AssistLine {
+    /// The line parsed, or why it isn't one.
     pub fn parse(line: &[u8]) -> Result<Self, ParseError> {
         let value: serde_json::Value =
             serde_json::from_slice(line).map_err(|_| ParseError::NotJson)?;
