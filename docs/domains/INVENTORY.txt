@@ -141,5 +141,6 @@ chronicle-ui/Sources/ChronicleUI/TimeEntryBox.swift
 chronicle-ui/Sources/ChronicleUI/TimelineStore.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptDetailModel.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptDetailView.swift
+chronicle-ui/Sources/ChronicleUI/TranscriptFollow.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptionAlertState.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptionBannerCopy.swift
