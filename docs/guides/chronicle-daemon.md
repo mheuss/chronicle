@@ -462,6 +462,10 @@ and `read_around`. Its code is in `crates/mcp`.
   app names and window titles sit under `recorded`. The helper asks for
   `max_tokens` 5,000. That keeps the largest reply under the 48,000 characters
   that Claude Code keeps inline.
+- **Recent speech.** A sound segment is stored only once it ends, about 30
+  seconds in. So a `read_around` result that includes sound and ends within a
+  minute of the call carries `recent_speech`. It says the last 30 seconds of
+  speech may not be there yet.
 - **Protocol versions.** rmcp serves MCP 2026-07-28 through `server/discover`
   and 2025-11-25 through `initialize`.
 - **A screen larger than one reply.** One reply holds about 5,000 tokens. A
