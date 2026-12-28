@@ -16,7 +16,7 @@ struct TranscriptDetailView: View {
     @State private var focus = FollowFocus()
     @FocusState private var textFocused: Bool
     @State private var metrics = ScrollMetrics()
-    /// Where the last scroll key sent the text, until the text gets there.
+    /// Where the last animated scroll key is sending the text, while it is on its way.
     @State private var keyTarget: TranscriptKey.KeyTarget?
 
     private struct LoadKey: Hashable {
@@ -168,6 +168,7 @@ struct TranscriptDetailView: View {
         .simultaneousGesture(TapGesture().onEnded { textFocused = true })
         .onKeyPress(phases: [.down, .repeat]) { press in handleKey(press) }
         .onAppear {
+            keyTarget = nil
             if TranscriptKey.takesFocusOnLoad(playFocused: playFocused, backFocused: backFocused) {
                 textFocused = true
             }
