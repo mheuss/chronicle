@@ -178,13 +178,20 @@ struct Filtered<L: log::Log> {
     inner: L,
 }
 
+/// whisper's Debug lines can hold decoded speech. oslog never stores them,
+/// whatever `RUST_LOG` says (ADR-030).
+fn whisper_debug(metadata: &log::Metadata<'_>) -> bool {
+    metadata.target() == chronicle_transcription::WHISPER_TARGET
+        && metadata.level() >= log::Level::Debug
+}
+
 impl<L: log::Log> log::Log for Filtered<L> {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        self.filter.enabled(metadata)
+        !whisper_debug(metadata) && self.filter.enabled(metadata)
     }
 
     fn log(&self, record: &log::Record) {
-        if self.filter.matches(record) {
+        if !whisper_debug(record.metadata()) && self.filter.matches(record) {
             self.inner.log(record);
         }
     }
@@ -198,6 +205,90 @@ impl<L: log::Log> log::Log for Filtered<L> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    fn send_at(logger: &impl log::Log, target: &str, level: log::Level) {
+        logger.log(
+            &log::Record::builder()
+                .level(level)
+                .target(target)
+                .args(format_args!("message"))
+                .build(),
+        );
+    }
+
+    #[derive(Default)]
+    struct Levels(Mutex<Vec<log::Level>>);
+
+    impl log::Log for Levels {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            self.0.lock().unwrap().push(record.level());
+        }
+        fn flush(&self) {}
+    }
+
+    fn whisper_levels_kept(rust_log: Option<&str>) -> Vec<log::Level> {
+        let logger = Filtered {
+            filter: build_filter(rust_log, crate::DEFAULT_LOG_FILTER),
+            inner: Levels::default(),
+        };
+        for level in [
+            log::Level::Error,
+            log::Level::Warn,
+            log::Level::Info,
+            log::Level::Debug,
+            log::Level::Trace,
+        ] {
+            send_at(&logger, chronicle_transcription::WHISPER_TARGET, level);
+        }
+        logger.inner.0.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn oslog_never_stores_whisper_debug_lines() {
+        use log::Level::{Error, Info, Warn};
+        assert_eq!(whisper_levels_kept(None), [Error, Warn]);
+        assert_eq!(whisper_levels_kept(Some("error")), [Error]);
+        for rust_log in ["whisper_cpp=debug", "debug", "trace"] {
+            assert_eq!(
+                whisper_levels_kept(Some(rust_log)),
+                [Error, Warn, Info],
+                "{rust_log}"
+            );
+        }
+        let logger = Filtered {
+            filter: build_filter(Some("debug"), crate::DEFAULT_LOG_FILTER),
+            inner: Levels::default(),
+        };
+        let at = |level| {
+            log::Metadata::builder()
+                .level(level)
+                .target(chronicle_transcription::WHISPER_TARGET)
+                .build()
+        };
+        assert!(!log::Log::enabled(&logger, &at(log::Level::Debug)));
+        assert!(log::Log::enabled(&logger, &at(log::Level::Info)));
+    }
+
+    #[test]
+    fn the_unwrapped_filter_obeys_rust_log_for_whisper() {
+        let enabled = |rust_log: Option<&str>, level: log::Level| {
+            build_filter(rust_log, crate::DEFAULT_LOG_FILTER).enabled(
+                &log::Metadata::builder()
+                    .level(level)
+                    .target(chronicle_transcription::WHISPER_TARGET)
+                    .build(),
+            )
+        };
+        assert!(enabled(None, log::Level::Warn));
+        assert!(!enabled(None, log::Level::Info));
+        assert!(!enabled(Some("error"), log::Level::Warn));
+        assert!(enabled(Some("error"), log::Level::Error));
+        assert!(enabled(Some("whisper_cpp=debug"), log::Level::Info));
+        assert!(enabled(Some("whisper_cpp=debug"), log::Level::Debug));
+    }
 
     #[test]
     fn run_bounded_returns_at_the_limit_when_the_write_never_finishes() {

@@ -531,10 +531,11 @@ async fn process_job(
             }
         }
         Ok(Err(e)) => {
-            logs.engine.failed(
+            let admitted = logs.engine.failed_admitted(
                 log::Level::Warn,
                 format_args!("transcription failed for segment {row_id}: {e}"),
             );
+            chronicle_transcription::log_attached(e.whisper_lines(), log::Level::Warn, admitted);
             if matches!(e, chronicle_transcription::TranscriptionError::Decode(_)) {
                 BackfillOutcome::DecodeFailed
             } else {
@@ -3003,6 +3004,7 @@ done"#,
         /// "speech" when the PCM carries signal, "" when it is silence.
         BySignal,
         WhisperErr,
+        WhisperErrWithLines,
         Panic,
     }
 
@@ -3052,8 +3054,28 @@ done"#,
                 Script::BySignal if has_signal(pcm) => "speech",
                 Script::BySignal => "",
                 Script::WhisperErr => {
-                    return Err(chronicle_transcription::TranscriptionError::Whisper(
-                        "scripted failure".into(),
+                    return Err(chronicle_transcription::TranscriptionError::whisper(
+                        "scripted failure",
+                    ));
+                }
+                Script::WhisperErrWithLines => {
+                    return Err(chronicle_transcription::TranscriptionError::whisper(
+                        "scripted failure",
+                    )
+                    .with_whisper_lines(
+                        chronicle_transcription::WhisperLines {
+                            lines: vec![
+                                chronicle_transcription::WhisperLine {
+                                    level: log::Level::Info,
+                                    text: "cause".into(),
+                                },
+                                chronicle_transcription::WhisperLine {
+                                    level: log::Level::Error,
+                                    text: "boom".into(),
+                                },
+                            ],
+                            more: 0,
+                        },
                     ));
                 }
                 Script::Panic => panic!("scripted panic"),
@@ -3413,6 +3435,49 @@ done"#,
         let seg = storage.get_audio_segment(row_id).await.unwrap();
         let utility = libc::qos_class_t::QOS_CLASS_UTILITY as u32;
         assert_eq!(seg.transcript, Some(utility.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_whisper_failure_logs_its_lines_once_per_period() {
+        let (storage, first, opus_path, _dir) = persist_segment_with_opus().await;
+        let second = insert_pending_row(&storage, &opus_path).await;
+        let engine = ScriptedTranscriber::new(Script::WhisperErrWithLines);
+        let (tx, rx) = mpsc::channel(4);
+        for row_id in [first, second] {
+            tx.send(crate::pipeline::sinks::TranscriptionJob {
+                row_id,
+                audio_path: opus_path.clone(),
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        let log = crate::test_log::start();
+        transcribe_loop(
+            handle_with_scripted(&engine),
+            storage.clone(),
+            rx,
+            no_backfill(),
+            never_stop(),
+        )
+        .await;
+        let lines = log.take();
+        let whisper: Vec<_> = lines
+            .iter()
+            .filter(|l| l.target == chronicle_transcription::WHISPER_TARGET)
+            .map(|l| (l.level, l.text.as_str()))
+            .collect();
+        assert_eq!(
+            whisper,
+            [
+                (log::Level::Warn, "whisper.cpp INFO: cause"),
+                (log::Level::Error, "whisper.cpp ERROR: boom"),
+                (log::Level::Debug, "whisper.cpp INFO: cause"),
+                (log::Level::Debug, "whisper.cpp ERROR: boom"),
+            ],
+            "{lines:#?}"
+        );
+        crate::test_log::assert_no_path(&lines);
     }
 
     #[tokio::test]

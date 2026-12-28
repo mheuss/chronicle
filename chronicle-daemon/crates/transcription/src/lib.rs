@@ -21,6 +21,13 @@
     reason = "the guard covers the daemon only; a library crate limits its own per-item lines (ADR-029)"
 )]
 
+#[cfg(test)]
+mod test_log;
+mod whisper_log;
+pub use whisper_log::{
+    TARGET as WHISPER_TARGET, WhisperLine, WhisperLines, install_log_hook, log_attached,
+};
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -171,14 +178,61 @@ pub struct Transcript {
 }
 
 /// Errors from model loading, Opus decoding, or the whisper call.
+///
+/// `Display` never prints the attached whisper lines. The app shows a model
+/// load error's `Display` text. `Debug` does print them, and a load's lines
+/// can name the model path.
 #[derive(Debug, thiserror::Error)]
 pub enum TranscriptionError {
-    #[error("model load failed: {0}")]
-    ModelLoad(String),
+    #[error("model load failed: {message}")]
+    ModelLoad {
+        message: String,
+        whisper: WhisperLines,
+    },
     #[error("opus decode failed: {0}")]
     Decode(String),
-    #[error("whisper failed: {0}")]
-    Whisper(String),
+    #[error("whisper failed: {message}")]
+    Whisper {
+        message: String,
+        whisper: WhisperLines,
+    },
+}
+
+static NO_LINES: WhisperLines = WhisperLines {
+    lines: Vec::new(),
+    more: 0,
+};
+
+impl TranscriptionError {
+    pub fn model_load(message: impl Into<String>) -> Self {
+        Self::ModelLoad {
+            message: message.into(),
+            whisper: WhisperLines::default(),
+        }
+    }
+
+    pub fn whisper(message: impl Into<String>) -> Self {
+        Self::Whisper {
+            message: message.into(),
+            whisper: WhisperLines::default(),
+        }
+    }
+
+    /// whisper.cpp's lines from the failed call, for log sites only.
+    pub fn whisper_lines(&self) -> &WhisperLines {
+        match self {
+            Self::ModelLoad { whisper, .. } | Self::Whisper { whisper, .. } => whisper,
+            Self::Decode(_) => &NO_LINES,
+        }
+    }
+
+    /// A `Decode` error has no field for the lines, so it drops them.
+    pub fn with_whisper_lines(mut self, lines: WhisperLines) -> Self {
+        if let Self::ModelLoad { whisper, .. } | Self::Whisper { whisper, .. } = &mut self {
+            *whisper = lines;
+        }
+        self
+    }
 }
 
 /// True when `s` is entirely one bracketed whisper marker: `[BLANK_AUDIO]`,
@@ -454,13 +508,20 @@ impl TranscriptionEngine {
         let path = model_path(base_dir, variant);
         let path_str = path
             .to_str()
-            .ok_or_else(|| TranscriptionError::ModelLoad("model path is not UTF-8".into()))?;
+            .ok_or_else(|| TranscriptionError::model_load("model path is not UTF-8"))?;
 
         let mut params = WhisperContextParameters::default();
         params.use_gpu(cfg!(feature = "metal"));
 
-        let ctx = WhisperContext::new_with_params(path_str, params)
-            .map_err(|e| TranscriptionError::ModelLoad(e.to_string()))?;
+        let capture = whisper_log::open();
+        let ctx = match WhisperContext::new_with_params(path_str, params) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                return Err(TranscriptionError::model_load(e.to_string())
+                    .with_whisper_lines(capture.into_attached()));
+            }
+        };
+        drop(capture);
 
         Ok(Self {
             state: StateSlot::new(),
@@ -483,11 +544,12 @@ impl Transcriber for TranscriptionEngine {
             return Ok(empty);
         }
 
-        self.state.with(
+        let capture = whisper_log::open();
+        let result = self.state.with(
             || {
                 self.ctx
                     .create_state()
-                    .map_err(|e| TranscriptionError::Whisper(e.to_string()))
+                    .map_err(|e| TranscriptionError::whisper(e.to_string()))
             },
             |state| {
                 let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -514,11 +576,11 @@ impl Transcriber for TranscriptionEngine {
 
                 state
                     .full(params, pcm_16k_mono)
-                    .map_err(|e| TranscriptionError::Whisper(e.to_string()))?;
+                    .map_err(|e| TranscriptionError::whisper(e.to_string()))?;
 
                 let n = state
                     .full_n_segments()
-                    .map_err(|e| TranscriptionError::Whisper(e.to_string()))?;
+                    .map_err(|e| TranscriptionError::whisper(e.to_string()))?;
                 let mut texts: Vec<String> = Vec::with_capacity(n as usize);
                 for i in 0..n {
                     // Lossy decode: a multibyte codepoint split across a segment boundary
@@ -527,7 +589,7 @@ impl Transcriber for TranscriptionEngine {
                     texts.push(
                         state
                             .full_get_segment_text_lossy(i)
-                            .map_err(|e| TranscriptionError::Whisper(e.to_string()))?,
+                            .map_err(|e| TranscriptionError::whisper(e.to_string()))?,
                     );
                 }
 
@@ -540,7 +602,11 @@ impl Transcriber for TranscriptionEngine {
 
                 Ok(Transcript { text, language })
             },
-        )
+        );
+        match result {
+            Ok(transcript) => Ok(transcript),
+            Err(e) => Err(e.with_whisper_lines(capture.into_attached())),
+        }
     }
 
     fn variant(&self) -> &str {
@@ -553,6 +619,31 @@ mod tests {
     use super::*;
     use std::path::Path;
     use tempfile::tempdir;
+
+    #[test]
+    fn display_ignores_attached_whisper_lines() {
+        let plain = TranscriptionError::whisper("Failed to encode.");
+        let lines = WhisperLines {
+            lines: vec![WhisperLine {
+                level: log::Level::Error,
+                text: "failed to encode".into(),
+            }],
+            more: 2,
+        };
+        let attached =
+            TranscriptionError::whisper("Failed to encode.").with_whisper_lines(lines.clone());
+        assert_eq!(plain.to_string(), attached.to_string());
+        assert_eq!(attached.to_string(), "whisper failed: Failed to encode.");
+        assert_eq!(attached.whisper_lines(), &lines);
+        let load = TranscriptionError::model_load("x").with_whisper_lines(lines);
+        assert_eq!(load.to_string(), "model load failed: x");
+        assert!(
+            TranscriptionError::Decode("d".into())
+                .whisper_lines()
+                .lines
+                .is_empty()
+        );
+    }
 
     /// Construct a `ModelVariant` for tests via the real allow-list parser.
     fn variant(name: &str) -> ModelVariant {
@@ -1043,7 +1134,7 @@ mod tests {
         let v = parse_variant("base").unwrap();
         assert!(matches!(
             TranscriptionEngine::load(dir.path(), v),
-            Err(TranscriptionError::ModelLoad(_))
+            Err(TranscriptionError::ModelLoad { .. })
         ));
     }
 

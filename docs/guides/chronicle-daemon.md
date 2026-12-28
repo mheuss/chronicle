@@ -64,7 +64,11 @@ flowchart TD
    logging when `CHRONICLE_LOG_BACKEND=oslog`. On the unified-logging backend
    it also installs a panic hook that logs each panic's thread, location and
    message as a Fault before the default hook runs, because launchd discards
-   stderr. `RUST_LOG` does not filter that line.
+   stderr. `RUST_LOG` does not filter that line. Then `main` calls
+   `chronicle_transcription::install_log_hook()`, so whisper.cpp and ggml log
+   through the same logger under the `whisper_cpp` target. The unified-logging
+   backend drops every `whisper_cpp` Debug and Trace line, whatever `RUST_LOG`
+   says, because those lines can hold decoded speech.
 2. `StorageConfig::from_env()` — resolves the data root: `CHRONICLE_DATA_DIR`
    when it is set, otherwise the app group container under `HOME`. A relative
    override stops the daemon here, before anything is created. So does an
@@ -477,7 +481,8 @@ adding to it, and that catches people out. `RUST_LOG=chronicle_audio=debug` is
 matches, whatever its level, so a lone crate directive silences every *other*
 crate — `chronicle_daemon`'s own log lines included. A fatal startup error
 still prints to stderr. Lead with a level for everything else, as in
-`RUST_LOG=warn,chronicle_audio=debug`.
+`RUST_LOG=warn,chronicle_audio=debug`. To see whisper.cpp's INFO lines, add
+its target: `RUST_LOG=warn,chronicle=info,whisper_cpp=info`.
 
 Four things to know before you trust what you read:
 

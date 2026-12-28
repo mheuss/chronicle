@@ -352,6 +352,7 @@ version = "0.1.0"
 dependencies = [
  "chronicle-audio",
  "chronicle-storage",
+ "env_filter",
  "hound",
  "log",
  "ogg",

@@ -67,6 +67,7 @@ agreed. For the full picture, read each domain file's `## Depends On` and
 | SEAM-stage-enqueue | capture | pipeline | capture holds an `Arc<dyn OcrSink>` and enqueues through a bounded channel whose full case is a typed result rather than a block or a panic. pipeline decides the trait and the outcome vocabulary; capture decides what it sends. | pipeline | `OcrSink`, `OcrEnqueueResult` |
 | SEAM-storage-status-wire | storage | IPC | `StorageStatus` and `StorageStats` are declared independently, neither importing the other, and the daemon converts between them at `ipc_handler.rs`. storage decides what a status can report. | storage | `StorageStatus`, `StorageStats` |
 | SEAM-transcription-wire | transcription | IPC | transcription converts its own state into IPC's independently declared `TranscriptionState`, `TranscriptionStats` and `ModelEntry`, and decides which provisioning states exist. | transcription | `TranscriptionStatusCell`, `TranscriptionStats` |
+| SEAM-whisper-log-target | transcription | pipeline | The daemon's unified-logging backend drops Debug and Trace records whose target is exactly `WHISPER_TARGET`, which keeps whisper's token lines out of the unified log. transcription decides the target and sends every whisper.cpp and ggml line under it. | transcription | `WHISPER_TARGET`, `whisper_debug` |
 
 ## Candidate Outcomes
 

@@ -2,11 +2,12 @@
 
 **Status:** Decided 2026-09-17, revised 2026-09-21, revised 2026-10-05, revised 2026-12-10
 **Owns:** Turning a stored audio segment into text, and having a working model to do it with.
-**Code:** `chronicle-daemon/crates/transcription/src/lib.rs` and `chronicle-daemon/src/provisioning.rs`
+**Code:** `chronicle-daemon/crates/transcription/src/lib.rs`, `chronicle-daemon/crates/transcription/src/whisper_log.rs` and `chronicle-daemon/src/provisioning.rs`
 
 ## Boundary
 
 - inside: running whisper over decoded PCM — `chronicle-daemon/crates/transcription/src/lib.rs` — `TranscriptionEngine`
+- inside: routing whisper.cpp and ggml log lines into the daemon's logger — `chronicle-daemon/crates/transcription/src/whisper_log.rs` — `install_log_hook`
 - inside: decoding a stored Ogg/Opus segment to mono PCM at a chosen rate, 16 kHz for whisper — `chronicle-daemon/crates/transcription/src/lib.rs` — `decode_opus_mono`
 - inside: which model variants exist and where they live on disk — `chronicle-daemon/crates/transcription/src/lib.rs` — `model_path`
 - inside: acquiring and verifying a model file — `chronicle-daemon/src/provisioning.rs` — `download_model`
@@ -24,6 +25,8 @@
 ## Owned Files
 
 - chronicle-daemon/crates/transcription/src/lib.rs
+- chronicle-daemon/crates/transcription/src/test_log.rs
+- chronicle-daemon/crates/transcription/src/whisper_log.rs
 - chronicle-daemon/src/provisioning.rs
 
 ## Depends On
@@ -34,6 +37,9 @@
 ## Depended On By
 
 - pipeline — `chronicle-daemon/src/pipeline.rs` — `decode_opus_16k_mono`
+- pipeline — `chronicle-daemon/src/pipeline.rs` — `log_attached`
+- pipeline — `chronicle-daemon/src/main.rs` — `install_log_hook`
+- pipeline — `chronicle-daemon/src/logging.rs` — `WHISPER_TARGET`
 - pipeline — `chronicle-daemon/src/pipeline/sinks.rs` — `EngineHandle`
 - pipeline — `chronicle-daemon/src/main.rs` — `ProvisionerContext`
 - IPC — `chronicle-daemon/src/ipc_handler.rs` — `TranscriptionStatusCell`
@@ -42,6 +48,7 @@
 
 - SEAM-opus-segment-file — audio — `audio` writes an Ogg/Opus file at 48 kHz and hand-builds its OpusHead; this domain hand-parses that header, reading pre-skip as a u16 LE at byte offset 10 in the 48 kHz domain, and neither crate imports the other in production; `audio` decides what lands on disk — owner: audio — `chronicle-daemon/crates/transcription/src/lib.rs` — `decode_opus_mono`
 - SEAM-transcription-wire — IPC — this domain converts its own state into IPC's independently-declared `TranscriptionState`, `TranscriptionStats` and `ModelEntry`, and decides which provisioning states exist — owner: transcription — `chronicle-daemon/src/provisioning.rs` — `TranscriptionStatusCell`
+- SEAM-whisper-log-target — pipeline — the daemon's unified-logging backend drops Debug and Trace records whose target is exactly this domain's `WHISPER_TARGET`, which keeps whisper's token lines out of the unified log; this domain decides the target and sends every whisper.cpp and ggml line under it — owner: transcription — `chronicle-daemon/src/logging.rs` — `whisper_debug`
 
 ## How The Existing Documents Saw This
 

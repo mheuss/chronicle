@@ -812,6 +812,7 @@ impl ProvisionerContext {
             }
             Ok(Err(e)) => {
                 log::error!("transcription engine load failed ({variant}): {e}");
+                chronicle_transcription::log_attached(e.whisper_lines(), log::Level::Error, true);
                 *self.last_load_failed.lock().unwrap() = Some(variant);
                 // TranscriptionError::Display already carries the
                 // "model load failed:" prefix — don't double it on the wire.
@@ -922,6 +923,7 @@ pub async fn boot(
         // Before that return existed the suffix would have been a lie here.
         Ok(Err(e)) => {
             log::error!("transcription engine load failed ({variant}): {e} — staying idle");
+            chronicle_transcription::log_attached(e.whisper_lines(), log::Level::Error, true);
             cell.set_error(&format!("{e} — retrying will re-download the file"));
             Some(variant)
         }
