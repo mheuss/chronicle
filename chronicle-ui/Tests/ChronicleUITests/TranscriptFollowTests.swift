@@ -443,10 +443,16 @@ struct ScrollMetricsTests {
         #expect(m == ScrollMetrics(offset: 0, viewport: 246, content: 1200, topInset: 10))
     }
 
+    @Test func aViewportNeverGoesBelowZero() {
+        let m = ScrollMetrics(
+            contentOffsetY: -10, containerHeight: 30, contentHeight: 1200, topInset: 10, bottomInset: 44)
+        #expect(m == ScrollMetrics(offset: 0, viewport: 0, content: 1200, topInset: 10))
+    }
+
     @Test func theOffsetCountsFromTheTopInset() {
         let m = ScrollMetrics(
             contentOffsetY: 90, containerHeight: 300, contentHeight: 1200, topInset: 10, bottomInset: 0)
-        #expect(m.offset == 100)
+        #expect(m == ScrollMetrics(offset: 100, viewport: 290, content: 1200, topInset: 10))
     }
 
     @Test func maxOffsetNeverGoesBelowZero() {

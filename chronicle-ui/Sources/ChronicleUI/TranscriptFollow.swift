@@ -408,7 +408,8 @@ struct FollowFocus: Equatable {
     }
 }
 
-/// Where the transcript text is scrolled, in points from the top of the text.
+/// The transcript text's scroll position and sizes, in points. The offset counts
+/// from the top of the text.
 struct ScrollMetrics: Equatable {
     var offset: CGFloat = 0
     /// The height the text can show, without the scroll view's insets.
