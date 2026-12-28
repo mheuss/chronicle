@@ -70,7 +70,7 @@ struct MicRowState: Equatable {
         case .unknown:
             return disabled("This version of Chronicle can't read the microphone state. Update Chronicle.")
         case .error:
-            stateCaption = "The microphone couldn't start."
+            stateCaption = "The microphone hit an error."
         case .noDevice:
             stateCaption = savedNoDeviceCaption
         case .on, .off, .permissionDenied:

@@ -182,20 +182,36 @@ private extension CGFloat {
     func sign(orZero slop: CGFloat) -> Int { abs(self) < slop ? 0 : self < 0 ? -1 : 1 }
 }
 
+/// Holds a pan's end until the test releases it.
+@MainActor final class HeldPanEnd {
+    private let gate = HeldRead()
+    /// Unless the pan end was cancelled, the control calls `endPan` in the
+    /// same main-actor job that sets this.
+    private(set) var hasEnded = false
+
+    func wait() async {
+        await gate.wait()
+        hasEnded = true
+    }
+
+    func release() async { await gate.release() }
+}
+
 @Suite("Look-back strip control", .watchdog)
 @MainActor
 struct StripControlTests {
     let w = LookbackWorld()
 
-    func control() -> StripControl {
-        let control = StripControl(model: w.model)
+    func control(_ end: HeldPanEnd? = nil) -> StripControl {
+        let control = end.map { end in StripControl(model: w.model) { await end.wait() } }
+            ?? StripControl(model: w.model)
         control.width = 1_000
         return control
     }
 
     @Test func aZoomChangesTheScrubStep() async {
         await w.openScreen()
-        let control = control()
+        let control = control(HeldPanEnd())
         #expect(control.spanMs == w.model.stripSpanMs)
         control.zoom(by: 12)
         #expect(w.model.stripSpanMs == 300_000)
@@ -206,11 +222,13 @@ struct StripControlTests {
 
     @Test func aPanMovesTimeAndEndsWithExactPictures() async {
         await w.openScreen()
-        let control = control()
+        let end = HeldPanEnd()
+        let control = control(end)
         control.handle(.pan(points: 100))
         #expect(w.at == -360_000)
         await w.settle()
         #expect(w.source.frameAsks.last?.step == 6_000)
+        await end.release()
         #expect(await waitUntil { w.source.frameAsks.last?.step == 0 })
         #expect(w.at == -360_000)
     }
@@ -233,24 +251,29 @@ struct StripControlTests {
     @Test func aStepAfterAPanIsNotUndone() async {
         w.unsaved = [ClockRange(fromMs: LookbackWorld.base - 100_000, toMs: LookbackWorld.base + 200_000)]
         await w.openScreen()
-        let control = control()
+        let end = HeldPanEnd()
+        let control = control(end)
         control.handle(.pan(points: -10))
         let held = HeldRead()
         w.source.heldFrames = [w.source.frameAsks.count + 1: held]
         w.model.step(by: 1)
         await w.settle()
-        try? await Task.sleep(for: .milliseconds(400))
+        await end.release()
+        #expect(await waitUntil { end.hasEnded })
         await held.release()
         #expect(await waitUntil { w.at == 200_000 })
     }
 
     @Test func playRightAfterAPanSeeksOnce() async {
         await w.openScreen()
-        let control = control()
+        let end = HeldPanEnd()
+        let control = control(end)
         control.handle(.pan(points: -10))
         w.model.play()
         let moves = w.source.playbackAsks.count
-        try? await Task.sleep(for: .milliseconds(400))
+        await end.release()
+        #expect(await waitUntil { end.hasEnded })
+        await w.settle()
         #expect(w.source.playbackAsks.count <= moves + 1)
         #expect(!w.model.isScrubbing)
         #expect(w.model.phase == .playing)
