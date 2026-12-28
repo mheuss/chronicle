@@ -36,6 +36,10 @@ if [ "$CONFIG" = "dist" ]; then
     BUILD_CONFIG="release"
 fi
 ASSISTANTS="${ASSISTANTS:-0}"
+case "$ASSISTANTS" in
+    0|1) ;;
+    *) echo "ASSISTANTS must be 0 or 1, not '$ASSISTANTS'." >&2; exit 1 ;;
+esac
 if [ "$ASSISTANTS" = 1 ] && [ "$CONFIG" = "dist" ]; then
     echo "ASSISTANTS=1 can't be used with dist: the assistants feature stays out of shipped builds until CHR-265's checks pass." >&2
     exit 2
