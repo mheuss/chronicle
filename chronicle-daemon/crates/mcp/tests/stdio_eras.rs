@@ -6,6 +6,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -59,6 +60,8 @@ struct Helper {
     child: Child,
     stdin: ChildStdin,
     replies: mpsc::Receiver<Value>,
+    /// Ends with an error for a stdout line that isn't a JSON-RPC message.
+    reader: JoinHandle<Result<(), String>>,
 }
 
 impl Helper {
@@ -81,21 +84,24 @@ impl Helper {
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (sender, replies) = mpsc::channel();
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { return };
-                let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
+                let line = line.map_err(|error| format!("reading stdout: {error}"))?;
+                let value = serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .filter(|value| value["jsonrpc"] == "2.0")
+                    .ok_or_else(|| format!("stdout line that isn't a JSON-RPC message: {line}"))?;
                 if sender.send(value).is_err() {
-                    return;
+                    return Ok(());
                 }
             }
+            Ok(())
         });
         Self {
             child,
             stdin,
             replies,
+            reader,
         }
     }
 
@@ -108,10 +114,15 @@ impl Helper {
     /// The reply to request `id`. Lines without that id are skipped.
     fn reply(&self, id: &Value) -> Value {
         loop {
-            let value = self
-                .replies
-                .recv_timeout(Duration::from_secs(10))
-                .expect("a reply within 10 s");
+            let value = match self.replies.recv_timeout(Duration::from_secs(10)) {
+                Ok(value) => value,
+                Err(mpsc::RecvTimeoutError::Disconnected) if self.reader.is_finished() => {
+                    panic!(
+                        "stdout ended, or held a line that isn't JSON-RPC, before the reply to {id}"
+                    )
+                }
+                Err(_) => panic!("no reply to {id} within 10 s"),
+            };
             if &value["id"] == id {
                 return value;
             }
@@ -119,10 +130,13 @@ impl Helper {
     }
 
     /// Closes stdin, waits up to 10 s for the helper to exit with success,
-    /// and returns its stderr.
+    /// checks that all of stdout was JSON-RPC, and returns its stderr.
     fn finish(self) -> String {
         let Self {
-            mut child, stdin, ..
+            mut child,
+            stdin,
+            reader,
+            ..
         } = self;
         drop(stdin);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -148,6 +162,9 @@ impl Helper {
             status.success(),
             "the helper exited with {status}: {stderr}"
         );
+        if let Err(error) = reader.join().expect("the stdout reader didn't panic") {
+            panic!("{error}");
+        }
         stderr
     }
 }
