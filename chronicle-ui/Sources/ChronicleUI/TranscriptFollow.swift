@@ -520,6 +520,13 @@ enum TranscriptKey {
         (clickCount ?? 1) <= 1
     }
 
+    /// The click count of a left mouse click, or nil for any other event.
+    /// NSEvent defines a click count only for mouse down, up and drag events.
+    static func clickCount(of event: NSEvent?) -> Int? {
+        guard let event, [.leftMouseDown, .leftMouseUp].contains(event.type) else { return nil }
+        return event.clickCount
+    }
+
     private static func move(from: CGFloat, to target: CGFloat, animated: Bool, _ metrics: ScrollMetrics) -> Response {
         let clamped = min(max(0, target), metrics.maxOffset)
         return abs(clamped - from) <= tolerance ? .ignore : .scroll(to: clamped, animated: animated)

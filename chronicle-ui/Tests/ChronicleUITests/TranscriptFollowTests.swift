@@ -674,6 +674,18 @@ struct TranscriptKeyTests {
         if focuses { #expect(result) } else { #expect(!result) }
     }
 
+    @Test func onlyAMouseClickHasAClickCount() throws {
+        let click = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 2, pressure: 0))
+        let key = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+        #expect(TranscriptKey.clickCount(of: click) == 2)
+        #expect(TranscriptKey.clickCount(of: key) == nil)
+        #expect(TranscriptKey.clickCount(of: nil) == nil)
+    }
+
     @Test("the text takes focus on load only when no button has it", arguments: [
         (false, false, true), (true, false, false), (false, true, false), (true, true, false),
     ])

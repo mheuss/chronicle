@@ -166,7 +166,7 @@ struct TranscriptDetailView: View {
         .focused($textFocused)
         // Moving focus on a second click would drop a double-click's selection.
         .simultaneousGesture(TapGesture().onEnded {
-            if TranscriptKey.tapFocuses(clickCount: NSApp.currentEvent?.clickCount) { textFocused = true }
+            if TranscriptKey.tapFocuses(clickCount: TranscriptKey.clickCount(of: NSApp.currentEvent)) { textFocused = true }
         })
         .onKeyPress(phases: [.down, .repeat]) { press in handleKey(press) }
         .onAppear {
