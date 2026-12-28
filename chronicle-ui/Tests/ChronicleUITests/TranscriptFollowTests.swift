@@ -544,6 +544,7 @@ struct TranscriptKeyTests {
     func aHeldModifierPassesTheKeyOn(modifier: EventModifiers) {
         #expect(Self.respond(.downArrow, modifiers: modifier) == .ignore)
         #expect(Self.respond(.pageDown, modifiers: [modifier, .function]) == .ignore)
+        #expect(Self.respond(.space, modifiers: modifier) == .ignore)
     }
 
     @Test func spacePlaysOrPausesWhenAudioCanPlay() {
