@@ -16,7 +16,9 @@ final class FakeAssistantDaemon: AssistantDaemonClient {
     var readsError: Error?
     /// When set, each `assistantReads` call waits until `releaseReads` answers it.
     var holdReads = false
-    private var readsWaiters: [CheckedContinuation<[AssistantReadEntry], Never>] = []
+    private var readsWaiters: [CheckedContinuation<Result<[AssistantReadEntry], Error>, Never>] = []
+    var socketOpen: Bool? = true
+    var socketPathTooLong: Bool?
     var readsParked: Int { readsWaiters.count }
     var readsPages: [[AssistantReadEntry]] = []
     var removeError: Error?
@@ -46,7 +48,7 @@ final class FakeAssistantDaemon: AssistantDaemonClient {
     private(set) var removeStarted = false
     func releaseRemove() { removeWaiter?.resume(); removeWaiter = nil }
 
-    /// Answers the parked list call at `index`, with `assistants` or else `list`.
+    /// Answers the parked list call at `index`, with `assistants` or else `list` as it is now.
     func releaseList(at index: Int = 0, with assistants: [AssistantInfo]? = nil) {
         guard listWaiters.indices.contains(index) else { return }
         listWaiters.remove(at: index).resume(returning: assistants)
@@ -55,19 +57,25 @@ final class FakeAssistantDaemon: AssistantDaemonClient {
     /// Answers the parked reads call at `index` with `entries`.
     func releaseReads(at index: Int = 0, with entries: [AssistantReadEntry]) {
         guard readsWaiters.indices.contains(index) else { return }
-        readsWaiters.remove(at: index).resume(returning: entries)
+        readsWaiters.remove(at: index).resume(returning: .success(entries))
+    }
+
+    /// Fails the parked reads call at `index` with `error`.
+    func failReads(at index: Int = 0, with error: Error) {
+        guard readsWaiters.indices.contains(index) else { return }
+        readsWaiters.remove(at: index).resume(returning: .failure(error))
     }
 
     func assistantList() async throws -> AssistantListReply {
-        var answer = list
+        var chosen: [AssistantInfo]?
         if holdList {
-            let chosen = await withCheckedContinuation { (c: CheckedContinuation<[AssistantInfo]?, Never>) in
+            chosen = await withCheckedContinuation { (c: CheckedContinuation<[AssistantInfo]?, Never>) in
                 listWaiters.append(c)
             }
-            if let chosen { answer = chosen }
         }
         if let listError { throw listError }
-        return AssistantListReply(ok: true, assistants: answer, socketOpen: true, socketPathTooLong: nil)
+        return AssistantListReply(ok: true, assistants: chosen ?? list, socketOpen: socketOpen,
+                                  socketPathTooLong: socketPathTooLong)
     }
     func assistantChange(id: Int64, limits: AssistantLimits) async throws -> AssistantChangeReply {
         changes.append((id, limits)); return AssistantChangeReply(ok: true, limits: limits)
@@ -85,10 +93,11 @@ final class FakeAssistantDaemon: AssistantDaemonClient {
     func assistantReads(id: Int64?, before: ReadCursor?, limit: UInt32) async throws -> AssistantReadsReply {
         readsCalls.append((id, before, limit))
         if holdReads {
-            let entries = await withCheckedContinuation { (c: CheckedContinuation<[AssistantReadEntry], Never>) in
+            let result = await withCheckedContinuation {
+                (c: CheckedContinuation<Result<[AssistantReadEntry], Error>, Never>) in
                 readsWaiters.append(c)
             }
-            return AssistantReadsReply(ok: true, entries: entries)
+            return AssistantReadsReply(ok: true, entries: try result.get())
         }
         if let readsError { throw readsError }
         return AssistantReadsReply(ok: true, entries: readsPages.isEmpty ? [] : readsPages.removeFirst())

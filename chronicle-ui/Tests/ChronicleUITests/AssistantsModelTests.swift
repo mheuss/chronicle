@@ -128,6 +128,72 @@ struct AssistantsModelTests {
         #expect(model.reads.map(\.id) == [20, 21])
     }
 
+    @Test("an older Show more reply after a filter change is dropped")
+    func staleShowMoreReplyIsDropped() async {
+        daemon.readsPages = [Self.page(1...50)]
+        await model.refresh()
+        daemon.holdReads = true
+        let model = self.model
+        let more = Task { await model.showMoreReads() }
+        #expect(await waitUntil { daemon.readsParked == 1 })
+        let filter = Task { await model.setReadsFilter(3) }
+        #expect(await waitUntil { daemon.readsParked == 2 })
+        daemon.releaseReads(at: 1, with: Self.page(60...61, assistantId: 3))
+        await filter.value
+        daemon.releaseReads(at: 0, with: Self.page(51...52))
+        await more.value
+        #expect(model.reads.map(\.id) == [60, 61])
+        #expect(daemon.readsCalls[1].before != nil)
+    }
+
+    @Test("a newer failed load wins over an older reply")
+    func newerFailureWinsOverOlderReply() async {
+        daemon.holdReads = true
+        let model = self.model
+        let first = Task { await model.loadFirstReads() }
+        #expect(await waitUntil { daemon.readsParked == 1 })
+        let second = Task { await model.setReadsFilter(3) }
+        #expect(await waitUntil { daemon.readsParked == 2 })
+        daemon.failReads(at: 1, with: IPCError.connectionClosed)
+        await second.value
+        daemon.releaseReads(at: 0, with: Self.page(1...2))
+        await first.value
+        #expect(model.reads.isEmpty)
+        #expect(model.readsFailed)
+    }
+
+    @Test("Show more sends nothing while a page is loading")
+    func showMoreWaitsForALoad() async {
+        daemon.readsPages = [Self.page(1...50)]
+        await model.refresh()
+        daemon.holdReads = true
+        let model = self.model
+        let more = Task { await model.showMoreReads() }
+        #expect(await waitUntil { daemon.readsParked == 1 })
+        let again = Task { await model.showMoreReads() }
+        #expect(!(await waitUntil(ticks: 20) { daemon.readsParked > 1 }))
+        #expect(daemon.readsCalls.count == 2)
+        daemon.releaseReads(with: [])
+        daemon.releaseReads(with: [])
+        await more.value
+        await again.value
+    }
+
+    @Test("the reply's socket fields reach the socket state")
+    func socketFieldsFromTheReply() async {
+        daemon.list = [info(id: 1)]
+        daemon.socketOpen = false
+        await model.refresh()
+        #expect(model.socketState == .closed)
+        daemon.socketOpen = true
+        daemon.socketPathTooLong = true
+        await model.refresh()
+        #expect(model.socketState == .pathTooLong)
+        daemon.socketPathTooLong = nil
+        await model.refresh()
+        #expect(model.socketState == .ok)
+    }
+
     @Test("a failed filter change shows no old rows")
     func failedFilterChangeShowsNoOldRows() async {
         daemon.readsPages = [Self.page(1...50)]
