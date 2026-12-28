@@ -468,6 +468,9 @@ enum TranscriptKey {
         case .upArrow: return move(from: from, to: from - step, animated: false, metrics)
         case .home: return from <= tolerance ? .ignore : .edge(.top, animated: true)
         case .end: return from >= metrics.maxOffset - tolerance ? .ignore : .edge(.bottom, animated: true)
+        case .space:
+            guard canPlay else { return .ignore }
+            return isRepeat || preparing ? .swallow : .playPause
         default: return .ignore
         }
     }

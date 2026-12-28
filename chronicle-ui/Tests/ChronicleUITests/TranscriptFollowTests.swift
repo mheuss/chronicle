@@ -546,6 +546,24 @@ struct TranscriptKeyTests {
         #expect(Self.respond(.pageDown, modifiers: [modifier, .function]) == .ignore)
     }
 
+    @Test func spacePlaysOrPausesWhenAudioCanPlay() {
+        #expect(Self.respond(.space) == .playPause)
+    }
+
+    @Test func aHeldSpaceIsSwallowed() {
+        #expect(Self.respond(.space, isRepeat: true) == .swallow)
+    }
+
+    @Test func spaceWhilePreparingIsSwallowed() {
+        #expect(Self.respond(.space, preparing: true) == .swallow)
+    }
+
+    @Test func spaceWithNoAudioPassesOnHeldOrNot() {
+        #expect(Self.respond(.space, canPlay: false) == .ignore)
+        #expect(Self.respond(.space, isRepeat: true, canPlay: false) == .ignore)
+        #expect(Self.respond(.space, canPlay: false, preparing: true) == .ignore)
+    }
+
     @Test("other keys pass on", arguments: [
         KeyEquivalent.leftArrow, .rightArrow, .tab, .return, "a",
     ])
