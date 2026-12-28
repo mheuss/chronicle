@@ -1,0 +1,12 @@
+[package]
+name = "chronicle-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+description = "The MCP helper an AI assistant starts to read Chronicle through assist.sock"
+license = "MIT"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono-tz = "=0.10.4"
+iana-time-zone = "=0.1.65"

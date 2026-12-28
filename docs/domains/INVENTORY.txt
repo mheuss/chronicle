@@ -22,6 +22,8 @@ chronicle-daemon/crates/ipc/src/data_root.rs
 chronicle-daemon/crates/ipc/src/lib.rs
 chronicle-daemon/crates/ipc/src/retention.rs
 chronicle-daemon/crates/ipc/src/server.rs
+chronicle-daemon/crates/mcp/src/lib.rs
+chronicle-daemon/crates/mcp/src/time.rs
 chronicle-daemon/crates/ocr/src/lib.rs
 chronicle-daemon/crates/storage/src/assist_reader.rs
 chronicle-daemon/crates/storage/src/assistants.rs
