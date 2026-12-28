@@ -67,7 +67,8 @@ cargo build --release
 
 **App bundle:**
 
-Build both the daemon and the menu bar app into one bundle from the repo root:
+Build the daemon, the MCP helper and the menu bar app into one bundle from the
+repo root:
 
 ```sh
 scripts/make-app.sh           # debug build (default)
@@ -76,7 +77,8 @@ scripts/make-app.sh dist      # release build, then a notarized DMG
 ```
 
 The script writes `dist/Chronicle.app`. It holds the menu bar app, the daemon
-at `Contents/MacOS/chronicle-daemon`, and the daemon's launch agent plist. Re-run
+at `Contents/MacOS/chronicle-daemon`, the MCP helper at
+`Contents/MacOS/chronicle-mcp`, and the daemon's launch agent plist. Re-run
 it after any code change. Every mode signs the bundle with a Developer ID
 certificate. `dist` also writes a notarized `dist/Chronicle-<version>.dmg`. See
 [Signing and Notarization](docs/guides/signing-and-notarization.md) for the

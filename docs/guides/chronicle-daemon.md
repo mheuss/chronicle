@@ -12,7 +12,7 @@ Unix socket. It asks for status and search results, screenshots and
 transcripts, playable audio, capture and microphone changes, and the Whisper
 model.
 
-The daemon is a Cargo workspace with six crates, each owning one concern. The
+The daemon is a Cargo workspace with seven crates, each owning one concern. The
 root binary (`chronicle-daemon`) orchestrates startup, wires crates into
 pipelines, and handles shutdown.
 
@@ -403,6 +403,13 @@ succeeds in the read log before it answers. A refused read leaves no entry.
   50 counts as 50. `offset` defaults to 0.
 - `read_text` needs `from_ms`, `to_ms` and `at_ms`. `filter` defaults to `all`.
   The range is at most 4 hours.
+- Both reads take an optional `max_tokens`, a smaller reply limit than the
+  assistant's own. A value under 2,000 is refused as `bad_request` before the
+  read takes the slot. It leaves no read-log entry. A value over 20,000 counts
+  as 20,000. A `max_tokens` budget can be too small for even the first search
+  match. It can also be too small for the first moment with text, even when cut.
+  The read gets `internal` in both cases. It gets `daily_cap_reached` only when
+  what is left today set the budget.
 - A field that either request doesn't know is refused as `bad_request`. So
   is a missing or mistyped field. `whoami` keeps ignoring extra fields.
 - The answer is one line whose `type` is `read`. Its `data` holds `items`,
@@ -425,6 +432,55 @@ value. It leaves out `text_cut` when that is false. A `search` answer's `rest`
 is `{"kind":"search"}`. It adds `next_offset` when more matches exist. The test
 `encode_writes_the_documented_reply_line` in `src/assist/layer.rs` pins this
 shape.
+
+## The MCP Helper
+
+`chronicle-mcp` is a small program inside `Chronicle.app/Contents/MacOS`. An AI
+assistant starts it and talks MCP to it over stdin and stdout. It answers two
+read-only tools by asking the daemon over `assist.sock`. The tools are `search`
+and `read_around`. Its code is in `crates/mcp`.
+
+- **The token.** The assistant's server config sets `CHRONICLE_ASSIST_TOKEN`.
+  The helper reads it once and removes it from its environment before any
+  thread starts. With no token, every call returns an error and nothing
+  connects.
+- **The socket.** The helper finds `assist.sock` in the data folder by the
+  daemon's own rule, `chronicle_ipc::data_root`. It reads nothing else in that
+  folder. For development, set `CHRONICLE_DATA_DIR` in the assistant's server
+  config, next to the token. The assistant starts the helper. A value set
+  only in your shell may not reach it. A helper and a daemon with the same
+  setting meet.
+- **One call at a time.** Each call opens a connection, sends the hello and one
+  request, and reads one reply. A call waits for the one before it. The wait
+  counts toward its 30-second deadline.
+- **Times.** The tools take ISO 8601 times. A time without an offset is read in
+  the Mac's zone at the moment of the call. Each result gives `now` and
+  `time_zone`. The helper reads the zone's name from macOS. A named zone's
+  offsets come from `chrono-tz` 0.10.4's own tz data until CHR-273 replaces
+  it.
+- **Results.** Each result is one text block of compact JSON. Captured text,
+  app names and window titles sit under `recorded`. The helper asks for
+  `max_tokens` 5,000. That keeps the largest reply under the 48,000 characters
+  that Claude Code keeps inline.
+- **Recent speech.** A sound segment is stored only once it ends, about 30
+  seconds in. So a `read_around` result that includes sound and ends within a
+  minute of the call carries `recent_speech`. It says the last 30 seconds of
+  speech may not be there yet.
+- **Protocol versions.** rmcp serves MCP 2026-07-28 through `server/discover`
+  and 2025-11-25 through `initialize`.
+- **A screen larger than one reply.** One reply holds about 5,000 tokens. A
+  screen with more text than that comes back marked `text_cut`. Asking again
+  with fewer minutes returns the same cut text. The helper can't read such a
+  screen in full.
+
+The helper logs nothing. Its errors are fixed sentences, such as "Chronicle
+isn't running, or no assistant is set up in it." That one covers both cases,
+because `assist.sock` is gone once no assistant is on the list. An error result
+is JSON with `now`, `time_zone` and `error`. When the daemon refused the read,
+it also has the daemon's `code`, such as `locked`.
+
+To test it, run `cargo test -p chronicle-mcp`. The `stdio_eras` test starts the
+built helper against a stand-in socket in a temporary folder.
 
 ## Diagnosing a Microphone
 
@@ -588,15 +644,17 @@ tells you which device is selected.
 | `chronicle-ocr` | Text extraction via Vision framework | `objc2-vision` |
 | `chronicle-transcription` | Local speech-to-text via whisper.cpp | `whisper-rs`, `opus`, `ogg`, `sha1` |
 | `chronicle-ipc` | JSON requests and replies over a Unix socket | `serde`, `serde_json` |
+| `chronicle-mcp` | The MCP helper an AI assistant starts | `rmcp`, `chrono-tz`, `tokio` |
 
-The daemon binary depends on every crate above, `chronicle-transcription`
-included: `provisioning.rs` loads and calls it, and `transcription-metal` is a
-default feature. At runtime the crates are independent of each other with two
-exceptions: `chronicle-capture` depends on `chronicle-audio`, and
-`chronicle-storage` depends on `chronicle-ipc`. Test builds add
-two more edges. `chronicle-transcription` takes `chronicle-audio` as a
-dev-dependency for `OggOpusEncoder`. It takes `chronicle-storage` as one for
-`data_root`. So `cargo test -p chronicle-transcription` builds both.
+The daemon binary depends on every crate above except `chronicle-mcp`. That
+includes `chronicle-transcription`. `provisioning.rs` loads and calls it, and
+`transcription-metal` is a default feature. `chronicle-mcp` is a program of its
+own. At runtime the crates are independent of each other with three exceptions.
+`chronicle-capture` depends on `chronicle-audio`. `chronicle-storage` and
+`chronicle-mcp` each depend on `chronicle-ipc`. Test builds add two more edges.
+`chronicle-transcription` takes `chronicle-audio` as a dev-dependency for
+`OggOpusEncoder`. It takes `chronicle-storage` as one for `data_root`. So
+`cargo test -p chronicle-transcription` builds both.
 
 ### What depends on the daemon
 

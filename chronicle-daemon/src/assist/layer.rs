@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chronicle_ipc::assist::{AssistErrorCode, AssistReply};
+use chronicle_ipc::assist::{AssistErrorCode, AssistReply, MIN_MAX_TOKENS};
 use chronicle_ipc::{LogLimiter, SearchFilter};
 use chronicle_storage::assistants::{CommitOutcome, NewReadLogEntry};
 use chronicle_storage::{
@@ -20,11 +20,7 @@ use crate::ipc_handler::CAPTURE_INTERVAL_MS;
 use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
 use crate::session_lock::LockReading;
 
-/// The most text tokens one reply may hold.
-pub const REPLY_TOKENS: u32 = 20_000;
-/// The most bytes a reply can need outside `items`. A read's byte budget
-/// holds it back.
-pub const ENVELOPE_ALLOWANCE_BYTES: usize = 1_024;
+pub use chronicle_ipc::assist::REPLY_TOKENS;
 /// How long a read waits for the slot before it gets `busy`.
 pub const SLOT_WAIT: Duration = Duration::from_secs(5);
 pub(super) const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -121,9 +117,7 @@ impl ScopedStore {
     /// The bytes the read may spend on `items`: the reply limit in bytes, less
     /// the envelope allowance.
     pub fn item_budget_bytes(&self) -> usize {
-        (self.scope.reply_tokens() as usize)
-            .saturating_mul(4)
-            .saturating_sub(ENVELOPE_ALLOWANCE_BYTES)
+        chronicle_ipc::assist::item_budget_bytes(self.scope.reply_tokens())
     }
 
     /// A search inside the scope. The scope's sources replace the request's.
@@ -170,6 +164,10 @@ pub trait AssistRead: Send + Sync + 'static {
     fn query_for_log(&self) -> Option<&str>;
     /// The sources this read asks for.
     fn wanted(&self) -> SearchFilter;
+    /// The smaller reply limit the request asked for, in tokens, if any.
+    fn max_tokens(&self) -> Option<u32> {
+        None
+    }
     /// A blocking call. An implementation must stop itself after 5 s.
     fn run(&self, store: &ScopedStore) -> Result<ReadOutput, ReadError>;
 }
@@ -264,7 +262,7 @@ fn read_error_code(
         ReadError::BudgetTooSmall => {
             warn_limited(
                 warn_log,
-                format_args!("assistant {assistant_id}: no item fit the full reply limit"),
+                format_args!("assistant {assistant_id}: no item fit the reply limit"),
             );
             AssistErrorCode::Internal
         }
@@ -309,6 +307,13 @@ pub(super) fn scope_earliest_ms(now_ms: i64, max_age_days: Option<u32>) -> Optio
 pub(super) fn reply_limit(tokens_left: u64) -> u32 {
     let left = tokens_left.min(u64::from(REPLY_TOKENS));
     u32::try_from(left).unwrap_or(REPLY_TOKENS)
+}
+
+/// A read's reply limit, and whether what is left today set it.
+pub(super) fn read_budget(tokens_left: u64, asked: Option<u32>) -> (u32, bool) {
+    let wanted = asked.map_or(REPLY_TOKENS, |asked| asked.min(REPLY_TOKENS));
+    let left = reply_limit(tokens_left);
+    (left.min(wanted), left < wanted)
 }
 
 #[derive(Serialize)]
@@ -484,9 +489,10 @@ pub fn view_bytes(view: &ItemView<'_>) -> usize {
         + 1
 }
 
-/// A reply's text tokens: its JSON bytes divided by 4, rounded up.
+/// A reply's text tokens: its JSON bytes divided by `BYTES_PER_TOKEN`,
+/// rounded up.
 pub fn tokens(json: &[u8]) -> u32 {
-    u32::try_from(json.len().div_ceil(4)).unwrap_or(u32::MAX)
+    u32::try_from(json.len().div_ceil(chronicle_ipc::assist::BYTES_PER_TOKEN)).unwrap_or(u32::MAX)
 }
 
 /// Why a finished read's reply was dropped. Its text is fixed, so a warn line
@@ -717,6 +723,12 @@ impl Layer {
         if entry.is_expired(now_ms) {
             return Err(AssistErrorCode::Expired);
         }
+        if read
+            .max_tokens()
+            .is_some_and(|asked| asked < MIN_MAX_TOKENS)
+        {
+            return Err(AssistErrorCode::BadRequest);
+        }
         let limits = Limits::of(&entry.row);
         let Some(sources) = narrow(read.wanted(), &limits) else {
             return Err(AssistErrorCode::SourceOff);
@@ -735,7 +747,8 @@ impl Layer {
         }
         let read_now_ms = clock.now_ms();
         let earliest_ms = scope_earliest_ms(read_now_ms, limits.max_age_days);
-        let scope = ReadScope::new(earliest_ms, sources, reply_limit(left), read_now_ms);
+        let (reply_tokens, cap_set_budget) = read_budget(left, read.max_tokens());
+        let scope = ReadScope::new(earliest_ms, sources, reply_tokens, read_now_ms);
         let store = ScopedStore::new(Arc::clone(self.registry.storage()), scope);
         let task_read = Arc::clone(&read);
         let task = tokio::task::spawn_blocking(move || {
@@ -749,7 +762,6 @@ impl Layer {
             );
             return Err(AssistErrorCode::Internal);
         };
-        let cap_set_budget = scope.reply_tokens < REPLY_TOKENS;
         let output = match result {
             Ok(output) => output,
             Err(e) => {
@@ -932,6 +944,8 @@ impl Layer {
 
 #[cfg(test)]
 mod tests {
+    use chronicle_ipc::assist::ENVELOPE_ALLOWANCE_BYTES;
+
     use super::*;
     use crate::assist::registry::EXPIRY_MS;
     use crate::assist::stub::*;
@@ -2738,5 +2752,116 @@ mod tests {
         for id in [removed, expired, screen_off, open, aged] {
             assert_nothing_charged(&h, id).await;
         }
+    }
+
+    #[test]
+    fn the_budget_is_the_smaller_of_max_tokens_and_the_assistants_limit() {
+        assert_eq!(read_budget(500_000, None), (REPLY_TOKENS, false));
+        assert_eq!(read_budget(500_000, Some(5_000)), (5_000, false));
+        assert_eq!(read_budget(500_000, Some(30_000)), (REPLY_TOKENS, false));
+        assert_eq!(read_budget(3_000, Some(5_000)), (3_000, true));
+        assert_eq!(read_budget(3_000, None), (3_000, true));
+        assert_eq!(read_budget(5_000, Some(5_000)), (5_000, false));
+    }
+
+    #[tokio::test]
+    async fn max_tokens_lowers_the_reply_limit_and_never_raises_it() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let cases = [
+            (None, REPLY_TOKENS),
+            (Some(5_000), 5_000),
+            (Some(30_000), REPLY_TOKENS),
+            (Some(MIN_MAX_TOKENS), MIN_MAX_TOKENS),
+        ];
+        for (asked, expected) in cases {
+            let stub = StubRead::asking(asked, SearchFilter::All, answer(vec![]));
+            let reply = h.layer.serve(id, stub.clone()).await;
+            assert_eq!(reply_type(&reply), "read", "{asked:?}");
+            assert_eq!(stub.seen()[0].scope.reply_tokens(), expected, "{asked:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_max_tokens_under_the_floor_is_refused_before_the_slot_and_the_log() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let stub = StubRead::asking(Some(MIN_MAX_TOKENS - 1), SearchFilter::All, answer(vec![]));
+        let reply = h.layer.serve(id, stub.clone()).await;
+        assert_eq!(code(&reply).as_deref(), Some("bad_request"));
+        assert!(stub.seen().is_empty(), "the read never ran");
+        assert!(h.layer.last_reader().is_none(), "no read took the slot");
+        assert!(h.log(id).await.is_empty(), "nothing was logged");
+    }
+
+    #[tokio::test]
+    async fn a_budget_too_small_under_max_tokens_is_internal_not_daily_cap_reached() {
+        let setup = Setup::new().await;
+        let open = setup.add(ALL).await;
+        let nearly_spent = setup.add(ALL).await;
+        testing::log_read(&setup.storage, nearly_spent, NOON_MS - MINUTE_MS, 497_000).await;
+        let h = setup.load().await;
+        let small = StubRead::asking(Some(MIN_MAX_TOKENS), SearchFilter::All, |_| {
+            Err(ReadError::BudgetTooSmall)
+        });
+        let reply = h.layer.serve(open, small).await;
+        assert_eq!(code(&reply).as_deref(), Some("internal"));
+        let capped = StubRead::asking(Some(5_000), SearchFilter::All, |_| {
+            Err(ReadError::BudgetTooSmall)
+        });
+        let reply = h.layer.serve(nearly_spent, capped.clone()).await;
+        assert_eq!(code(&reply).as_deref(), Some("daily_cap_reached"));
+        assert_eq!(capped.seen()[0].scope.reply_tokens(), 3_000);
+    }
+
+    #[test]
+    fn the_encoded_reply_parses_as_the_wire_read_type() {
+        use chronicle_ipc::assist::{AssistLine, Covered, ItemSource, ReadRest};
+        let Ok(AssistLine::Read(data)) = AssistLine::parse(&encode(&full_output())) else {
+            panic!("a read line");
+        };
+        assert_eq!(data.items.len(), 2);
+        let first = &data.items[0];
+        assert_eq!(
+            (first.source, first.at_ms, first.captured_ms),
+            (ItemSource::Screen, 1000, Some(900))
+        );
+        assert_eq!(
+            (
+                first.text.as_str(),
+                first.app.as_deref(),
+                first.window_title.as_deref(),
+                first.text_cut
+            ),
+            ("Total\n150", Some("Mail"), Some("Inbox"), true)
+        );
+        let second = &data.items[1];
+        assert_eq!(
+            (
+                second.source,
+                second.at_ms,
+                second.captured_ms,
+                second.text_cut
+            ),
+            (ItemSource::System, 2000, None, false)
+        );
+        assert_eq!(
+            data.covered,
+            Covered {
+                from_ms: 500,
+                to_ms: 3000
+            }
+        );
+        assert_eq!(
+            data.rest,
+            ReadRest::Text {
+                before: true,
+                after: false
+            }
+        );
+        assert_eq!((data.not_ready.pictures, data.not_ready.sound), (2, 1));
+        assert_eq!(data.sources, SearchFilter::All);
     }
 }

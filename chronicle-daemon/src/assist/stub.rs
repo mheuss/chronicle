@@ -36,6 +36,7 @@ pub struct StubRead {
     seen: Mutex<Vec<Seen>>,
     qos_classes: Mutex<Vec<u32>>,
     hold: Option<Hold>,
+    max_tokens: Option<u32>,
 }
 
 /// The read's side of a held read.
@@ -67,7 +68,16 @@ impl StubRead {
         wanted: SearchFilter,
         respond: impl Fn(&ScopedStore) -> Result<ReadOutput, ReadError> + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Arc::new(Self::build(wanted, Box::new(respond), None))
+        Arc::new(Self::build(wanted, Box::new(respond), None, None))
+    }
+
+    /// A read that asks for `max_tokens`.
+    pub fn asking(
+        max_tokens: Option<u32>,
+        wanted: SearchFilter,
+        respond: impl Fn(&ScopedStore) -> Result<ReadOutput, ReadError> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self::build(wanted, Box::new(respond), None, max_tokens))
     }
 
     /// A read that waits inside `run` until the test calls `Gate::release`.
@@ -81,17 +91,23 @@ impl StubRead {
             entered: entered_tx,
             release: Mutex::new(release_rx),
         };
-        let stub = Self::build(wanted, Box::new(respond), Some(hold));
+        let stub = Self::build(wanted, Box::new(respond), Some(hold), None);
         (Arc::new(stub), Gate { entered, release })
     }
 
-    fn build(wanted: SearchFilter, respond: Box<Respond>, hold: Option<Hold>) -> Self {
+    fn build(
+        wanted: SearchFilter,
+        respond: Box<Respond>,
+        hold: Option<Hold>,
+        max_tokens: Option<u32>,
+    ) -> Self {
         Self {
             wanted,
             respond,
             seen: Mutex::new(Vec::new()),
             qos_classes: Mutex::new(Vec::new()),
             hold,
+            max_tokens,
         }
     }
 
@@ -116,6 +132,10 @@ impl AssistRead for StubRead {
 
     fn wanted(&self) -> SearchFilter {
         self.wanted
+    }
+
+    fn max_tokens(&self) -> Option<u32> {
+        self.max_tokens
     }
 
     fn run(&self, store: &ScopedStore) -> Result<ReadOutput, ReadError> {

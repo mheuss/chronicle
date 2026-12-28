@@ -7,6 +7,7 @@ members = [
     "crates/transcription",
     "crates/storage",
     "crates/ipc",
+    "crates/mcp",
 ]
 resolver = "2"
 

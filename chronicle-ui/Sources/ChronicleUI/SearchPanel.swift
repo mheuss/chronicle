@@ -21,6 +21,8 @@ struct SearchPanel: View {
     /// Goes up when something other than a reload or a header change must start
     /// the list over.
     @State private var restarts = 0
+    /// Goes up when the list must scroll to its selected row.
+    @State private var reveals = 0
     @State private var hint = HeldHint()
 
     enum SearchFocus: Hashable { case field, results }
@@ -168,12 +170,28 @@ struct SearchPanel: View {
     /// rules still apply.
     nonisolated static func newSearchStartsOver(listFocused: Bool) -> Bool { !listFocused }
 
-    /// The caller must scroll to the row, because the user can have scrolled away.
-    /// A click focuses the list before it selects a row, so only the keyboard picks one.
-    nonisolated static func firstRowOnFocus(
-        _ selection: RowKey?, in results: [SearchHit], byKeyboard: Bool
-    ) -> RowKey? {
-        byKeyboard && selection == nil ? firstKey(results) : nil
+    enum FocusAction: Equatable {
+        case none
+        /// Select the row and scroll to it.
+        case select(RowKey)
+        /// Scroll to the selected row.
+        case reveal(RowKey)
+    }
+
+    /// What the list does when it gets focus. The user can have scrolled the
+    /// selected row away. A click focuses the list before it selects a row, so
+    /// a click moves nothing. Any other event can be current when Tab moves
+    /// focus, such as a scroll that is still running. A button's mouse-up also
+    /// counts as the keyboard. So when "Try again" returns focus to the list,
+    /// the list shows the selected row.
+    nonisolated static func focusAction(
+        _ selection: RowKey?, in results: [SearchHit], event: NSEvent.EventType?
+    ) -> FocusAction {
+        if let event, [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event) {
+            return .none
+        }
+        if let kept = retained(selection, in: results) { return .reveal(kept) }
+        return firstKey(results).map(FocusAction.select) ?? .none
     }
 
     /// A reconnect builds a new list at the top. An old selection would be out
@@ -221,12 +239,16 @@ struct SearchPanel: View {
             return .handled
         }
         .onChange(of: focus) { _, new in
-            let byKeyboard = NSApp.currentEvent?.type == .keyDown
-            guard new == .results,
-                let first = Self.firstRowOnFocus(selection, in: results, byKeyboard: byKeyboard)
-            else { return }
-            selection = first
-            restarts += 1
+            guard new == .results else { return }
+            switch Self.focusAction(selection, in: results, event: NSApp.currentEvent?.type) {
+            case .none:
+                break
+            case .select(let first):
+                selection = first
+                restarts += 1
+            case .reveal:
+                reveals += 1
+            }
         }
         .onChange(of: connection.isConnected) { _, connected in
             selection = Self.selectionAfterConnectionChange(selection, connected: connected)
@@ -269,6 +291,7 @@ struct SearchPanel: View {
                     TextField("Search what you've seen", text: $query)
                         .textFieldStyle(.plain)
                         .focused($focus, equals: .field)
+                        .onSubmit(retry)
                         .accessibilityLabel(resultsAbove ? "Search" : "Search what you've seen")
                         .onKeyPress(.downArrow, phases: .down) { press in
                             // Shift-Down and the like stay with the field for text selection.
@@ -354,9 +377,11 @@ struct SearchPanel: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .searchFailed:
-            Text("Couldn't complete the search — try again.")
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 6) {
+                Text("Couldn't complete the search.").foregroundStyle(.secondary)
+                Button("Try again", action: retry).buttonStyle(.link)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .noMatches:
             Text("No matches")
                 .foregroundStyle(.secondary)
@@ -395,6 +420,10 @@ struct SearchPanel: View {
                         // selection. A new selection only shows once the list has
                         // its new rows, so set it in a later turn.
                         Task { startOver(proxy) }
+                    }
+                    .onChange(of: reveals) {
+                        // `.center` keeps the row clear of a pinned header.
+                        if let selection { proxy.scrollTo(selection, anchor: .center) }
                     }
                 }
                 if paging.footer == .failed {
@@ -457,7 +486,7 @@ struct SearchPanel: View {
     private var failedPage: some View {
         HStack {
             Text("Couldn't load more results.").foregroundStyle(.secondary)
-            Button("Try again", action: retryPage).buttonStyle(.link)
+            Button("Try again", action: retry).buttonStyle(.link)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 6)
@@ -482,7 +511,9 @@ struct SearchPanel: View {
         Task { await load(request, for: key) }
     }
 
-    private func retryPage() {
+    private func retry() {
+        // The search's button goes away with the failure, so keep the keyboard in the panel.
+        if paging.searchFailed { focus = .field }
         guard let request = paging.retry() else { return }
         if Self.retryReturnsToList(selection, fieldFocused: focus == .field) { focus = .results }
         let key = searchKey
