@@ -52,6 +52,8 @@ final class ClipboardClearer {
     #if DEBUG
     var ownedCountForTesting: Int? { owned }
     var hasTimerForTesting: Bool { timer != nil }
+    /// Timer runs that have ended, cancelled ones included.
+    private(set) var timerEndsForTesting = 0
     #endif
 
     func copy(_ token: AssistantToken) -> Bool {
@@ -62,8 +64,12 @@ final class ClipboardClearer {
         timer?.cancel()
         timer = Task { [weak self, sleep] in
             await sleep(Self.clearAfter)
+            #if DEBUG
+            defer { self?.timerEndsForTesting += 1 }
+            #endif
             guard !Task.isCancelled else { return }
             self?.clearIfStillOurs()
+            self?.timer = nil
         }
         return true
     }

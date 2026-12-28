@@ -28,8 +28,12 @@ final class FakePasteboard: Pasteboard {
 final class ManualSleep {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private(set) var started = 0
+    private(set) var durations: [Duration] = []
+    var waiting: Int { waiters.count }
+    func fireFirst() { if !waiters.isEmpty { waiters.removeFirst().resume() } }
     func sleep(_ d: Duration) async {
         started += 1
+        durations.append(d)
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in waiters.append(c) }
     }
     func fire() { let w = waiters; waiters = []; w.forEach { $0.resume() } }
@@ -81,10 +85,35 @@ struct TokenHandoverTests {
         #expect(handover.take() != nil)
     }
 
-    @Test("a copy starts the clear timer")
-    func successfulCopyStartsOneTimer() {
+    @Test("a copy starts one 60-second clear timer")
+    func successfulCopyStartsOneTimer() async {
         #expect(handover.copy(using: clearer))
         #expect(clearer.hasTimerForTesting)
+        #expect(await waitUntil { sleep.started == 1 })
+        #expect(sleep.durations == [.seconds(60)])
+    }
+
+    @Test("a second copy replaces the first timer")
+    func secondCopyReplacesTheFirstTimer() async throws {
+        #expect(clearer.copy(try testToken("chra_first")))
+        #expect(await waitUntil { sleep.started == 1 })
+        #expect(clearer.copy(try testToken("chra_second")))
+        #expect(await waitUntil { sleep.started == 2 })
+        // The first timer ends here. It was cancelled, so it must not clear.
+        sleep.fireFirst()
+        #expect(await waitUntil { clearer.timerEndsForTesting == 1 })
+        #expect(pasteboard.clears == 0)
+        sleep.fire()
+        #expect(await waitUntil { pasteboard.clears == 1 })
+        #expect(pasteboard.written.last?.0 == "chra_second")
+    }
+
+    @Test("the timer is gone once it has run")
+    func timerIsGoneOnceItRan() async {
+        #expect(handover.copy(using: clearer))
+        #expect(await waitUntil { sleep.started == 1 })
+        sleep.fire()
+        #expect(await waitUntil { !clearer.hasTimerForTesting })
     }
 
     @Test("the ownership count comes from prepare, not from after the write")
@@ -164,6 +193,11 @@ struct ClipboardClearerReadScanTests {
 
     static func reads(in text: String) -> [String] {
         readAPIs.filter { text.contains($0) }
+    }
+
+    @Test("every read API in the list is caught", arguments: readAPIs)
+    func everyReadAPIIsCaught(api: String) {
+        #expect(Self.reads(in: "_ = board\(api)").contains(api))
     }
 
     @Test("the scan catches a planted read")
