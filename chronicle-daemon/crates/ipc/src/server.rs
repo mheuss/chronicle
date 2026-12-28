@@ -147,6 +147,14 @@ pub trait LineProtocol: Send + Sync + 'static {
     /// Runs once for each accepted connection, before its first request.
     fn on_connect(&self, _peer: &Self::Peer) {}
 
+    /// A token that closes this peer's connections when it is cancelled. The
+    /// server asks once a connection has its slot, before the ack. With
+    /// `None`, nothing closes the connection early for its peer. The other
+    /// limits still apply.
+    fn peer_closer(&self, _peer: &Self::Peer) -> Option<CancellationToken> {
+        None
+    }
+
     /// Answer one complete request line.
     fn handle_line(&self, peer: &Self::Peer, line: &[u8]) -> impl Future<Output = Vec<u8>> + Send;
 
@@ -541,7 +549,7 @@ impl<P: LineProtocol> Shared<P> {
 
 /// Serve one connection: hold a pending-hello slot, judge the hello, take an
 /// open slot, then answer each request line until the peer leaves, the idle
-/// timer runs out or the server stops.
+/// timer runs out, the peer's closer is cancelled or the server stops.
 async fn serve_connection<P, S>(stream: S, shared: Arc<Shared<P>>, cancel: CancellationToken)
 where
     P: LineProtocol,
@@ -588,8 +596,14 @@ where
         shared.log_reject("too many open connections");
         return;
     };
+    let closer = shared.protocol.peer_closer(&peer).unwrap_or_default();
     let acked = tokio::select! {
+        biased;
         _ = cancel.cancelled() => return,
+        _ = closer.cancelled() => {
+            shared.log_closed(log::Level::Info, "its peer was closed");
+            return;
+        }
         acked = shared.send(&mut writer, ack) => acked,
     };
     if !acked {
@@ -604,8 +618,14 @@ where
         buf.clear();
         // A cancel or an idle cut ends the read and closes the connection,
         // so a partial line in `buf` is dropped, never resumed.
+        // A closed peer wins over a line that is waiting to be read.
         let read = tokio::select! {
+            biased;
             _ = cancel.cancelled() => break,
+            _ = closer.cancelled() => {
+                shared.log_closed(log::Level::Info, "its peer was closed");
+                break;
+            }
             read = next_line(&mut buf_reader, &mut buf, limits.idle) => read,
         };
         match read {
@@ -907,6 +927,7 @@ mod tests {
                         storage: StorageStats::default(),
                         transcription: TranscriptionStats::default(),
                         permissions: crate::PermissionsStats::default(),
+                        assistant_reading: None,
                     },
                 },
                 Request::SetMicEnabled { .. } => Response::SetMicEnabled {
@@ -970,6 +991,12 @@ mod tests {
                     retention: Some(crate::Retention::Days { value: 90 }),
                     needs_confirmation: None,
                 },
+                Request::AssistantAdd { .. }
+                | Request::AssistantList
+                | Request::AssistantChange { .. }
+                | Request::AssistantRenew { .. }
+                | Request::AssistantRemove { .. }
+                | Request::AssistantReads { .. } => Response::AssistantRemoved { ok: true },
             }
         }
     }
@@ -1788,6 +1815,8 @@ mod tests {
     #[derive(Default)]
     struct TestProtocol {
         release: tokio::sync::Notify,
+        /// Every peer's closer is cancelled before its ack.
+        closed_peers: bool,
     }
 
     impl LineProtocol for TestProtocol {
@@ -1828,6 +1857,14 @@ mod tests {
                 }
                 line
             }
+        }
+
+        fn peer_closer(&self, _peer: &Self::Peer) -> Option<CancellationToken> {
+            self.closed_peers.then(|| {
+                let closer = CancellationToken::new();
+                closer.cancel();
+                closer
+            })
         }
 
         fn too_many(&self) -> Vec<u8> {
@@ -1942,6 +1979,33 @@ mod tests {
         let mut rest = Vec::new();
         refused.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, b"no\n", "a refusal sends its reply, then closes");
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_peer_closed_before_its_ack_gets_no_ack_and_logs_the_close() {
+        let records = captured_log();
+        let protocol = TestProtocol {
+            closed_peers: true,
+            ..TestProtocol::default()
+        };
+        let shared = Arc::new(Shared::new(Arc::new(protocol), TEST_LIMITS));
+        let cancel = CancellationToken::new();
+        let (mut reader, mut writer) = serve_duplex(&shared, &cancel);
+        writer.write_all(b"hello a\n").await.unwrap();
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "no ack: {rest:?}");
+
+        let here = std::thread::current().id();
+        let records = records.lock().unwrap_or_else(|e| e.into_inner());
+        let closed = records
+            .iter()
+            .filter(|(thread, line)| {
+                *thread == here && line == "test.sock connection closed: its peer was closed"
+            })
+            .count();
+        assert_eq!(closed, 1);
         cancel.cancel();
     }
 
@@ -2392,6 +2456,16 @@ mod tests {
     }
 
     #[test]
+    fn the_app_protocol_has_no_peer_closer() {
+        let protocol = AppProtocol {
+            handler: MockHandler,
+            authenticator: Arc::new(FixedSecret("s".into())),
+            bad_request_log: LogLimiter::new(),
+        };
+        assert!(protocol.peer_closer(&()).is_none());
+    }
+
+    #[test]
     fn a_bad_request_line_holds_no_request_text() {
         let err =
             serde_json::from_str::<Request>(r#"{"type":"words_from_the_request"}"#).unwrap_err();
@@ -2402,5 +2476,92 @@ mod tests {
         let line = bad_request_line(&err);
         assert!(!line.contains("words_from_the_request"), "{line}");
         assert_eq!(line, "ipc.sock request not understood: Data");
+    }
+
+    #[test]
+    fn a_bad_assistant_request_line_holds_no_value() {
+        let name_as_id = r#"{"type":"assistant_renew","id":"Secret Helper"}"#;
+        let number_as_name = r#"{"type":"assistant_add","name":123456,"limits":{"max_age_days":null,"screen":true,"audio":true,"allow_locked":false}}"#;
+        for (text, quoted) in [(name_as_id, "Secret Helper"), (number_as_name, "123456")] {
+            let err = serde_json::from_str::<Request>(text).unwrap_err();
+            assert!(
+                err.to_string().contains(quoted),
+                "serde quotes the value: {err}"
+            );
+            assert_eq!(
+                bad_request_line(&err),
+                "ipc.sock request not understood: Data",
+                "{text}"
+            );
+        }
+        let cut_off = r#"{"type":"assistant_add","name":"#;
+        let err = serde_json::from_str::<Request>(cut_off).unwrap_err();
+        assert_eq!(
+            bad_request_line(&err),
+            "ipc.sock request not understood: Eof"
+        );
+    }
+
+    /// Every record logged in this test binary after the logger is installed,
+    /// with the thread that logged it. Other tests log here too.
+    struct CapturedLog(std::sync::Mutex<Vec<(std::thread::ThreadId, String)>>);
+
+    impl log::Log for CapturedLog {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            let entry = (std::thread::current().id(), record.args().to_string());
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
+        }
+
+        fn flush(&self) {}
+    }
+
+    static CAPTURED: CapturedLog = CapturedLog(std::sync::Mutex::new(Vec::new()));
+
+    /// Installs `CAPTURED` as the logger, once per test binary.
+    fn captured_log() -> &'static std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&CAPTURED).expect("no other logger in this test binary");
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+        &CAPTURED.0
+    }
+
+    #[test]
+    fn a_wrongly_typed_name_is_logged_without_its_value() {
+        let records = captured_log();
+        let protocol = AppProtocol {
+            handler: MockHandler,
+            authenticator: Arc::new(FixedSecret("s".into())),
+            bad_request_log: LogLimiter::new(),
+        };
+        let marker = "Marker-7f3a Helper";
+        let line = format!(r#"{{"type":"assistant_renew","id":"{marker}"}}"#);
+
+        let reply: serde_json::Value =
+            serde_json::from_slice(&protocol.reply(line.as_bytes())).unwrap();
+
+        assert_eq!(reply["code"], "invalid_request");
+        let records = records.lock().unwrap_or_else(|e| e.into_inner());
+        let holding: Vec<&String> = records
+            .iter()
+            .map(|(_, line)| line)
+            .filter(|line| line.contains("7f3a"))
+            .collect();
+        assert!(
+            holding.is_empty(),
+            "a log line holds the value: {holding:?}"
+        );
+        let here = std::thread::current().id();
+        let ours: Vec<&String> = records
+            .iter()
+            .filter(|(thread, _)| *thread == here)
+            .map(|(_, line)| line)
+            .collect();
+        assert_eq!(ours, ["ipc.sock request not understood: Data"]);
     }
 }
