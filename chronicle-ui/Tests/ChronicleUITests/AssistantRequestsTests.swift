@@ -61,9 +61,25 @@ struct AssistantRequestsTests {
             Issue.record("a malformed reply decoded")
             return
         }
+        expectNoSecret(in: error)
+        #expect(error as? IPCError == .malformedResponse(DaemonConnection.unreadableAddReply))
+    }
+
+    @Test("the secret check catches a planted leak")
+    func secretCheckCatchesAPlantedLeak() {
+        struct Leaky: Error, CustomStringConvertible {
+            var description: String { "token chra_SECRETVALUE" }
+        }
+        struct LeakyLocalized: LocalizedError {
+            var errorDescription: String? { "token chra_SECRETVALUE" }
+        }
+        withKnownIssue { expectNoSecret(in: Leaky()) }
+        withKnownIssue { expectNoSecret(in: LeakyLocalized()) }
+    }
+
+    private func expectNoSecret(in error: any Error) {
         #expect(!String(describing: error).contains("SECRETVALUE"))
         #expect(!error.localizedDescription.contains("SECRETVALUE"))
-        #expect(error as? IPCError == .malformedResponse(DaemonConnection.unreadableAddReply))
     }
 
     @Test("list decodes the socket state")
