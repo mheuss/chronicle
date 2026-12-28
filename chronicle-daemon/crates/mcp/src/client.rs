@@ -5,8 +5,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chronicle_ipc::HelloTag;
-use chronicle_ipc::assist::{AssistHello, AssistLine, AssistRequest, ReadData};
+use chronicle_ipc::assist::{AssistErrorCode, AssistHello, AssistLine, AssistRequest, ReadData};
+use chronicle_ipc::{HelloTag, ServerLimits};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
@@ -78,6 +78,7 @@ impl Client {
     }
 
     /// Sends `request` after the hello and returns the read's data.
+    /// A request line over `assist.sock`'s line limit is refused without connecting.
     pub async fn read(&self, request: &AssistRequest) -> Result<ReadData, CallError> {
         let Some(token) = &self.token else {
             return Err(CallError::NoToken);
@@ -85,9 +86,14 @@ impl Client {
         let Some(socket) = &self.socket else {
             return Err(CallError::NoDataFolder);
         };
+        let mut line = serde_json::to_vec(request).map_err(|_| CallError::Failed)?;
+        line.push(b'\n');
+        if line.len() as u64 > ServerLimits::ASSIST.max_line {
+            return Err(CallError::Daemon(AssistErrorCode::RequestTooLarge));
+        }
         let trip = async {
             let _turn = self.turn.lock().await;
-            exchange(socket, token, request).await
+            exchange(socket, token, &line).await
         };
         tokio::time::timeout(self.deadline, trip)
             .await
@@ -95,11 +101,7 @@ impl Client {
     }
 }
 
-async fn exchange(
-    socket: &Path,
-    token: &Token,
-    request: &AssistRequest,
-) -> Result<ReadData, CallError> {
+async fn exchange(socket: &Path, token: &Token, line: &[u8]) -> Result<ReadData, CallError> {
     let stream = UnixStream::connect(socket)
         .await
         .map_err(|e| match e.kind() {
@@ -117,10 +119,8 @@ async fn exchange(
         AssistLine::Error(code) => return Err(CallError::Daemon(code)),
         AssistLine::Read(_) | AssistLine::Whoami => return Err(CallError::Failed),
     }
-    let mut line = serde_json::to_vec(request).map_err(|_| CallError::Failed)?;
-    line.push(b'\n');
     write_half
-        .write_all(&line)
+        .write_all(line)
         .await
         .map_err(|_| CallError::Failed)?;
     match next_line(&mut reader).await? {
@@ -172,6 +172,20 @@ mod tests {
             offset,
             max_tokens: Some(5_000),
         })
+    }
+
+    /// A search whose request line, newline included, is `bytes` long.
+    fn search_line_of(bytes: usize) -> AssistRequest {
+        let line_len = |request: &AssistRequest| serde_json::to_vec(request).unwrap().len() + 1;
+        let AssistRequest::Search(mut sized) = search(0) else {
+            unreachable!()
+        };
+        sized.query = ReadQuery::new("");
+        let base = line_len(&AssistRequest::Search(sized.clone()));
+        sized.query = ReadQuery::new("k".repeat(bytes - base));
+        let request = AssistRequest::Search(sized);
+        assert_eq!(line_len(&request), bytes);
+        request
     }
 
     fn empty_read() -> String {
@@ -325,5 +339,19 @@ mod tests {
         });
         assert!(first.await.unwrap().is_ok());
         assert_eq!(second.await.unwrap().unwrap_err(), CallError::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_request_line_over_the_sockets_limit_is_refused_without_connecting() {
+        let limit = chronicle_ipc::ServerLimits::ASSIST.max_line as usize;
+        let fake = FakeDaemon::start(TOKEN, Duration::ZERO, |_| empty_read());
+        let client = Client::new(token(), Some(fake.socket()));
+        assert_eq!(
+            client.read(&search_line_of(limit + 1)).await.unwrap_err(),
+            CallError::Daemon(AssistErrorCode::RequestTooLarge)
+        );
+        assert_eq!(fake.open_most(), 0);
+        assert!(client.read(&search_line_of(limit)).await.is_ok());
+        assert_eq!(fake.requests().len(), 1);
     }
 }
