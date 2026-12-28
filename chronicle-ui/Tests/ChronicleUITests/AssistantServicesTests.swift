@@ -188,7 +188,7 @@ struct AssistantServicesTests {
             conn.disconnect()
         }
         let replied = Flag()
-        #expect(delegate.terminateReply { _ in replied.value = true } == .terminateLater)
+        #expect(delegate.terminateReply { replied.value = $0 } == .terminateLater)
         #expect(await waitUntil { replied.value })
         let line = await server.value
         Darwin.close(serverFD)
@@ -215,13 +215,16 @@ struct AssistantServicesTests {
         let delegate = ChronicleAppDelegate()
         delegate.assistants = services
         var disconnects = 0
-        var replies = 0
+        var replies: [Bool] = []
         delegate.disconnect = { disconnects += 1 }
-        #expect(delegate.terminateReply { _ in replies += 1 } == .terminateLater)
+        #expect(delegate.terminateReply { replies.append($0) } == .terminateLater)
         #expect(await waitUntil { daemon.removeStarted })
-        #expect(delegate.terminateReply { _ in replies += 1 } == .terminateLater)
+        #expect(delegate.terminateReply { replies.append($0) } == .terminateLater)
         daemon.releaseRemove()
-        #expect(await waitUntil { replies == 1 })
+        #expect(await waitUntil { replies.count == 1 })
+        // A second clean-up would reply and disconnect again within a few ticks.
+        #expect(!(await waitUntil(ticks: 30) { replies.count > 1 || disconnects > 1 }))
+        #expect(replies == [true])
         #expect(disconnects == 1)
         #expect(daemon.removes == [1])
     }
