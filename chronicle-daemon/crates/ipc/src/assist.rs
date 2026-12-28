@@ -96,8 +96,8 @@ pub struct SearchRequest {
     pub offset: u32,
 }
 
-/// `read_text`: the text in `[from_ms, to_ms)`, nearest to `at_ms` first. An
-/// unknown field is refused.
+/// `read_text`: the text in `[from_ms, to_ms)` around `at_ms`, in time order.
+/// The nearest text is taken first. An unknown field is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadTextRequest {

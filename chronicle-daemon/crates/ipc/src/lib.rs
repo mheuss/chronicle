@@ -855,7 +855,8 @@ impl std::fmt::Debug for AssistantToken {
     }
 }
 
-/// A read-log query on the wire. `Debug` leaves the text out.
+/// A query on the wire, in a search request or a read-log row. `Debug` leaves
+/// the text out.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ReadQuery(String);
