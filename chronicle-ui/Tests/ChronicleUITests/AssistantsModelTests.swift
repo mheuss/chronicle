@@ -162,6 +162,62 @@ struct AssistantsModelTests {
         #expect(model.readsFailed)
     }
 
+    @Test("an older failed first page doesn't mark a newer one failed")
+    func olderFailedLoadIsDropped() async {
+        daemon.holdReads = true
+        let model = self.model
+        let first = Task { await model.loadFirstReads() }
+        #expect(await waitUntil { daemon.readsParked == 1 })
+        let second = Task { await model.loadFirstReads() }
+        #expect(await waitUntil { daemon.readsParked == 2 })
+        daemon.releaseReads(at: 1, with: Self.page(1...50))
+        await second.value
+        daemon.failReads(at: 0, with: IPCError.connectionClosed)
+        await first.value
+        #expect(model.reads.count == 50)
+        #expect(!model.readsFailed)
+        #expect(!model.readsEnd)
+    }
+
+    @Test("an older failed Show more doesn't mark a newer page failed")
+    func olderFailedShowMoreIsDropped() async {
+        daemon.readsPages = [Self.page(1...50)]
+        await model.refresh()
+        daemon.holdReads = true
+        let model = self.model
+        let more = Task { await model.showMoreReads() }
+        #expect(await waitUntil { daemon.readsParked == 1 })
+        let filter = Task { await model.setReadsFilter(3) }
+        #expect(await waitUntil { daemon.readsParked == 2 })
+        daemon.releaseReads(at: 1, with: Self.page(101...150, assistantId: 3))
+        await filter.value
+        daemon.failReads(at: 0, with: IPCError.connectionClosed)
+        await more.value
+        #expect(model.reads.count == 50)
+        #expect(!model.readsFailed)
+    }
+
+    @Test("an older reply landing first doesn't free Show more during a newer load")
+    func olderReplyKeepsTheLoadingGate() async {
+        daemon.readsPages = [Self.page(1...50)]
+        await model.refresh()
+        daemon.holdReads = true
+        let model = self.model
+        let more = Task { await model.showMoreReads() }
+        #expect(await waitUntil { daemon.readsParked == 1 })
+        let reload = Task { await model.loadFirstReads() }
+        #expect(await waitUntil { daemon.readsParked == 2 })
+        daemon.releaseReads(at: 0, with: Self.page(51...52))
+        await more.value
+        let calls = daemon.readsCalls.count
+        let again = Task { await model.showMoreReads() }
+        #expect(!(await waitUntil(ticks: 20) { daemon.readsCalls.count > calls }))
+        daemon.releaseReads(with: Self.page(1...50))
+        daemon.releaseReads(with: [])
+        await reload.value
+        await again.value
+    }
+
     @Test("Show more sends nothing while a page is loading")
     func showMoreWaitsForALoad() async {
         daemon.readsPages = [Self.page(1...50)]

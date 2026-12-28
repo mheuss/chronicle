@@ -14,7 +14,7 @@ final class FakeAssistantDaemon: AssistantDaemonClient {
     private(set) var removes: [Int64] = []
     private(set) var readsCalls: [(id: Int64?, before: ReadCursor?, limit: UInt32)] = []
     var readsError: Error?
-    /// When set, each `assistantReads` call waits until `releaseReads` answers it.
+    /// When set, each `assistantReads` call waits until `releaseReads` or `failReads` answers it.
     var holdReads = false
     private var readsWaiters: [CheckedContinuation<Result<[AssistantReadEntry], Error>, Never>] = []
     var socketOpen: Bool? = true
