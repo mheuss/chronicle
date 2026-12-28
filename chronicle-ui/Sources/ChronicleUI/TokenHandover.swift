@@ -16,7 +16,7 @@ final class TokenHandover {
         self.daemon = daemon
     }
 
-    /// The token, once.
+    /// The token, once. `AssistantSetup` is the only caller.
     func take() -> AssistantToken? {
         guard !abandoned, let token else { return nil }
         self.token = nil
