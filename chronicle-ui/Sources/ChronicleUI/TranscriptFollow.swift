@@ -421,10 +421,8 @@ struct ScrollMetrics: Equatable {
 }
 
 extension ScrollMetrics {
-    /// From `ScrollGeometry`. Its container height already leaves out the
-    /// scroll view's insets. With no top inset, as in the Transcript window, its
-    /// content offset runs from 0 at the top to the content height less the
-    /// container height at the end.
+    /// `ScrollGeometry`'s container height already leaves out the insets. With
+    /// no top inset, as in the Transcript window, its content offset starts at 0.
     init(contentOffsetY: CGFloat, containerHeight: CGFloat, contentHeight: CGFloat) {
         self.init(offset: contentOffsetY, viewport: containerHeight, content: contentHeight)
     }
@@ -445,7 +443,6 @@ enum TranscriptKey {
         case ignore
     }
 
-    /// `from` is the offset the key starts from.
     static func response(
         to key: KeyEquivalent, modifiers: EventModifiers, isRepeat: Bool,
         metrics: ScrollMetrics, from: CGFloat, canPlay: Bool, preparing: Bool, reduceMotion: Bool
@@ -505,7 +502,6 @@ enum TranscriptKey {
         }
     }
 
-    /// True when an animated scroll ends.
     static func clearsTarget(from old: ScrollPhase, to new: ScrollPhase) -> Bool {
         old == .animating && new == .idle
     }
@@ -514,8 +510,7 @@ enum TranscriptKey {
         !playFocused && !backFocused
     }
 
-    /// True for a single click, or when no click count is known. A later click
-    /// in a double or triple click leaves focus where it is.
+    /// A later click in a double or triple click leaves focus where it is.
     static func tapFocuses(clickCount: Int?) -> Bool {
         (clickCount ?? 1) <= 1
     }
