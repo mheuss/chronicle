@@ -385,8 +385,8 @@ it. If the read never comes, the `RESUME_READ_WAIT` deadline answers it.
 
 After its hello, an assistant sends one JSON line for each read. Both reads go
 through the scope layer in `src/assist/layer.rs`. The layer narrows the
-sources, sets the earliest time and the budget, and logs the read before it
-answers. `src/assist/reads.rs` turns each request into its storage read.
+sources and sets the earliest time and the budget. It records the read in the
+read log before it answers. `src/assist/reads.rs` turns each request into its storage read.
 
 ```json
 {"type":"search","query":"deploy failed","from_ms":1798150000000,"to_ms":1798236400000,"filter":"all","limit":20,"offset":0}
@@ -394,8 +394,8 @@ answers. `src/assist/reads.rs` turns each request into its storage read.
 ```
 
 - `search` needs `query`, `from_ms` and `to_ms`. `filter` is `all`, `screen`
-  or `audio`. It defaults to `all`. `limit` defaults to 20 and is held to
-  50. `offset` defaults to 0.
+  or `audio`. It defaults to `all`. `limit` defaults to 20. A limit over
+  50 counts as 50. `offset` defaults to 0.
 - `read_text` needs `from_ms`, `to_ms` and `at_ms`. `filter` defaults to `all`.
   The range is at most 4 hours.
 - A field that either request doesn't know is refused as `bad_request`. So
@@ -405,7 +405,9 @@ answers. `src/assist/reads.rs` turns each request into its storage read.
   for assistants work" says what the first four mean. `sources` is the request's
   filter after the assistant's limits narrow it.
 - A read that takes too long gets `read_timed_out`. A request out of bounds gets
-  `bad_request`. Every asked-for source switched off gets `source_off`.
+  `bad_request`. Every asked-for source switched off gets `source_off`. A read
+  can get other codes too, such as `busy` or `daily_cap_reached`.
+  `AssistErrorCode` in `crates/ipc/src/assist.rs` lists them all.
 
 A `read_text` answer looks like this, with made-up text:
 

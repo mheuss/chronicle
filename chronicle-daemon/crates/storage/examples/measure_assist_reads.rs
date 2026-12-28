@@ -4,8 +4,8 @@
 //!
 //! With the one argument `waiting`, it runs the waiting check instead: 3 days of
 //! made-up data and 200,000 pictures that still wait for text. Every read must
-//! stay under the 5-second stop. That check runs in a VM, so its times are VM
-//! times. It never takes a path.
+//! stay under the 5-second stop. The check is meant to run in a VM, so its
+//! lines say VM. It never takes a path.
 //!
 //! It works in the temporary directory, which `TMPDIR` sets. It first deletes
 //! folders that a killed run left there. It opens only the folder it makes
