@@ -433,6 +433,44 @@ is `{"kind":"search"}`. It adds `next_offset` when more matches exist. The test
 `encode_writes_the_documented_reply_line` in `src/assist/layer.rs` pins this
 shape.
 
+## The MCP Helper
+
+`chronicle-mcp` is a small program inside `Chronicle.app/Contents/MacOS`. An AI
+assistant starts it and talks MCP to it over stdin and stdout. It answers two
+read-only tools, `search` and `read_around`, by asking the daemon over
+`assist.sock`. Its code is in `crates/mcp`.
+
+- **The token.** The assistant's server config sets `CHRONICLE_ASSIST_TOKEN`.
+  The helper reads it once and removes it from its environment before any
+  thread starts. With no token, every call returns an error and nothing
+  connects.
+- **The socket.** The helper finds `assist.sock` in the data folder by the
+  daemon's own rule, `chronicle_ipc::data_root`. So a development helper with
+  `CHRONICLE_DATA_DIR` set meets a development daemon with the same setting.
+  The helper reads nothing else in that folder.
+- **One call at a time.** Each call opens a connection, sends the hello and one
+  request, and reads one reply. A call waits for the one before it. The wait
+  counts toward its 30-second deadline.
+- **Times.** The tools take ISO 8601 times. A time without an offset is read in
+  the Mac's zone at the moment of the call. Each result gives `now` and
+  `time_zone`.
+- **Results.** Each result is one text block of compact JSON. Captured text,
+  app names and window titles sit under `recorded`. The helper asks for
+  `max_tokens` 5,000, so the largest reply stays under the 48,000 characters
+  that Claude Code keeps inline.
+- **Protocol versions.** rmcp serves MCP 2026-07-28 through `server/discover`
+  and 2025-11-25 through `initialize`.
+- **A screen larger than one reply.** Its item comes back marked `text_cut`,
+  and asking again with fewer minutes returns the same cut text. The helper
+  can't read such a screen in full.
+
+The helper logs nothing. Its errors are fixed sentences, such as "Chronicle
+isn't running, or no assistant is set up in it." That one covers both cases,
+because `assist.sock` is gone once no assistant is on the list.
+
+To test it, run `cargo test -p chronicle-mcp`. The `stdio_eras` test starts the
+built helper against a stand-in socket in a temporary folder.
+
 ## Diagnosing a Microphone
 
 Start here when a microphone records silence, near-silence, or empty
@@ -595,13 +633,15 @@ tells you which device is selected.
 | `chronicle-ocr` | Text extraction via Vision framework | `objc2-vision` |
 | `chronicle-transcription` | Local speech-to-text via whisper.cpp | `whisper-rs`, `opus`, `ogg`, `sha1` |
 | `chronicle-ipc` | JSON requests and replies over a Unix socket | `serde`, `serde_json` |
+| `chronicle-mcp` | The MCP helper an AI assistant starts | `rmcp`, `chrono-tz`, `tokio` |
 
-The daemon binary depends on every crate above, `chronicle-transcription`
-included: `provisioning.rs` loads and calls it, and `transcription-metal` is a
-default feature. At runtime the crates are independent of each other with two
-exceptions: `chronicle-capture` depends on `chronicle-audio`, and
-`chronicle-storage` depends on `chronicle-ipc`. Test builds add
-two more edges. `chronicle-transcription` takes `chronicle-audio` as a
+The daemon binary depends on every crate above except `chronicle-mcp`,
+`chronicle-transcription` included: `provisioning.rs` loads and calls it, and
+`transcription-metal` is a default feature. `chronicle-mcp` is a program of its
+own. At runtime the crates are independent of each other with three
+exceptions: `chronicle-capture` depends on `chronicle-audio`,
+`chronicle-storage` depends on `chronicle-ipc`, and so does `chronicle-mcp`.
+Test builds add two more edges. `chronicle-transcription` takes `chronicle-audio` as a
 dev-dependency for `OggOpusEncoder`. It takes `chronicle-storage` as one for
 `data_root`. So `cargo test -p chronicle-transcription` builds both.
 
