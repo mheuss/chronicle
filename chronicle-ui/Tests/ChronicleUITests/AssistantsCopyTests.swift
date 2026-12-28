@@ -104,7 +104,9 @@ struct AssistantsCopyTests {
         #expect(AssistantFailure(IPCError.replyTimedOut, sent: true) == .mayHaveBeenAdded)
         #expect(AssistantFailure(IPCError.replyTimedOut, sent: false) == .notConnected)
         #expect(AssistantFailure(IPCError.notConnected, sent: false) == .notConnected)
-        #expect(AssistantFailure(IPCError.responseTooLarge, sent: true) == .daemon(nil))
+        #expect(AssistantFailure(IPCError.responseTooLarge, sent: true) == .unreadable)
+        #expect(AssistantFailure(IPCError.invalidUTF8, sent: true) == .unreadable)
+        #expect(AssistantFailure(IPCError.encodingFailed, sent: false) == .daemon(nil))
     }
 
     @Test("the notes, in plain words")

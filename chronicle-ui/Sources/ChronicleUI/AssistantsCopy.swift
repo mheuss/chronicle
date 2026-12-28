@@ -34,7 +34,7 @@ enum AssistantFailure: Error, Equatable, Sendable {
         }
         switch ipc {
         case .daemonError(_, let code): self = .daemon(code)
-        case .malformedResponse: self = .unreadable
+        case .malformedResponse, .responseTooLarge, .invalidUTF8: self = .unreadable
         case _ where ipc.isConnectionLoss: self = sent ? .mayHaveBeenAdded : .notConnected
         default: self = .daemon(nil)
         }

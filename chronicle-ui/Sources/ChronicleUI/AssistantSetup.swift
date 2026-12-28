@@ -33,7 +33,8 @@ final class AssistantSetup {
     /// True after an abandon during `.adding`, or during `.handingOver` before the hand-over,
     /// until the late add reply or the remove has been handled.
     private(set) var cleanupPending = false
-    /// True when an abandon's remove failed. The assistant may still be on the list.
+    /// True when an abandon may have left the assistant behind: its remove failed, or the
+    /// add's reply was lost or unreadable. The assistant may still be on the list.
     private(set) var abandonFailed = false
 
     var isOpen: Bool { stage != .done && stage != .abandoned }
