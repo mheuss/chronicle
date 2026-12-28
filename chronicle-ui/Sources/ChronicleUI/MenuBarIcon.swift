@@ -37,13 +37,9 @@ struct MenuBarIcon: View {
         #if CHRONICLE_ASSISTANTS
         let reading = connection.currentStatus?.data.assistantReading
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        if let reading, AssistantSign.show(reading, nowMs: nowMs) {
-            HStack(spacing: 2) {
-                Image(systemName: display.symbol).foregroundStyle(display.tint.color)
-                Image(systemName: "sparkles")
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(AssistantSign.label(base: display.label, reading: reading))
+        if let reading, AssistantSign.show(reading, nowMs: nowMs), let sign = AssistantSign.image(symbol: display.symbol) {
+            Image(nsImage: sign)
+                .accessibilityLabel(AssistantSign.label(base: display.label, reading: reading))
         } else {
             Image(systemName: display.symbol)
                 .foregroundStyle(display.tint.color)
