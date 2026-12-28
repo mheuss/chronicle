@@ -217,8 +217,14 @@ struct LookbackView: View {
         .onChange(of: paneFocus) { if let paneFocus { model.choose(paneFocus) } }
         .onChange(of: model.panes.map(\.id)) { _, shown in
             // Without a new place for the focus, the keys do nothing.
-            if let paneFocus, !shown.contains(paneFocus) { focusStrip() }
+            if Self.focusLeavesPanes(focused: paneFocus, shown: shown) { focusStrip() }
         }
+    }
+
+    /// A lone pane can't take the focus, since it is focusable only beside another.
+    static func focusLeavesPanes(focused: String?, shown: [String]) -> Bool {
+        guard let focused else { return false }
+        return shown.count < 2 || !shown.contains(focused)
     }
 
     private var showsPanes: Bool { model.panes.count > 1 }

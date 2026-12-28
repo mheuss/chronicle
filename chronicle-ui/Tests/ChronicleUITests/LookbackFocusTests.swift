@@ -242,6 +242,27 @@ struct LookbackFocusTests {
         window.contentView = nil
     }
 
+    @Test func theKeysWorkWhenThePanesCollapseToOne() async throws {
+        let hour: Int64 = 3_600_000
+        w.runs = [ClockRange(fromMs: LookbackWorld.base - 20 * hour, toMs: LookbackWorld.base + 600_000)]
+        w.displays = ["1": w.runs, "2": [ClockRange(fromMs: LookbackWorld.base - 1_000, toMs: LookbackWorld.base + 600_000)]]
+        await show()
+        state.wanted = .strip
+        await w.openScreen()
+        w.model.setSideBySide(true)
+        await settle()
+        try click(pane: 0)
+        await settle()
+        #expect(w.model.displayId == "1")
+        w.model.move(to: LookbackWorld.base - 13 * hour, scrubbing: false)
+        await settle()
+        #expect(w.model.panes.map(\.id) == ["1"])
+        let at = w.at
+        try await pressRight()
+        #expect(await waitUntil { w.at == at + 2_000 })
+        window.contentView = nil
+    }
+
     @Test func escapeLeavesTheBoxAndCommandLGoesBack() async throws {
         await show()
         state.wanted = .strip

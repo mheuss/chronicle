@@ -76,7 +76,7 @@ final class LookbackModel {
     private static let longestStepMs: Int64 = 1_800_000
 
     private(set) var phase: Phase = .opening
-    /// The display in view. Side by side, a click or the focus chooses it.
+    /// The display in view. Side by side, a click, the focus or the rules for the panes choose it.
     private(set) var displayId: String?
     /// Never empty.
     private(set) var panes = [Pane(displayId: nil)]
