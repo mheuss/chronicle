@@ -42,6 +42,7 @@
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureListingWindow.swift
 - chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift
+- chronicle-ui/Sources/ChronicleUI/ClipboardClearer.swift
 - chronicle-ui/Sources/ChronicleUI/ConnectedDisplays.swift
 - chronicle-ui/Sources/ChronicleUI/DisplayChoice.swift
 - chronicle-ui/Sources/ChronicleUI/FrameList.swift
@@ -88,6 +89,7 @@
 - chronicle-ui/Sources/ChronicleUI/TimeEntry.swift
 - chronicle-ui/Sources/ChronicleUI/TimeEntryBox.swift
 - chronicle-ui/Sources/ChronicleUI/TimelineStore.swift
+- chronicle-ui/Sources/ChronicleUI/TokenHandover.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptDetailModel.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptDetailView.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptFollow.swift

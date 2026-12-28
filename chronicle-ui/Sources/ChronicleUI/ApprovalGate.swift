@@ -168,18 +168,3 @@ final class ApprovalGate {
     }
 }
 #endif
-
-#if CHRONICLE_ASSISTANTS
-@MainActor
-final class TokenHandover {
-    let id: Int64
-    private var token: AssistantToken?
-    private let daemon: any AssistantDaemonClient
-
-    init(id: Int64, token: AssistantToken, daemon: any AssistantDaemonClient) {
-        self.id = id
-        self.token = token
-        self.daemon = daemon
-    }
-}
-#endif
