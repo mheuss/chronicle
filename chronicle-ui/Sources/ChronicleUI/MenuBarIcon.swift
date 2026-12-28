@@ -34,8 +34,25 @@ struct MenuBarIcon: View {
 
     var body: some View {
         let display = MenuBarDisplay.from(connection.availability(background: background))
+        #if CHRONICLE_ASSISTANTS
+        let reading = connection.currentStatus?.data.assistantReading
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if let reading, AssistantSign.show(reading, nowMs: nowMs) {
+            HStack(spacing: 2) {
+                Image(systemName: display.symbol).foregroundStyle(display.tint.color)
+                Image(systemName: "sparkles")
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(AssistantSign.label(base: display.label, reading: reading))
+        } else {
+            Image(systemName: display.symbol)
+                .foregroundStyle(display.tint.color)
+                .accessibilityLabel(display.label)
+        }
+        #else
         Image(systemName: display.symbol)
             .foregroundStyle(display.tint.color)
             .accessibilityLabel(display.label)
+        #endif
     }
 }
