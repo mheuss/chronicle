@@ -908,7 +908,7 @@ final class LookbackModel {
         if isScrubbing { wanted.formUnion(current) }
         guard !wanted.isEmpty else { return setPanes([displayId]) }
         let all = DisplayChoice.ordered(wanted, connected: connected)
-        // With more than fit, those already shown go before new ones.
+        // With more than fit, the chosen one and the one in view go first, then those already shown.
         var shown: Set<String> = []
         for id in [chosen, displayId].compactMap({ $0 }) + current + all
         where wanted.contains(id) && shown.count < Self.maxPanes { shown.insert(id) }
