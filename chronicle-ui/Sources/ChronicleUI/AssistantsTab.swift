@@ -2,8 +2,8 @@
 import SwiftUI
 
 /// Limits the user picked on a row while the change request is out. The row shows them, then the
-/// stored limits once the request ends. Ending is a real change of the shown value, so the control
-/// is set again even when the stored limits came back the same.
+/// stored limits once the request ends, a real change the control is set from. The controls are off
+/// while the gate is busy or Chronicle is disconnected, the two outcomes that end before a redraw.
 struct PendingLimits: Equatable {
     private var picks: [Int64: AssistantLimits] = [:]
 
@@ -33,6 +33,8 @@ struct AssistantsTab: View {
         if case .stored(let limits) = outcome { return limits }
         return nil
     }
+
+    nonisolated static func limitsEnabled(busy: Bool, connected: Bool) -> Bool { !busy && connected }
 
     nonisolated static func refreshesAfter(_ outcome: ApprovalGate.RenewOutcome) -> Bool {
         switch outcome {
@@ -186,6 +188,8 @@ struct AssistantsTab: View {
                 limitControls(Binding(get: { pending.shown(id: row.id, stored: row.limits) },
                                       set: { change(row, to: $0, model: model) }),
                               name: row.name)
+                    .disabled(!Self.limitsEnabled(busy: services.gate.isBusy,
+                                                  connected: connection.state == .connected))
             }
         }
     }

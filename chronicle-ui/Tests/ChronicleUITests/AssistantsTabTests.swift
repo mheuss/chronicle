@@ -40,6 +40,13 @@ struct AssistantsTabTests {
         #expect(pending.shown(id: 3, stored: base) == base)
     }
 
+    @Test("limit controls are off while the gate is busy or Chronicle is disconnected")
+    func limitControlsOffWhileBusyOrDisconnected() {
+        #expect(AssistantsTab.limitsEnabled(busy: false, connected: true))
+        #expect(!AssistantsTab.limitsEnabled(busy: true, connected: true))
+        #expect(!AssistantsTab.limitsEnabled(busy: false, connected: false))
+    }
+
     @Test("an older request's end leaves a newer pick in place")
     func olderEndKeepsNewerPick() {
         let first = AssistantsTab.edited(base) { $0.allowLocked = true }
