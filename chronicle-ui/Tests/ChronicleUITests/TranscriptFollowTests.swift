@@ -433,6 +433,15 @@ struct TranscriptFollowBlockTests {
         #expect(!now)
         #expect(!whenReady)
     }
+
+    @Test func aClickInTheTextCancelsAWaitingFocusMove() {
+        var focus = FollowFocus()
+        let now = focus.resumed(backFocused: true, preparing: true)
+        focus.textClicked()
+        let whenReady = focus.preparingEnded()
+        #expect(!now)
+        #expect(!whenReady)
+    }
 }
 
 @Suite("Transcript scroll metrics", .watchdog)

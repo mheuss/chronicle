@@ -402,6 +402,9 @@ struct FollowFocus: Equatable {
     /// The button shows again, so focus may stay on it.
     mutating func userScrolled() { waiting = false }
 
+    /// The text took focus by click, so a waiting focus move must not take it away.
+    mutating func textClicked() { waiting = false }
+
     private mutating func take() -> Bool {
         defer { waiting = false }
         return waiting
