@@ -77,6 +77,9 @@ struct ChronicleApp: App {
                 // able to spend a stale dismissal — see
                 // `TranscriptionAlertState.provisionRequested()`.
                 .environment(transcriptionAlert)
+                #if CHRONICLE_ASSISTANTS
+                .environment(assistants)
+                #endif
                 .frame(minWidth: 480, minHeight: 320)
         }
 

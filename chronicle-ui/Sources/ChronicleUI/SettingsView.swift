@@ -22,6 +22,9 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             generalTab.tabItem { Label("General", systemImage: "gear") }
+            #if CHRONICLE_ASSISTANTS
+            AssistantsTab().tabItem { Label("Assistants", systemImage: "sparkles") }
+            #endif
         }
         .padding(20)
         .task {
@@ -679,8 +682,8 @@ private struct EscapeCancelsAlert: ViewModifier {
     private func install() {
         remove()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // The alert is the app's only sheet. Escape in any other window is
-            // not ours.
+            // The retention alert's monitor runs only while that alert is open,
+            // so Escape in another sheet is not ours.
             guard Self.isCancelKey(event), event.window?.sheetParent != nil else {
                 return event
             }

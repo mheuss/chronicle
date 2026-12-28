@@ -1,0 +1,117 @@
+#if CHRONICLE_ASSISTANTS
+import Testing
+@testable import ChronicleUI
+
+@Suite("Assistants tab rules", .timeLimit(.minutes(1)), .watchdog)
+struct AssistantsTabTests {
+    private let base = AssistantLimits(maxAgeDays: 30, screen: true, audio: true, allowLocked: false)
+
+    @Test("each control changes only its own field")
+    func eachControlKeepsTheOtherFields() {
+        #expect(AssistantsTab.edited(base) { $0.maxAgeDays = 7 }
+            == AssistantLimits(maxAgeDays: 7, screen: true, audio: true, allowLocked: false))
+        #expect(AssistantsTab.edited(base) { $0.screen = false }
+            == AssistantLimits(maxAgeDays: 30, screen: false, audio: true, allowLocked: false))
+        #expect(AssistantsTab.edited(base) { $0.audio = false }
+            == AssistantLimits(maxAgeDays: 30, screen: true, audio: false, allowLocked: false))
+        #expect(AssistantsTab.edited(base) { $0.allowLocked = true }
+            == AssistantLimits(maxAgeDays: 30, screen: true, audio: true, allowLocked: true))
+    }
+
+    @Test("the add sheet focuses the name")
+    func addSheetFocusesTheName() {
+        #expect(AssistantsTab.initialAddFocus == .name)
+    }
+
+    @Test("a stored change or a renewal reloads the list")
+    func outcomeRefreshes() {
+        #expect(AssistantsTab.refreshesAfter(ApprovalGate.ChangeOutcome.stored(.defaults)))
+        #expect(AssistantsTab.refreshesAfter(ApprovalGate.RenewOutcome.renewed(expiresAtMs: 1)))
+        #expect(!AssistantsTab.refreshesAfter(ApprovalGate.ChangeOutcome.busy))
+        #expect(!AssistantsTab.refreshesAfter(ApprovalGate.ChangeOutcome.refused))
+    }
+
+    @Test("a refused change snaps the control back")
+    func controlSnapsBack() {
+        #expect(AssistantsTab.shownLimits(stored: .defaults, outcome: .refused) == .defaults)
+        #expect(AssistantsTab.shownLimits(stored: .defaults, outcome: .stored(base)) == base)
+    }
+
+    @Test("a read row is one sentence")
+    func readRowIsOneSentence() {
+        let query = String(repeating: "q", count: 100)
+        let entry = AssistantReadEntry(id: 1, assistantId: 2, atMs: 5, tool: "search", query: query,
+                                       resultCount: 4, fromMs: 1, toMs: 2, tokens: 321)
+        let text = AssistantsTab.readRowText(entry: entry, name: "Claude", time: "t", range: "r")
+        #expect(text.contains("Claude"))
+        #expect(text.contains("search"))
+        #expect(text.contains(AssistantsCopy.cappedQuery(query)))
+        #expect(!text.contains(query))
+        #expect(text.contains("321 tokens"))
+        #expect(text.contains("4 results, r"))
+        #expect(!text.contains("\n"))
+    }
+
+    @Test("change messages")
+    func changeMessages() {
+        typealias C = ApprovalGate.ChangeOutcome
+        #expect(AssistantsTab.message(for: C.failed(.daemon(.noSource))) == AssistantsCopy.message(for: .daemon(.noSource)))
+        #expect(AssistantsTab.message(for: C.unknownAssistant) == AssistantsCopy.message(for: .daemon(.unknownAssistant)))
+        #expect(AssistantsTab.message(for: C.busy) == AssistantsCopy.busy)
+        for quiet in [C.stored(.defaults), .unchanged, .refused, .cancelled] {
+            #expect(AssistantsTab.message(for: quiet) == nil, "\(quiet)")
+        }
+    }
+
+    @Test("renew messages")
+    func renewMessages() {
+        typealias R = ApprovalGate.RenewOutcome
+        #expect(AssistantsTab.message(for: R.failed(.notConnected)) == AssistantsCopy.message(for: .notConnected))
+        #expect(AssistantsTab.message(for: R.unknownAssistant) == AssistantsCopy.message(for: .daemon(.unknownAssistant)))
+        #expect(AssistantsTab.message(for: R.busy) == AssistantsCopy.busy)
+        for quiet in [R.renewed(expiresAtMs: 1), .refused, .cancelled, .notExpired] {
+            #expect(AssistantsTab.message(for: quiet) == nil, "\(quiet)")
+        }
+    }
+
+    @Test("list state messages")
+    func listStateMessages() {
+        #expect(AssistantsTab.socketMessage(.failed) == AssistantsCopy.listFailed)
+        #expect(AssistantsTab.socketMessage(.listUnavailable) == AssistantsCopy.listUnavailable)
+        #expect(AssistantsTab.socketMessage(.closed) == AssistantsCopy.socketClosed)
+        #expect(AssistantsTab.socketMessage(.pathTooLong) == AssistantsCopy.pathTooLong)
+        #expect(AssistantsTab.socketMessage(.noAssistants) == AssistantsCopy.noAssistants)
+        #expect(AssistantsTab.socketMessage(.ok) == nil)
+        #expect(AssistantsTab.socketMessage(.loading) == nil)
+    }
+
+    @Test("Retry shows only for states that can recover")
+    func retryStates() {
+        #expect(AssistantsTab.showsRetry(.listUnavailable))
+        #expect(AssistantsTab.showsRetry(.failed))
+        #expect(AssistantsTab.showsRetry(.closed))
+        #expect(!AssistantsTab.showsRetry(.pathTooLong))
+        #expect(!AssistantsTab.showsRetry(.noAssistants))
+        #expect(!AssistantsTab.showsRetry(.ok))
+    }
+
+    @Test("Add needs a name, a source and a free gate")
+    func addEnabled() {
+        #expect(AssistantsTab.addEnabled(name: "Claude", limits: .defaults, busy: false))
+        #expect(!AssistantsTab.addEnabled(name: "  ", limits: .defaults, busy: false))
+        let noSource = AssistantLimits(maxAgeDays: nil, screen: false, audio: false, allowLocked: false)
+        #expect(!AssistantsTab.addEnabled(name: "Claude", limits: noSource, busy: false))
+        let audioOnly = AssistantLimits(maxAgeDays: nil, screen: false, audio: true, allowLocked: false)
+        #expect(AssistantsTab.addEnabled(name: "Claude", limits: audioOnly, busy: false))
+        #expect(!AssistantsTab.addEnabled(name: "Claude", limits: .defaults, busy: true))
+    }
+
+    @Test("name errors show beside the name field")
+    func nameErrors() {
+        #expect(AssistantsTab.isNameError(.daemon(.badName)))
+        #expect(AssistantsTab.isNameError(.daemon(.nameTaken)))
+        #expect(!AssistantsTab.isNameError(.daemon(.noSource)))
+        #expect(!AssistantsTab.isNameError(.mayHaveBeenAdded))
+    }
+}
+#endif
