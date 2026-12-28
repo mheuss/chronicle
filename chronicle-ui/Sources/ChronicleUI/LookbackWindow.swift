@@ -59,7 +59,7 @@ struct LookbackWindow: View {
         self.connection = connection
         _model = State(initialValue: LookbackModel(
             source: connection, loader: FrameLoader(), makePlayer: { AVQueuePlayback() }, memory: memory,
-            mainDisplay: { NSScreen.screens.first?.displayId },
+            mainDisplay: { NSScreen.screens.first?.displayId }, connected: { .now() },
             // It stands still while the Mac sleeps, so the player does not jump ahead.
             uptime: { .seconds(ProcessInfo.processInfo.systemUptime) },
             now: { Date() }))

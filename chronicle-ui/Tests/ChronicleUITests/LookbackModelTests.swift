@@ -24,6 +24,7 @@ final class LookbackWorld {
     let source = FakeLookbackSource()
     let memory = LookbackMemory()
     var mainDisplay: String? = "1"
+    var connected = ConnectedDisplays([])
     var players: [FakePlayer] = []
     var decoded: [FrameLoader.Request] = []
     var heldPaths: Set<String> = []
@@ -39,6 +40,7 @@ final class LookbackWorld {
             return player
         },
         memory: memory, mainDisplay: { [self] in mainDisplay },
+        connected: { [self] in connected },
         uptime: { [self] in uptime },
         now: { [self] in Date(timeIntervalSince1970: Double(nowMs) / 1000) })
 
@@ -139,8 +141,8 @@ final class LookbackWorld {
 
     var at: Int64 { model.positionMs - Self.base }
 
-    var shownId: Int64? { if case .shown(let frame) = model.picture { frame.screenshotId } else { nil } }
-    var isNotRecorded: Bool { if case .notRecorded = model.picture { true } else { false } }
+    var shownId: Int64? { if case .shown(let frame) = model.pane.picture { frame.screenshotId } else { nil } }
+    var isNotRecorded: Bool { if case .notRecorded = model.pane.picture { true } else { false } }
 
     func shows(_ id: Int64) async -> Bool { await waitUntil { self.shownId == id } }
 
@@ -823,30 +825,30 @@ struct LookbackModelPictureTests {
         await w.openScreen()
         #expect(await w.shows(0))
         w.model.actualSize = true
-        #expect(await waitUntil { w.model.image?.width == 4_000 })
+        #expect(await waitUntil { w.model.pane.image?.width == 4_000 })
         #expect(w.decoded.last == .init(path: LookbackWorld.path(B), maxPixels: nil))
         w.model.actualSize = false
-        #expect(await waitUntil { w.model.image?.width == 1_200 })
+        #expect(await waitUntil { w.model.pane.image?.width == 1_200 })
     }
 
     @Test func aResizeWhilePausedLoadsTheNewSize() async {
         await w.openScreen()
         #expect(await w.shows(0))
         w.model.fitPixels = 800
-        #expect(await waitUntil { w.model.image?.width == 800 })
+        #expect(await waitUntil { w.model.pane.image?.width == 800 })
     }
 
     @Test func closingGoesBackToFit() async {
         await w.openScreen()
         w.model.actualSize = true
-        #expect(await waitUntil { w.model.image?.width == 4_000 })
+        #expect(await waitUntil { w.model.pane.image?.width == 4_000 })
         // A size that is not loaded yet, so asking for it would show.
         w.model.fitPixels = 900
         let count = w.decoded.count
         w.model.close()
         await w.settle()
         #expect(!w.model.actualSize)
-        #expect(w.model.image == nil)
+        #expect(w.model.pane.image == nil)
         #expect(w.decoded.count == count)
     }
 
@@ -864,8 +866,8 @@ struct LookbackModelPictureTests {
     @Test func aMissingRowIsRemoved() async {
         await w.model.open(.screen(rowId: 5, displayId: "1", ms: B + 1_000))
         await w.settle()
-        #expect(w.model.picture == .removed)
-        #expect(w.model.image == nil)
+        #expect(w.model.pane.picture == .removed)
+        #expect(w.model.pane.image == nil)
         #expect(w.decoded.isEmpty)
     }
 
@@ -874,7 +876,7 @@ struct LookbackModelPictureTests {
     ) async {
         await w.model.open(.screen(rowId: 5, displayId: "1", ms: B + 1_000))
         await w.settle()
-        #expect(w.model.picture == .removed)
+        #expect(w.model.pane.picture == .removed)
         w.model.step(by: count)
         #expect(await w.shows(shown))
     }
@@ -896,7 +898,7 @@ struct LookbackModelPictureTests {
         }
         await w.model.open(.screen(rowId: 5, displayId: "1", ms: B + 1_000))
         await w.settle()
-        #expect(w.model.picture == .removed)
+        #expect(w.model.pane.picture == .removed)
         w.model.step(by: count)
         #expect(await w.shows(shown))
     }
@@ -916,7 +918,7 @@ struct LookbackModelPictureTests {
         await w.settle()
         try? await Task.sleep(for: .milliseconds(20))
         #expect(w.isNotRecorded)
-        #expect(w.model.image == nil)
+        #expect(w.model.pane.image == nil)
     }
 
     @Test func aLateDecodeDoesNotCoverRemoved() async {
@@ -926,7 +928,7 @@ struct LookbackModelPictureTests {
         w.finishDecode(LookbackWorld.path(B))
         await w.settle()
         try? await Task.sleep(for: .milliseconds(20))
-        #expect(w.model.picture == .removed)
+        #expect(w.model.pane.picture == .removed)
     }
 
     @Test func movingAwayFromARemovedRowShowsPicturesAgain() async {
@@ -938,7 +940,7 @@ struct LookbackModelPictureTests {
     @Test func aMissingFileIsNamed() async {
         w.missingPaths = [LookbackWorld.path(B)]
         await w.openScreen()
-        #expect(await waitUntil { if case .fileMissing(let frame) = w.model.picture { frame.screenshotId == 0 } else { false } })
+        #expect(await waitUntil { if case .fileMissing(let frame) = w.model.pane.picture { frame.screenshotId == 0 } else { false } })
     }
 
     /// The missing one lands while a newer picture is still loading.
@@ -952,7 +954,7 @@ struct LookbackModelPictureTests {
         w.finishDecode(LookbackWorld.path(B))
         await w.settle()
         try? await Task.sleep(for: .milliseconds(20))
-        #expect(w.model.picture == .loading)
+        #expect(w.model.pane.picture == .loading)
         w.finishDecode(LookbackWorld.path(B + 2_000))
         #expect(await w.shows(2_000))
     }
@@ -961,9 +963,9 @@ struct LookbackModelPictureTests {
         w.unsaved = [range(4_000, 8_000)]
         await w.openScreen()
         w.model.move(to: B + 5_000, scrubbing: false)
-        #expect(w.model.picture == .notSaved)
+        #expect(w.model.pane.picture == .notSaved)
         w.model.move(to: B + 200_000, scrubbing: false)
-        #expect(w.model.picture == .loading)
+        #expect(w.model.pane.picture == .loading)
         #expect(await w.shows(200_000))
     }
 
@@ -1011,8 +1013,8 @@ struct LookbackModelPictureTests {
         w.source.frames = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
         w.model.move(to: B + 300_000, scrubbing: false)
         await w.settle()
-        #expect(w.model.picture == .loading)
-        #expect(w.model.image == nil)
+        #expect(w.model.pane.picture == .loading)
+        #expect(w.model.pane.image == nil)
         w.source.frames = frames
         await w.model.refreshLive()
         #expect(await w.shows(300_000))
@@ -1034,8 +1036,8 @@ struct LookbackModelPictureTests {
         #expect(w.at == 301_000)
         await held.release()
         await w.settle()
-        #expect(w.model.picture == .loading)
-        #expect(w.model.image == nil)
+        #expect(w.model.pane.picture == .loading)
+        #expect(w.model.pane.image == nil)
     }
 
     @Test func playPastTheLoadedPicturesTakesTheLastOneDown() async {
@@ -1048,7 +1050,7 @@ struct LookbackModelPictureTests {
         await w.advance(0)
         for _ in 0..<15 { await w.advance(5_000) }
         #expect(w.at == 75_000)
-        #expect(w.model.picture == .loading)
+        #expect(w.model.pane.picture == .loading)
     }
 
     @Test func aLoadAheadFromBeforeAMoveDoesNotBlankThePicture() async {
@@ -1083,7 +1085,7 @@ struct LookbackModelPictureTests {
         w.source.timeline = { _ in throw IPCError.daemonError("made up", code: .invalidRequest) }
         w.model.move(to: B - 2 * LookbackWorld.day, scrubbing: false)
         await w.settle()
-        #expect(w.model.picture == .loading)
+        #expect(w.model.pane.picture == .loading)
         w.source.timeline = timeline
         await w.model.refreshLive()
         #expect(await waitUntil { w.isNotRecorded })
@@ -1108,10 +1110,10 @@ struct LookbackModelPictureTests {
     @Test func aMissingFileIsNamedAgainAfterAScrubAway() async {
         w.missingPaths = [LookbackWorld.path(B)]
         await w.openScreen()
-        func isMissing() -> Bool { if case .fileMissing = w.model.picture { true } else { false } }
+        func isMissing() -> Bool { if case .fileMissing = w.model.pane.picture { true } else { false } }
         #expect(await waitUntil { isMissing() })
         w.model.move(to: B + 300_000, scrubbing: true)
-        #expect(w.model.picture == .loading)
+        #expect(w.model.pane.picture == .loading)
         w.model.move(to: B, scrubbing: true)
         #expect(await waitUntil { isMissing() })
     }
@@ -1120,10 +1122,10 @@ struct LookbackModelPictureTests {
     @Test func actualSizeWaitsForTheFullPicture() async {
         await w.openScreen()
         #expect(await w.shows(0))
-        #expect(!w.model.imageIsFull)
+        #expect(!w.model.pane.imageIsFull)
         w.model.actualSize = true
-        #expect(!w.model.imageIsFull)
-        #expect(await waitUntil { w.model.imageIsFull })
+        #expect(!w.model.pane.imageIsFull)
+        #expect(await waitUntil { w.model.pane.imageIsFull })
     }
 
     @Test func aLongDragKeepsOneTimelineRequestOut() async {
@@ -1340,11 +1342,11 @@ struct LookbackModelErrorTests {
 
     @Test func aRemovedResultStaysRemovedAfterAReconnect() async {
         await w.model.open(.screen(rowId: 5, displayId: "1", ms: B + 1_000))
-        #expect(w.model.picture == .removed)
+        #expect(w.model.pane.picture == .removed)
         await w.model.connectionChanged(false)
         await w.model.connectionChanged(true)
         await w.settle()
-        #expect(w.model.picture == .removed)
+        #expect(w.model.pane.picture == .removed)
         #expect(w.decoded.isEmpty)
     }
 
@@ -1360,7 +1362,7 @@ struct LookbackModelErrorTests {
         await w.model.connectionChanged(true)
         await w.settle()
         #expect(w.model.displayId == "9")
-        #expect(w.model.picture == .removed)
+        #expect(w.model.pane.picture == .removed)
         #expect(w.at == 1_000)
     }
 
@@ -1547,8 +1549,8 @@ struct LookbackModelErrorTests {
         await held.release()
         await w.settle()
         #expect(w.model.phase == .opening)
-        #expect(w.model.picture == .loading)
-        #expect(w.model.image == nil)
+        #expect(w.model.pane.picture == .loading)
+        #expect(w.model.pane.image == nil)
     }
 
     @Test func aGrownRunGetsItsNewPicturesWhilePaused() async {
@@ -1929,5 +1931,517 @@ struct LookBackTests {
         await opening.value
         await newer.value
         #expect(w.at == 4_000)
+    }
+}
+
+@Suite("Look-back model: displays side by side", .watchdog)
+@MainActor
+struct LookbackPanesTests {
+    let w = LookbackWorld()
+
+    init() { w.displays["2"] = w.runs }
+
+    var ids: [String?] { w.model.panes.map(\.displayId) }
+
+    func frame(_ display: String) -> ScreenFrame? {
+        guard let pane = w.model.panes.first(where: { $0.displayId == display }), case .shown(let frame) = pane.picture
+        else { return nil }
+        return frame
+    }
+
+    func openBoth(_ ms: Int64 = 0) async {
+        await w.openScreen(ms)
+        w.model.setSideBySide(true)
+        await w.settle()
+    }
+
+    @Test func sideBySideShowsEveryDisplayRecordedNearby() async {
+        let hour: Int64 = 3_600_000
+        w.runs = [range(-20 * hour, 600_000)]
+        w.displays = [
+            "1": [range(-11 * hour, -10 * hour), range(-600_000, 600_000)], "2": [range(-11 * hour, -10 * hour)],
+            "3": [range(-20 * hour, -13 * hour)], "10": [range(-11 * hour, -10 * hour), range(-600_000, 600_000)],
+        ]
+        w.connected = ConnectedDisplays([.init(id: "10", name: "Left", minX: 0), .init(id: "1", name: "Right", minX: 9)])
+        await w.openScreen()
+        #expect(ids == ["1"])
+        #expect(w.model.nearbyDisplays == ["10", "1", "2"])
+        w.model.setSideBySide(true)
+        await w.settle()
+        #expect(ids == ["10", "1", "2"])
+        #expect(w.model.displayId == "1")
+        #expect(w.model.displayNames == ["10": "Left", "1": "Right", "2": "Display 1", "3": "Display 2"])
+    }
+
+    @Test func atMostFourDisplaysShowTheOneInViewAmongThem() async {
+        for id in 1...6 { w.displays["\(id)"] = w.runs }
+        await w.openScreen(display: "6")
+        w.model.setSideBySide(true)
+        #expect(ids == ["1", "2", "3", "6"])
+        #expect(w.model.displayId == "6")
+    }
+
+    @Test func oneStoredDisplayAsksForNoOtherDay() async {
+        w.displays["2"] = nil
+        await w.openScreen()
+        #expect(w.source.timelineAsks.count == 1)
+        #expect(w.model.nearbyDisplays == ["1"])
+    }
+
+    @Test func bothPicturesBelongToOneClockTime() async {
+        await openBoth()
+        w.model.play()
+        await w.settle()
+        await w.advance(0)
+        for _ in 0..<5 {
+            await w.advance(2_100)
+            #expect(await waitUntil { ["1", "2"].allSatisfy { frame($0).map { $0.shownFromMs <= w.model.positionMs && w.model.positionMs < $0.shownToMs } == true } })
+            #expect(frame("1")?.path != frame("2")?.path)
+        }
+    }
+
+    @Test func aBreakOnOneDisplayLeavesTheOtherPlaying() async {
+        w.displays["1"] = [range(-600_000, 5_000)]
+        await openBoth()
+        w.model.play()
+        await w.settle()
+        await w.advance(0)
+        await w.advance(6_000)
+        #expect(w.model.phase == .playing)
+        #expect(w.isNotRecorded)
+        #expect(await waitUntil { frame("2")?.shownFromMs == B + 6_000 })
+    }
+
+    /// Display 1 has nothing to show there, while the picture of display 2 loads.
+    @Test func aPaneWithoutAPictureLeavesTheOtherLoading() async {
+        w.displays["1"] = [range(-600_000, 5_000)]
+        await openBoth()
+        let path = LookbackWorld.path(B + 10_000, display: "2")
+        w.heldPaths = [path]
+        w.model.move(to: B + 10_000, scrubbing: false)
+        await w.settle()
+        #expect(w.isNotRecorded)
+        w.finishDecode(path)
+        #expect(await waitUntil { frame("2")?.path == path })
+    }
+
+    @Test func turningItOffKeepsTheDisplayInView() async {
+        await openBoth()
+        w.model.choose("2")
+        w.model.setSideBySide(false)
+        #expect(ids == ["2"])
+        #expect(w.model.displayId == "2")
+        #expect(w.memory.lastDisplayId == "2")
+        w.model.move(to: B + 100_000, scrubbing: false)
+        #expect(await waitUntil { frame("2")?.shownFromMs == B + 100_000 })
+    }
+
+    @Test func drawingBothDisplaysDoesNotChangeTheLastViewed() async {
+        await w.openScreen()
+        #expect(await w.shows(0))
+        w.model.setSideBySide(true)
+        #expect(await waitUntil { frame("2") != nil })
+        #expect(w.memory.lastDisplayId == "1")
+        w.model.choose("2")
+        #expect(w.memory.lastDisplayId == "2")
+    }
+
+    @Test func aStepFollowsTheChosenDisplay() async {
+        w.displays["2"] = [range(-600_000, 1_000), range(50_000, 600_000)]
+        await openBoth()
+        w.model.choose("2")
+        w.model.step(by: 1)
+        #expect(await waitUntil { w.at == 50_000 })
+        #expect(await waitUntil { frame("1")?.shownFromMs == B + 50_000 })
+    }
+
+    /// The days around the new time are not loaded yet when it opens.
+    @Test func aResultOnAnotherDayKeepsItsDisplay() async {
+        let day = LookbackWorld.day
+        w.runs = [range(-9 * day, -9 * day + 600_000), range(-600_000, 600_000)]
+        w.displays = ["1": [w.runs[1]], "2": [w.runs[1]], "3": [w.runs[0]], "4": [w.runs[0]]]
+        await openBoth()
+        #expect(ids == ["1", "2"])
+        await w.openScreen(-9 * day, display: "4")
+        #expect(w.model.displayId == "4")
+        #expect(await waitUntil { ids == ["3", "4"] })
+        #expect(await waitUntil { frame("3") != nil && frame("4") != nil })
+    }
+
+    @Test func aRemovedResultIsMissingOnlyOnItsDisplay() async {
+        await w.openScreen()
+        w.model.setSideBySide(true)
+        await w.settle()
+        await w.model.open(.screen(rowId: 77, displayId: "2", ms: B + 1_000))
+        await w.settle()
+        #expect(w.model.pane.displayId == "2")
+        #expect(w.model.pane.picture == .removed)
+        #expect(await waitUntil { frame("1") != nil })
+    }
+
+    /// Display 3 has nothing nearby, so only the opened result gives it a pane.
+    @Test func aRemovedResultKeepsItsPaneAfterAReconnect() async {
+        w.displays["3"] = [range(-9 * LookbackWorld.day, -9 * LookbackWorld.day + 600_000)]
+        await w.openScreen()
+        w.model.setSideBySide(true)
+        await w.settle()
+        await w.model.open(.screen(rowId: 77, displayId: "3", ms: B + 1_000))
+        await w.settle()
+        #expect(ids == ["1", "2", "3"])
+        w.model.choose("1")
+        await w.model.connectionChanged(false)
+        await w.model.connectionChanged(true)
+        await w.settle()
+        #expect(ids == ["1", "2", "3"])
+        #expect(w.model.panes.first { $0.displayId == "3" }?.picture == .removed)
+    }
+
+    /// Display 3 starts after the last timeline reply. The player stands paused.
+    @Test func aPaneAddedLaterLoadsItsPictureAtOnce() async {
+        await openBoth()
+        w.model.move(to: B + 599_000, scrubbing: false)
+        await w.settle()
+        w.nowMs = B + 3_700_000
+        w.runs = [range(-600_000, 3_700_000)]
+        w.displays = ["1": w.runs, "2": w.runs, "3": [range(3_600_000, 3_700_000)]]
+        w.model.move(to: B + 3_650_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2", "3"])
+        #expect(await waitUntil { frame("3") != nil })
+    }
+
+    let hour: Int64 = 3_600_000
+
+    /// Display 2 has nothing within 12 h of the place in between.
+    func recordTwoOnlyLate() {
+        w.runs = [range(-20 * hour, 600_000)]
+        w.displays = ["1": w.runs, "2": [range(-1_000, 600_000)]]
+    }
+
+    /// A gets a new id, C, at a restart 50 minutes ago. B keeps its id.
+    func recordANewIdAfterARestart() {
+        w.runs = [range(-6 * hour, 600_000)]
+        w.displays = ["A": [range(-6 * hour, -hour)], "B": w.runs, "C": [range(-50 * 60_000, 600_000)]]
+    }
+
+    @Test func aDisplayWithANewIdShowsOnce() async {
+        recordANewIdAfterARestart()
+        await w.openScreen(display: "B")
+        w.model.setSideBySide(true)
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        // C takes A's place, ahead of B.
+        #expect(ids == ["C", "B"])
+        w.model.move(to: B - 3 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["A", "B"])
+    }
+
+    /// The left monitor gets the new id R at the restart. P, on the right, keeps its id.
+    @Test func eachMonitorKeepsItsSideAcrossARestart() async {
+        w.runs = [range(-6 * hour, 600_000)]
+        w.displays = ["Q": [range(-6 * hour, -hour)], "P": w.runs, "R": [range(-50 * 60_000, 600_000)]]
+        w.connected = ConnectedDisplays([.init(id: "R", name: "Left", minX: 0), .init(id: "P", name: "Right", minX: 9)])
+        await w.openScreen(display: "P")
+        w.model.setSideBySide(true)
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["R", "P"])
+        w.model.move(to: B - 3 * hour, scrubbing: true)
+        w.model.move(to: B - 3 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["Q", "P"])
+        w.model.move(to: B + 1_000, scrubbing: true)
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["R", "P"])
+    }
+
+    @Test func oneDisplayFollowsItsNewIdAcrossARestart() async {
+        w.runs = [range(-6 * hour, 600_000)]
+        w.displays = ["A": [range(-6 * hour, -hour)], "C": [range(-50 * 60_000, 600_000)]]
+        await w.openScreen(-3 * hour, display: "A")
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(w.model.displayId == "C")
+        #expect(ids == ["C"])
+        w.model.move(to: B - 3 * hour, scrubbing: false)
+        await w.settle()
+        #expect(w.model.displayId == "A")
+        #expect(ids == ["A"])
+    }
+
+    /// A new pane would end a drag that began on the old one.
+    @Test func oneDisplayFollowsItsNewIdOnlyWhenTheScrubEnds() async {
+        w.runs = [range(-6 * hour, 600_000)]
+        w.displays = ["A": [range(-6 * hour, -hour)], "C": [range(-50 * 60_000, 600_000)]]
+        await w.openScreen(-3 * hour, display: "A")
+        w.model.move(to: B + 1_000, scrubbing: true)
+        await w.settle()
+        #expect(ids == ["A"])
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["C"])
+    }
+
+    /// The new id starts 5 s after the old one ends, inside one run.
+    @Test func oneDisplayFollowsItsNewIdDuringPlay() async {
+        w.runs = [range(-6 * hour, 600_000)]
+        w.displays = ["A": [range(-6 * hour, -hour)], "C": [range(-hour + 5_000, 600_000)]]
+        await w.openScreen(-hour - 2_000, display: "A")
+        #expect(w.model.displayId == "A")
+        w.model.play()
+        for _ in 0..<6 { await w.advance(2_500) }
+        #expect(await waitUntil { w.model.displayId == "C" })
+    }
+
+    /// A ends exactly where C starts, and A's id sorts first.
+    @Test func theDisplayRecordedAtTheTimeWinsOverOneThatJustEnded() async {
+        w.runs = [range(-6 * hour, 600_000)]
+        w.displays = ["A": [range(-6 * hour, 0)], "C": [range(0, 600_000)]]
+        await w.openScreen(1_000, display: "C")
+        w.model.setSideBySide(true)
+        w.model.move(to: B, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["C"])
+    }
+
+    @Test func twoDisplaysWithNewIdsShowTwice() async {
+        w.runs = [range(-6 * hour, 600_000)]
+        let before = [range(-6 * hour, -hour)], after = [range(-50 * 60_000, 600_000)]
+        w.displays = ["A1": before, "A2": before, "C1": after, "C2": after]
+        await w.openScreen(display: "C1")
+        w.model.setSideBySide(true)
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["C1", "C2"])
+        w.model.move(to: B - 3 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["A1", "A2"])
+    }
+
+    @Test func bothDisplaysKeepTheirPanesThroughASleep() async {
+        w.runs = [range(-6 * hour, -2 * hour), range(-hour, 600_000)]
+        w.displays = ["1": w.runs, "2": w.runs]
+        await openBoth()
+        w.model.move(to: B - 90 * 60_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2"])
+        w.model.move(to: B - 3 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2"])
+    }
+
+    @Test func anOpenedResultKeepsItsPaneOnADisplayThatSharesOne() async {
+        recordANewIdAfterARestart()
+        await w.openScreen(display: "A")
+        w.model.setSideBySide(true)
+        await w.settle()
+        #expect(ids.contains("A"))
+        #expect(w.model.displayId == "A")
+    }
+
+    @Test func aChosenDisplayThatSharesAPaneComesBackWhereItWasRecorded() async {
+        recordANewIdAfterARestart()
+        await w.openScreen(-3 * hour, display: "A")
+        w.model.setSideBySide(true)
+        w.model.choose("A")
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["C", "B"])
+        #expect(w.model.displayId == "C")
+        w.model.move(to: B - 3 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["A", "B"])
+        #expect(w.model.displayId == "A")
+    }
+
+    @Test func theChosenDisplayComesBackIntoView() async {
+        recordTwoOnlyLate()
+        await openBoth()
+        w.model.choose("2")
+        w.model.move(to: B - 13 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1"])
+        #expect(w.model.displayId == "1")
+        w.model.move(to: B, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2"])
+        #expect(w.model.displayId == "2")
+    }
+
+    /// The steps cross the start of display 2's recording.
+    @Test func stepsStayOnTheirDisplayWhenTheChosenOneComesBack() async {
+        recordTwoOnlyLate()
+        await openBoth()
+        w.model.choose("2")
+        w.model.move(to: B - 13 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1"])
+        w.model.move(to: B - 6_000, scrubbing: false)
+        await w.settle()
+        let start = w.at
+        for step in 1...5 {
+            w.model.step(by: 1)
+            #expect(await waitUntil { w.at == start + Int64(step) * 2_000 })
+            await w.settle()
+        }
+        #expect(ids == ["1", "2"])
+        #expect(w.model.displayId == "1")
+    }
+
+    /// Display 2 is within 12 h again, but has no picture there.
+    @Test func theChosenDisplayStaysOutOfViewUntilItIsRecorded() async {
+        recordTwoOnlyLate()
+        await openBoth()
+        w.model.choose("2")
+        w.model.move(to: B - 13 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1"])
+        w.model.move(to: B - 6 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2"])
+        #expect(w.model.displayId == "1")
+        w.model.move(to: B, scrubbing: false)
+        await w.settle()
+        #expect(w.model.displayId == "2")
+        w.model.move(to: B - 13 * hour, scrubbing: false)
+        await w.settle()
+        w.model.move(to: B - 6 * hour, scrubbing: false)
+        await w.settle()
+        let at = w.at
+        w.model.step(by: 1)
+        #expect(await waitUntil { w.at == at + 2_000 })
+    }
+
+    @Test func aBreakOnTheDisplayInViewKeepsItInView() async {
+        w.displays["2"] = [range(-600_000, 1_000), range(9_000, 600_000)]
+        await openBoth()
+        w.model.choose("2")
+        w.model.move(to: B + 5_000, scrubbing: false)
+        await w.settle()
+        #expect(w.isNotRecorded)
+        #expect(w.model.displayId == "2")
+        w.model.move(to: B + 10_000, scrubbing: false)
+        await w.settle()
+        #expect(w.model.displayId == "2")
+    }
+
+    @Test func aClickChoosesADisplayThatWasNotRecordedThere() async {
+        w.displays["2"] = [range(-600_000, 1_000), range(9_000, 600_000)]
+        await openBoth(4_000)
+        #expect(w.model.displayId == "1")
+        w.model.choose("2")
+        #expect(w.model.displayId == "2")
+        w.model.move(to: B + 6_000, scrubbing: false)
+        await w.settle()
+        #expect(w.model.displayId == "2")
+        #expect(w.isNotRecorded)
+    }
+
+    @Test func aScrubKeepsThePanesUntilItEnds() async {
+        recordTwoOnlyLate()
+        await openBoth()
+        w.model.move(to: B - 13 * hour, scrubbing: true)
+        await w.settle()
+        #expect(ids == ["1", "2"])
+        w.model.move(to: B - 13 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1"])
+    }
+
+    @Test func choosingAPaneLeavesTheOthersInPlace() async {
+        for id in 1...6 { w.displays["\(id)"] = w.runs }
+        await w.openScreen(display: "6")
+        w.model.setSideBySide(true)
+        w.model.choose("1")
+        w.model.move(to: B + 10_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2", "3", "6"])
+    }
+
+    @Test func aReconnectKeepsTheDisplayChosenMeanwhile() async {
+        await openBoth()
+        await w.model.connectionChanged(false)
+        w.model.choose("2")
+        w.model.setSideBySide(false)
+        await w.model.connectionChanged(true)
+        await w.settle()
+        #expect(ids == ["2"])
+        #expect(await waitUntil { frame("2") != nil })
+    }
+
+    @Test func aReconnectKeepsARemovedResultOnItsDisplay() async {
+        await openBoth()
+        await w.model.open(.screen(rowId: 77, displayId: "1", ms: B + 1_000))
+        await w.settle()
+        w.model.choose("2")
+        await w.model.connectionChanged(false)
+        await w.model.connectionChanged(true)
+        await w.settle()
+        #expect(w.model.panes.first?.picture == .removed)
+        #expect(await waitUntil { frame("2") != nil })
+    }
+
+    /// Display 3 has nothing else to show, so only the result brings its pane.
+    @Test func aRemovedResultKeepsItsPaneUntilTheNextMove() async {
+        await openBoth()
+        w.displays["3"] = [range(-40 * hour, -39 * hour)]
+        await w.model.refreshLive()
+        await w.model.open(.screen(rowId: 77, displayId: "3", ms: B + 1_000))
+        await w.settle()
+        #expect(ids == ["1", "2", "3"])
+        #expect(w.model.displayId == "3")
+        #expect(w.model.pane.picture == .removed)
+        w.model.move(to: B + 10_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["1", "2"])
+    }
+
+    @Test func oneRecordedDisplayIsTheLastViewedThoughSideBySideIsOn() async {
+        recordTwoOnlyLate()
+        await openBoth()
+        w.model.choose("2")
+        #expect(w.memory.lastDisplayId == "2")
+        w.model.move(to: B - 13 * hour, scrubbing: false)
+        #expect(await waitUntil { w.memory.lastDisplayId == "1" })
+    }
+
+    /// Yesterday's reply is older than display 3.
+    @Test func aNewDisplayHasItsNameOnTheDayBefore() async {
+        w.runs = [range(-20 * hour, 600_000)]
+        w.displays = ["1": w.runs, "2": w.runs]
+        await w.openScreen(-11 * hour)
+        w.model.setSideBySide(true)
+        await w.settle()
+        w.displays["3"] = [range(0, 600_000)]
+        w.connected = ConnectedDisplays([.init(id: "3", name: "Dell", minX: 0)])
+        await w.model.refreshLive()
+        await w.settle()
+        #expect(ids == ["3", "1", "2"])
+        #expect(w.model.displayNames["3"] == "Dell")
+    }
+
+    @Test func togglingWhileDecodesAreHeldShowsEachItsOwn() async {
+        let paths = ["1", "2"].map { LookbackWorld.path(B, display: $0) }
+        w.heldPaths = Set(paths)
+        await w.openScreen()
+        for _ in 0..<3 {
+            w.model.setSideBySide(true)
+            await w.settle()
+            w.model.setSideBySide(false)
+        }
+        w.model.setSideBySide(true)
+        await w.settle()
+        for path in paths { w.finishDecode(path) }
+        #expect(await waitUntil { frame("1")?.path == paths[0] && frame("2")?.path == paths[1] })
+    }
+
+    @Test func closingStartsAtOneDisplayAgain() async {
+        await openBoth()
+        w.model.close()
+        #expect(ids == [nil])
+        await w.openScreen()
+        #expect(ids == ["1"])
     }
 }
