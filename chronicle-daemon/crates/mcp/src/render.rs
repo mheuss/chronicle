@@ -7,8 +7,9 @@ use serde::Serialize;
 
 use crate::time::{self, Zone};
 
-/// The reply limit the helper asks the daemon for, in tokens. At most 5,272
-/// keeps the worst case under 48,000 characters (design Section 4.3).
+/// The reply limit the helper asks the daemon for, in tokens. The worst wire
+/// item shape, a mic item with `captured_ms`, keeps a full page under 48,000
+/// characters up to about 5,100.
 pub const MAX_TOKENS: u32 = 5_000;
 
 /// The line every result carries about captured text.
@@ -101,7 +102,7 @@ pub fn render(data: &ReadData, now_ms: i64, zone: Zone) -> String {
             envelope.more_after = Some(after);
         }
     }
-    serde_json::to_string(&envelope).unwrap_or_default()
+    serde_json::to_string(&envelope).expect("an envelope always serializes")
 }
 
 fn view(item: &ReadItem, zone: Zone) -> ItemView<'_> {
@@ -258,27 +259,23 @@ mod tests {
 
     /// Every item shape the wire allows, at time 0.
     fn shapes() -> Vec<ReadItem> {
-        let sources = [
-            (ItemSource::Mic, false),
-            (ItemSource::System, false),
-            (ItemSource::Screen, false),
-            (ItemSource::Screen, true),
-        ];
         let mut shapes = Vec::new();
-        for (source, captured) in sources {
-            for app in [None, Some(String::new())] {
-                for window_title in [None, Some(String::new())] {
-                    for text_cut in [false, true] {
-                        for text in ["", "a"] {
-                            shapes.push(ReadItem {
-                                source,
-                                at_ms: 0,
-                                captured_ms: captured.then_some(0),
-                                text: text.to_owned(),
-                                app: app.clone(),
-                                window_title: window_title.clone(),
-                                text_cut,
-                            });
+        for source in [ItemSource::Mic, ItemSource::System, ItemSource::Screen] {
+            for captured in [false, true] {
+                for app in [None, Some(String::new())] {
+                    for window_title in [None, Some(String::new())] {
+                        for text_cut in [false, true] {
+                            for text in ["", "a"] {
+                                shapes.push(ReadItem {
+                                    source,
+                                    at_ms: 0,
+                                    captured_ms: captured.then_some(0),
+                                    text: text.to_owned(),
+                                    app: app.clone(),
+                                    window_title: window_title.clone(),
+                                    text_cut,
+                                });
+                            }
                         }
                     }
                 }
@@ -300,8 +297,8 @@ mod tests {
                 next_offset: Some(u32::MAX),
             },
             ReadRest::Text {
-                before: true,
-                after: true,
+                before: false,
+                after: false,
             },
         ];
         let mut largest = 0;
