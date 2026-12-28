@@ -328,6 +328,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "iana-time-zone",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
