@@ -14,6 +14,10 @@ struct TranscriptDetailView: View {
     @FocusState private var backFocused: Bool
     @FocusState private var playFocused: Bool
     @State private var focus = FollowFocus()
+    @FocusState private var textFocused: Bool
+    @State private var metrics = ScrollMetrics()
+    /// Where the last animated scroll key is sending the text, while it is on its way.
+    @State private var keyTarget: TranscriptKey.KeyTarget?
 
     private struct LoadKey: Hashable {
         let ref: TranscriptRef
@@ -137,8 +141,18 @@ struct TranscriptDetailView: View {
             .scrollTargetLayout()
         }
         .scrollPosition($position, anchor: .top)
-        .onScrollPhaseChange { _, phase in
+        .onScrollGeometryChange(for: ScrollMetrics.self) { geometry in
+            ScrollMetrics(
+                contentOffsetY: geometry.contentOffset.y, containerHeight: geometry.containerSize.height,
+                contentHeight: geometry.contentSize.height)
+        } action: { _, new in
+            metrics = new
+            keyTarget = TranscriptKey.pending(keyTarget: keyTarget, metrics: new)
+        }
+        .onScrollPhaseChange { old, phase in
+            if TranscriptKey.clearsTarget(from: old, to: phase) { keyTarget = nil }
             if FollowScroll.isUserScroll(phase) {
+                keyTarget = nil
                 scroll.userScrolled()
                 focus.userScrolled()
             }
@@ -146,6 +160,23 @@ struct TranscriptDetailView: View {
         .onChange(of: follow.playing.first) { _, first in
             guard scroll.following, let first else { return }
             show(first)
+        }
+        // Before the inset, so the key handler and tap leave "Back to playback" alone.
+        .focusable()
+        .focused($textFocused)
+        // Moving focus on a second click would drop a double-click's selection.
+        .simultaneousGesture(TapGesture().onEnded {
+            if TranscriptKey.tapFocuses(clickCount: TranscriptKey.clickCount(of: NSApp.currentEvent)) {
+                focus.textClicked()
+                textFocused = true
+            }
+        })
+        .onKeyPress(phases: [.down, .repeat]) { press in handleKey(press) }
+        .onAppear {
+            keyTarget = nil
+            if TranscriptKey.takesFocusOnLoad(playFocused: playFocused, backFocused: backFocused) {
+                textFocused = true
+            }
         }
         // The strip keeps its space while hidden, so following never changes the layout.
         .safeAreaInset(edge: .bottom) {
@@ -163,10 +194,51 @@ struct TranscriptDetailView: View {
     }
 
     private func show(_ ref: TranscriptRef) {
+        keyTarget = nil
         if reduceMotion {
             position.scrollTo(id: ref, anchor: .top)
         } else {
             withAnimation { position.scrollTo(id: ref, anchor: .top) }
+        }
+    }
+
+    private func handleKey(_ press: KeyPress) -> KeyPress.Result {
+        guard textFocused else { return .ignored }
+        let response = TranscriptKey.response(
+            to: press.key, modifiers: press.modifiers, isRepeat: press.phase == .repeat,
+            metrics: metrics, from: TranscriptKey.origin(keyTarget: keyTarget, metrics: metrics),
+            canPlay: playback.map { !$0.foundNoAudio } ?? false,
+            preparing: playback?.state == .preparing, reduceMotion: reduceMotion)
+        switch response {
+        case .ignore:
+            return .ignored
+        case .swallow:
+            return .handled
+        case .playPause:
+            playback?.togglePlaying()
+            return .handled
+        case .scroll(let y, let animated):
+            startKeyScroll(response, animated: animated) {
+                position.scrollTo(y: y)
+            }
+            return .handled
+        case .edge(let edge, let animated):
+            startKeyScroll(response, animated: animated) {
+                position.scrollTo(edge: edge == .top ? .top : .bottom)
+            }
+            return .handled
+        }
+    }
+
+    /// A key scroll stops following, as a mouse scroll does.
+    private func startKeyScroll(_ response: TranscriptKey.Response, animated: Bool, _ move: () -> Void) {
+        keyTarget = TranscriptKey.keyTarget(after: response)
+        scroll.userScrolled()
+        focus.userScrolled()
+        if animated {
+            withAnimation { move() }
+        } else {
+            move()
         }
     }
 

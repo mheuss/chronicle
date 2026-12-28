@@ -402,8 +402,132 @@ struct FollowFocus: Equatable {
     /// The button shows again, so focus may stay on it.
     mutating func userScrolled() { waiting = false }
 
+    /// The text took focus by click, so a waiting focus move must not take it away.
+    mutating func textClicked() { waiting = false }
+
     private mutating func take() -> Bool {
         defer { waiting = false }
         return waiting
+    }
+}
+
+/// The transcript text's scroll position and sizes, in points. The offset counts
+/// from the top of the text.
+struct ScrollMetrics: Equatable {
+    var offset: CGFloat = 0
+    /// The scroll view's height without its insets.
+    var viewport: CGFloat = 0
+    /// A lazy list's content height is an estimate until every row is laid out.
+    var content: CGFloat = 0
+
+    var maxOffset: CGFloat { max(0, content - viewport) }
+}
+
+extension ScrollMetrics {
+    /// `ScrollGeometry`'s container height already leaves out the insets. With
+    /// no top inset, as in the Transcript window, its content offset starts at 0.
+    init(contentOffsetY: CGFloat, containerHeight: CGFloat, contentHeight: CGFloat) {
+        self.init(offset: contentOffsetY, viewport: containerHeight, content: contentHeight)
+    }
+}
+
+/// What a key does to the Transcript window's text while the text has focus.
+enum TranscriptKey {
+    static let step: CGFloat = 40
+    static let tolerance: CGFloat = 1
+
+    enum Response: Equatable {
+        case scroll(to: CGFloat, animated: Bool)
+        case edge(VerticalEdge, animated: Bool)
+        case playPause
+        /// The text takes the key, but nothing happens.
+        case swallow
+        /// The key goes on to others.
+        case ignore
+    }
+
+    static func response(
+        to key: KeyEquivalent, modifiers: EventModifiers, isRepeat: Bool,
+        metrics: ScrollMetrics, from: CGFloat, canPlay: Bool, preparing: Bool, reduceMotion: Bool
+    ) -> Response {
+        // Page keys, Home and End carry .function, and arrows carry .numericPad too.
+        guard modifiers.intersection([.shift, .command, .option, .control]).isEmpty else { return .ignore }
+        let page = max(step, metrics.viewport - step)
+        let animates = !reduceMotion
+        switch key {
+        case .pageDown: return move(from: from, to: from + page, animated: animates, metrics)
+        case .pageUp: return move(from: from, to: from - page, animated: animates, metrics)
+        case .downArrow: return move(from: from, to: from + step, animated: false, metrics)
+        case .upArrow: return move(from: from, to: from - step, animated: false, metrics)
+        case .home: return from <= tolerance ? .ignore : .edge(.top, animated: animates)
+        case .end: return from >= metrics.maxOffset - tolerance ? .ignore : .edge(.bottom, animated: animates)
+        case .space:
+            guard canPlay else { return .ignore }
+            return isRepeat || preparing ? .swallow : .playPause
+        default: return .ignore
+        }
+    }
+
+    /// `.bottom` follows the content's current end, which a lazy list can move.
+    enum KeyTarget: Equatable {
+        case offset(CGFloat)
+        case top
+        case bottom
+    }
+
+    /// Where the next key starts: the last key's target while the text is
+    /// still on its way there, else where the text is.
+    static func origin(keyTarget: KeyTarget?, metrics: ScrollMetrics) -> CGFloat {
+        let y: CGFloat = switch keyTarget {
+        case .offset(let y): y
+        case .top: 0
+        case .bottom: metrics.maxOffset
+        case nil: metrics.offset
+        }
+        return min(max(0, y), metrics.maxOffset)
+    }
+
+    /// The key target to keep after a geometry change. Nil once the text is there.
+    static func pending(keyTarget: KeyTarget?, metrics: ScrollMetrics) -> KeyTarget? {
+        guard let keyTarget else { return nil }
+        let arrived = abs(metrics.offset - origin(keyTarget: keyTarget, metrics: metrics)) <= tolerance
+        return arrived ? nil : keyTarget
+    }
+
+    /// The key target an animated scroll sets. Nil for every other answer: a
+    /// scroll without animation lands at once, so nothing is on its way.
+    static func keyTarget(after response: Response) -> KeyTarget? {
+        switch response {
+        case .scroll(let y, true): .offset(y)
+        case .edge(.top, true): .top
+        case .edge(.bottom, true): .bottom
+        case .scroll(_, false), .edge(_, false), .playPause, .swallow, .ignore: nil
+        }
+    }
+
+    static func clearsTarget(from old: ScrollPhase, to new: ScrollPhase) -> Bool {
+        old == .animating && new == .idle
+    }
+
+    static func takesFocusOnLoad(playFocused: Bool, backFocused: Bool) -> Bool {
+        !playFocused && !backFocused
+    }
+
+    /// A later click in a double or triple click leaves focus where it is. A
+    /// missing click count counts as a first click.
+    static func tapFocuses(clickCount: Int?) -> Bool {
+        (clickCount ?? 1) <= 1
+    }
+
+    /// The click count of a left mouse click, or nil for any other event.
+    /// NSEvent defines a click count only for mouse down, up and drag events.
+    static func clickCount(of event: NSEvent?) -> Int? {
+        guard let event, [.leftMouseDown, .leftMouseUp].contains(event.type) else { return nil }
+        return event.clickCount
+    }
+
+    private static func move(from: CGFloat, to target: CGFloat, animated: Bool, _ metrics: ScrollMetrics) -> Response {
+        let clamped = min(max(0, target), metrics.maxOffset)
+        return abs(clamped - from) <= tolerance ? .ignore : .scroll(to: clamped, animated: animated)
     }
 }

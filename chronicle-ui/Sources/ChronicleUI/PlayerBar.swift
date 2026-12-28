@@ -10,7 +10,7 @@ struct PlayerBar: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button {
-                    controller.isPlaying ? controller.pause() : controller.continuePlaying()
+                    controller.togglePlaying()
                 } label: {
                     Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                 }

@@ -433,6 +433,282 @@ struct TranscriptFollowBlockTests {
         #expect(!now)
         #expect(!whenReady)
     }
+
+    @Test func aClickInTheTextCancelsAWaitingFocusMove() {
+        var focus = FollowFocus()
+        let now = focus.resumed(backFocused: true, preparing: true)
+        focus.textClicked()
+        let whenReady = focus.preparingEnded()
+        #expect(!now)
+        #expect(!whenReady)
+    }
+}
+
+@Suite("Transcript scroll metrics", .watchdog)
+struct ScrollMetricsTests {
+    /// Numbers a Transcript window logged at the end of its text. Its bottom
+    /// inset was 48 pt, and the container height already left it out.
+    @Test func theLoggedEndIsTheMaximumOffset() {
+        let m = ScrollMetrics(contentOffsetY: 212, containerHeight: 287, contentHeight: 499)
+        #expect(m == ScrollMetrics(offset: 212, viewport: 287, content: 499))
+        #expect(m.maxOffset == m.offset)
+    }
+
+    @Test func theLoggedTopIsZero() {
+        let m = ScrollMetrics(contentOffsetY: 0, containerHeight: 287, contentHeight: 499)
+        #expect(m.offset == 0)
+    }
+
+    @Test func maxOffsetNeverGoesBelowZero() {
+        #expect(ScrollMetrics(offset: 0, viewport: 300, content: 100).maxOffset == 0)
+        #expect(ScrollMetrics(offset: 0, viewport: 200, content: 1200).maxOffset == 1000)
+    }
+}
+
+@Suite("Transcript keys", .watchdog)
+struct TranscriptKeyTests {
+    /// The text is 1,200 pt tall in a 200 pt viewport, so the largest offset is 1,000.
+    static let metrics = ScrollMetrics(offset: 500, viewport: 200, content: 1200)
+
+    static func respond(
+        _ key: KeyEquivalent, from: CGFloat = 500, modifiers: EventModifiers = [],
+        isRepeat: Bool = false, metrics: ScrollMetrics = metrics,
+        canPlay: Bool = true, preparing: Bool = false, reduceMotion: Bool = false
+    ) -> TranscriptKey.Response {
+        TranscriptKey.response(
+            to: key, modifiers: modifiers, isRepeat: isRepeat, metrics: metrics,
+            from: from, canPlay: canPlay, preparing: preparing, reduceMotion: reduceMotion)
+    }
+
+    @Test func pageDownMovesAViewportLessOneStep() {
+        #expect(Self.respond(.pageDown) == .scroll(to: 660, animated: true))
+    }
+
+    @Test func pageUpMovesBackTheSameAmount() {
+        #expect(Self.respond(.pageUp) == .scroll(to: 340, animated: true))
+    }
+
+    @Test func theArrowsMoveOneStepWithoutAnimation() {
+        #expect(Self.respond(.downArrow) == .scroll(to: 540, animated: false))
+        #expect(Self.respond(.upArrow) == .scroll(to: 460, animated: false))
+    }
+
+    @Test func targetsStayInsideTheText() {
+        #expect(Self.respond(.pageDown, from: 950) == .scroll(to: 1000, animated: true))
+        #expect(Self.respond(.pageUp, from: 50) == .scroll(to: 0, animated: true))
+    }
+
+    @Test func aViewportShorterThanTwoStepsStillPagesOneStep() {
+        let short = ScrollMetrics(offset: 500, viewport: 30, content: 1200)
+        #expect(Self.respond(.pageDown, metrics: short) == .scroll(to: 540, animated: true))
+        #expect(Self.respond(.pageUp, metrics: short) == .scroll(to: 460, animated: true))
+    }
+
+    @Test("a key that cannot move the text is ignored", arguments: [
+        (KeyEquivalent.downArrow, CGFloat(1000)), (.pageDown, 1000), (.upArrow, 0), (.pageUp, 0),
+        (.downArrow, 999.5), (.upArrow, 0.5),
+    ])
+    func aKeyThatCannotMoveTheTextIsIgnored(key: KeyEquivalent, from: CGFloat) {
+        #expect(Self.respond(key, from: from) == .ignore)
+    }
+
+    @Test func homeAndEndGoToTheEdges() {
+        #expect(Self.respond(.home) == .edge(.top, animated: true))
+        #expect(Self.respond(.end) == .edge(.bottom, animated: true))
+        #expect(Self.respond(.home, from: 1000) == .edge(.top, animated: true))
+        #expect(Self.respond(.end, from: 0) == .edge(.bottom, animated: true))
+    }
+
+    @Test func aMoveJustPastTheToleranceStillScrolls() {
+        #expect(Self.respond(.downArrow, from: 998) == .scroll(to: 1000, animated: false))
+        #expect(Self.respond(.upArrow, from: 2) == .scroll(to: 0, animated: false))
+        #expect(Self.respond(.home, from: 2) == .edge(.top, animated: true))
+        #expect(Self.respond(.end, from: 998) == .edge(.bottom, animated: true))
+    }
+
+    @Test func homeAtTheTopAndEndAtTheBottomAreIgnored() {
+        #expect(Self.respond(.home, from: 0.5) == .ignore)
+        #expect(Self.respond(.end, from: 999.5) == .ignore)
+    }
+
+    @Test func theFunctionAndNumericPadFlagsStillScroll() {
+        #expect(Self.respond(.pageDown, modifiers: .function) == .scroll(to: 660, animated: true))
+        #expect(Self.respond(.downArrow, modifiers: [.function, .numericPad]) == .scroll(to: 540, animated: false))
+        #expect(Self.respond(.end, modifiers: .function) == .edge(.bottom, animated: true))
+    }
+
+    @Test("a held modifier passes the key on", arguments: [
+        EventModifiers.shift, .command, .option, .control,
+    ])
+    func aHeldModifierPassesTheKeyOn(modifier: EventModifiers) {
+        #expect(Self.respond(.downArrow, modifiers: modifier) == .ignore)
+        #expect(Self.respond(.pageDown, modifiers: [modifier, .function]) == .ignore)
+        #expect(Self.respond(.space, modifiers: modifier) == .ignore)
+    }
+
+    @Test func spacePlaysOrPausesWhenAudioCanPlay() {
+        #expect(Self.respond(.space) == .playPause)
+    }
+
+    @Test func aHeldSpaceIsSwallowed() {
+        #expect(Self.respond(.space, isRepeat: true) == .swallow)
+    }
+
+    @Test func spaceWhilePreparingIsSwallowed() {
+        #expect(Self.respond(.space, preparing: true) == .swallow)
+    }
+
+    @Test func spaceWithNoAudioPassesOnHeldOrNot() {
+        #expect(Self.respond(.space, canPlay: false) == .ignore)
+        #expect(Self.respond(.space, isRepeat: true, canPlay: false) == .ignore)
+        #expect(Self.respond(.space, canPlay: false, preparing: true) == .ignore)
+    }
+
+    @Test func originUsesThePendingTarget() {
+        #expect(TranscriptKey.origin(keyTarget: .offset(700), metrics: Self.metrics) == 700)
+    }
+
+    @Test func originFallsBackToTheOffset() {
+        #expect(TranscriptKey.origin(keyTarget: nil, metrics: Self.metrics) == 500)
+    }
+
+    @Test func originClampsATargetPastASmallerEnd() {
+        #expect(TranscriptKey.origin(keyTarget: .offset(1100), metrics: Self.metrics) == 1000)
+    }
+
+    @Test func originResolvesEdgesAgainstTheCurrentEnd() {
+        let grown = ScrollMetrics(offset: 1000, viewport: 200, content: 1400)
+        #expect(TranscriptKey.origin(keyTarget: .top, metrics: Self.metrics) == 0)
+        #expect(TranscriptKey.origin(keyTarget: .bottom, metrics: Self.metrics) == 1000)
+        #expect(TranscriptKey.origin(keyTarget: .bottom, metrics: grown) == 1200)
+    }
+
+    @Test func pendingClearsOnceTheOffsetArrives() {
+        let atBottom = ScrollMetrics(offset: 999.5, viewport: 200, content: 1200)
+        #expect(TranscriptKey.pending(keyTarget: .offset(500.5), metrics: Self.metrics) == nil)
+        #expect(TranscriptKey.pending(keyTarget: .bottom, metrics: atBottom) == nil)
+        #expect(TranscriptKey.pending(keyTarget: .offset(1100), metrics: atBottom) == nil)
+    }
+
+    @Test func pendingKeepsATargetNotYetReached() {
+        #expect(TranscriptKey.pending(keyTarget: .offset(700), metrics: Self.metrics) == .offset(700))
+        #expect(TranscriptKey.pending(keyTarget: .bottom, metrics: Self.metrics) == .bottom)
+        #expect(TranscriptKey.pending(keyTarget: .top, metrics: Self.metrics) == .top)
+        #expect(TranscriptKey.pending(keyTarget: nil, metrics: Self.metrics) == nil)
+    }
+
+    @Test func eachAnswerSetsTheNextKeyTarget() {
+        #expect(TranscriptKey.keyTarget(after: .scroll(to: 660, animated: true)) == .offset(660))
+        #expect(TranscriptKey.keyTarget(after: .edge(.top, animated: true)) == .top)
+        #expect(TranscriptKey.keyTarget(after: .edge(.bottom, animated: true)) == .bottom)
+        #expect(TranscriptKey.keyTarget(after: .playPause) == nil)
+        #expect(TranscriptKey.keyTarget(after: .swallow) == nil)
+        #expect(TranscriptKey.keyTarget(after: .ignore) == nil)
+    }
+
+    @Test func reduceMotionTurnsOffEveryAnimationAndSetsNoTarget() {
+        let answers = [
+            Self.respond(.pageDown, reduceMotion: true), Self.respond(.pageUp, reduceMotion: true),
+            Self.respond(.home, reduceMotion: true), Self.respond(.end, reduceMotion: true),
+        ]
+        #expect(answers == [
+            .scroll(to: 660, animated: false), .scroll(to: 340, animated: false),
+            .edge(.top, animated: false), .edge(.bottom, animated: false),
+        ])
+        #expect(answers.map { TranscriptKey.keyTarget(after: $0) } == [nil, nil, nil, nil])
+    }
+
+    @Test func anAnswerWithoutAnimationSetsNoTarget() {
+        #expect(TranscriptKey.keyTarget(after: .scroll(to: 540, animated: false)) == nil)
+        #expect(TranscriptKey.keyTarget(after: .edge(.top, animated: false)) == nil)
+        #expect(TranscriptKey.keyTarget(after: .edge(.bottom, animated: false)) == nil)
+    }
+
+    @Test("only the end of an animation clears the key target", arguments: [
+        (ScrollPhase.animating, ScrollPhase.idle, true), (.idle, .animating, false),
+        (.animating, .animating, false), (.decelerating, .idle, false), (.idle, .idle, false),
+        (.animating, .interacting, false), (.animating, .decelerating, false),
+    ])
+    func onlyTheEndOfAnAnimationClearsTheKeyTarget(old: ScrollPhase, new: ScrollPhase, clears: Bool) {
+        let result = TranscriptKey.clearsTarget(from: old, to: new)
+        if clears { #expect(result) } else { #expect(!result) }
+    }
+
+    @Test func endThenUpStartsFromTheBottom() {
+        let target = TranscriptKey.keyTarget(after: Self.respond(.end))
+        let midway = ScrollMetrics(offset: 600, viewport: 200, content: 1200)
+        let kept = TranscriptKey.pending(keyTarget: target, metrics: midway)
+        let from = TranscriptKey.origin(keyTarget: kept, metrics: midway)
+        #expect(Self.respond(.upArrow, from: from, metrics: midway) == .scroll(to: 960, animated: false))
+    }
+
+    @Test func atTheLoggedEndPageDownIsIgnoredAndUpMovesAtOnce() {
+        let end = ScrollMetrics(contentOffsetY: 212, containerHeight: 287, contentHeight: 499)
+        let fromEnd = TranscriptKey.origin(keyTarget: .bottom, metrics: end)
+        #expect(Self.respond(.pageDown, from: end.offset, metrics: end) == .ignore)
+        #expect(Self.respond(.upArrow, from: fromEnd, metrics: end) == .scroll(to: 172, animated: false))
+    }
+
+    @Test func endWhileTheContentGrowsKeepsGoingToTheNewEnd() {
+        let target = TranscriptKey.keyTarget(after: Self.respond(.end))
+        let grown = ScrollMetrics(offset: 1000, viewport: 200, content: 1400)
+        let kept = TranscriptKey.pending(keyTarget: target, metrics: grown)
+        let from = TranscriptKey.origin(keyTarget: kept, metrics: grown)
+        #expect(kept == .bottom)
+        #expect(Self.respond(.downArrow, from: from, metrics: grown) == .ignore)
+        #expect(Self.respond(.upArrow, from: from, metrics: grown) == .scroll(to: 1160, animated: false))
+    }
+
+    @Test func pageDownThenHomeGoesToTheTop() {
+        let target = TranscriptKey.keyTarget(after: Self.respond(.pageDown, from: 0))
+        let barelyMoved = ScrollMetrics(offset: 0.5, viewport: 200, content: 1200)
+        let kept = TranscriptKey.pending(keyTarget: target, metrics: barelyMoved)
+        let from = TranscriptKey.origin(keyTarget: kept, metrics: barelyMoved)
+        #expect(Self.respond(.home, from: from, metrics: barelyMoved) == .edge(.top, animated: true))
+    }
+
+    @Test func twoQuickPageDownsMoveTwoPages() {
+        let target = TranscriptKey.keyTarget(after: Self.respond(.pageDown, from: 0))
+        let barelyMoved = ScrollMetrics(offset: 20, viewport: 200, content: 1200)
+        let kept = TranscriptKey.pending(keyTarget: target, metrics: barelyMoved)
+        let from = TranscriptKey.origin(keyTarget: kept, metrics: barelyMoved)
+        #expect(Self.respond(.pageDown, from: from, metrics: barelyMoved) == .scroll(to: 320, animated: true))
+    }
+
+    @Test("only the first click of a run focuses the text", arguments: [
+        (Int?.none, true), (1, true), (2, false), (3, false),
+    ])
+    func onlyTheFirstClickFocusesTheText(clickCount: Int?, focuses: Bool) {
+        let result = TranscriptKey.tapFocuses(clickCount: clickCount)
+        if focuses { #expect(result) } else { #expect(!result) }
+    }
+
+    @Test func onlyAMouseClickHasAClickCount() throws {
+        let click = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 2, pressure: 0))
+        let key = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+        #expect(TranscriptKey.clickCount(of: click) == 2)
+        #expect(TranscriptKey.clickCount(of: key) == nil)
+        #expect(TranscriptKey.clickCount(of: nil) == nil)
+    }
+
+    @Test("the text takes focus on load only when no button has it", arguments: [
+        (false, false, true), (true, false, false), (false, true, false), (true, true, false),
+    ])
+    func theTextTakesFocusOnLoadOnlyWhenNoButtonHasIt(play: Bool, back: Bool, takes: Bool) {
+        let result = TranscriptKey.takesFocusOnLoad(playFocused: play, backFocused: back)
+        if takes { #expect(result) } else { #expect(!result) }
+    }
+
+    @Test("other keys pass on", arguments: [
+        KeyEquivalent.leftArrow, .rightArrow, .tab, .return, "a",
+    ])
+    func otherKeysPassOn(key: KeyEquivalent) {
+        #expect(Self.respond(key) == .ignore)
+    }
 }
 
 @MainActor
