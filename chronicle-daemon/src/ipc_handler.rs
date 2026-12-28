@@ -6,9 +6,15 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use chronicle_capture::{EngineState, EngineStatusProbe};
 use chronicle_ipc::{
-    AudioStats, CaptureStats, MicState, OcrStats, Request, RequestHandler, Response, StatusData,
-    StorageStats,
+    AssistantLimitsWire, AssistantName, AssistantToken, AudioStats, CaptureStats, ErrorCode,
+    MicState, OcrStats, Request, RequestHandler, Response, StatusData, StorageStats,
 };
+use chronicle_storage::assistants::AssistantRow;
+
+use crate::assist::layer::Layer;
+use crate::assist::registry::{Entry, Limits, Registry};
+use crate::assist::socket::AssistSocket;
+use crate::assist::token::{Name, Token};
 use tokio::sync::mpsc;
 
 use crate::capture_supervisor::CapturePhase;
@@ -172,6 +178,159 @@ impl Default for RequestLogs {
     }
 }
 
+const MAX_ASSISTANTS: usize = 16;
+/// How many days back an assistant with an age limit may read.
+const MAX_AGE_DAYS: std::ops::RangeInclusive<u32> = 1..=3_650;
+
+/// The parts the assistant requests use.
+pub(crate) struct Assistants {
+    registry: Arc<Registry>,
+    socket: Arc<tokio::sync::Mutex<AssistSocket>>,
+    layer: Arc<Layer>,
+    /// One limiter for each failure that the app's list and read-log requests
+    /// can repeat without a user action (ADR-029).
+    reopen_log: crate::limited_log::LimitedLog,
+    load_log: crate::limited_log::LimitedLog,
+    read_log_log: crate::limited_log::LimitedLog,
+}
+
+/// Runs one async request to its end from the sync `handle`.
+fn block_on(work: impl std::future::Future<Output = Response>) -> Response {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(work))
+}
+
+/// An error reply with a fixed message. No message names an assistant.
+fn assistant_error(code: ErrorCode) -> Response {
+    let message = match code {
+        ErrorCode::NoSource => "an assistant needs screen text, transcripts or both",
+        ErrorCode::BadLimits => "max_age_days must be from 1 to 3650, or null",
+        ErrorCode::BadName => {
+            "a name needs 1 to 64 characters and no control, format, line or paragraph separator characters"
+        }
+        ErrorCode::NameTaken => "an assistant on the list already has this name",
+        ErrorCode::TooManyAssistants => "the list already holds 16 assistants",
+        ErrorCode::UnknownAssistant => "no assistant on the list has this id",
+        ErrorCode::AssistSocketFailed => {
+            "assist.sock did not open, or the daemon is stopping, so nothing was added"
+        }
+        ErrorCode::AssistantsUnavailable => "the assistant list did not load",
+        _ => "the assistant request failed",
+    };
+    Response::Error {
+        ok: false,
+        code,
+        message: message.to_string(),
+    }
+}
+
+/// The limits an add or a change sends, checked.
+fn checked_limits(wire: AssistantLimitsWire) -> Result<Limits, ErrorCode> {
+    if let Some(days) = wire.max_age_days
+        && !MAX_AGE_DAYS.contains(&days)
+    {
+        return Err(ErrorCode::BadLimits);
+    }
+    if !wire.screen && !wire.audio {
+        return Err(ErrorCode::NoSource);
+    }
+    Ok(Limits {
+        max_age_days: wire.max_age_days,
+        screen: wire.screen,
+        audio: wire.audio,
+        allow_locked: wire.allow_locked,
+    })
+}
+
+/// Lower-cased, upper-cased, then lower-cased again, so "Straße", "STRASSE"
+/// and "STRAẞE" match. It is not Unicode normalization.
+fn fold_case(name: &str) -> String {
+    name.to_lowercase().to_uppercase().to_lowercase()
+}
+
+fn wire_limits(limits: Limits) -> AssistantLimitsWire {
+    AssistantLimitsWire {
+        max_age_days: limits.max_age_days,
+        screen: limits.screen,
+        audio: limits.audio,
+        allow_locked: limits.allow_locked,
+    }
+}
+
+/// The reply for a save that didn't happen, or `None` when it did.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "one line per failed save of a user assistant command"
+)]
+fn unsaved(saved: chronicle_storage::Result<bool>, id: i64, what: &str) -> Option<Response> {
+    match saved {
+        Ok(true) => None,
+        Ok(false) => Some(assistant_error(ErrorCode::UnknownAssistant)),
+        Err(e) => {
+            let why = e.for_log();
+            log::warn!("assistant {id} was not {what}: {why}");
+            Some(assistant_error(ErrorCode::InvalidRequest))
+        }
+    }
+}
+
+/// Changes the map row of assistant `id`. Call it after the save.
+fn publish_row(
+    registry: &Registry,
+    held: &tokio::sync::MutexGuard<'_, ()>,
+    id: i64,
+    change: impl FnOnce(&mut AssistantRow),
+) {
+    registry.publish(held, |map| {
+        if let Some(entry) = map.values_mut().find(|e| e.row.id == id) {
+            change(&mut entry.row);
+        }
+    });
+}
+
+/// Log the recovery line a failed reopen owes, once the socket is open.
+fn note_open(a: &Assistants, socket: &AssistSocket) {
+    if socket.is_open() {
+        a.reopen_log
+            .recovered(format_args!("assist.sock opened on a later try"));
+    }
+}
+
+/// Whether `assist.sock` is open, after one more try to open it when the list
+/// isn't empty and the socket isn't open. It holds the write lock for the try.
+async fn reopen_socket(a: &Assistants) -> bool {
+    let held = a.registry.write().await;
+    let mut socket = a.socket.lock().await;
+    if a.registry.list_len() > 0
+        && !socket.is_open()
+        && let Err(e) = socket.sync().await
+    {
+        let (step, why) = crate::assist::socket::failed_step(&e);
+        a.reopen_log.failed(
+            log::Level::Warn,
+            format_args!("assist.sock did not open on a later try ({step} failed): {why}"),
+        );
+    }
+    note_open(a, &socket);
+    let open = socket.is_open();
+    drop(socket);
+    drop(held);
+    open
+}
+
+fn read_entry(e: chronicle_storage::assistants::ReadLogEntry) -> chronicle_ipc::AssistantReadEntry {
+    chronicle_ipc::AssistantReadEntry {
+        id: e.id,
+        assistant_id: e.assistant_id,
+        at_ms: e.at_ms,
+        tool: e.tool,
+        query: e.query.map(chronicle_ipc::ReadQuery::new),
+        result_count: e.result_count,
+        from_ms: e.from_ms,
+        to_ms: e.to_ms,
+        tokens: e.tokens,
+    }
+}
+
 /// Daemon-side request handler.
 pub struct DaemonHandler {
     started_at: Instant,
@@ -226,6 +385,8 @@ pub struct DaemonHandler {
     request_logs: RequestLogs,
     /// Held while the retention setting changes and `storage_status` follows.
     retention_lock: Arc<tokio::sync::Mutex<()>>,
+    /// `None` until `with_assistants` runs.
+    assistants: Option<Assistants>,
 }
 
 fn decode_for_playback(path: &std::path::Path) -> Result<Vec<f32>, String> {
@@ -708,6 +869,347 @@ impl DaemonHandler {
         }
     }
 
+    /// The assistant parts, while the list is loaded. Per design section 1.3,
+    /// every assistant request gets an error while it isn't.
+    fn loaded_assistants(&self) -> Result<&Assistants, ErrorCode> {
+        let Some(a) = self.assistants.as_ref() else {
+            return Err(ErrorCode::InvalidRequest);
+        };
+        // `loaded` only turns true, and only under the write lock, so a
+        // request that passes here finds the list loaded once it takes the lock.
+        if !a.registry.is_loaded() {
+            return Err(ErrorCode::AssistantsUnavailable);
+        }
+        Ok(a)
+    }
+
+    /// Per design section 2.2: save, publish, release, answer. The first add
+    /// opens the socket before it saves. So a socket that can't open leaves
+    /// nothing stored, and no stored assistant is left without its token.
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "at most two lines per user assistant add"
+    )]
+    async fn add_assistant(&self, name: AssistantName, limits: AssistantLimitsWire) -> Response {
+        let a = match self.loaded_assistants() {
+            Ok(a) => a,
+            Err(code) => return assistant_error(code),
+        };
+        let Ok(name) = Name::parse(name.as_str()) else {
+            return assistant_error(ErrorCode::BadName);
+        };
+        let limits = match checked_limits(limits) {
+            Ok(limits) => limits,
+            Err(code) => return assistant_error(code),
+        };
+        let held = a.registry.write().await;
+        let folded = fold_case(name.as_str());
+        if a.registry
+            .listed()
+            .iter()
+            .any(|e| fold_case(&e.row.name) == folded)
+        {
+            return assistant_error(ErrorCode::NameTaken);
+        }
+        let on_list = a.registry.list_len();
+        if on_list >= MAX_ASSISTANTS {
+            return assistant_error(ErrorCode::TooManyAssistants);
+        }
+        let first = on_list == 0;
+        {
+            let mut socket = a.socket.lock().await;
+            // A cancel that lands after this check can still let the add be
+            // saved and answered ok. The user can remove it later.
+            if socket.stopping() {
+                log::info!("the daemon is stopping, so no assistant is added");
+                return assistant_error(ErrorCode::AssistSocketFailed);
+            }
+            if first && let Err(e) = socket.open().await {
+                let (step, why) = crate::assist::socket::failed_step(&e);
+                log::warn!(
+                    "assist.sock did not open ({step} failed), so no assistant is added: {why}"
+                );
+                return assistant_error(ErrorCode::AssistSocketFailed);
+            }
+        }
+        let token = Token::generate();
+        let hash = token.hash();
+        let now = a.registry.clock().now_ms();
+        let storage = a.registry.storage();
+        let id = match storage
+            .insert_assistant(
+                name.as_str(),
+                hash.0,
+                now,
+                limits.max_age_days,
+                limits.screen,
+                limits.audio,
+                limits.allow_locked,
+            )
+            .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                let why = e.for_log();
+                log::warn!("an assistant was not added: {why}");
+                if first {
+                    a.socket.lock().await.shutdown().await;
+                }
+                return assistant_error(ErrorCode::InvalidRequest);
+            }
+        };
+        let row = AssistantRow {
+            id,
+            name: name.as_str().to_owned(),
+            token_hash: hash.0,
+            added_at_ms: now,
+            renewed_at_ms: None,
+            last_used_at_ms: None,
+            removed_at_ms: None,
+            max_age_days: limits.max_age_days,
+            screen: limits.screen,
+            audio: limits.audio,
+            allow_locked: limits.allow_locked,
+        };
+        let day_start_ms = a.registry.clock().day_start_ms(now);
+        a.registry.publish(&held, |map| {
+            map.insert(
+                hash,
+                Entry {
+                    row,
+                    day_start_ms,
+                    tokens_today: 0,
+                },
+            );
+        });
+        let mut socket = a.socket.lock().await;
+        if !first && let Err(e) = socket.sync().await {
+            a.reopen_log.count();
+            let (step, why) = crate::assist::socket::failed_step(&e);
+            log::warn!(
+                "assist.sock did not open after assistant {id} was added ({step} failed): {why}"
+            );
+        }
+        note_open(a, &socket);
+        let socket_path_too_long = socket.path_too_long();
+        drop(socket);
+        drop(held);
+        log::info!("assistant {id} added");
+        Response::AssistantAdded {
+            ok: true,
+            id,
+            token: AssistantToken::new(token.as_str()),
+            socket_path_too_long,
+        }
+    }
+
+    /// Per design section 2.4, a change never renews.
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "one line per user assistant change"
+    )]
+    async fn change_assistant(&self, id: i64, limits: AssistantLimitsWire) -> Response {
+        let a = match self.loaded_assistants() {
+            Ok(a) => a,
+            Err(code) => return assistant_error(code),
+        };
+        let limits = match checked_limits(limits) {
+            Ok(limits) => limits,
+            Err(code) => return assistant_error(code),
+        };
+        let held = a.registry.write().await;
+        if !a.registry.by_id(id).is_some_and(|e| e.on_list()) {
+            return assistant_error(ErrorCode::UnknownAssistant);
+        }
+        let Limits {
+            max_age_days,
+            screen,
+            audio,
+            allow_locked,
+        } = limits;
+        let storage = a.registry.storage();
+        let saved = storage
+            .set_assistant_limits(id, max_age_days, screen, audio, allow_locked)
+            .await;
+        if let Some(reply) = unsaved(saved, id, "changed") {
+            return reply;
+        }
+        publish_row(&a.registry, &held, id, |row| {
+            row.max_age_days = max_age_days;
+            row.screen = screen;
+            row.audio = audio;
+            row.allow_locked = allow_locked;
+        });
+        drop(held);
+        log::info!("assistant {id} limits changed");
+        Response::AssistantLimitsStored {
+            ok: true,
+            limits: wire_limits(limits),
+        }
+    }
+
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "one line per user assistant renewal"
+    )]
+    async fn renew_assistant(&self, id: i64) -> Response {
+        let a = match self.loaded_assistants() {
+            Ok(a) => a,
+            Err(code) => return assistant_error(code),
+        };
+        let held = a.registry.write().await;
+        if !a.registry.by_id(id).is_some_and(|e| e.on_list()) {
+            return assistant_error(ErrorCode::UnknownAssistant);
+        }
+        let now = a.registry.clock().now_ms();
+        let saved = a.registry.storage().renew_assistant(id, now).await;
+        if let Some(reply) = unsaved(saved, id, "renewed") {
+            return reply;
+        }
+        publish_row(&a.registry, &held, id, |row| row.renewed_at_ms = Some(now));
+        let expires_at_ms = a.registry.by_id(id).map(|e| e.expires_at_ms());
+        drop(held);
+        let Some(expires_at_ms) = expires_at_ms else {
+            return assistant_error(ErrorCode::UnknownAssistant);
+        };
+        log::info!("assistant {id} renewed");
+        Response::AssistantRenewed {
+            ok: true,
+            expires_at_ms,
+        }
+    }
+
+    /// The map keeps a removed assistant, so its token gets `removed`.
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "at most two lines per user assistant removal"
+    )]
+    async fn remove_assistant(&self, id: i64) -> Response {
+        let a = match self.loaded_assistants() {
+            Ok(a) => a,
+            Err(code) => return assistant_error(code),
+        };
+        let held = a.registry.write().await;
+        if !a.registry.by_id(id).is_some_and(|e| e.on_list()) {
+            return assistant_error(ErrorCode::UnknownAssistant);
+        }
+        let now = a.registry.clock().now_ms();
+        let saved = a.registry.storage().remove_assistant(id, now).await;
+        if let Some(reply) = unsaved(saved, id, "removed") {
+            return reply;
+        }
+        publish_row(&a.registry, &held, id, |row| row.removed_at_ms = Some(now));
+        let mut socket = a.socket.lock().await;
+        socket.close_assistant(id);
+        let synced = socket.sync().await;
+        note_open(a, &socket);
+        drop(socket);
+        if let Err(e) = synced {
+            a.reopen_log.count();
+            let (step, why) = crate::assist::socket::failed_step(&e);
+            log::warn!(
+                "assist.sock did not open after assistant {id} was removed ({step} failed): {why}"
+            );
+        }
+        drop(held);
+        log::info!("assistant {id} removed");
+        Response::AssistantRemoved { ok: true }
+    }
+
+    /// Every assistant on the list, expired ones included. No token. Per
+    /// design section 1.3, it first loads a list that failed to load, then
+    /// tries to open a socket that should be open.
+    async fn list_assistants(&self) -> Response {
+        let Some(a) = self.assistants.as_ref() else {
+            return assistant_error(ErrorCode::InvalidRequest);
+        };
+        let held = a.registry.write().await;
+        if let Err(e) = a.registry.load_again(&held).await {
+            let why = e.for_log();
+            a.load_log.failed(
+                log::Level::Warn,
+                format_args!("the assistant list did not load on a later try: {why}"),
+            );
+            return assistant_error(ErrorCode::AssistantsUnavailable);
+        }
+        a.load_log
+            .recovered(format_args!("the assistant list loaded on a later try"));
+        drop(held);
+        let socket_open = reopen_socket(a).await;
+        let socket_path_too_long = a.socket.lock().await.path_too_long();
+        let now = a.registry.clock().now_ms();
+        let assistants = a
+            .registry
+            .listed()
+            .into_iter()
+            .map(|e| {
+                let expires_at_ms = e.expires_at_ms();
+                let expired = e.is_expired(now);
+                chronicle_ipc::AssistantInfo {
+                    id: e.row.id,
+                    limits: wire_limits(Limits::of(&e.row)),
+                    name: AssistantName::new(e.row.name),
+                    added_at_ms: e.row.added_at_ms,
+                    last_used_at_ms: e.row.last_used_at_ms,
+                    expires_at_ms,
+                    expired,
+                }
+            })
+            .collect();
+        Response::AssistantList {
+            ok: true,
+            assistants,
+            socket_open: Some(socket_open),
+            socket_path_too_long,
+        }
+    }
+
+    /// Storage clamps the page to 200 entries.
+    async fn read_log(
+        &self,
+        id: Option<i64>,
+        before: Option<chronicle_ipc::ReadCursor>,
+        limit: u32,
+    ) -> Response {
+        let a = match self.loaded_assistants() {
+            Ok(a) => a,
+            Err(code) => return assistant_error(code),
+        };
+        let before = before.map(|c| (c.at_ms, c.id));
+        match a.registry.storage().read_log_page(id, before, limit).await {
+            Ok(entries) => {
+                a.read_log_log
+                    .recovered(format_args!("the read log was read again"));
+                Response::AssistantReads {
+                    ok: true,
+                    entries: entries.into_iter().map(read_entry).collect(),
+                }
+            }
+            Err(e) => {
+                let why = e.for_log();
+                a.read_log_log.failed(
+                    log::Level::Warn,
+                    format_args!("the read log was not read: {why}"),
+                );
+                assistant_error(ErrorCode::InvalidRequest)
+            }
+        }
+    }
+
+    /// The layer's last reader, named from the map as it is now. None until a
+    /// read takes the slot, and again once that assistant is pruned.
+    fn assistant_reading(&self) -> Option<chronicle_ipc::AssistantReading> {
+        let a = self.assistants.as_ref()?;
+        let reader = a.layer.last_reader()?;
+        let entry = a.registry.by_id(reader.id)?;
+        Some(chronicle_ipc::AssistantReading {
+            id: reader.id,
+            name: AssistantName::new(entry.row.name),
+            last_read_at_ms: reader.ended_at_ms,
+            reading: reader.reading,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         counters: Arc<PipelineCounters>,
@@ -747,6 +1249,7 @@ impl DaemonHandler {
             ui_refresh: UiRefresh::new(),
             request_logs: RequestLogs::default(),
             retention_lock: Arc::new(tokio::sync::Mutex::new(())),
+            assistants: None,
         }
     }
 
@@ -775,6 +1278,25 @@ impl DaemonHandler {
 
     pub fn with_capture_phase(mut self, phase: Arc<AtomicU8>) -> Self {
         self.capture_phase = phase;
+        self
+    }
+
+    /// Serve the assistant requests from these parts.
+    pub(crate) fn with_assistants(
+        mut self,
+        registry: Arc<Registry>,
+        socket: Arc<tokio::sync::Mutex<AssistSocket>>,
+        layer: Arc<Layer>,
+    ) -> Self {
+        let limit = || crate::limited_log::LimitedLog::new(module_path!());
+        self.assistants = Some(Assistants {
+            registry,
+            socket,
+            layer,
+            reopen_log: limit(),
+            load_log: limit(),
+            read_log_log: limit(),
+        });
         self
     }
 }
@@ -875,6 +1397,7 @@ impl RequestHandler for DaemonHandler {
                         },
                         transcription: self.transcription_status.stats(self.storage.base_dir()),
                         permissions: (**self.permissions.load()).clone(),
+                        assistant_reading: self.assistant_reading(),
                     },
                 }
             }
@@ -1224,9 +1747,17 @@ impl RequestHandler for DaemonHandler {
                 }
             }
             Request::SetWhisperModel { variant } => self.set_whisper_model(&variant),
-            Request::SetRetention { days, confirmed } => tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(self.change_retention(days, confirmed))
-            }),
+            Request::SetRetention { days, confirmed } => {
+                block_on(self.change_retention(days, confirmed))
+            }
+            Request::AssistantAdd { name, limits } => block_on(self.add_assistant(name, limits)),
+            Request::AssistantChange { id, limits } => block_on(self.change_assistant(id, limits)),
+            Request::AssistantRenew { id } => block_on(self.renew_assistant(id)),
+            Request::AssistantRemove { id } => block_on(self.remove_assistant(id)),
+            Request::AssistantList => block_on(self.list_assistants()),
+            Request::AssistantReads { id, before, limit } => {
+                block_on(self.read_log(id, before, limit))
+            }
         }
     }
 }
@@ -4436,6 +4967,1635 @@ mod tests {
         assert_eq!(
             data.storage.retention,
             Some(chronicle_ipc::Retention::Days { value: 14 })
+        );
+    }
+
+    /// 2026-01-01 00:00 UTC.
+    const T0: i64 = 1_767_225_600_000;
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+    enum SocketPlace {
+        InTheDataRoot,
+        InAMissingFolder,
+        TooLongForASocket,
+    }
+
+    /// A handler whose assistant requests use a registry over its own storage,
+    /// on a test clock at `T0`. The list starts empty, and `startup` has run.
+    async fn handler_with_assistants(
+        place: SocketPlace,
+    ) -> (
+        DaemonHandler,
+        Arc<Registry>,
+        Arc<crate::assist::clock::TestClock>,
+        Arc<crate::assist::layer::Layer>,
+        tempfile::TempDir,
+    ) {
+        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let clock = Arc::new(crate::assist::clock::TestClock::new(T0, 0));
+        let registry = Registry::load(
+            handler.storage_for_test(),
+            Arc::clone(&clock) as Arc<dyn crate::assist::clock::Clock>,
+        )
+        .await
+        .unwrap();
+        let lock: crate::assist::protocol::LockProbe =
+            Arc::new(|| crate::session_lock::LockReading::Unlocked);
+        let layer = Arc::new(crate::assist::layer::Layer::new(
+            Arc::clone(&registry),
+            Arc::clone(&lock),
+        ));
+        let protocol = Arc::new(crate::assist::protocol::AssistProtocol::new(
+            Arc::clone(&registry),
+            lock,
+            Arc::clone(&layer),
+        ));
+        let path = match place {
+            SocketPlace::InTheDataRoot => dir.path().join("assist.sock"),
+            SocketPlace::InAMissingFolder => dir.path().join("missing").join("assist.sock"),
+            SocketPlace::TooLongForASocket => dir
+                .path()
+                .join("p".repeat(crate::MAX_SOCKET_PATH_BYTES))
+                .join("assist.sock"),
+        };
+        let socket = Arc::new(tokio::sync::Mutex::new(AssistSocket::new(
+            path,
+            Arc::clone(&registry),
+            protocol,
+            chronicle_ipc::CancellationToken::new(),
+        )));
+        socket.lock().await.startup().await.unwrap();
+        let handler = handler.with_assistants(Arc::clone(&registry), socket, Arc::clone(&layer));
+        (handler, registry, clock, layer, dir)
+    }
+
+    fn limits(screen: bool, audio: bool) -> AssistantLimitsWire {
+        AssistantLimitsWire {
+            max_age_days: Some(30),
+            screen,
+            audio,
+            allow_locked: false,
+        }
+    }
+
+    fn add(handler: &DaemonHandler, name: &str) -> Response {
+        handler.handle(Request::AssistantAdd {
+            name: AssistantName::new(name),
+            limits: limits(true, true),
+        })
+    }
+
+    fn added(reply: Response) -> (i64, String) {
+        match reply {
+            Response::AssistantAdded {
+                ok: true,
+                id,
+                token,
+                ..
+            } => (id, token.as_str().to_owned()),
+            other => panic!("expected an add, got {other:?}"),
+        }
+    }
+
+    fn refused(reply: Response) -> ErrorCode {
+        match reply {
+            Response::Error {
+                ok: false, code, ..
+            } => code,
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_add_returns_the_token_and_stores_only_its_hash() {
+        let (handler, registry, _clock, _layer, dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let (id, token) = added(add(&handler, "  Helper  "));
+        assert!(token.starts_with("chra_"), "token form");
+        assert_eq!(token.len(), 48, "chra_ and 43 base64url characters");
+        let entry = registry.by_id(id).expect("published to the map");
+        assert_eq!(entry.row.name, "Helper", "stored trimmed");
+        assert_eq!(entry.row.added_at_ms, T0);
+        assert_eq!(
+            entry.row.token_hash,
+            crate::assist::token::hash_presented(&token).0
+        );
+
+        let rows = handler.storage_for_test().load_assistants().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].token_hash, entry.row.token_hash);
+        let mut bytes = std::fs::read(dir.path().join("chronicle.db")).unwrap();
+        if let Ok(wal) = std::fs::read(dir.path().join("chronicle.db-wal")) {
+            bytes.extend(wal);
+        }
+        let holds = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(holds(&entry.row.token_hash), "the hash is on disk");
+        assert!(!holds(token.as_bytes()), "the token is not");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_socket_opens_with_the_first_and_closes_with_the_last() {
+        let (handler, _registry, _clock, _layer, dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let sock = dir.path().join("assist.sock");
+        assert!(!sock.exists(), "no socket while the list is empty");
+        let (first, _) = added(add(&handler, "First"));
+        assert!(sock.exists(), "the first add opens it");
+        let (second, _) = added(add(&handler, "Second"));
+        let removed = |id| {
+            matches!(
+                handler.handle(Request::AssistantRemove { id }),
+                Response::AssistantRemoved { ok: true }
+            )
+        };
+        assert!(removed(first));
+        assert!(sock.exists(), "one assistant is still on the list");
+        assert!(removed(second));
+        assert!(!sock.exists(), "removing the last one closes it");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_first_add_whose_socket_fails_writes_nothing() {
+        let (handler, registry, _clock, _layer, dir) =
+            handler_with_assistants(SocketPlace::InAMissingFolder).await;
+        let folder = dir.path().join("missing");
+        let log = crate::test_log::start();
+        assert_eq!(
+            refused(add(&handler, "Helper")),
+            ErrorCode::AssistSocketFailed
+        );
+        let lines = log.take();
+        crate::test_log::assert_no_path(&lines);
+        assert_eq!(
+            crate::test_log::matching(
+                &lines,
+                log::Level::Warn,
+                "assist.sock did not open (bind failed)"
+            )
+            .len(),
+            1,
+            "{lines:?}"
+        );
+        assert_eq!(registry.list_len(), 0, "no map entry");
+        assert!(registry.listed().is_empty());
+        assert!(
+            handler
+                .storage_for_test()
+                .load_assistants()
+                .await
+                .unwrap()
+                .is_empty(),
+            "no row"
+        );
+        assert!(!folder.join("assist.sock").exists(), "the socket is closed");
+
+        std::fs::create_dir(&folder).unwrap();
+        let (id, _) = added(add(&handler, "Helper"));
+        assert_eq!(
+            id, 1,
+            "the failed add never inserted a row, so it used no id"
+        );
+        assert!(folder.join("assist.sock").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_first_add_whose_save_fails_closes_the_socket_again() {
+        let (handler, registry, _clock, _layer, dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let sock = dir.path().join("assist.sock");
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_add BEFORE INSERT ON assistants
+             BEGIN SELECT RAISE(ABORT, 'forced write failure'); END;",
+        )
+        .unwrap();
+
+        assert_eq!(refused(add(&handler, "Helper")), ErrorCode::InvalidRequest);
+
+        assert!(!sock.exists(), "the socket the add opened is closed again");
+        assert!(
+            tokio::net::UnixStream::connect(&sock).await.is_err(),
+            "nothing listens"
+        );
+        assert_eq!(registry.list_len(), 0, "no map entry");
+        assert!(registry.listed().is_empty());
+        db.execute_batch("DROP TRIGGER fail_add").unwrap();
+        added(add(&handler, "Helper"));
+        assert!(sock.exists(), "the next first add opens it again");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_failed_save_changes_nothing_and_frees_the_lock() {
+        let (handler, registry, _clock, _layer, dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_add BEFORE INSERT ON assistants
+             BEGIN SELECT RAISE(ABORT, 'forced write failure'); END;",
+        )
+        .unwrap();
+        assert_eq!(refused(add(&handler, "Helper")), ErrorCode::InvalidRequest);
+        assert_eq!(registry.list_len(), 0, "the map is unchanged");
+        assert!(!dir.path().join("assist.sock").exists());
+
+        db.execute_batch("DROP TRIGGER fail_add").unwrap();
+        let (id, _) = added(add(&handler, "Helper"));
+        db.execute_batch(
+            "CREATE TRIGGER fail_remove BEFORE UPDATE ON assistants
+             BEGIN SELECT RAISE(ABORT, 'forced write failure'); END;",
+        )
+        .unwrap();
+        assert_eq!(
+            refused(handler.handle(Request::AssistantRemove { id })),
+            ErrorCode::InvalidRequest
+        );
+        assert!(
+            registry.by_id(id).is_some_and(|e| e.on_list()),
+            "still on the list"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_names_follow_the_rules_and_are_unique_without_case() {
+        let (handler, registry, _clock, _layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let long = "x".repeat(65);
+        for bad in [
+            "",
+            "   ",
+            "Tab\tName",
+            "Bell\u{7}",
+            "Flip\u{202E}",
+            "Line\u{2028}Break",
+            "Pa\u{2029}ra",
+            long.as_str(),
+        ] {
+            assert_eq!(refused(add(&handler, bad)), ErrorCode::BadName, "{bad:?}");
+        }
+        assert!(registry.listed().is_empty());
+
+        added(add(&handler, &"y".repeat(64)));
+        added(add(&handler, &"é".repeat(64)));
+        let (helper, _) = added(add(&handler, "Helper"));
+        for taken in ["HELPER", " helper "] {
+            assert_eq!(
+                refused(add(&handler, taken)),
+                ErrorCode::NameTaken,
+                "{taken:?}"
+            );
+        }
+        assert!(matches!(
+            handler.handle(Request::AssistantRemove { id: helper }),
+            Response::AssistantRemoved { ok: true }
+        ));
+        added(add(&handler, "helper"));
+
+        for (stored, other) in [("Straße", "STRASSE"), ("ΣΑΣ", "σασ")] {
+            added(add(&handler, stored));
+            assert_eq!(
+                refused(add(&handler, other)),
+                ErrorCode::NameTaken,
+                "{other:?} against {stored:?}"
+            );
+        }
+        assert_eq!(
+            refused(add(&handler, "STRAẞE")),
+            ErrorCode::NameTaken,
+            "capital sharp s against Straße"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_list_holds_at_most_16() {
+        let (handler, registry, _clock, _layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let ids: Vec<i64> = (0..16)
+            .map(|i| added(add(&handler, &format!("Helper {i}"))).0)
+            .collect();
+        assert_eq!(
+            refused(add(&handler, "One more")),
+            ErrorCode::TooManyAssistants
+        );
+        assert_eq!(registry.list_len(), 16);
+        assert!(matches!(
+            handler.handle(Request::AssistantRemove { id: ids[0] }),
+            Response::AssistantRemoved { ok: true }
+        ));
+        added(add(&handler, "One more"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_need_a_source_and_an_age_in_range() {
+        let (handler, registry, _clock, _layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let with = |max_age_days, screen, audio| AssistantLimitsWire {
+            max_age_days,
+            screen,
+            audio,
+            allow_locked: false,
+        };
+        let add_with = |name: &str, limits| {
+            handler.handle(Request::AssistantAdd {
+                name: AssistantName::new(name),
+                limits,
+            })
+        };
+        assert_eq!(
+            refused(add_with("A", with(None, false, false))),
+            ErrorCode::NoSource
+        );
+        assert_eq!(
+            refused(add_with("B", with(Some(0), true, true))),
+            ErrorCode::BadLimits
+        );
+        assert_eq!(
+            refused(add_with("C", with(Some(3_651), true, true))),
+            ErrorCode::BadLimits
+        );
+        assert_eq!(
+            refused(add_with("G", with(Some(0), false, false))),
+            ErrorCode::BadLimits,
+            "a bad age is named before a missing source"
+        );
+        assert!(registry.listed().is_empty(), "a refused add stores nothing");
+
+        added(add_with("D", with(Some(1), true, false)));
+        added(add_with("E", with(Some(3_650), false, true)));
+        let (id, _) = added(add_with("F", with(None, true, true)));
+
+        let change = |limits| handler.handle(Request::AssistantChange { id, limits });
+        assert_eq!(
+            refused(change(with(None, false, false))),
+            ErrorCode::NoSource
+        );
+        assert_eq!(
+            refused(change(with(Some(0), true, true))),
+            ErrorCode::BadLimits
+        );
+        assert_eq!(
+            registry.by_id(id).unwrap().row.max_age_days,
+            None,
+            "a refused change keeps the old limits"
+        );
+        let stored = AssistantLimitsWire {
+            max_age_days: Some(7),
+            screen: false,
+            audio: true,
+            allow_locked: true,
+        };
+        assert!(matches!(
+            change(stored),
+            Response::AssistantLimitsStored { ok: true, limits } if limits == stored
+        ));
+        let in_map = Limits::of(&registry.by_id(id).unwrap().row);
+        assert_eq!(
+            (
+                in_map.max_age_days,
+                in_map.screen,
+                in_map.audio,
+                in_map.allow_locked
+            ),
+            (Some(7), false, true, true)
+        );
+        let rows = handler.storage_for_test().load_assistants().await.unwrap();
+        let saved = Limits::of(rows.iter().find(|r| r.id == id).unwrap());
+        assert_eq!(saved, in_map, "saved, then published");
+    }
+
+    /// `(max_age_days, screen, audio, allow_locked)` of assistant `id`, in the
+    /// map and then in the database.
+    async fn limits_of(
+        handler: &DaemonHandler,
+        registry: &Registry,
+        id: i64,
+    ) -> [(Option<u32>, bool, bool, bool); 2] {
+        let flags =
+            |row: &AssistantRow| (row.max_age_days, row.screen, row.audio, row.allow_locked);
+        let in_map = flags(&registry.by_id(id).unwrap().row);
+        let rows = handler.storage_for_test().load_assistants().await.unwrap();
+        [in_map, flags(rows.iter().find(|r| r.id == id).unwrap())]
+    }
+
+    /// A and B differ in every pair of flags, so any two swapped flags read
+    /// back wrong.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_each_limit_reaches_its_own_field() {
+        let (handler, registry, _clock, _layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let wire = |max_age_days, screen, audio, allow_locked| AssistantLimitsWire {
+            max_age_days,
+            screen,
+            audio,
+            allow_locked,
+        };
+        let add_with = |name: &str, limits| {
+            let reply = handler.handle(Request::AssistantAdd {
+                name: AssistantName::new(name),
+                limits,
+            });
+            added(reply).0
+        };
+        let a = add_with("A", wire(Some(30), true, false, true));
+        let b = add_with("B", wire(None, true, true, false));
+        let a_added = (Some(30), true, false, true);
+        let b_added = (None, true, true, false);
+        assert_eq!(
+            limits_of(&handler, &registry, a).await,
+            [a_added; 2],
+            "a, added"
+        );
+        assert_eq!(
+            limits_of(&handler, &registry, b).await,
+            [b_added; 2],
+            "b, added"
+        );
+
+        let stored = |id, limits| {
+            let reply = handler.handle(Request::AssistantChange { id, limits });
+            matches!(reply, Response::AssistantLimitsStored { ok: true, .. })
+        };
+        assert!(stored(a, wire(Some(2), false, true, false)));
+        assert!(stored(b, wire(Some(5), true, false, false)));
+        let a_changed = (Some(2), false, true, false);
+        let b_changed = (Some(5), true, false, false);
+        assert_eq!(
+            limits_of(&handler, &registry, a).await,
+            [a_changed; 2],
+            "a, changed"
+        );
+        assert_eq!(
+            limits_of(&handler, &registry, b).await,
+            [b_changed; 2],
+            "b, changed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_unknown_or_removed_ids_are_refused() {
+        let (handler, _registry, _clock, _layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let (id, _) = added(add(&handler, "Helper"));
+        assert!(matches!(
+            handler.handle(Request::AssistantRemove { id }),
+            Response::AssistantRemoved { ok: true }
+        ));
+        for gone in [id, 999] {
+            for request in [
+                Request::AssistantChange {
+                    id: gone,
+                    limits: limits(true, true),
+                },
+                Request::AssistantRenew { id: gone },
+                Request::AssistantRemove { id: gone },
+            ] {
+                assert_eq!(
+                    refused(handler.handle(request)),
+                    ErrorCode::UnknownAssistant,
+                    "id {gone}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_renew_restarts_the_30_days_and_change_does_not() {
+        let (handler, registry, clock, _layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let (id, _) = added(add(&handler, "Helper"));
+        let expires = || registry.by_id(id).unwrap().expires_at_ms();
+        assert_eq!(expires(), T0 + 30 * DAY_MS);
+
+        clock.set_now_ms(T0 + 29 * DAY_MS);
+        assert!(matches!(
+            handler.handle(Request::AssistantChange {
+                id,
+                limits: limits(true, false)
+            }),
+            Response::AssistantLimitsStored { ok: true, .. }
+        ));
+        assert_eq!(expires(), T0 + 30 * DAY_MS, "a change doesn't renew");
+
+        clock.set_now_ms(T0 + 31 * DAY_MS);
+        assert!(registry.by_id(id).unwrap().is_expired(T0 + 31 * DAY_MS));
+        let Response::AssistantRenewed {
+            ok: true,
+            expires_at_ms,
+        } = handler.handle(Request::AssistantRenew { id })
+        else {
+            panic!("expected a renewal");
+        };
+        assert_eq!(expires_at_ms, T0 + 61 * DAY_MS);
+        assert_eq!(expires(), expires_at_ms, "published to the map");
+        assert!(!registry.by_id(id).unwrap().is_expired(T0 + 31 * DAY_MS));
+        let rows = handler.storage_for_test().load_assistants().await.unwrap();
+        assert_eq!(rows[0].renewed_at_ms, Some(T0 + 31 * DAY_MS), "saved too");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_add_with_a_socket_path_too_long_succeeds_and_says_so() {
+        let (handler, registry, _clock, _layer, dir) =
+            handler_with_assistants(SocketPlace::TooLongForASocket).await;
+        let Response::AssistantAdded {
+            ok: true,
+            id,
+            socket_path_too_long,
+            ..
+        } = add(&handler, "Helper")
+        else {
+            panic!("expected an add");
+        };
+        assert!(socket_path_too_long, "the reply says the socket can't open");
+        assert!(
+            registry.by_id(id).is_some_and(|e| e.on_list()),
+            "saved and listed"
+        );
+        let folder = dir.path().join("p".repeat(crate::MAX_SOCKET_PATH_BYTES));
+        assert!(!folder.exists(), "nothing was bound under the long path");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_add_with_a_short_socket_path_leaves_the_flag_out() {
+        let (handler, _registry, _clock, _layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let reply = add(&handler, "Helper");
+        let wire = serde_json::to_value(&reply).unwrap();
+        assert!(wire.get("socket_path_too_long").is_none(), "{wire}");
+        assert!(matches!(
+            reply,
+            Response::AssistantAdded {
+                ok: true,
+                socket_path_too_long: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_remove_closes_the_assistants_open_connections() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+        let (handler, _registry, _clock, _layer, dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let (id, token) = added(add(&handler, "Helper"));
+        added(add(&handler, "Other"));
+        let sock = dir.path().join("assist.sock");
+        let mut conn =
+            tokio::io::BufReader::new(tokio::net::UnixStream::connect(&sock).await.unwrap());
+        let hello = format!("{{\"type\":\"hello\",\"token\":\"{token}\"}}\n");
+        conn.get_mut().write_all(hello.as_bytes()).await.unwrap();
+        let mut ack = String::new();
+        conn.read_line(&mut ack).await.unwrap();
+        assert!(ack.contains("\"ok\":true"), "{ack}");
+
+        assert!(matches!(
+            handler.handle(Request::AssistantRemove { id }),
+            Response::AssistantRemoved { ok: true }
+        ));
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            conn.read_to_end(&mut rest),
+        )
+        .await;
+        assert!(closed.is_ok(), "the remove closes the connection");
+        assert!(
+            sock.exists(),
+            "the socket stays open for the other assistant"
+        );
+    }
+
+    use crate::assist::layer::{AssistRead, NotReady, ReadError, ReadOutput, Rest, ScopedStore};
+
+    /// A read that finds nothing, served through the real layer.
+    struct EmptyRead;
+
+    impl AssistRead for EmptyRead {
+        fn tool(&self) -> &'static str {
+            "empty"
+        }
+
+        fn query_for_log(&self) -> Option<&str> {
+            None
+        }
+
+        fn wanted(&self) -> chronicle_ipc::SearchFilter {
+            chronicle_ipc::SearchFilter::All
+        }
+
+        fn run(&self, store: &ScopedStore) -> Result<ReadOutput, ReadError> {
+            let from = store.earliest_ms().unwrap_or(0);
+            Ok(ReadOutput {
+                items: Vec::new(),
+                covered: (from, from),
+                rest: Rest::Search { next_offset: None },
+                not_ready: NotReady {
+                    pictures: 0,
+                    sound: 0,
+                },
+                sources: store.sources(),
+            })
+        }
+    }
+
+    /// A read that waits for the test before it finishes.
+    struct HeldRead {
+        started: Mutex<std::sync::mpsc::Sender<()>>,
+        finish: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl AssistRead for HeldRead {
+        fn tool(&self) -> &'static str {
+            "held"
+        }
+
+        fn query_for_log(&self) -> Option<&str> {
+            None
+        }
+
+        fn wanted(&self) -> chronicle_ipc::SearchFilter {
+            chronicle_ipc::SearchFilter::All
+        }
+
+        fn run(&self, store: &ScopedStore) -> Result<ReadOutput, ReadError> {
+            let _ = self.started.lock().unwrap().send(());
+            let _ = self.finish.lock().unwrap().recv();
+            EmptyRead.run(store)
+        }
+    }
+
+    fn status_block(handler: &DaemonHandler) -> Option<chronicle_ipc::AssistantReading> {
+        match handler.handle(Request::Status) {
+            Response::Status { data, .. } => data.assistant_reading,
+            other => panic!("expected Status, got {other:?}"),
+        }
+    }
+
+    fn log_entry(assistant_id: i64, at_ms: i64) -> chronicle_storage::assistants::NewReadLogEntry {
+        chronicle_storage::assistants::NewReadLogEntry {
+            assistant_id,
+            at_ms,
+            tool: "stub".to_string(),
+            query: Some("budget".to_string()),
+            result_count: 3,
+            from_ms: Some(T0 - 10),
+            to_ms: Some(T0),
+            tokens: 25,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_list_shows_limits_and_expiry_and_leaves_out_removed() {
+        let (handler, _registry, clock, _layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let (first, _) = added(add(&handler, "First"));
+        clock.set_now_ms(T0 + DAY_MS);
+        let loose = AssistantLimitsWire {
+            max_age_days: None,
+            screen: false,
+            audio: true,
+            allow_locked: true,
+        };
+        let (second, _) = added(handler.handle(Request::AssistantAdd {
+            name: AssistantName::new("Second"),
+            limits: loose,
+        }));
+        let (third, _) = added(add(&handler, "Third"));
+        assert!(matches!(
+            handler.handle(Request::AssistantRemove { id: third }),
+            Response::AssistantRemoved { ok: true }
+        ));
+        clock.set_now_ms(T0 + 30 * DAY_MS + 1);
+
+        let Response::AssistantList {
+            ok: true,
+            assistants,
+            socket_open,
+            ..
+        } = handler.handle(Request::AssistantList)
+        else {
+            panic!("expected a list");
+        };
+        assert_eq!(socket_open, Some(true));
+        let ids: Vec<i64> = assistants.iter().map(|i| i.id).collect();
+        assert_eq!(ids, [first, second], "a removed assistant is left out");
+        let (one, two) = (&assistants[0], &assistants[1]);
+        assert_eq!(one.name.as_str(), "First");
+        assert_eq!(one.limits, limits(true, true));
+        assert_eq!((one.added_at_ms, one.last_used_at_ms), (T0, None));
+        assert_eq!(one.expires_at_ms, T0 + 30 * DAY_MS);
+        assert!(one.expired, "an expired assistant stays on the list");
+        assert_eq!(two.limits, loose);
+        assert_eq!(two.expires_at_ms, T0 + 31 * DAY_MS);
+        assert!(!two.expired);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_read_log_pages_newest_first_at_most_200() {
+        let (handler, _registry, _clock, _layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let (a, _) = added(add(&handler, "First"));
+        let (b, _) = added(add(&handler, "Second"));
+        let storage = handler.storage_for_test();
+        for at in T0..T0 + 205 {
+            let done = storage.commit_read(log_entry(a, at)).await.unwrap();
+            assert_eq!(
+                done,
+                chronicle_storage::assistants::CommitOutcome::Committed
+            );
+        }
+        for _ in 0..2 {
+            storage.commit_read(log_entry(b, T0 + 300)).await.unwrap();
+        }
+        let page =
+            |id: Option<i64>, before: Option<chronicle_ipc::ReadCursor>, limit: u32| match handler
+                .handle(Request::AssistantReads { id, before, limit })
+            {
+                Response::AssistantReads { ok: true, entries } => entries,
+                other => panic!("expected reads, got {other:?}"),
+            };
+        let cursor = |e: &chronicle_ipc::AssistantReadEntry| chronicle_ipc::ReadCursor {
+            at_ms: e.at_ms,
+            id: e.id,
+        };
+
+        let newest = page(None, None, 500);
+        assert_eq!(newest.len(), 200, "at most 200");
+        assert!(
+            newest
+                .windows(2)
+                .all(|w| (w[0].at_ms, w[0].id) > (w[1].at_ms, w[1].id)),
+            "newest first"
+        );
+        assert_eq!((newest[0].assistant_id, newest[1].assistant_id), (b, b));
+        assert_eq!(newest[0].at_ms, newest[1].at_ms);
+
+        let next = page(None, Some(cursor(&newest[0])), 1);
+        assert_eq!(next[0].id, newest[1].id, "the cursor splits a tie on at");
+
+        let mut seen = 0;
+        let mut before = None;
+        loop {
+            let part = page(None, before, 200);
+            let Some(last) = part.last() else { break };
+            before = Some(cursor(last));
+            seen += part.len();
+        }
+        assert_eq!(seen, 207, "every entry, once");
+
+        let only_b = page(Some(b), None, 200);
+        assert_eq!(only_b.len(), 2);
+        assert!(only_b.iter().all(|e| e.assistant_id == b));
+
+        let e = &page(Some(a), None, 1)[0];
+        assert_eq!(
+            (
+                e.at_ms,
+                e.tool.as_str(),
+                e.result_count,
+                e.from_ms,
+                e.to_ms,
+                e.tokens
+            ),
+            (T0 + 204, "stub", 3, Some(T0 - 10), Some(T0), 25)
+        );
+        assert_eq!(e.query.as_ref().map(|q| q.as_str()), Some("budget"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_status_names_the_assistant_that_read_last() {
+        let (handler, registry, clock, layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        assert_eq!(status_block(&handler), None, "no read yet");
+        let (id, _) = added(add(&handler, "Helper"));
+        clock.set_now_ms(T0 + 5_000);
+
+        let reply = String::from_utf8(layer.serve(id, Arc::new(EmptyRead)).await).unwrap();
+        assert!(
+            !reply.contains(r#""type":"error""#),
+            "the read is served: {reply}"
+        );
+        assert_eq!(
+            status_block(&handler),
+            Some(chronicle_ipc::AssistantReading {
+                id,
+                name: AssistantName::new("Helper"),
+                last_read_at_ms: Some(T0 + 5_000),
+                reading: false,
+            })
+        );
+        let wire = serde_json::to_value(handler.handle(Request::Status)).unwrap();
+        assert_eq!(wire["data"]["assistant_reading"]["name"], "Helper");
+
+        let held = registry.write().await;
+        registry.publish(&held, |map| {
+            for entry in map.values_mut() {
+                entry.row.name = "Renamed".to_string();
+            }
+        });
+        drop(held);
+        assert_eq!(
+            status_block(&handler).map(|b| b.name),
+            Some(AssistantName::new("Renamed")),
+            "the name comes from the map when Status is built"
+        );
+
+        let Response::AssistantList { assistants, .. } = handler.handle(Request::AssistantList)
+        else {
+            panic!("expected a list");
+        };
+        assert_eq!(
+            assistants[0].last_used_at_ms,
+            Some(T0 + 5_000),
+            "a served read counts as use"
+        );
+    }
+
+    /// Starts a `HeldRead` for `id` and waits until it runs. A send on the
+    /// returned sender lets it finish.
+    async fn start_held_read(
+        layer: &Arc<crate::assist::layer::Layer>,
+        id: i64,
+    ) -> (
+        tokio::task::JoinHandle<Vec<u8>>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let read = Arc::new(HeldRead {
+            started: Mutex::new(started_tx),
+            finish: Mutex::new(finish_rx),
+        });
+        let serving = tokio::spawn({
+            let layer = Arc::clone(layer);
+            async move { layer.serve(id, read).await }
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("the held read starts");
+        (serving, finish_tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_status_shows_a_read_while_it_runs() {
+        let (handler, _registry, clock, layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let (id, _) = added(add(&handler, "Helper"));
+        clock.set_now_ms(T0 + 5_000);
+
+        let (serving, finish) = start_held_read(&layer, id).await;
+        assert_eq!(
+            status_block(&handler),
+            Some(chronicle_ipc::AssistantReading {
+                id,
+                name: AssistantName::new("Helper"),
+                last_read_at_ms: None,
+                reading: true,
+            }),
+            "a first read shows its reader and no end time"
+        );
+        let wire = serde_json::to_value(handler.handle(Request::Status)).unwrap();
+        let block = &wire["data"]["assistant_reading"];
+        assert!(block.get("last_read_at_ms").is_none(), "{block}");
+        finish.send(()).unwrap();
+        serving.await.unwrap();
+        let after = status_block(&handler).expect("the first read ended");
+        assert!(!after.reading);
+        assert_eq!(after.last_read_at_ms, Some(T0 + 5_000));
+
+        clock.set_now_ms(T0 + 9_000);
+        let (serving, finish) = start_held_read(&layer, id).await;
+        let during = status_block(&handler).expect("a read runs");
+        assert!(during.reading, "a read holds the slot");
+        assert_eq!(
+            during.last_read_at_ms,
+            Some(T0 + 5_000),
+            "the end of the last read"
+        );
+        finish.send(()).unwrap();
+        serving.await.unwrap();
+        let after = status_block(&handler).expect("the second read ended");
+        assert!(!after.reading);
+        assert_eq!(after.last_read_at_ms, Some(T0 + 9_000));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_status_names_the_next_reader_while_its_day_is_summed() {
+        let (handler, registry, clock, layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let (first, _) = added(add(&handler, "First"));
+        let (second, _) = added(add(&handler, "Second"));
+        clock.set_now_ms(T0 + 5_000);
+        let reply = String::from_utf8(layer.serve(first, Arc::new(EmptyRead)).await).unwrap();
+        assert!(
+            !reply.contains(r#""type":"error""#),
+            "the first read is served: {reply}"
+        );
+
+        // On a new day, the check inside the slot sums the day again under the
+        // write lock. Holding the lock holds the second read there.
+        clock.set_now_ms(T0 + DAY_MS);
+        let held = registry.write().await;
+        let serving = tokio::spawn({
+            let layer = Arc::clone(&layer);
+            async move { layer.serve(second, Arc::new(EmptyRead)).await }
+        });
+        let took = tokio::time::timeout(Duration::from_secs(10), async {
+            while !layer.reading_now() {
+                tokio::task::yield_now().await;
+            }
+        });
+        took.await.expect("the second read takes the slot");
+        assert_eq!(
+            status_block(&handler),
+            Some(chronicle_ipc::AssistantReading {
+                id: second,
+                name: AssistantName::new("Second"),
+                last_read_at_ms: Some(T0 + 5_000),
+                reading: true,
+            }),
+            "the holder of the slot, with the end of the last read"
+        );
+        drop(held);
+        serving.await.unwrap();
+        let after = status_block(&handler).expect("the second read ended");
+        assert_eq!(
+            (after.id, after.reading, after.last_read_at_ms),
+            (second, false, Some(T0 + DAY_MS))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_list_opens_a_socket_that_failed_at_startup() {
+        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let storage = handler.storage_for_test();
+        storage
+            .insert_assistant("Helper", [7; 32], T0, None, true, true, false)
+            .await
+            .unwrap();
+        let clock: Arc<dyn crate::assist::clock::Clock> =
+            Arc::new(crate::assist::clock::TestClock::new(T0, 0));
+        let registry = Registry::load(storage, clock).await.unwrap();
+        let lock: crate::assist::protocol::LockProbe =
+            Arc::new(|| crate::session_lock::LockReading::Unlocked);
+        let layer = Arc::new(crate::assist::layer::Layer::new(
+            Arc::clone(&registry),
+            Arc::clone(&lock),
+        ));
+        let protocol = Arc::new(crate::assist::protocol::AssistProtocol::new(
+            Arc::clone(&registry),
+            lock,
+            Arc::clone(&layer),
+        ));
+        let folder = dir.path().join("later");
+        let sock = folder.join("assist.sock");
+        let socket = Arc::new(tokio::sync::Mutex::new(AssistSocket::new(
+            sock.clone(),
+            Arc::clone(&registry),
+            protocol,
+            chronicle_ipc::CancellationToken::new(),
+        )));
+        assert!(
+            socket.lock().await.startup().await.is_err(),
+            "the socket's folder doesn't exist yet"
+        );
+        let handler = handler.with_assistants(Arc::clone(&registry), socket, layer);
+        assert!(
+            matches!(
+                handler.handle(Request::Status),
+                Response::Status { ok: true, .. }
+            ),
+            "the handler answers without the socket"
+        );
+        let socket_open = || match handler.handle(Request::AssistantList) {
+            Response::AssistantList {
+                ok: true,
+                socket_open,
+                ..
+            } => socket_open,
+            other => panic!("expected a list, got {other:?}"),
+        };
+
+        assert_eq!(socket_open(), Some(false), "the folder is still missing");
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(socket_open(), Some(true), "assistant_list opened it");
+        assert!(sock.exists());
+    }
+
+    /// Renaming the table makes every read of it fail, as a damaged database
+    /// would.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_list_loads_a_list_that_failed_to_load_at_startup() {
+        use crate::retention_task::{CleanupOps, StorageCleanupOps};
+
+        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let storage = handler.storage_for_test();
+        storage.set_config("retention_days", "1").await.unwrap();
+        let added_at = T0 - 10 * DAY_MS;
+        let helper = storage
+            .insert_assistant("Helper", [7; 32], added_at, None, true, true, false)
+            .await
+            .unwrap();
+        let gone = storage
+            .insert_assistant("Gone", [8; 32], added_at, None, true, true, false)
+            .await
+            .unwrap();
+        storage
+            .commit_read(log_entry(gone, T0 - 3 * DAY_MS))
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .remove_assistant(gone, T0 - 2 * DAY_MS)
+                .await
+                .unwrap()
+        );
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE assistants RENAME TO assistants_hidden")
+            .unwrap();
+
+        let clock: Arc<dyn crate::assist::clock::Clock> =
+            Arc::new(crate::assist::clock::TestClock::new(T0, 0));
+        let registry = Registry::open(Arc::clone(&storage), clock).await;
+        assert!(!registry.is_loaded());
+        let lock: crate::assist::protocol::LockProbe =
+            Arc::new(|| crate::session_lock::LockReading::Unlocked);
+        let layer = Arc::new(crate::assist::layer::Layer::new(
+            Arc::clone(&registry),
+            Arc::clone(&lock),
+        ));
+        let protocol = Arc::new(crate::assist::protocol::AssistProtocol::new(
+            Arc::clone(&registry),
+            lock,
+            Arc::clone(&layer),
+        ));
+        let sock = dir.path().join("assist.sock");
+        let socket = Arc::new(tokio::sync::Mutex::new(AssistSocket::new(
+            sock.clone(),
+            Arc::clone(&registry),
+            protocol,
+            chronicle_ipc::CancellationToken::new(),
+        )));
+        socket.lock().await.startup().await.unwrap();
+        assert!(!sock.exists(), "assist.sock stays closed");
+        let handler = handler.with_assistants(Arc::clone(&registry), socket, layer);
+        assert!(
+            matches!(
+                handler.handle(Request::Status),
+                Response::Status { ok: true, .. }
+            ),
+            "the capture side answers"
+        );
+        assert_eq!(
+            refused(handler.handle(Request::AssistantList)),
+            ErrorCode::AssistantsUnavailable,
+            "the table is still unreadable"
+        );
+
+        db.execute_batch("ALTER TABLE assistants_hidden RENAME TO assistants")
+            .unwrap();
+        let unavailable = [
+            add(&handler, "Another"),
+            handler.handle(Request::AssistantChange {
+                id: helper,
+                limits: limits(true, false),
+            }),
+            handler.handle(Request::AssistantRenew { id: helper }),
+            handler.handle(Request::AssistantRemove { id: helper }),
+            handler.handle(Request::AssistantReads {
+                id: None,
+                before: None,
+                limit: 200,
+            }),
+        ];
+        for reply in unavailable {
+            assert_eq!(refused(reply), ErrorCode::AssistantsUnavailable);
+        }
+        let rows = storage.load_assistants().await.unwrap();
+        assert_eq!(rows.len(), 2, "no add while the list isn't loaded");
+        let ops = StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false))
+            .with_assist(Arc::clone(&registry));
+        let pruned = ops.prune_assist().await.unwrap();
+        assert_eq!(
+            pruned, None,
+            "nothing is pruned while the list isn't loaded"
+        );
+
+        let Response::AssistantList {
+            ok: true,
+            assistants,
+            socket_open,
+            ..
+        } = handler.handle(Request::AssistantList)
+        else {
+            panic!("expected a list once the table reads again");
+        };
+        assert!(registry.is_loaded());
+        let ids: Vec<i64> = assistants.iter().map(|i| i.id).collect();
+        assert_eq!(ids, [helper]);
+        assert_eq!(socket_open, Some(true), "the load opened assist.sock");
+        assert!(sock.exists());
+        added(add(&handler, "Another"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_token_appears_only_in_the_add_reply() {
+        let (handler, _registry, _clock, layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let reply = add(&handler, "Helper");
+        let Response::AssistantAdded {
+            ok: true,
+            id,
+            token,
+            ..
+        } = &reply
+        else {
+            panic!("expected an add, got {reply:?}");
+        };
+        let (id, token) = (*id, token.as_str().to_owned());
+        assert!(
+            serde_json::to_string(&reply).unwrap().contains(&token),
+            "the add reply carries it"
+        );
+        assert!(
+            !format!("{reply:?}").contains(&token),
+            "its Debug output doesn't"
+        );
+        layer.serve(id, Arc::new(EmptyRead)).await;
+
+        let later = [
+            handler.handle(Request::AssistantList),
+            handler.handle(Request::AssistantChange {
+                id,
+                limits: limits(true, false),
+            }),
+            handler.handle(Request::AssistantRenew { id }),
+            handler.handle(Request::AssistantReads {
+                id: None,
+                before: None,
+                limit: 200,
+            }),
+            add(&handler, "Helper"),
+            handler.handle(Request::Status),
+            handler.handle(Request::AssistantRemove { id }),
+        ];
+        for reply in &later {
+            let json = serde_json::to_string(reply).unwrap();
+            assert!(!json.contains(&token), "a later reply holds the token");
+            assert!(
+                !format!("{reply:?}").contains(&token),
+                "a Debug output holds it"
+            );
+        }
+    }
+
+    /// Today's whole cap, logged for `id` at `at_ms`, so a read on that day is
+    /// refused inside the slot once the day is summed.
+    async fn spend_the_day(handler: &DaemonHandler, id: i64, at_ms: i64) {
+        let entry = chronicle_storage::assistants::NewReadLogEntry {
+            tokens: 500_000,
+            ..log_entry(id, at_ms)
+        };
+        handler.storage_for_test().commit_read(entry).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_status_keeps_a_first_read_refused_inside_the_slot() {
+        let (handler, _registry, clock, layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let (id, _) = added(add(&handler, "Helper"));
+        clock.set_now_ms(T0 + DAY_MS);
+        spend_the_day(&handler, id, T0 + DAY_MS).await;
+
+        let reply = String::from_utf8(layer.serve(id, Arc::new(EmptyRead)).await).unwrap();
+        assert!(
+            reply.contains("daily_cap_reached"),
+            "refused inside the slot: {reply}"
+        );
+        assert_eq!(
+            status_block(&handler),
+            Some(chronicle_ipc::AssistantReading {
+                id,
+                name: AssistantName::new("Helper"),
+                last_read_at_ms: None,
+                reading: false,
+            }),
+            "a read took the slot, so the block stays"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_status_keeps_the_read_that_ran_over_a_later_refusal() {
+        let (handler, _registry, clock, layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let (first, _) = added(add(&handler, "First"));
+        let (second, _) = added(add(&handler, "Second"));
+        clock.set_now_ms(T0 + 5_000);
+        let reply = String::from_utf8(layer.serve(first, Arc::new(EmptyRead)).await).unwrap();
+        assert!(
+            !reply.contains(r#""type":"error""#),
+            "the first read is served: {reply}"
+        );
+
+        clock.set_now_ms(T0 + DAY_MS);
+        spend_the_day(&handler, second, T0 + DAY_MS).await;
+        let reply = String::from_utf8(layer.serve(second, Arc::new(EmptyRead)).await).unwrap();
+        assert!(
+            reply.contains("daily_cap_reached"),
+            "refused inside the slot: {reply}"
+        );
+        assert_eq!(
+            status_block(&handler),
+            Some(chronicle_ipc::AssistantReading {
+                id: first,
+                name: AssistantName::new("First"),
+                last_read_at_ms: Some(T0 + 5_000),
+                reading: false,
+            }),
+            "the read that ran, with its end time"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_list_logs_a_failed_socket_open_once_and_then_its_recovery() {
+        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let storage = handler.storage_for_test();
+        storage
+            .insert_assistant("Helper", [7; 32], T0, None, true, true, false)
+            .await
+            .unwrap();
+        let clock: Arc<dyn crate::assist::clock::Clock> =
+            Arc::new(crate::assist::clock::TestClock::new(T0, 0));
+        let registry = Registry::load(storage, clock).await.unwrap();
+        let lock: crate::assist::protocol::LockProbe =
+            Arc::new(|| crate::session_lock::LockReading::Unlocked);
+        let layer = Arc::new(crate::assist::layer::Layer::new(
+            Arc::clone(&registry),
+            Arc::clone(&lock),
+        ));
+        let protocol = Arc::new(crate::assist::protocol::AssistProtocol::new(
+            Arc::clone(&registry),
+            lock,
+            Arc::clone(&layer),
+        ));
+        let folder = dir.path().join("later");
+        let socket = Arc::new(tokio::sync::Mutex::new(AssistSocket::new(
+            folder.join("assist.sock"),
+            Arc::clone(&registry),
+            protocol,
+            chronicle_ipc::CancellationToken::new(),
+        )));
+        let handler = handler.with_assistants(Arc::clone(&registry), socket, layer);
+
+        let log = crate::test_log::start();
+        for _ in 0..3 {
+            handler.handle(Request::AssistantList);
+        }
+        std::fs::create_dir(&folder).unwrap();
+        handler.handle(Request::AssistantList);
+        let lines = log.take();
+        crate::test_log::assert_no_path(&lines);
+        let warned =
+            crate::test_log::matching(&lines, log::Level::Warn, "did not open on a later try");
+        assert_eq!(warned.len(), 1, "one warning for three failures: {lines:?}");
+        let recovered = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "assist.sock opened on a later try after 3 failures",
+        );
+        assert_eq!(recovered.len(), 1, "{lines:?}");
+    }
+
+    /// A handler over a socket at `<dir>/<folder>/assist.sock` that `cancel`
+    /// stops. The socket's startup hasn't run.
+    async fn handler_over_socket_in(
+        folder: &str,
+        cancel: chronicle_ipc::CancellationToken,
+        one_listed: bool,
+    ) -> (
+        DaemonHandler,
+        Arc<Registry>,
+        std::path::PathBuf,
+        tempfile::TempDir,
+    ) {
+        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let storage = handler.storage_for_test();
+        if one_listed {
+            storage
+                .insert_assistant("Helper", [7; 32], T0, None, true, true, false)
+                .await
+                .unwrap();
+        }
+        let clock: Arc<dyn crate::assist::clock::Clock> =
+            Arc::new(crate::assist::clock::TestClock::new(T0, 0));
+        let registry = Registry::load(storage, clock).await.unwrap();
+        let lock: crate::assist::protocol::LockProbe =
+            Arc::new(|| crate::session_lock::LockReading::Unlocked);
+        let layer = Arc::new(crate::assist::layer::Layer::new(
+            Arc::clone(&registry),
+            Arc::clone(&lock),
+        ));
+        let protocol = Arc::new(crate::assist::protocol::AssistProtocol::new(
+            Arc::clone(&registry),
+            lock,
+            Arc::clone(&layer),
+        ));
+        let folder = dir.path().join(folder);
+        let socket = Arc::new(tokio::sync::Mutex::new(AssistSocket::new(
+            folder.join("assist.sock"),
+            Arc::clone(&registry),
+            protocol,
+            cancel,
+        )));
+        let handler = handler.with_assistants(Arc::clone(&registry), socket, layer);
+        (handler, registry, folder, dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_first_add_after_shutdown_starts_saves_nothing() {
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let (handler, registry, folder, _dir) =
+            handler_over_socket_in(".", cancel.clone(), false).await;
+        cancel.cancel();
+
+        assert_eq!(
+            refused(add(&handler, "Helper")),
+            ErrorCode::AssistSocketFailed
+        );
+        assert_eq!(registry.list_len(), 0, "no map entry");
+        assert!(registry.listed().is_empty());
+        assert!(
+            handler
+                .storage_for_test()
+                .load_assistants()
+                .await
+                .unwrap()
+                .is_empty(),
+            "no row"
+        );
+        assert!(
+            !folder.join("assist.sock").exists(),
+            "the socket stays closed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_later_add_after_shutdown_starts_saves_nothing() {
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let (handler, registry, folder, _dir) =
+            handler_over_socket_in(".", cancel.clone(), true).await;
+        assert!(
+            matches!(
+                handler.handle(Request::AssistantList),
+                Response::AssistantList {
+                    ok: true,
+                    socket_open: Some(true),
+                    ..
+                }
+            ),
+            "the list opens the socket before the cancel"
+        );
+        assert!(folder.join("assist.sock").exists());
+        cancel.cancel();
+
+        assert_eq!(
+            refused(add(&handler, "Second")),
+            ErrorCode::AssistSocketFailed
+        );
+        assert_eq!(registry.list_len(), 1, "no new map entry");
+        assert_eq!(
+            handler
+                .storage_for_test()
+                .load_assistants()
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "no new row"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_add_with_a_long_path_after_shutdown_starts_saves_nothing() {
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let long = "p".repeat(crate::MAX_SOCKET_PATH_BYTES);
+        let (handler, registry, _folder, _dir) =
+            handler_over_socket_in(&long, cancel.clone(), false).await;
+        cancel.cancel();
+
+        assert_eq!(
+            refused(add(&handler, "Helper")),
+            ErrorCode::AssistSocketFailed
+        );
+        assert_eq!(registry.list_len(), 0, "no map entry");
+        assert!(
+            handler
+                .storage_for_test()
+                .load_assistants()
+                .await
+                .unwrap()
+                .is_empty(),
+            "no row"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_remove_that_opens_the_socket_logs_the_owed_recovery() {
+        let (handler, _registry, folder, _dir) =
+            handler_over_socket_in("later", chronicle_ipc::CancellationToken::new(), true).await;
+        let log = crate::test_log::start();
+        let (second, _) = added(add(&handler, "Second"));
+        let (third, _) = added(add(&handler, "Third"));
+        assert!(matches!(
+            handler.handle(Request::AssistantRemove { id: third }),
+            Response::AssistantRemoved { ok: true }
+        ));
+        for _ in 0..3 {
+            handler.handle(Request::AssistantList);
+        }
+        std::fs::create_dir(&folder).unwrap();
+        assert!(matches!(
+            handler.handle(Request::AssistantRemove { id: second }),
+            Response::AssistantRemoved { ok: true }
+        ));
+        let lines = log.take();
+        assert!(folder.join("assist.sock").exists(), "the remove opened it");
+        let recovered = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "assist.sock opened on a later try after 6 failures",
+        );
+        assert_eq!(recovered.len(), 1, "{lines:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_add_that_opens_the_socket_logs_the_owed_recovery() {
+        let (handler, _registry, folder, _dir) =
+            handler_over_socket_in("later", chronicle_ipc::CancellationToken::new(), true).await;
+
+        let log = crate::test_log::start();
+        for _ in 0..3 {
+            handler.handle(Request::AssistantList);
+        }
+        std::fs::create_dir(&folder).unwrap();
+        added(add(&handler, "Second"));
+        let lines = log.take();
+        assert!(folder.join("assist.sock").exists(), "the add opened it");
+        let recovered = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "assist.sock opened on a later try after 3 failures",
+        );
+        assert_eq!(recovered.len(), 1, "{lines:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_list_logs_a_failed_load_once_and_then_its_recovery() {
+        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, dir) =
+            handler_with_full_channels(8, true).await;
+        let storage = handler.storage_for_test();
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE assistants RENAME TO assistants_hidden")
+            .unwrap();
+        let clock: Arc<dyn crate::assist::clock::Clock> =
+            Arc::new(crate::assist::clock::TestClock::new(T0, 0));
+        let registry = Registry::open(Arc::clone(&storage), clock).await;
+        let lock: crate::assist::protocol::LockProbe =
+            Arc::new(|| crate::session_lock::LockReading::Unlocked);
+        let layer = Arc::new(crate::assist::layer::Layer::new(
+            Arc::clone(&registry),
+            Arc::clone(&lock),
+        ));
+        let protocol = Arc::new(crate::assist::protocol::AssistProtocol::new(
+            Arc::clone(&registry),
+            lock,
+            Arc::clone(&layer),
+        ));
+        let socket = Arc::new(tokio::sync::Mutex::new(AssistSocket::new(
+            dir.path().join("assist.sock"),
+            Arc::clone(&registry),
+            protocol,
+            chronicle_ipc::CancellationToken::new(),
+        )));
+        let handler = handler.with_assistants(Arc::clone(&registry), socket, layer);
+
+        let log = crate::test_log::start();
+        for _ in 0..2 {
+            assert_eq!(
+                refused(handler.handle(Request::AssistantList)),
+                ErrorCode::AssistantsUnavailable
+            );
+        }
+        db.execute_batch("ALTER TABLE assistants_hidden RENAME TO assistants")
+            .unwrap();
+        assert!(matches!(
+            handler.handle(Request::AssistantList),
+            Response::AssistantList { ok: true, .. }
+        ));
+        let lines = log.take();
+        crate::test_log::assert_no_path(&lines);
+        let warned = crate::test_log::matching(
+            &lines,
+            log::Level::Warn,
+            "the assistant list did not load on a later try",
+        );
+        assert_eq!(warned.len(), 1, "one warning for two failures: {lines:?}");
+        let recovered = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "the assistant list loaded on a later try after 2 failures",
+        );
+        assert_eq!(recovered.len(), 1, "{lines:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_read_log_failure_is_logged_once_and_then_its_recovery() {
+        let (handler, _registry, _clock, _layer, dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        added(add(&handler, "Helper"));
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE assist_reads RENAME TO assist_reads_hidden")
+            .unwrap();
+        let page = || {
+            handler.handle(Request::AssistantReads {
+                id: None,
+                before: None,
+                limit: 10,
+            })
+        };
+
+        let log = crate::test_log::start();
+        for _ in 0..2 {
+            assert_eq!(refused(page()), ErrorCode::InvalidRequest);
+        }
+        db.execute_batch("ALTER TABLE assist_reads_hidden RENAME TO assist_reads")
+            .unwrap();
+        assert!(matches!(page(), Response::AssistantReads { ok: true, .. }));
+        let lines = log.take();
+        crate::test_log::assert_no_path(&lines);
+        let warned =
+            crate::test_log::matching(&lines, log::Level::Warn, "the read log was not read");
+        assert_eq!(warned.len(), 1, "one warning for two failures: {lines:?}");
+        let recovered = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "the read log was read again after 2 failures",
+        );
+        assert_eq!(recovered.len(), 1, "{lines:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_status_keeps_a_removed_reader_until_it_is_pruned() {
+        use crate::retention_task::{CleanupOps, StorageCleanupOps};
+
+        let (handler, registry, clock, layer, _dir) =
+            handler_with_assistants(SocketPlace::InTheDataRoot).await;
+        let storage = handler.storage_for_test();
+        storage.set_config("retention_days", "1").await.unwrap();
+        let (id, _) = added(add(&handler, "Helper"));
+        clock.set_now_ms(T0 + 5_000);
+        let reply = String::from_utf8(layer.serve(id, Arc::new(EmptyRead)).await).unwrap();
+        assert!(
+            !reply.contains(r#""type":"error""#),
+            "the read is served: {reply}"
+        );
+        assert_eq!(
+            storage
+                .read_log_page(Some(id), None, 10)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the served read wrote its log row"
+        );
+        assert!(matches!(
+            handler.handle(Request::AssistantRemove { id }),
+            Response::AssistantRemoved { ok: true }
+        ));
+        assert_eq!(
+            status_block(&handler).map(|b| (b.id, b.name)),
+            Some((id, AssistantName::new("Helper"))),
+            "a removed assistant that isn't pruned still names the block"
+        );
+
+        clock.set_now_ms(T0 + 10 * DAY_MS);
+        let ops = StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false))
+            .with_assist(Arc::clone(&registry));
+        let pruned = ops
+            .prune_assist()
+            .await
+            .unwrap()
+            .expect("the list is loaded");
+        assert!(pruned.assistant_ids.contains(&id), "{pruned:?}");
+        assert_eq!(
+            status_block(&handler),
+            None,
+            "a pruned reader leaves the block out"
         );
     }
 }

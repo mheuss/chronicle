@@ -429,11 +429,11 @@ struct Finished {
     slot: SlotHold,
 }
 
-/// The read that holds the slot now, or else the last read that ran, from one
-/// snapshot of the layer's state.
+/// One snapshot of who is reading, or who read last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LastReader {
-    /// The assistant that holds the slot now, or whose read ran last.
+    /// The assistant that holds the slot now, or whose read ran last, or that
+    /// took the slot last if no read has run.
     pub id: i64,
     /// When the last read that ran ended. None until one has.
     pub ended_at_ms: Option<i64>,
@@ -441,14 +441,16 @@ pub struct LastReader {
     pub reading: bool,
 }
 
-/// Who holds the slot, and the last read that ran. One mutex guards both, so a
-/// snapshot never mixes two holders.
+/// Who holds the slot, who took it last, and the last read that ran. One mutex
+/// guards all three, so a snapshot never mixes two holders.
 #[derive(Default)]
 struct Readers {
     /// The assistant that holds the slot now.
     current: Option<i64>,
     /// The assistant whose read ran last, and when that read ended.
     last: Option<(i64, i64)>,
+    /// The assistant that took the slot last, whether or not its read ran.
+    last_holder: Option<i64>,
 }
 
 /// A test's hold on the next commit. The commit sends on the first half when
@@ -514,24 +516,21 @@ impl Layer {
         (stopped, release)
     }
 
-    /// The read that holds the slot now, or else the last read that ran. None
-    /// while no read holds the slot and none has run.
+    /// None until a read has taken the slot.
     pub fn last_reader(&self) -> Option<LastReader> {
         let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
         let ended_at_ms = readers.last.map(|(_, ended_at_ms)| ended_at_ms);
-        match (readers.current, readers.last) {
-            (Some(id), _) => Some(LastReader {
-                id,
-                ended_at_ms,
-                reading: true,
-            }),
-            (None, Some((id, _))) => Some(LastReader {
-                id,
-                ended_at_ms,
-                reading: false,
-            }),
-            (None, None) => None,
-        }
+        let (id, reading) = match (readers.current, readers.last, readers.last_holder) {
+            (Some(id), _, _) => (id, true),
+            (None, Some((id, _)), _) => (id, false),
+            (None, None, Some(id)) => (id, false),
+            (None, None, None) => return None,
+        };
+        Some(LastReader {
+            id,
+            ended_at_ms,
+            reading,
+        })
     }
 
     /// Everything `serve` does, with a refusal as the error.
@@ -719,6 +718,7 @@ impl Layer {
     fn hold_slot(&self, assistant_id: i64, permit: OwnedSemaphorePermit) -> SlotHold {
         let mut readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
         readers.current = Some(assistant_id);
+        readers.last_holder = Some(assistant_id);
         drop(readers);
         SlotHold {
             _permit: permit,
