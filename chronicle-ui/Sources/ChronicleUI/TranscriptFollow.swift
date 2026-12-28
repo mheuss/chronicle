@@ -510,7 +510,8 @@ enum TranscriptKey {
         !playFocused && !backFocused
     }
 
-    /// A later click in a double or triple click leaves focus where it is.
+    /// A later click in a double or triple click leaves focus where it is. A
+    /// missing click count counts as a first click.
     static func tapFocuses(clickCount: Int?) -> Bool {
         (clickCount ?? 1) <= 1
     }
