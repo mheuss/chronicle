@@ -10,7 +10,8 @@ pub enum CallError {
     NoToken,
     NoDataFolder,
     NotRunning,
-    /// The daemon refused the hello or the request with this code.
+    /// A refusal with this code: the daemon's, for the hello or the request,
+    /// or the helper's own for a request line over the socket's limit.
     Daemon(AssistErrorCode),
     TimedOut,
     Input(InputError),

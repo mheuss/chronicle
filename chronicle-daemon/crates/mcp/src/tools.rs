@@ -65,7 +65,7 @@ pub fn request(
     }
 }
 
-/// The arguments as `T`. A null value is the wrong type, as the schema says.
+/// The arguments as `T`. A null value is the wrong type.
 fn parse<T: DeserializeOwned>(arguments: Option<Map<String, Value>>) -> Result<T, InputError> {
     let arguments = arguments.unwrap_or_default();
     if arguments.values().any(Value::is_null) {
