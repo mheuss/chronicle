@@ -164,7 +164,10 @@ struct TranscriptDetailView: View {
         // Before the inset, so the key handler and tap leave "Back to playback" alone.
         .focusable()
         .focused($textFocused)
-        .simultaneousGesture(TapGesture().onEnded { textFocused = true })
+        // Moving focus on a second click would drop a double-click's selection.
+        .simultaneousGesture(TapGesture().onEnded {
+            if TranscriptKey.tapFocuses(clickCount: NSApp.currentEvent?.clickCount) { textFocused = true }
+        })
         .onKeyPress(phases: [.down, .repeat]) { press in handleKey(press) }
         .onAppear {
             keyTarget = nil

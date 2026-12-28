@@ -666,6 +666,14 @@ struct TranscriptKeyTests {
         #expect(Self.respond(.pageDown, from: from, metrics: barelyMoved) == .scroll(to: 320, animated: true))
     }
 
+    @Test("only the first click of a run focuses the text", arguments: [
+        (Int?.none, true), (1, true), (2, false), (3, false),
+    ])
+    func onlyTheFirstClickFocusesTheText(clickCount: Int?, focuses: Bool) {
+        let result = TranscriptKey.tapFocuses(clickCount: clickCount)
+        if focuses { #expect(result) } else { #expect(!result) }
+    }
+
     @Test("the text takes focus on load only when no button has it", arguments: [
         (false, false, true), (true, false, false), (false, true, false), (true, true, false),
     ])

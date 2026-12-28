@@ -514,6 +514,12 @@ enum TranscriptKey {
         !playFocused && !backFocused
     }
 
+    /// True for a single click, or when no click count is known. A later click
+    /// in a double or triple click leaves focus where it is.
+    static func tapFocuses(clickCount: Int?) -> Bool {
+        (clickCount ?? 1) <= 1
+    }
+
     private static func move(from: CGFloat, to target: CGFloat, animated: Bool, _ metrics: ScrollMetrics) -> Response {
         let clamped = min(max(0, target), metrics.maxOffset)
         return abs(clamped - from) <= tolerance ? .ignore : .scroll(to: clamped, animated: animated)
