@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 mod retention;
 pub use retention::{DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS, Rejected, Retention};
+mod data_root;
+pub use data_root::{APP_GROUP_ID, DataRootError, data_root};
 pub mod assist;
 
 // ---------------------------------------------------------------------------

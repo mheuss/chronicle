@@ -46,7 +46,7 @@ app_group_id_copies() {
     printf '%s|%s\n' \
         packaging/ui.entitlements "$(/usr/libexec/PlistBuddy -c "Print $key" packaging/ui.entitlements 2>/dev/null || true)" \
         packaging/daemon.entitlements "$(/usr/libexec/PlistBuddy -c "Print $key" packaging/daemon.entitlements 2>/dev/null || true)" \
-        chronicle-daemon/crates/storage/src/models.rs "$(sed -nE 's/^pub const APP_GROUP_ID: &str = "([^"]+)";$/\1/p' chronicle-daemon/crates/storage/src/models.rs)" \
+        chronicle-daemon/crates/ipc/src/data_root.rs "$(sed -nE 's/^pub const APP_GROUP_ID: &str = "([^"]+)";$/\1/p' chronicle-daemon/crates/ipc/src/data_root.rs)" \
         chronicle-ui/Sources/ChronicleUI/DataRoot.swift "$(sed -nE 's/^ +static let appGroupID = "([^"]+)"$/\1/p' chronicle-ui/Sources/ChronicleUI/DataRoot.swift)" \
         chronicle-daemon/scripts/fetch-whisper-model.sh "$(sed -nE 's/^APP_GROUP_ID="([^"]+)"$/\1/p' chronicle-daemon/scripts/fetch-whisper-model.sh)"
 }
