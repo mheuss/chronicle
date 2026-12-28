@@ -2,7 +2,7 @@
 
 **Status:** Decided 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21
 **Owns:** The daemon–UI wire — the request and response vocabulary, the value types carried on it, the socket transport at both ends, the dispatch that turns a request into a response and gathers what it reports, and the rules that keep the two sides talking across a version gap.
-**Code:** `chronicle-daemon/crates/ipc/src/lib.rs`, `chronicle-daemon/crates/ipc/src/retention.rs`, `chronicle-daemon/crates/ipc/src/server.rs`, `chronicle-daemon/crates/ipc/src/assist.rs`, `chronicle-daemon/src/ipc_handler.rs`, `chronicle-daemon/src/media_presence.rs`, `chronicle-daemon/src/peer_auth.rs`, `chronicle-daemon/src/assist/mod.rs`, `chronicle-daemon/src/assist/token.rs`, `chronicle-daemon/src/assist/clock.rs`, `chronicle-daemon/src/assist/registry.rs`, `chronicle-daemon/src/assist/protocol.rs`, `chronicle-daemon/src/assist/socket.rs`, `chronicle-daemon/src/assist/layer.rs`, `chronicle-daemon/src/assist/stub.rs`, `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift`, `chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift`, `chronicle-ui/Sources/ChronicleUI/DataRoot.swift`
+**Code:** `chronicle-daemon/crates/ipc/src/lib.rs`, `chronicle-daemon/crates/ipc/src/retention.rs`, `chronicle-daemon/crates/ipc/src/server.rs`, `chronicle-daemon/crates/ipc/src/assist.rs`, `chronicle-daemon/src/ipc_handler.rs`, `chronicle-daemon/src/media_presence.rs`, `chronicle-daemon/src/peer_auth.rs`, `chronicle-daemon/src/assist/mod.rs`, `chronicle-daemon/src/assist/token.rs`, `chronicle-daemon/src/assist/clock.rs`, `chronicle-daemon/src/assist/registry.rs`, `chronicle-daemon/src/assist/protocol.rs`, `chronicle-daemon/src/assist/socket.rs`, `chronicle-daemon/src/assist/layer.rs`, `chronicle-daemon/src/assist/reads.rs`, `chronicle-daemon/src/assist/stub.rs`, `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift`, `chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift`, `chronicle-ui/Sources/ChronicleUI/DataRoot.swift`
 
 ## Boundary
 
@@ -17,6 +17,7 @@
 - inside: judging the token hello on the assistant socket and answering its requests — `chronicle-daemon/src/assist/protocol.rs` — `AssistProtocol`
 - inside: opening the assistant socket while the list holds an assistant and closing it when the list empties — `chronicle-daemon/src/assist/socket.rs` — `AssistSocket`
 - inside: the scope an assistant read runs in and the one slot reads share. It also owns the reply encoder, the token count and the commit that logs a read before its reply is sent — `chronicle-daemon/src/assist/layer.rs` — `Layer`
+- inside: running the assistant's search and read_text reads through the scoped store — `chronicle-daemon/src/assist/reads.rs` — `SearchRead`
 - inside: a stand-in read with a set answer, built only into tests of the assistant read path — `chronicle-daemon/src/assist/stub.rs` — `StubRead`
 - inside: the trait a daemon-side handler implements to answer a request — `chronicle-daemon/crates/ipc/src/lib.rs` — `RequestHandler`
 - inside: dispatching each request variant against the daemon's runtime and shaping the response — `chronicle-daemon/src/ipc_handler.rs` — `DaemonHandler`
@@ -45,6 +46,7 @@
 - chronicle-daemon/src/assist/layer.rs
 - chronicle-daemon/src/assist/mod.rs
 - chronicle-daemon/src/assist/protocol.rs
+- chronicle-daemon/src/assist/reads.rs
 - chronicle-daemon/src/assist/registry.rs
 - chronicle-daemon/src/assist/socket.rs
 - chronicle-daemon/src/assist/stub.rs

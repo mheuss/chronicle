@@ -11,12 +11,21 @@ use chronicle_ipc::{
 use serde_json::error::Category;
 
 use super::layer::{AssistRead, Layer};
+use super::reads::{SearchRead, TextRead};
 use super::registry::{Entry, Limits, MIN_TOKENS_LEFT, Registry};
 use super::token::hash_presented;
 use crate::session_lock::LockReading;
 
 /// Reads the screen lock state. Tests pass their own.
 pub type LockProbe = Arc<dyn Fn() -> LockReading + Send + Sync>;
+
+/// What one request line asks for, from its one parse.
+enum Routed {
+    Read(Arc<dyn AssistRead>),
+    Whoami,
+    /// The fixed class of why the line didn't parse.
+    Refused(&'static str),
+}
 
 /// The line that routes to a test's read.
 #[cfg(test)]
@@ -116,21 +125,6 @@ impl AssistProtocol {
         limit.allow(elapsed.unwrap_or_else(|| limit.elapsed()))
     }
 
-    fn reply(&self, id: i64, line: &[u8]) -> Vec<u8> {
-        match parse_request(line) {
-            Ok(AssistRequest::Whoami) => self.whoami(id).to_line(),
-            Err(class) => {
-                warn_limited(
-                    &self.warn_log,
-                    format_args!(
-                        "assist.sock: assistant {id} sent a request that failed to parse: {class}"
-                    ),
-                );
-                AssistReply::error(AssistErrorCode::BadRequest).to_line()
-            }
-        }
-    }
-
     /// The name, limits, tokens left, expiry and whether reads may run now,
     /// from the map, the clock and the lock probe, with no database read. It
     /// writes nothing and doesn't count as use.
@@ -208,13 +202,23 @@ impl LineProtocol for AssistProtocol {
     fn handle_line(&self, peer: &Self::Peer, line: &[u8]) -> impl Future<Output = Vec<u8>> + Send {
         let id = *peer;
         #[cfg(test)]
-        let read = self.test_read_for(id, line).or_else(|| read_for(line));
+        let stub = self.test_read_for(id, line);
         #[cfg(not(test))]
-        let read = read_for(line);
+        let stub = None;
+        let routed = stub.map_or_else(|| route(line), Routed::Read);
         async move {
-            match read {
-                Some(read) => self.layer.serve(id, read).await,
-                None => self.reply(id, line),
+            match routed {
+                Routed::Read(read) => self.layer.serve(id, read).await,
+                Routed::Whoami => self.whoami(id).to_line(),
+                Routed::Refused(class) => {
+                    warn_limited(
+                        &self.warn_log,
+                        format_args!(
+                            "assist.sock: assistant {id} sent a request that failed to parse: {class}"
+                        ),
+                    );
+                    AssistReply::error(AssistErrorCode::BadRequest).to_line()
+                }
             }
         }
     }
@@ -259,16 +263,17 @@ fn parse_hello(line: &[u8]) -> Result<AssistHello, &'static str> {
 fn parse_request(line: &[u8]) -> Result<AssistRequest, &'static str> {
     let text = std::str::from_utf8(line).map_err(|_| "bad_utf8")?;
     serde_json::from_str(text.trim()).map_err(|e| match e.classify() {
-        Category::Data => "unknown_request",
+        Category::Data => "bad_request_shape",
         _ => "bad_json",
     })
 }
 
-/// The read a line asks for, or none for a line that `AssistProtocol::reply`
-/// answers. A line that fails to parse goes to `reply`, which logs its class.
-fn read_for(line: &[u8]) -> Option<Arc<dyn AssistRead>> {
-    match parse_request(line).ok()? {
-        AssistRequest::Whoami => None,
+fn route(line: &[u8]) -> Routed {
+    match parse_request(line) {
+        Ok(AssistRequest::Whoami) => Routed::Whoami,
+        Ok(AssistRequest::Search(request)) => Routed::Read(Arc::new(SearchRead::new(request))),
+        Ok(AssistRequest::ReadText(request)) => Routed::Read(Arc::new(TextRead::new(request))),
+        Err(class) => Routed::Refused(class),
     }
 }
 
@@ -303,7 +308,7 @@ mod read_tests {
     use super::*;
     use crate::assist::layer::{LastReader, REPLY_TOKENS, Source};
     use crate::assist::stub::*;
-    use crate::assist::testing::{self, ALL, NOON_MS, TestToken};
+    use crate::assist::testing::{self, ALL, HOUR_MS, NOON_MS, TestToken};
     use crate::session_lock::LockReading;
 
     fn protocol_for(h: &Harness) -> Arc<AssistProtocol> {
@@ -334,6 +339,208 @@ mod read_tests {
         let mut ack = Vec::new();
         conn.read_until(b'\n', &mut ack).await.unwrap();
         conn
+    }
+
+    async fn reply_value(protocol: &AssistProtocol, id: i64, line: &str) -> serde_json::Value {
+        let reply = protocol.handle_line(&id, line.as_bytes()).await;
+        let text = String::from_utf8(reply).unwrap();
+        assert!(!text.contains("/made-up/"), "a reply holds no file path");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_search_line_returns_the_matches_in_its_range() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        insert_shot(
+            &setup.storage,
+            NOON_MS - 10 * MINUTE_MS,
+            Some("kettle on the stove"),
+        )
+        .await;
+        insert_sound(
+            &setup.storage,
+            NOON_MS - 5 * MINUTE_MS,
+            Some("the kettle boiled"),
+        )
+        .await;
+        insert_shot(
+            &setup.storage,
+            NOON_MS - 3 * HOUR_MS,
+            Some("kettle long ago"),
+        )
+        .await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let line = format!(
+            r#"{{"type":"search","query":"kettle","from_ms":{},"to_ms":{NOON_MS}}}"#,
+            NOON_MS - HOUR_MS
+        );
+        let value = reply_value(&protocol, id, &line).await;
+        assert_eq!(value["type"], "read");
+        let items = value["data"]["items"].as_array().unwrap();
+        let found: Vec<(i64, &str)> = items
+            .iter()
+            .map(|i| (i["at_ms"].as_i64().unwrap(), i["source"].as_str().unwrap()))
+            .collect();
+        let expected = [
+            (NOON_MS - 5 * MINUTE_MS, "mic"),
+            (NOON_MS - 10 * MINUTE_MS, "screen"),
+        ];
+        assert_eq!(found, expected);
+        for item in items {
+            let text = item["text"].as_str().unwrap();
+            assert!(text.contains("kettle"), "a snippet holds the word");
+        }
+        assert_eq!(value["data"]["sources"], "all");
+        let covered = serde_json::json!({"from_ms": NOON_MS - HOUR_MS, "to_ms": NOON_MS});
+        assert_eq!(value["data"]["covered"], covered);
+        assert_eq!(value["data"]["rest"], serde_json::json!({"kind": "search"}));
+        let log = h.log(id).await;
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].tool, "search");
+        assert_eq!(log[0].query.as_deref(), Some("kettle"));
+    }
+
+    #[tokio::test]
+    async fn a_read_text_line_returns_the_text_around_its_time() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        insert_shot(
+            &setup.storage,
+            NOON_MS - 10 * MINUTE_MS,
+            Some("kettle on the stove"),
+        )
+        .await;
+        insert_sound(
+            &setup.storage,
+            NOON_MS - 5 * MINUTE_MS,
+            Some("the kettle boiled"),
+        )
+        .await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let line = format!(
+            r#"{{"type":"read_text","from_ms":{},"to_ms":{NOON_MS},"at_ms":{}}}"#,
+            NOON_MS - 15 * MINUTE_MS,
+            NOON_MS - 7 * MINUTE_MS
+        );
+        let value = reply_value(&protocol, id, &line).await;
+        assert_eq!(value["type"], "read");
+        let items = value["data"]["items"].as_array().unwrap();
+        let screen: Vec<_> = items.iter().filter(|i| i["source"] == "screen").collect();
+        assert_eq!(screen.len(), 1, "the picture's text comes once");
+        assert_eq!(screen[0]["text"], "kettle on the stove");
+        let heard: Vec<i64> = items
+            .iter()
+            .filter(|i| i["source"] == "mic")
+            .map(|i| i["at_ms"].as_i64().unwrap())
+            .collect();
+        assert_eq!(heard, [NOON_MS - 5 * MINUTE_MS]);
+        let transcript = items.iter().find(|i| i["source"] == "mic").unwrap();
+        assert_eq!(transcript["text"], "the kettle boiled");
+        let rest = serde_json::json!({"kind": "text", "before": false, "after": false});
+        assert_eq!(value["data"]["rest"], rest);
+        let log = h.log(id).await;
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].tool, "read_text");
+        assert_eq!(log[0].query, None);
+    }
+
+    #[tokio::test]
+    async fn a_scope_without_audio_reads_only_screen_text() {
+        let setup = Setup::new().await;
+        let id = setup
+            .add(Limits {
+                audio: false,
+                ..ALL
+            })
+            .await;
+        insert_shot(
+            &setup.storage,
+            NOON_MS - 10 * MINUTE_MS,
+            Some("kettle on the stove"),
+        )
+        .await;
+        insert_sound(
+            &setup.storage,
+            NOON_MS - 5 * MINUTE_MS,
+            Some("the kettle boiled"),
+        )
+        .await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let line = format!(
+            r#"{{"type":"search","query":"kettle","from_ms":{},"to_ms":{NOON_MS}}}"#,
+            NOON_MS - HOUR_MS
+        );
+        let value = reply_value(&protocol, id, &line).await;
+        assert_eq!(value["data"]["sources"], "screen");
+        let items = value["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["source"], "screen");
+    }
+
+    #[tokio::test]
+    async fn a_search_for_a_switched_off_source_gets_source_off() {
+        let setup = Setup::new().await;
+        let id = setup
+            .add(Limits {
+                audio: false,
+                ..ALL
+            })
+            .await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let line = format!(
+            r#"{{"type":"search","query":"kettle","from_ms":{},"to_ms":{NOON_MS},"filter":"audio"}}"#,
+            NOON_MS - HOUR_MS
+        );
+        let value = reply_value(&protocol, id, &line).await;
+        assert_eq!(value["code"], "source_off");
+        assert!(h.log(id).await.is_empty());
+        assert_eq!(h.layer.last_reader(), None, "no read ran");
+    }
+
+    #[tokio::test]
+    async fn a_read_line_out_of_bounds_gets_bad_request_and_logs_nothing() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let from = NOON_MS - HOUR_MS;
+        let lines = [
+            format!(
+                r#"{{"type":"search","query":"kettle","from_ms":{from},"to_ms":{NOON_MS},"limit":0}}"#
+            ),
+            format!(r#"{{"type":"search","query":"kettle","from_ms":{from},"to_ms":{from}}}"#),
+            format!(r#"{{"type":"search","query":"!!!","from_ms":{from},"to_ms":{NOON_MS}}}"#),
+            format!(r#"{{"type":"search","query":"kettle","from_ms":-1,"to_ms":{NOON_MS}}}"#),
+            format!(
+                r#"{{"type":"search","query":"kettle","from_ms":{from},"to_ms":{NOON_MS},"limt":5}}"#
+            ),
+            format!(
+                r#"{{"type":"read_text","from_ms":{},"to_ms":{NOON_MS},"at_ms":{from}}}"#,
+                NOON_MS - 5 * HOUR_MS
+            ),
+            format!(
+                r#"{{"type":"read_text","from_ms":{from},"to_ms":{NOON_MS},"at_ms":{}}}"#,
+                NOON_MS + 1
+            ),
+            format!(r#"{{"type":"read_text","from_ms":{from},"to_ms":{NOON_MS}}}"#),
+            format!(
+                r#"{{"type":"search","query":"kettle","from_ms":{from},"to_ms":253402300800001}}"#
+            ),
+            format!(
+                r#"{{"type":"read_text","from_ms":{from},"to_ms":{NOON_MS},"at_ms":{}}}"#,
+                from - 1
+            ),
+        ];
+        for line in &lines {
+            let value = reply_value(&protocol, id, line).await;
+            assert_eq!(value["code"], "bad_request", "{line}");
+        }
+        assert!(h.log(id).await.is_empty(), "a refused read logs nothing");
     }
 
     #[tokio::test]
@@ -466,7 +673,7 @@ mod read_tests {
     #[tokio::test]
     async fn after_a_time_zone_change_the_first_read_corrects_whoami() {
         use crate::assist::registry::DAILY_TOKENS;
-        use crate::assist::testing::{DAY_MS, HOUR_MS};
+        use crate::assist::testing::DAY_MS;
 
         let setup = Setup::new().await;
         let id = setup.add_at(ALL, NOON_MS - DAY_MS).await;
@@ -532,8 +739,6 @@ mod read_tests {
 
     #[tokio::test]
     async fn a_change_and_a_removal_take_effect_on_the_next_read() {
-        use crate::assist::registry::Limits;
-
         let no_screen = Limits {
             screen: false,
             ..ALL
@@ -955,10 +1160,14 @@ mod tests {
     async fn a_request_that_fails_to_parse_gets_bad_request_and_a_fixed_class() {
         let f = fixture(ALL).await;
         let (protocol, _) = f.protocol(LockReading::Unlocked).await;
-        let cases: [(&[u8], &str); 3] = [
+        let cases: [(&[u8], &str); 4] = [
             (
                 br#"{"type":"read_everything","query":"my bank password"}"#,
-                "unknown_request",
+                "bad_request_shape",
+            ),
+            (
+                br#"{"type":"search","query":"a","from_ms":1,"to_ms":2,"limt":3}"#,
+                "bad_request_shape",
             ),
             (br#"{"type":"#, "bad_json"),
             (&[0xff, b'{'], "bad_utf8"),

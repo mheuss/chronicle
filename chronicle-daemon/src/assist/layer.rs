@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 //! The scope layer of `assist.sock`. It stands between an assistant's read
 //! and storage.
 
@@ -8,12 +7,17 @@ use std::time::Duration;
 use chronicle_ipc::assist::{AssistErrorCode, AssistReply};
 use chronicle_ipc::{LogLimiter, SearchFilter};
 use chronicle_storage::assistants::{CommitOutcome, NewReadLogEntry};
-use chronicle_storage::{Storage, StorageError};
+use chronicle_storage::{
+    AssistError, AssistItem, AssistOutput, AssistScope, AssistSearch, AssistSource, AssistText,
+    Storage, StorageError,
+};
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::protocol::{LockProbe, warn_limited};
 use super::registry::{DAILY_TOKENS, Entry, Limits, MIN_TOKENS_LEFT, Registry};
+use crate::ipc_handler::CAPTURE_INTERVAL_MS;
+use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
 use crate::session_lock::LockReading;
 
 /// The most text tokens one reply may hold.
@@ -43,55 +47,49 @@ impl Source {
     }
 }
 
-/// A query an assistant sent. Its `Debug` hides the text.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Query(String);
-
-impl Query {
-    pub fn new(text: String) -> Self {
-        Self(text)
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for Query {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Query(…)")
-    }
-}
-
-/// What one read may see.
+/// What one read may see, and the present it runs at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadScope {
     earliest_ms: Option<i64>,
     sources: SearchFilter,
     reply_tokens: u32,
+    now_ms: i64,
 }
 
 impl ReadScope {
-    pub(super) fn new(earliest_ms: Option<i64>, sources: SearchFilter, reply_tokens: u32) -> Self {
+    pub(super) fn new(
+        earliest_ms: Option<i64>,
+        sources: SearchFilter,
+        reply_tokens: u32,
+        now_ms: i64,
+    ) -> Self {
         Self {
             earliest_ms,
             sources,
             reply_tokens,
+            now_ms,
         }
     }
 
     /// The earliest time the read may return. None means everything
     /// Chronicle keeps.
+    #[cfg(test)]
     pub fn earliest_ms(&self) -> Option<i64> {
         self.earliest_ms
     }
 
+    #[cfg(test)]
     pub fn sources(&self) -> SearchFilter {
         self.sources
     }
 
     pub fn reply_tokens(&self) -> u32 {
         self.reply_tokens
+    }
+
+    /// The clock reading that `earliest_ms` came from: the present of the read.
+    pub fn now_ms(&self) -> i64 {
+        self.now_ms
     }
 }
 
@@ -107,6 +105,7 @@ impl ScopedStore {
         Self { storage, scope }
     }
 
+    #[cfg(test)]
     pub fn scope(&self) -> &ReadScope {
         &self.scope
     }
@@ -122,9 +121,44 @@ impl ScopedStore {
     /// The bytes the read may spend on `items`: the reply limit in bytes, less
     /// the envelope allowance.
     pub fn item_budget_bytes(&self) -> usize {
-        (self.scope.reply_tokens as usize)
+        (self.scope.reply_tokens() as usize)
             .saturating_mul(4)
             .saturating_sub(ENVELOPE_ALLOWANCE_BYTES)
+    }
+
+    /// A search inside the scope. The scope's sources replace the request's.
+    pub fn search(&self, request: &AssistSearch<'_>) -> Result<ReadOutput, ReadError> {
+        let request = AssistSearch {
+            filter: self.sources(),
+            ..*request
+        };
+        let size = |item: &AssistItem| view_bytes(&ItemView::from(item));
+        let reader = self.storage.assist_reader();
+        let output = reader.search_at(&request, &self.storage_scope(&size), self.scope.now_ms())?;
+        Ok(output.into())
+    }
+
+    /// A text read inside the scope. The scope's sources replace the request's.
+    pub fn read_text(&self, request: &AssistText) -> Result<ReadOutput, ReadError> {
+        let request = AssistText {
+            filter: self.sources(),
+            ..*request
+        };
+        let size = |item: &AssistItem| view_bytes(&ItemView::from(item));
+        let reader = self.storage.assist_reader();
+        let output =
+            reader.read_text_at(&request, &self.storage_scope(&size), self.scope.now_ms())?;
+        Ok(output.into())
+    }
+
+    fn storage_scope<'a>(&self, item_size: &'a dyn Fn(&AssistItem) -> usize) -> AssistScope<'a> {
+        AssistScope {
+            earliest_ms: self.earliest_ms(),
+            budget: self.item_budget_bytes(),
+            item_size,
+            max_transcribe_attempts: MAX_TRANSCRIBE_ATTEMPTS,
+            capture_interval_ms: CAPTURE_INTERVAL_MS,
+        }
     }
 }
 
@@ -173,33 +207,46 @@ pub struct NotReady {
     pub sound: u32,
 }
 
-/// One item of a reply. It has one moment, `at_ms`.
-#[derive(Clone, Serialize)]
-pub struct TextItem {
-    pub source: Source,
-    pub at_ms: i64,
-    /// The picture's real capture time, when it differs from `at_ms`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub captured_ms: Option<i64>,
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub app: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub window_title: Option<String>,
-    /// The item's own text was cut at a line end.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub text_cut: bool,
-}
-
 /// Why a read returned no output.
 pub enum ReadError {
     /// The read's arguments are out of bounds.
     BadRequest,
     /// The read stopped itself after 5 s.
     TimedOut,
-    /// Not even one cut item fits the budget.
+    /// Not even the first search match fits the budget, or the first moment with
+    /// text, even when cut.
     BudgetTooSmall,
     Storage(StorageError),
+}
+
+impl From<AssistError> for ReadError {
+    fn from(e: AssistError) -> Self {
+        match e {
+            AssistError::BadRequest(_) => ReadError::BadRequest,
+            AssistError::TooSlow => ReadError::TimedOut,
+            AssistError::BudgetTooSmall => ReadError::BudgetTooSmall,
+            AssistError::Storage(e) => ReadError::Storage(e),
+        }
+    }
+}
+
+impl From<AssistOutput> for ReadOutput {
+    fn from(output: AssistOutput) -> Self {
+        let rest = match output.rest {
+            chronicle_storage::Rest::Search { next_offset } => Rest::Search { next_offset },
+            chronicle_storage::Rest::Text { before, after } => Rest::Text { before, after },
+        };
+        Self {
+            items: output.items.into_iter().map(TextItem::from).collect(),
+            covered: output.covered,
+            rest,
+            not_ready: NotReady {
+                pictures: output.not_ready.pictures,
+                sound: output.not_ready.sound,
+            },
+            sources: output.sources,
+        }
+    }
 }
 
 /// The refusal for a failed read. `cap_set_budget` is true when today's cap,
@@ -305,11 +352,136 @@ pub fn encode(output: &ReadOutput) -> Vec<u8> {
     serde_json::to_vec(&envelope).expect("a read reply always serializes")
 }
 
+/// One item of a reply. It has one moment, `at_ms`.
+#[derive(Clone)]
+pub struct TextItem {
+    pub source: Source,
+    pub at_ms: i64,
+    /// The picture's real capture time, when it differs from `at_ms`.
+    pub captured_ms: Option<i64>,
+    pub text: String,
+    pub app: Option<String>,
+    pub window_title: Option<String>,
+    /// The item's text was cut to fit: at a line end, or at a character for a
+    /// text of one line.
+    pub text_cut: bool,
+}
+
+/// An item as `encode` writes it. `item_bytes` and `view_bytes` measure the same
+/// struct, so a size can't drift from the reply.
+#[derive(Serialize)]
+pub struct ItemView<'a> {
+    source: Source,
+    at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    captured_ms: Option<i64>,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_title: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    text_cut: bool,
+}
+
+impl<'a> From<&'a TextItem> for ItemView<'a> {
+    fn from(item: &'a TextItem) -> Self {
+        let TextItem {
+            source,
+            at_ms,
+            captured_ms,
+            text,
+            app,
+            window_title,
+            text_cut,
+        } = item;
+        Self {
+            source: *source,
+            at_ms: *at_ms,
+            captured_ms: *captured_ms,
+            text,
+            app: app.as_deref(),
+            window_title: window_title.as_deref(),
+            text_cut: *text_cut,
+        }
+    }
+}
+
+impl<'a> From<&'a AssistItem> for ItemView<'a> {
+    fn from(item: &'a AssistItem) -> Self {
+        let AssistItem {
+            source,
+            at_ms,
+            captured_ms,
+            text,
+            app,
+            window_title,
+            text_cut,
+        } = item;
+        Self {
+            source: Source::from(*source),
+            at_ms: *at_ms,
+            captured_ms: *captured_ms,
+            text,
+            app: app.as_deref(),
+            window_title: window_title.as_deref(),
+            text_cut: *text_cut,
+        }
+    }
+}
+
+impl Serialize for TextItem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ItemView::from(self).serialize(serializer)
+    }
+}
+
+impl From<AssistSource> for Source {
+    fn from(source: AssistSource) -> Self {
+        match source {
+            AssistSource::Screen => Source::Screen,
+            AssistSource::Mic => Source::Mic,
+            AssistSource::System => Source::System,
+        }
+    }
+}
+
+impl From<AssistItem> for TextItem {
+    fn from(item: AssistItem) -> Self {
+        let AssistItem {
+            source,
+            at_ms,
+            captured_ms,
+            text,
+            app,
+            window_title,
+            text_cut,
+        } = item;
+        Self {
+            source: Source::from(source),
+            at_ms,
+            captured_ms,
+            text,
+            app,
+            window_title,
+            text_cut,
+        }
+    }
+}
+
+/// [`view_bytes`] of the item's view.
+#[cfg(test)]
+pub fn item_bytes(item: &TextItem) -> usize {
+    view_bytes(&ItemView::from(item))
+}
+
 /// The JSON bytes of one item plus a comma. `encode` writes no comma before
 /// the first item, so a sum is one byte over, never under.
-pub fn item_bytes(item: &TextItem) -> usize {
-    let json = serde_json::to_vec(item).expect("a text item always serializes");
-    json.len() + 1
+pub fn view_bytes(view: &ItemView<'_>) -> usize {
+    serde_json::to_vec(view)
+        .expect("a text item always serializes")
+        .len()
+        + 1
 }
 
 /// A reply's text tokens: its JSON bytes divided by 4, rounded up.
@@ -561,8 +733,9 @@ impl Layer {
         if left < MIN_TOKENS_LEFT {
             return Err(AssistErrorCode::DailyCapReached);
         }
-        let earliest_ms = scope_earliest_ms(clock.now_ms(), limits.max_age_days);
-        let scope = ReadScope::new(earliest_ms, sources, reply_limit(left));
+        let read_now_ms = clock.now_ms();
+        let earliest_ms = scope_earliest_ms(read_now_ms, limits.max_age_days);
+        let scope = ReadScope::new(earliest_ms, sources, reply_limit(left), read_now_ms);
         let store = ScopedStore::new(Arc::clone(self.registry.storage()), scope);
         let task_read = Arc::clone(&read);
         let task = tokio::task::spawn_blocking(move || {
@@ -763,6 +936,282 @@ mod tests {
     use crate::assist::registry::EXPIRY_MS;
     use crate::assist::stub::*;
     use crate::assist::testing::{self, ALL, HOUR_MS, MIDNIGHT_MS, NOON_MS};
+    use chronicle_storage::{AssistItem, AssistSource};
+
+    #[tokio::test]
+    async fn no_scoped_read_reply_is_over_its_token_limit() {
+        const TEXTS: [&str; 8] = [
+            "kettle",
+            "a \"quote\" kettle",
+            "kettle \u{1}\u{1f}\u{7f}",
+            "\u{1F600} kettle \u{1F680}",
+            "中文 kettle 文字",
+            "kettle\nline two\nline three",
+            "back\\slash kettle",
+            "kettle </script> & <b>",
+        ];
+        let mut random = Lcg(7);
+        let (mut checked, mut cut, mut cut_items) = (0, 0, 0);
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = testing::open_storage(dir.path()).await;
+            for i in 0..1 + random.below(40) as i64 {
+                let at = NOON_MS - HOUR_MS + i * MINUTE_MS;
+                let text = match random.below(6) {
+                    0 => "kettle ".repeat(1_000),
+                    1 => (0..400)
+                        .map(|n| format!("kettle line {n}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => {
+                        let count = 1 + random.below(30);
+                        let parts: Vec<&str> = (0..count)
+                            .map(|_| TEXTS[random.below(8) as usize])
+                            .collect();
+                        parts.join("\n")
+                    }
+                };
+                let kind = random.below(3);
+                if kind != 1 {
+                    insert_shot(&storage, at, Some(&text)).await;
+                }
+                if kind != 0 {
+                    insert_sound(&storage, at, Some(&text)).await;
+                }
+            }
+            for _ in 0..10 {
+                let reply_tokens = [1_000, 2_500, 5_000, REPLY_TOKENS][random.below(4) as usize];
+                let store = scoped(&storage, None, SearchFilter::All, reply_tokens);
+                let search = chronicle_storage::AssistSearch {
+                    limit: 50,
+                    offset: random.below(5) as u32,
+                    ..kettle(NOON_MS - HOUR_MS, NOON_MS)
+                };
+                let text = chronicle_storage::AssistText {
+                    from_ms: NOON_MS - HOUR_MS,
+                    to_ms: NOON_MS,
+                    at_ms: NOON_MS - 1 - random.below(HOUR_MS as u64 - 1) as i64,
+                    filter: SearchFilter::All,
+                };
+                for read in [store.search(&search), store.read_text(&text)] {
+                    let output = match read {
+                        Ok(output) => output,
+                        Err(ReadError::BudgetTooSmall) => continue,
+                        Err(_) => panic!("only a too-small budget may fail"),
+                    };
+                    let reply = checked_reply(store.scope(), &output).expect("never dropped");
+                    assert!(
+                        tokens(&reply) <= reply_tokens,
+                        "{} tokens over {reply_tokens}",
+                        tokens(&reply)
+                    );
+                    checked += 1;
+                    cut_items += output.items.iter().filter(|i| i.text_cut).count();
+                    let partial = match output.rest {
+                        Rest::Search { next_offset } => next_offset.is_some(),
+                        Rest::Text { before, after } => before || after,
+                    };
+                    cut += usize::from(partial || output.items.iter().any(|i| i.text_cut));
+                }
+            }
+        }
+        assert!(checked >= 300, "{checked} replies checked");
+        assert!(cut >= 30, "{cut} replies left something out");
+        assert!(cut_items >= 10, "{cut_items} items had their text cut");
+    }
+
+    fn scoped(
+        storage: &Arc<Storage>,
+        earliest: Option<i64>,
+        sources: SearchFilter,
+        reply_tokens: u32,
+    ) -> ScopedStore {
+        let scope = ReadScope::new(earliest, sources, reply_tokens, NOON_MS);
+        ScopedStore::new(Arc::clone(storage), scope)
+    }
+
+    fn kettle(from_ms: i64, to_ms: i64) -> chronicle_storage::AssistSearch<'static> {
+        chronicle_storage::AssistSearch {
+            query: "kettle",
+            from_ms,
+            to_ms,
+            filter: SearchFilter::All,
+            limit: 20,
+            offset: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_reads_count_waiting_rows_only_for_the_scope_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        let t = NOON_MS - 30 * MINUTE_MS;
+        insert_shot(&storage, t, None).await;
+        let given_up = insert_shot(&storage, t + 1_000, None).await;
+        let empty = insert_shot(&storage, t + 2_000, None).await;
+        let twice = insert_shot(&storage, t + 3_000, None).await;
+        insert_shot(&storage, t + 4_000, Some("kettle on the stove")).await;
+        insert_sound(&storage, t, None).await;
+        let tried = insert_sound(&storage, t + 1_000, None).await;
+        let silent = insert_sound(&storage, t + 2_000, None).await;
+        let retried = insert_sound(&storage, t + 3_000, None).await;
+        insert_sound(&storage, t + 4_000, Some("the kettle boiled")).await;
+        run_sql(
+            &storage,
+            &format!(
+                "UPDATE screenshots SET ocr_attempts = 3 WHERE id = {given_up};
+                 UPDATE screenshots SET ocr_completed_at = 1 WHERE id = {empty};
+                 UPDATE screenshots SET ocr_attempts = 2 WHERE id = {twice};
+                 UPDATE audio_segments SET transcribe_attempts = 3 WHERE id = {tried};
+                 UPDATE audio_segments SET whisper_model = 'base' WHERE id = {silent};
+                 UPDATE audio_segments SET transcribe_attempts = 2 WHERE id = {retried};"
+            ),
+        );
+        let cases = [
+            (SearchFilter::All, 2, 2),
+            (SearchFilter::ScreenOnly, 2, 0),
+            (SearchFilter::AudioOnly, 0, 2),
+        ];
+        for (sources, pictures, sound) in cases {
+            let store = scoped(&storage, None, sources, REPLY_TOKENS);
+            let waiting = NotReady { pictures, sound };
+            let Ok(found) = store.search(&kettle(NOON_MS - HOUR_MS, NOON_MS)) else {
+                panic!("the search runs");
+            };
+            assert_eq!(found.not_ready, waiting, "search over {sources:?}");
+            assert_eq!(found.sources, sources);
+            let text = chronicle_storage::AssistText {
+                from_ms: NOON_MS - HOUR_MS,
+                to_ms: NOON_MS,
+                at_ms: t,
+                filter: SearchFilter::All,
+            };
+            let Ok(read) = store.read_text(&text) else {
+                panic!("the text read runs");
+            };
+            assert_eq!(read.not_ready, waiting, "text read over {sources:?}");
+            assert_eq!(read.sources, sources);
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_reads_keep_to_the_scope_time_and_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        insert_shot(&storage, NOON_MS - 2 * HOUR_MS, Some("kettle early")).await;
+        insert_shot(&storage, NOON_MS - 10 * MINUTE_MS, Some("kettle inside")).await;
+        // After the scope's present, though before the wall clock.
+        insert_shot(&storage, NOON_MS + MINUTE_MS, Some("kettle later")).await;
+        let store = scoped(
+            &storage,
+            Some(NOON_MS - HOUR_MS),
+            SearchFilter::All,
+            REPLY_TOKENS,
+        );
+        let Ok(found) = store.search(&kettle(NOON_MS - 3 * HOUR_MS, NOON_MS + HOUR_MS)) else {
+            panic!("the search runs");
+        };
+        let times: Vec<i64> = found.items.iter().map(|i| i.at_ms).collect();
+        assert_eq!(times, [NOON_MS - 10 * MINUTE_MS]);
+        assert_eq!(found.covered, (NOON_MS - HOUR_MS, NOON_MS + 1));
+        assert!(checked_reply(store.scope(), &found).is_ok());
+        let text = chronicle_storage::AssistText {
+            from_ms: NOON_MS - 2 * HOUR_MS - MINUTE_MS,
+            to_ms: NOON_MS + HOUR_MS,
+            at_ms: NOON_MS - 10 * MINUTE_MS,
+            filter: SearchFilter::All,
+        };
+        let Ok(read) = store.read_text(&text) else {
+            panic!("the text read runs");
+        };
+        let times: Vec<i64> = read.items.iter().map(|i| i.at_ms).collect();
+        assert_eq!(times, [NOON_MS - 10 * MINUTE_MS]);
+        assert!(read.covered.0 >= NOON_MS - HOUR_MS && read.covered.1 <= NOON_MS + 1);
+        assert!(checked_reply(store.scope(), &read).is_ok());
+    }
+
+    #[tokio::test]
+    async fn scoped_read_errors_map_to_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        insert_shot(&storage, NOON_MS - MINUTE_MS, Some("kettle")).await;
+        let store = scoped(&storage, None, SearchFilter::All, REPLY_TOKENS);
+        let none = chronicle_storage::AssistSearch {
+            limit: 0,
+            ..kettle(NOON_MS - HOUR_MS, NOON_MS)
+        };
+        assert!(matches!(store.search(&none), Err(ReadError::BadRequest)));
+        let tiny = scoped(&storage, None, SearchFilter::All, 256);
+        let found = tiny.search(&kettle(NOON_MS - HOUR_MS, NOON_MS));
+        assert!(matches!(found, Err(ReadError::BudgetTooSmall)));
+        let stopped = ReadError::from(chronicle_storage::AssistError::TooSlow);
+        assert!(matches!(stopped, ReadError::TimedOut));
+    }
+
+    /// Made-up numbers for the random tests.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 33) % n
+        }
+    }
+
+    /// Items with every optional field set or not, and text that JSON escapes.
+    fn storage_items() -> Vec<AssistItem> {
+        const TEXTS: [&str; 8] = [
+            "",
+            "a \"quote\"",
+            "\u{1}\u{1f}\u{7f}",
+            "\u{1F600} \u{1F680}",
+            "中文 文字",
+            "line one\nline two",
+            "back\\slash",
+            "</script> & <b>",
+        ];
+        let sources = [
+            AssistSource::Screen,
+            AssistSource::Mic,
+            AssistSource::System,
+        ];
+        let mut random = Lcg(5);
+        let name = |random: &mut Lcg| {
+            (random.below(2) == 0).then(|| TEXTS[random.below(8) as usize].to_owned())
+        };
+        let mut items = Vec::new();
+        for i in 0..500 {
+            let source = sources[random.below(3) as usize];
+            let lines = random.below(4);
+            let text: Vec<&str> = (0..lines)
+                .map(|_| TEXTS[random.below(8) as usize])
+                .collect();
+            items.push(AssistItem {
+                source,
+                at_ms: i * 1_000,
+                captured_ms: (random.below(2) == 0).then_some(i * 1_000 - 7),
+                text: text.join("\n"),
+                app: name(&mut random),
+                window_title: name(&mut random),
+                text_cut: random.below(2) == 0,
+            });
+        }
+        items
+    }
+
+    #[test]
+    fn the_item_view_of_a_storage_item_measures_its_text_item() {
+        for stored in storage_items() {
+            let view = serde_json::to_vec(&ItemView::from(&stored)).unwrap();
+            let size = view_bytes(&ItemView::from(&stored));
+            let item = TextItem::from(stored);
+            assert_eq!(view, serde_json::to_vec(&item).unwrap());
+            assert_eq!(size, item_bytes(&item));
+        }
+    }
 
     fn full_output() -> ReadOutput {
         let first = TextItem {
@@ -958,7 +1407,12 @@ mod tests {
         let storage = testing::open_storage(dir.path()).await;
         let cases = [(20_000, 78_976), (1_000, 2_976), (256, 0), (100, 0)];
         for (reply_tokens, budget) in cases {
-            let scope = ReadScope::new(Some(FROM_MS), SearchFilter::AudioOnly, reply_tokens);
+            let scope = ReadScope::new(
+                Some(FROM_MS),
+                SearchFilter::AudioOnly,
+                reply_tokens,
+                NOON_MS,
+            );
             assert_eq!(scope.earliest_ms(), Some(FROM_MS));
             assert_eq!(scope.sources(), SearchFilter::AudioOnly);
             assert_eq!(scope.reply_tokens(), reply_tokens);
@@ -994,18 +1448,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_query_hides_its_text_in_debug() {
-        let query = Query::new("my bank password".to_owned());
-        assert_eq!(format!("{query:?}"), "Query(…)");
-        assert_eq!(query.as_str(), "my bank password");
-    }
-
     #[tokio::test]
     async fn the_stub_answers_as_set_and_records_its_scope() {
         let dir = tempfile::tempdir().unwrap();
         let storage = testing::open_storage(dir.path()).await;
-        let scope = ReadScope::new(None, SearchFilter::ScreenOnly, 300);
+        let scope = ReadScope::new(None, SearchFilter::ScreenOnly, 300, NOON_MS);
         let store = ScopedStore::new(storage, scope);
         let items = vec![item(Source::Screen, NOON_MS, "a")];
         let stub = StubRead::new(SearchFilter::All, answer(items));
@@ -1023,6 +1470,24 @@ mod tests {
             item_budget_bytes: 176,
         };
         assert_eq!(stub.seen(), [seen]);
+    }
+
+    #[tokio::test]
+    async fn a_read_scope_holds_the_present_its_earliest_time_came_from() {
+        let limits = Limits {
+            max_age_days: Some(1),
+            ..ALL
+        };
+        let setup = Setup::new().await;
+        let id = setup.add(limits).await;
+        let h = setup.load().await;
+        h.clock.set_now_ms(NOON_MS + HOUR_MS);
+        let stub = StubRead::new(SearchFilter::All, answer(vec![]));
+        let reply = h.layer.serve(id, stub.clone()).await;
+        assert_eq!(reply_type(&reply), "read");
+        let scope = stub.seen()[0].scope;
+        assert_eq!(scope.now_ms(), NOON_MS + HOUR_MS);
+        assert_eq!(scope.earliest_ms(), Some(NOON_MS + HOUR_MS - DAY_MS));
     }
 
     #[tokio::test]
@@ -1054,7 +1519,12 @@ mod tests {
             encode(&expected),
             "the reply is the encoded output and nothing more"
         );
-        let scope = ReadScope::new(Some(NOON_MS - 7 * DAY_MS), SearchFilter::All, REPLY_TOKENS);
+        let scope = ReadScope::new(
+            Some(NOON_MS - 7 * DAY_MS),
+            SearchFilter::All,
+            REPLY_TOKENS,
+            NOON_MS,
+        );
         let seen = Seen {
             scope,
             item_budget_bytes: 80_000 - ENVELOPE_ALLOWANCE_BYTES,
@@ -1184,9 +1654,14 @@ mod tests {
     fn a_reply_that_fails_a_check_is_dropped_with_a_fixed_reason() {
         const WORDS: &str = "captured words";
         let earliest = NOON_MS - DAY_MS;
-        let audio = ReadScope::new(Some(earliest), SearchFilter::AudioOnly, REPLY_TOKENS);
-        let all = ReadScope::new(Some(earliest), SearchFilter::All, REPLY_TOKENS);
-        let small = ReadScope::new(None, SearchFilter::All, 100);
+        let audio = ReadScope::new(
+            Some(earliest),
+            SearchFilter::AudioOnly,
+            REPLY_TOKENS,
+            NOON_MS,
+        );
+        let all = ReadScope::new(Some(earliest), SearchFilter::All, REPLY_TOKENS, NOON_MS);
+        let small = ReadScope::new(None, SearchFilter::All, 100, NOON_MS);
         let reply = |sources: SearchFilter, from_ms: i64, items: Vec<TextItem>| ReadOutput {
             items,
             covered: (from_ms, NOON_MS),
@@ -1199,7 +1674,12 @@ mod tests {
         let screen_item = vec![item(Source::Screen, NOON_MS, WORDS)];
         let old_item = vec![item(Source::Mic, earliest - 1, WORDS)];
         let long_item = vec![item(Source::Mic, NOON_MS, &WORDS.repeat(40))];
-        let screen = ReadScope::new(Some(earliest), SearchFilter::ScreenOnly, REPLY_TOKENS);
+        let screen = ReadScope::new(
+            Some(earliest),
+            SearchFilter::ScreenOnly,
+            REPLY_TOKENS,
+            NOON_MS,
+        );
         let pending = |sources: SearchFilter, pictures: u32, sound: u32| ReadOutput {
             not_ready: NotReady { pictures, sound },
             ..reply(sources, earliest, vec![])

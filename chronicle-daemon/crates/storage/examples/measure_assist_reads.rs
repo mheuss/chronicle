@@ -2,9 +2,14 @@
 //! do to capture's inserts. Needs an estimated 8 GB of temporary space. Run it alone:
 //!   cargo run --release -p chronicle-storage --example measure_assist_reads
 //!
-//! It takes no arguments. It first deletes folders that a killed run left in the
-//! temporary directory. It opens only the folder it makes there, and deletes it
-//! at the end.
+//! With the one argument `waiting`, it runs the waiting check instead: 3 days of
+//! made-up data and 200,000 pictures that still wait for text. Every read must
+//! stay under the 5-second stop. The check is meant to run in a VM, so its
+//! lines say VM. It never takes a path.
+//!
+//! It works in the temporary directory, which `TMPDIR` sets. It first deletes
+//! folders that a killed run left there. It opens only the folder it makes
+//! there, and deletes it at the end.
 //!
 //! The store was just written, so its pages are in memory. After hours of other
 //! work, a first read takes longer.
@@ -201,6 +206,103 @@ fn build(db: &Path, start: i64, days: std::ops::Range<i64>, words: &mut Words) -
     Ok(())
 }
 
+/// Pictures that still wait for text in the waiting check, across all days.
+const WAITING: i64 = 200_000;
+
+/// Add `WAITING` pictures without text on display 3, spread over `DAYS` days
+/// from `start`.
+fn add_waiting(db: &Path, start: i64) -> Fallible<()> {
+    let conn = Connection::open(db)?;
+    conn.pragma_update(None, "synchronous", "OFF")?;
+    let tx = conn.unchecked_transaction()?;
+    let mut shot = tx.prepare(
+        "INSERT INTO screenshots (timestamp, display_id, app_name, window_title, image_path)
+         VALUES (?1, '3', 'Application', 'waiting', '/made-up/waiting/' || ?1)",
+    )?;
+    let step = DAYS * DAY / WAITING;
+    for n in 0..WAITING {
+        shot.execute(params![start + n * step])?;
+    }
+    drop(shot);
+    tx.commit()?;
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    Ok(())
+}
+
+/// Prints a waiting-check result and returns whether every read stayed under
+/// the 5-second stop.
+fn report_waiting(what: &str, times: &mut [Duration], stopped: usize, counted: u32) -> bool {
+    let (median, slowest) = (ms(percentile(times, 50)), ms(percentile(times, 100)));
+    let within = stopped == 0 && slowest < 5_000.0;
+    let verdict = if within { "ok" } else { "MISSED" };
+    println!(
+        "VM, {WAITING} waiting, {what}: median {median:.1} ms, slowest {slowest:.1} ms, {stopped} stopped, up to {counted} waiting counted, under 5 s: {verdict}"
+    );
+    within
+}
+
+/// The waiting check: the first days of made-up data, and `WAITING` pictures
+/// without text.
+async fn run_waiting(folder: &Path) -> Fallible<bool> {
+    let storage = Storage::open(StorageConfig {
+        base_dir: folder.to_path_buf(),
+        pool_size: 4,
+    })
+    .await?;
+    let db = folder.join("chronicle.db");
+    let now = now_ms();
+    let start = now - (DAYS + 2) * DAY;
+    build(&db, start, 0..FIRST_DAYS, &mut Words::new())?;
+    add_waiting(&db, start)?;
+    println!("{WAITING} waiting pictures are added");
+    let reader = storage.assist_reader();
+    let mut random = Random(31);
+    let mut within = true;
+    for (name, length) in [("1 hour", HOUR), ("1 day", DAY), ("all days", DAYS * DAY)] {
+        let (mut times, mut stopped, mut counted) = (Vec::new(), 0, 0);
+        for _ in 0..20 {
+            let from = if length == DAYS * DAY {
+                start
+            } else {
+                some_time(&mut random, start, FIRST_DAYS)
+            };
+            let request = AssistSearch {
+                query: EVERYWHERE,
+                from_ms: from,
+                to_ms: from + length,
+                filter: SearchFilter::All,
+                limit: 20,
+                offset: 0,
+            };
+            let began = Instant::now();
+            match unless_stopped(reader.search_at(&request, &scope(), now))? {
+                Some(found) => counted = counted.max(found.not_ready.pictures),
+                None => stopped += 1,
+            }
+            times.push(began.elapsed());
+        }
+        within &= report_waiting(&format!("search in {name}"), &mut times, stopped, counted);
+    }
+    let (mut times, mut stopped, mut counted) = (Vec::new(), 0, 0);
+    for day in 0..FIRST_DAYS {
+        let from = start + day * DAY + HALF;
+        let request = AssistText {
+            from_ms: from,
+            to_ms: from + 4 * HOUR,
+            at_ms: from + 2 * HOUR,
+            filter: SearchFilter::ScreenOnly,
+        };
+        let began = Instant::now();
+        match unless_stopped(reader.read_text_at(&request, &scope(), now))? {
+            Some(read) => counted = counted.max(read.not_ready.pictures),
+            None => stopped += 1,
+        }
+        times.push(began.elapsed());
+    }
+    within &= report_waiting("text of 4 calm hours", &mut times, stopped, counted);
+    Ok(within)
+}
+
 fn item_size(item: &AssistItem) -> usize {
     serde_json::to_string(&item.text).map_or(usize::MAX, |t| t.len())
         + item.app.as_ref().map_or(0, String::len)
@@ -225,6 +327,13 @@ fn percentile(times: &mut [Duration], of_100: usize) -> Duration {
 
 fn ms(time: Duration) -> f64 {
     time.as_secs_f64() * 1_000.0
+}
+
+/// The present, in clock milliseconds.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Prints a result and returns whether it is within its target.
@@ -293,7 +402,7 @@ fn measure_reads(storage: &Storage, start: i64, days: i64) -> Fallible<bool> {
                     offset: 0,
                 };
                 let started = Instant::now();
-                unless_stopped(reader.search(&request, &scope()))?;
+                unless_stopped(reader.search_at(&request, &scope(), now_ms()))?;
                 times.push(started.elapsed());
             }
             within &= report(&format!("search {query:?} in {name}"), &mut times, 200.0);
@@ -323,7 +432,7 @@ fn measure_reads(storage: &Storage, start: i64, days: i64) -> Fallible<bool> {
                         filter,
                     };
                     let started = Instant::now();
-                    let read = unless_stopped(reader.read_text(&request, &scope()))?;
+                    let read = unless_stopped(reader.read_text_at(&request, &scope(), now_ms()))?;
                     times.push(started.elapsed());
                     covered.push(read.map_or(0, |r| r.covered.1 - r.covered.0));
                 }
@@ -388,7 +497,10 @@ async fn measure_hard_screens(folder: &Path, start: i64) -> Fallible<()> {
         let (mut times, mut whole, mut stopped) = (Vec::new(), 0, 0);
         for _ in 0..5 {
             let started = Instant::now();
-            match storage.assist_reader().read_text(&request, &scope) {
+            match storage
+                .assist_reader()
+                .read_text_at(&request, &scope, now_ms())
+            {
                 Ok(read) => whole += i32::from(read.covered == (request.from_ms, request.to_ms)),
                 Err(AssistError::TooSlow) => stopped += 1,
                 Err(e) => return Err(e.into()),
@@ -460,7 +572,7 @@ fn read_without_pause(storage: &Storage, start: i64, end: i64, stop: &AtomicBool
         offset: 0,
     };
     while !stop.load(Ordering::Relaxed) {
-        counts.others_stopped += stopped(reader.search(&everywhere, &scope()));
+        counts.others_stopped += stopped(reader.search_at(&everywhere, &scope(), now_ms()));
         // Of calm screens without sound, so that the budget lasts long.
         let text = AssistText {
             from_ms: start + HALF,
@@ -468,8 +580,9 @@ fn read_without_pause(storage: &Storage, start: i64, end: i64, stop: &AtomicBool
             at_ms: start + HALF + HALF / 2,
             filter: SearchFilter::ScreenOnly,
         };
-        counts.others_stopped += stopped(reader.read_text(&text, &scope()));
-        counts.short_stopped += stopped(reader.search(&slow_search(&short, start, end), &scope()));
+        counts.others_stopped += stopped(reader.read_text_at(&text, &scope(), now_ms()));
+        counts.short_stopped +=
+            stopped(reader.search_at(&slow_search(&short, start, end), &scope(), now_ms()));
         counts.rounds += 1;
     }
     counts
@@ -557,11 +670,11 @@ async fn run(folder: &Path) -> Fallible<bool> {
     let short = short_words();
     let started = Instant::now();
     let end = start + FIRST_DAYS * DAY;
-    unless_stopped(
-        storage
-            .assist_reader()
-            .search(&slow_search(&short, start, end), &scope()),
-    )?;
+    unless_stopped(storage.assist_reader().search_at(
+        &slow_search(&short, start, end),
+        &scope(),
+        now_ms(),
+    ))?;
     println!(
         "search for 100 short words in {FIRST_DAYS} days: {:.0} ms. It has to reach 5 s on {DAYS} days",
         ms(started.elapsed())
@@ -585,16 +698,23 @@ async fn run(folder: &Path) -> Fallible<bool> {
 
 #[tokio::main]
 async fn main() -> Fallible<()> {
-    if std::env::args_os().len() > 1 {
-        return Err("this program takes no arguments".into());
-    }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let waiting = match args.as_slice() {
+        [] => false,
+        [one] if one.to_str() == Some("waiting") => true,
+        _ => return Err("the only argument the program takes is \"waiting\"".into()),
+    };
     let temp = std::env::temp_dir();
     remove_leftovers(&temp)?;
     let folder = tempfile::Builder::new().prefix(PREFIX).tempdir_in(&temp)?;
     let marker = File::create(folder.path().join(MARKER))?;
     marker.lock()?;
     println!("using {}", folder.path().display());
-    let within = run(folder.path()).await;
+    let within = if waiting {
+        run_waiting(folder.path()).await
+    } else {
+        run(folder.path()).await
+    };
     if let Err(e) = &within {
         println!("stopped: {e}");
     }

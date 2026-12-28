@@ -385,6 +385,47 @@ held Resume reply. A newer capture command answers the old held reply first.
 An arm that ends the loop leaves the reply to `HeldSlot::drain`. Drain drops
 it. If the read never comes, the `RESUME_READ_WAIT` deadline answers it.
 
+### Reads on `assist.sock`
+
+After its hello, an assistant sends one JSON line for each read. Both reads go
+through the scope layer in `src/assist/layer.rs`. The layer narrows the
+sources and sets the earliest time and the budget. It records a read that
+succeeds in the read log before it answers. A refused read leaves no entry.
+`src/assist/reads.rs` turns each request into its storage read.
+
+```json
+{"type":"search","query":"deploy failed","from_ms":1798150000000,"to_ms":1798236400000,"filter":"all","limit":20,"offset":0}
+{"type":"read_text","from_ms":1798199550000,"to_ms":1798200450000,"at_ms":1798200000000,"filter":"all"}
+```
+
+- `search` needs `query`, `from_ms` and `to_ms`. `filter` is `all`, `screen`
+  or `audio`. It defaults to `all`. `limit` defaults to 20. A limit over
+  50 counts as 50. `offset` defaults to 0.
+- `read_text` needs `from_ms`, `to_ms` and `at_ms`. `filter` defaults to `all`.
+  The range is at most 4 hours.
+- A field that either request doesn't know is refused as `bad_request`. So
+  is a missing or mistyped field. `whoami` keeps ignoring extra fields.
+- The answer is one line whose `type` is `read`. Its `data` holds `items`,
+  `covered`, `rest`, `not_ready` and `sources`. The storage guide's "How reads
+  for assistants work" says what the first four mean. `sources` is the request's
+  filter after the assistant's limits narrow it.
+- A read that takes too long gets `read_timed_out`. A request out of bounds gets
+  `bad_request`. Every asked-for source switched off gets `source_off`. A read
+  can get other codes too, such as `busy` or `daily_cap_reached`.
+  `AssistErrorCode` in `crates/ipc/src/assist.rs` lists them all.
+
+A `read_text` answer looks like this, with made-up text:
+
+```json
+{"type":"read","ok":true,"data":{"items":[{"source":"screen","at_ms":1000,"captured_ms":900,"text":"Total\n150","app":"Mail","window_title":"Inbox","text_cut":true},{"source":"system","at_ms":2000,"text":"heard"}],"covered":{"from_ms":500,"to_ms":3000},"rest":{"kind":"text","before":true,"after":false},"not_ready":{"pictures":2,"sound":1},"sources":"all"}}
+```
+
+An item leaves out `captured_ms`, `app` and `window_title` when they have no
+value. It leaves out `text_cut` when that is false. A `search` answer's `rest`
+is `{"kind":"search"}`. It adds `next_offset` when more matches exist. The test
+`encode_writes_the_documented_reply_line` in `src/assist/layer.rs` pins this
+shape.
+
 ## Diagnosing a Microphone
 
 Start here when a microphone records silence, near-silence, or empty

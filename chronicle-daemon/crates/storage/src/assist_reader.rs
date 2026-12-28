@@ -320,15 +320,9 @@ impl AssistReader {
         }
     }
 
-    pub fn search(
-        &self,
-        request: &AssistSearch<'_>,
-        scope: &AssistScope<'_>,
-    ) -> Result<AssistOutput, AssistError> {
-        self.search_at(request, scope, chrono::Utc::now().timestamp_millis())
-    }
-
-    pub(crate) fn search_at(
+    /// A search at `now`, in clock milliseconds. The caller passes the present it
+    /// uses for the rest of the read too.
+    pub fn search_at(
         &self,
         request: &AssistSearch<'_>,
         scope: &AssistScope<'_>,
@@ -385,15 +379,9 @@ impl AssistReader {
         })
     }
 
-    pub fn read_text(
-        &self,
-        request: &AssistText,
-        scope: &AssistScope<'_>,
-    ) -> Result<AssistOutput, AssistError> {
-        self.read_text_at(request, scope, chrono::Utc::now().timestamp_millis())
-    }
-
-    pub(crate) fn read_text_at(
+    /// A text read at `now`, in clock milliseconds. The caller passes the present it
+    /// uses for the rest of the read too.
+    pub fn read_text_at(
         &self,
         request: &AssistText,
         scope: &AssistScope<'_>,
@@ -1042,10 +1030,14 @@ mod tests {
         let reader = storage.assist_reader();
         assert!(
             reader
-                .search(&find("kettle", T0, T0 + 1), &scope(9))
+                .search_at(&find("kettle", T0, T0 + 1), &scope(9), NOW)
                 .is_ok()
         );
-        assert!(reader.read_text(&read(T0, T0 + 1, T0), &scope(9)).is_ok());
+        assert!(
+            reader
+                .read_text_at(&read(T0, T0 + 1, T0), &scope(9), NOW)
+                .is_ok()
+        );
         drop(held);
     }
 
@@ -1061,7 +1053,7 @@ mod tests {
         let log = dir.path().join("chronicle.db-wal");
         storage
             .assist_reader()
-            .search(&find("kettle", T0, T0 + 1), &scope(9))
+            .search_at(&find("kettle", T0, T0 + 1), &scope(9), NOW)
             .unwrap();
         assert!(log.exists());
         drop(storage);
