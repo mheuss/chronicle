@@ -81,8 +81,11 @@ final class LookbackModel {
     /// Never empty.
     private(set) var panes = [Pane(displayId: nil)]
     private(set) var isSideBySide = false
-    /// The displays recorded in the 24 h around the current time, in the order shown.
+    /// The displays recorded in the 24 h around the current time, in the order shown. Of two
+    /// never recorded at the same time, only the one recorded nearer is here.
     private(set) var nearbyDisplays: [String] = []
+    /// For each display left out of `nearbyDisplays`, the one that stands in for it.
+    @ObservationIgnored private var standIns: [String: String] = [:]
     /// What each display that has recordings is called.
     private(set) var displayNames: [String: String] = [:]
     /// Says why the player is not at the time the user typed. The next move takes
@@ -403,6 +406,7 @@ final class LookbackModel {
         actualSize = false
         isSideBySide = false
         nearbyDisplays = []
+        standIns = [:]
         chosen = nil
         opened = nil
         setPanes([nil])
@@ -882,7 +886,9 @@ final class LookbackModel {
         let stored = timeline.displayIds(around: ms)
         let isKnown = stored.count == 1 || timeline.isNearbyLoaded(around: ms)
         if isKnown {
-            let near = DisplayChoice.ordered(timeline.displaysRecorded(near: ms), connected: connected.order)
+            let nearby = timeline.displaysRecorded(near: ms)
+            standIns = nearby.standIns
+            let near = DisplayChoice.ordered(nearby.ids, connected: connected.order, standIns: standIns)
             if near != nearbyDisplays { nearbyDisplays = near }
         }
         if !stored.isEmpty {
@@ -891,7 +897,13 @@ final class LookbackModel {
             let names = DisplayChoice.names(Set(stored).union(nearbyDisplays), connected: connected.names)
             if names != displayNames { displayNames = names }
         }
-        guard isSideBySide else { return setPanes([displayId]) }
+        guard isSideBySide else {
+            // A monitor with a new id goes on in the same pane.
+            if isKnown, let display = displayId, display != opened, let standIn = standIns[display] {
+                displayId = standIn
+            }
+            return setPanes([displayId])
+        }
         guard isKnown else {
             // The panes stay until the days around are loaded.
             if !panes.contains(where: { $0.displayId == displayId }) || frameLists.isEmpty { setPanes([displayId]) }
@@ -907,7 +919,7 @@ final class LookbackModel {
         // Taking a pane away would end a drag that began on it.
         if isScrubbing { wanted.formUnion(current) }
         guard !wanted.isEmpty else { return setPanes([displayId]) }
-        let all = DisplayChoice.ordered(wanted, connected: connected)
+        let all = DisplayChoice.ordered(wanted, connected: connected, standIns: standIns)
         // With more than fit, the chosen one and the one in view go first, then those already shown.
         var shown: Set<String> = []
         for id in [chosen, displayId].compactMap({ $0 }) + current + all
@@ -916,8 +928,8 @@ final class LookbackModel {
         // While the display in view has a pane, the chosen one replaces it only where it
         // was recorded. Else the next step would go to its next picture, hours on.
         let isRecorded = chosen.map { timeline.isRecorded(displayId: $0, at: positionMs) } ?? false
-        let order = isRecorded ? [chosen, displayId] : [displayId, chosen]
-        let inView = order.compactMap { $0 }.first(where: shown.contains) ?? ids[0]
+        let order = (isRecorded ? [chosen, displayId] : [displayId, chosen]).compactMap { $0 }
+        let inView = (order + order.compactMap { standIns[$0] }).first(where: shown.contains) ?? ids[0]
         if inView != displayId { displayId = inView }
         setPanes(ids)
     }

@@ -2130,10 +2130,56 @@ struct LookbackPanesTests {
         w.model.setSideBySide(true)
         w.model.move(to: B + 1_000, scrubbing: false)
         await w.settle()
-        #expect(ids == ["B", "C"])
+        // C takes A's place, ahead of B.
+        #expect(ids == ["C", "B"])
         w.model.move(to: B - 3 * hour, scrubbing: false)
         await w.settle()
         #expect(ids == ["A", "B"])
+    }
+
+    /// The left monitor gets the new id R at the restart. P, on the right, keeps its id.
+    @Test func eachMonitorKeepsItsSideAcrossARestart() async {
+        w.runs = [range(-6 * hour, 600_000)]
+        w.displays = ["Q": [range(-6 * hour, -hour)], "P": w.runs, "R": [range(-50 * 60_000, 600_000)]]
+        w.connected = ConnectedDisplays([.init(id: "R", name: "Left", minX: 0), .init(id: "P", name: "Right", minX: 9)])
+        await w.openScreen(display: "P")
+        w.model.setSideBySide(true)
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["R", "P"])
+        w.model.move(to: B - 3 * hour, scrubbing: true)
+        w.model.move(to: B - 3 * hour, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["Q", "P"])
+        w.model.move(to: B + 1_000, scrubbing: true)
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["R", "P"])
+    }
+
+    @Test func oneDisplayFollowsItsNewIdAcrossARestart() async {
+        w.runs = [range(-6 * hour, 600_000)]
+        w.displays = ["A": [range(-6 * hour, -hour)], "C": [range(-50 * 60_000, 600_000)]]
+        await w.openScreen(-3 * hour, display: "A")
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(w.model.displayId == "C")
+        #expect(ids == ["C"])
+        w.model.move(to: B - 3 * hour, scrubbing: false)
+        await w.settle()
+        #expect(w.model.displayId == "A")
+        #expect(ids == ["A"])
+    }
+
+    /// A ends exactly where C starts, and A's id sorts first.
+    @Test func theDisplayRecordedAtTheTimeWinsOverOneThatJustEnded() async {
+        w.runs = [range(-6 * hour, 600_000)]
+        w.displays = ["A": [range(-6 * hour, 0)], "C": [range(0, 600_000)]]
+        await w.openScreen(1_000, display: "C")
+        w.model.setSideBySide(true)
+        w.model.move(to: B, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["C"])
     }
 
     @Test func twoDisplaysWithNewIdsShowTwice() async {
@@ -2178,8 +2224,8 @@ struct LookbackPanesTests {
         w.model.choose("A")
         w.model.move(to: B + 1_000, scrubbing: false)
         await w.settle()
-        #expect(ids == ["B", "C"])
-        #expect(w.model.displayId != "A")
+        #expect(ids == ["C", "B"])
+        #expect(w.model.displayId == "C")
         w.model.move(to: B - 3 * hour, scrubbing: false)
         await w.settle()
         #expect(ids == ["A", "B"])

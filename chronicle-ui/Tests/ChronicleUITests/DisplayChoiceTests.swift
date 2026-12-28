@@ -3,6 +3,12 @@ import Testing
 
 @Suite("Look-back display choice", .watchdog)
 struct DisplayChoiceTests {
+    @Test func aDisplayStandingInForAnotherTakesItsPlace() {
+        #expect(DisplayChoice.ordered(["Q", "P"], connected: ["R", "P"], standIns: ["R": "Q"]) == ["Q", "P"])
+        #expect(DisplayChoice.ordered(["C", "B"], connected: [], standIns: ["A": "C"]) == ["C", "B"])
+        #expect(DisplayChoice.ordered(["B", "C"], connected: []) == ["B", "C"])
+    }
+
     @Test func anAudioResultPrefersTheLastViewedDisplayRecordedThen() {
         func pick(_ then: Set<String>, last: String? = "3") -> String? {
             DisplayChoice.forTime(recordedThen: then, lastViewed: last, main: "1", nearestPicture: "2")

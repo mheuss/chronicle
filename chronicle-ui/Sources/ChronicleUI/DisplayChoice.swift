@@ -16,9 +16,21 @@ enum DisplayChoice {
             ?? sorted(newestPicture.keys).max { newestPicture[$0]! < newestPicture[$1]! }
     }
 
-    /// Connected displays keep `connected`'s order. The rest follow by id.
-    static func ordered(_ ids: some Collection<String>, connected: [String]) -> [String] {
-        connected.filter(ids.contains) + sorted(ids.filter { !connected.contains($0) })
+    /// Connected displays keep `connected`'s order. The rest follow by id. A display in
+    /// `standIns` values takes the place of the id it stands in for, so a pane keeps its side.
+    static func ordered(_ ids: some Collection<String>, connected: [String], standIns: [String: String] = [:]) -> [String] {
+        var placed: [String] = []
+        for id in connected {
+            guard let shown = ids.contains(id) ? id : standIns[id].flatMap({ ids.contains($0) ? $0 : nil }),
+                !placed.contains(shown)
+            else { continue }
+            placed.append(shown)
+        }
+        func key(_ id: String) -> String {
+            sorted([id] + standIns.filter { $0.value == id }.map(\.key)).first ?? id
+        }
+        let rest = ids.filter { !placed.contains($0) }.map { (key: key($0), id: $0) }
+        return placed + rest.sorted { ($0.key.count, $0.key, $0.id) < ($1.key.count, $1.key, $1.id) }.map(\.id)
     }
 
     /// The macOS name of a connected display, and "Display 1", "Display 2" for

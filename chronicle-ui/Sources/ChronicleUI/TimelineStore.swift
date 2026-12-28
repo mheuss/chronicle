@@ -137,7 +137,7 @@ final class TimelineStore {
     /// The runs that reach into the range, joined across the held blocks.
     func runs(fromMs: Int64, toMs: Int64) -> [ClockRange] {
         heldBlocks(fromMs: fromMs, toMs: toMs).reduce([]) { ClockRange.joined($0, $1.timeline.runs) }
-            .filter { $0.fromMs < toMs && fromMs < $0.toMs }
+            .filter { $0.overlaps(ClockRange(fromMs: fromMs, toMs: toMs)) }
     }
 
     /// The time around the range that held replies cover.
@@ -157,9 +157,16 @@ final class TimelineStore {
         timeline(Self.block(ms))?.displays.map(\.displayId) ?? []
     }
 
+    /// The displays recorded in the 24 h around `ms`, and which kept display stands in for each
+    /// one left out.
+    struct Nearby: Equatable {
+        var ids: Set<String> = []
+        var standIns: [String: String] = [:]
+    }
+
     /// The displays recorded in the 24 h around `ms`, as far as they are loaded. Of two that are
     /// never recorded at the same time, only the one recorded nearer `ms` is kept.
-    func displaysRecorded(near ms: Int64) -> Set<String> {
+    func displaysRecorded(near ms: Int64) -> Nearby {
         let near = ClockRange(fromMs: ms - Self.nearbyMs, toMs: ms + Self.nearbyMs)
         var ranges: [String: [ClockRange]] = [:]
         for display in Self.nearbyBlocks(ms).flatMap({ timeline($0)?.displays ?? [] }) {
@@ -167,17 +174,24 @@ final class TimelineStore {
         }
         ranges = ranges.filter { !$0.value.isEmpty }
         func distance(_ id: String) -> Int64 {
-            ranges[id, default: []].map { $0.holds(ms) ? 0 : min(abs($0.fromMs - ms), abs($0.toMs - ms)) }.min() ?? .max
+            ranges[id, default: []].map { range in
+                range.holds(ms) ? 0 : range.toMs <= ms ? ms - (range.toMs - 1) : range.fromMs - ms
+            }.min() ?? .max
+        }
+        func together(_ a: String, _ b: String) -> Bool {
+            ranges[a, default: []].contains { one in ranges[b, default: []].contains { one.overlaps($0) } }
         }
         // macOS can give a monitor a new id when it restarts, and the old id is never recorded again.
-        var kept: [String] = []
+        var kept: [String] = [], left: [String] = []
         for id in ranges.keys.sorted(by: { (distance($0), $0) < (distance($1), $1) }) {
-            let together = kept.allSatisfy { other in
-                ranges[id, default: []].contains { a in ranges[other, default: []].contains { a.overlaps($0) } }
-            }
-            if together { kept.append(id) }
+            if kept.allSatisfy({ together(id, $0) }) { kept.append(id) } else { left.append(id) }
         }
-        return Set(kept)
+        var standIns: [String: String] = [:]
+        for id in left.sorted() {
+            let apart = kept.filter { !together(id, $0) }
+            standIns[id] = apart.first { !standIns.values.contains($0) } ?? apart.first
+        }
+        return Nearby(ids: Set(kept), standIns: standIns)
     }
 
     func isNearbyLoaded(around ms: Int64) -> Bool {
