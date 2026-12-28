@@ -182,8 +182,8 @@ pub enum ErrorCode {
     /// The name is empty, longer than 64 characters, or holds a refused
     /// character. The daemon counts Unicode code points.
     BadName,
-    /// An assistant on the list has this name without regard to case: both
-    /// names match once each is upper-cased and then lower-cased.
+    /// An assistant on the list has a name that matches this one once each is
+    /// lower-cased, upper-cased, then lower-cased again.
     NameTaken,
     /// The list already holds 16 assistants.
     TooManyAssistants,

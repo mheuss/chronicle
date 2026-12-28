@@ -241,10 +241,10 @@ fn checked_limits(wire: AssistantLimitsWire) -> Result<Limits, ErrorCode> {
     })
 }
 
-/// Full case folding by upper then lower case, so "Straße" and "STRASSE"
-/// match. It is not Unicode normalization.
+/// Lower-cased, upper-cased, then lower-cased again, so "Straße", "STRASSE"
+/// and "STRAẞE" match. It is not Unicode normalization.
 fn fold_case(name: &str) -> String {
-    name.to_uppercase().to_lowercase()
+    name.to_lowercase().to_uppercase().to_lowercase()
 }
 
 fn wire_limits(limits: Limits) -> AssistantLimitsWire {
@@ -287,27 +287,30 @@ fn publish_row(
     });
 }
 
+/// Log the recovery line a failed reopen owes, once the socket is open.
+fn note_open(a: &Assistants, socket: &AssistSocket) {
+    if socket.is_open() {
+        a.reopen_log
+            .recovered(format_args!("assist.sock opened on a later try"));
+    }
+}
+
 /// Whether `assist.sock` is open, after one more try to open it when the list
 /// isn't empty and the socket isn't open. It holds the write lock for the try.
 async fn reopen_socket(a: &Assistants) -> bool {
     let held = a.registry.write().await;
     let mut socket = a.socket.lock().await;
-    if a.registry.list_len() > 0 && !socket.is_open() {
-        match socket.sync().await {
-            Err(e) => {
-                let (step, why) = crate::assist::socket::failed_step(&e);
-                a.reopen_log.failed(
-                    log::Level::Warn,
-                    format_args!("assist.sock did not open on a later try ({step} failed): {why}"),
-                );
-            }
-            Ok(()) if socket.is_open() => {
-                a.reopen_log
-                    .recovered(format_args!("assist.sock opened on a later try"));
-            }
-            Ok(()) => {}
-        }
+    if a.registry.list_len() > 0
+        && !socket.is_open()
+        && let Err(e) = socket.sync().await
+    {
+        let (step, why) = crate::assist::socket::failed_step(&e);
+        a.reopen_log.failed(
+            log::Level::Warn,
+            format_args!("assist.sock did not open on a later try ({step} failed): {why}"),
+        );
     }
+    note_open(a, &socket);
     let open = socket.is_open();
     drop(socket);
     drop(held);
@@ -913,18 +916,19 @@ impl DaemonHandler {
             return assistant_error(ErrorCode::TooManyAssistants);
         }
         let first = on_list == 0;
-        if first {
+        {
             let mut socket = a.socket.lock().await;
-            if let Err(e) = socket.open().await {
+            // An add that lands while the daemon is exiting may still be
+            // saved and answered ok, when the stop comes after this check.
+            // The user can remove it later.
+            if socket.stopping() {
+                log::info!("the daemon is stopping, so no assistant is added");
+                return assistant_error(ErrorCode::AssistSocketFailed);
+            }
+            if first && let Err(e) = socket.open().await {
                 let (step, why) = crate::assist::socket::failed_step(&e);
                 log::warn!(
                     "assist.sock did not open ({step} failed), so no assistant is added: {why}"
-                );
-                return assistant_error(ErrorCode::AssistSocketFailed);
-            }
-            if !socket.is_open() && !socket.path_too_long() {
-                log::info!(
-                    "assist.sock stays closed while the daemon stops, so no assistant is added"
                 );
                 return assistant_error(ErrorCode::AssistSocketFailed);
             }
@@ -986,10 +990,7 @@ impl DaemonHandler {
                 "assist.sock did not open after assistant {id} was added ({step} failed): {why}"
             );
         }
-        if socket.is_open() {
-            a.reopen_log
-                .recovered(format_args!("assist.sock opened on a later try"));
-        }
+        note_open(a, &socket);
         let socket_path_too_long = socket.path_too_long();
         drop(socket);
         drop(held);
@@ -1101,6 +1102,7 @@ impl DaemonHandler {
         let mut socket = a.socket.lock().await;
         socket.close_assistant(id);
         let synced = socket.sync().await;
+        note_open(a, &socket);
         drop(socket);
         if let Err(e) = synced {
             let (step, why) = crate::assist::socket::failed_step(&e);
@@ -5256,6 +5258,11 @@ mod tests {
                 "{other:?} against {stored:?}"
             );
         }
+        assert_eq!(
+            refused(add(&handler, "STRAẞE")),
+            ErrorCode::NameTaken,
+            "capital sharp s against Straße"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6263,8 +6270,7 @@ mod tests {
     }
 
     /// A handler over a socket at `<dir>/<folder>/assist.sock` that `cancel`
-    /// stops. With `one_listed`, the list starts with one assistant. The
-    /// socket's startup hasn't run.
+    /// stops. The socket's startup hasn't run.
     async fn handler_over_socket_in(
         folder: &str,
         cancel: chronicle_ipc::CancellationToken,
@@ -6335,6 +6341,79 @@ mod tests {
             !folder.join("assist.sock").exists(),
             "the socket stays closed"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_later_add_after_shutdown_starts_saves_nothing() {
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let (handler, registry, _folder, _dir) =
+            handler_over_socket_in(".", cancel.clone(), true).await;
+        cancel.cancel();
+
+        assert_eq!(
+            refused(add(&handler, "Second")),
+            ErrorCode::AssistSocketFailed
+        );
+        assert_eq!(registry.list_len(), 1, "no new map entry");
+        assert_eq!(
+            handler
+                .storage_for_test()
+                .load_assistants()
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "no new row"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_add_with_a_long_path_after_shutdown_starts_saves_nothing() {
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let long = "p".repeat(crate::MAX_SOCKET_PATH_BYTES);
+        let (handler, registry, _folder, _dir) =
+            handler_over_socket_in(&long, cancel.clone(), false).await;
+        cancel.cancel();
+
+        assert_eq!(
+            refused(add(&handler, "Helper")),
+            ErrorCode::AssistSocketFailed
+        );
+        assert_eq!(registry.list_len(), 0, "no map entry");
+        assert!(
+            handler
+                .storage_for_test()
+                .load_assistants()
+                .await
+                .unwrap()
+                .is_empty(),
+            "no row"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn assistants_remove_that_opens_the_socket_logs_the_owed_recovery() {
+        let (handler, _registry, folder, _dir) =
+            handler_over_socket_in("later", chronicle_ipc::CancellationToken::new(), true).await;
+        let (second, _) = added(add(&handler, "Second"));
+
+        let log = crate::test_log::start();
+        for _ in 0..3 {
+            handler.handle(Request::AssistantList);
+        }
+        std::fs::create_dir(&folder).unwrap();
+        assert!(matches!(
+            handler.handle(Request::AssistantRemove { id: second }),
+            Response::AssistantRemoved { ok: true }
+        ));
+        let lines = log.take();
+        assert!(folder.join("assist.sock").exists(), "the remove opened it");
+        let recovered = crate::test_log::matching(
+            &lines,
+            log::Level::Info,
+            "assist.sock opened on a later try after 3 failures",
+        );
+        assert_eq!(recovered.len(), 1, "{lines:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

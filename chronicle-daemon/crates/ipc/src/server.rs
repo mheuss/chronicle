@@ -1815,6 +1815,8 @@ mod tests {
     #[derive(Default)]
     struct TestProtocol {
         release: tokio::sync::Notify,
+        /// Every peer's closer is cancelled before its ack.
+        closed_peers: bool,
     }
 
     impl LineProtocol for TestProtocol {
@@ -1855,6 +1857,14 @@ mod tests {
                 }
                 line
             }
+        }
+
+        fn peer_closer(&self, _peer: &Self::Peer) -> Option<CancellationToken> {
+            self.closed_peers.then(|| {
+                let closer = CancellationToken::new();
+                closer.cancel();
+                closer
+            })
         }
 
         fn too_many(&self) -> Vec<u8> {
@@ -1969,6 +1979,33 @@ mod tests {
         let mut rest = Vec::new();
         refused.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, b"no\n", "a refusal sends its reply, then closes");
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_peer_closed_before_its_ack_gets_no_ack_and_logs_the_close() {
+        let records = captured_log();
+        let protocol = TestProtocol {
+            closed_peers: true,
+            ..TestProtocol::default()
+        };
+        let shared = Arc::new(Shared::new(Arc::new(protocol), TEST_LIMITS));
+        let cancel = CancellationToken::new();
+        let (mut reader, mut writer) = serve_duplex(&shared, &cancel);
+        writer.write_all(b"hello a\n").await.unwrap();
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "no ack: {rest:?}");
+
+        let here = std::thread::current().id();
+        let records = records.lock().unwrap_or_else(|e| e.into_inner());
+        let closed = records
+            .iter()
+            .filter(|(thread, line)| {
+                *thread == here && line == "test.sock connection closed: its peer was closed"
+            })
+            .count();
+        assert_eq!(closed, 1);
         cancel.cancel();
     }
 

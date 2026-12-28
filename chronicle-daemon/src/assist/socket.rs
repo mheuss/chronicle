@@ -118,6 +118,11 @@ impl AssistSocket {
         self.protocol.close(id);
     }
 
+    /// Whether the daemon has started to stop, so the socket stays closed.
+    pub fn stopping(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
     pub fn is_open(&self) -> bool {
         self.server.is_some()
     }
