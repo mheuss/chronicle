@@ -639,12 +639,12 @@ tells you which device is selected.
 The daemon binary depends on every crate above except `chronicle-mcp`. That
 includes `chronicle-transcription`. `provisioning.rs` loads and calls it, and
 `transcription-metal` is a default feature. `chronicle-mcp` is a program of its
-own. At runtime the crates are independent of each other with three
-exceptions: `chronicle-capture` depends on `chronicle-audio`,
-`chronicle-storage` depends on `chronicle-ipc`, and so does `chronicle-mcp`.
-Test builds add two more edges. `chronicle-transcription` takes
-`chronicle-audio` as a dev-dependency for `OggOpusEncoder`. It takes `chronicle-storage` as one for
-`data_root`. So `cargo test -p chronicle-transcription` builds both.
+own. At runtime the crates are independent of each other with three exceptions:
+`chronicle-capture` depends on `chronicle-audio`, `chronicle-storage` depends on
+`chronicle-ipc`, and so does `chronicle-mcp`. Test builds add two more edges.
+`chronicle-transcription` takes `chronicle-audio` as a dev-dependency for
+`OggOpusEncoder`. It takes `chronicle-storage` as one for `data_root`. So
+`cargo test -p chronicle-transcription` builds both.
 
 ### What depends on the daemon
 
