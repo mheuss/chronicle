@@ -179,12 +179,15 @@ struct AssistantsTab: View {
             HStack {
                 // The visible title is its own Text, so VoiceOver reads only the label below.
                 Text("How far back").accessibilityHidden(true)
-                Picker("How far back", selection: Binding(
+                Picker(selection: Binding(
                     get: { limits.wrappedValue.maxAgeDays },
                     set: { v in limits.wrappedValue = Self.edited(limits.wrappedValue) { $0.maxAgeDays = v } })) {
                     ForEach(AssistantsCopy.pickerOptions(stored: limits.wrappedValue.maxAgeDays), id: \.self) { days in
                         Text(AssistantsCopy.howFarBackLabel(days)).tag(days)
                     }
+                } label: {
+                    // No title: VoiceOver reads a picker's title even when it is hidden.
+                    EmptyView()
                 }
                 .labelsHidden()
                 .accessibilityLabel(Text(verbatim: "How far back \(name) may read"))

@@ -114,8 +114,8 @@ struct SearchPopoverView: View {
                             sheetOpen: {
                                 NSApp.windows.contains { $0.attachedSheet?.preventsApplicationTerminationWhenModal == true }
                             },
-                            // Not called in this task: a delegate that answers "later" makes terminate wait
-                            // in a run loop, and from inside a main-actor task that wait blocks the reply.
+                            // Terminate from a run loop timer, not this task. When the delegate answers "later",
+                            // terminate waits in a nested run loop, and the reply's task can't run until this one ends.
                             terminate: {
                                 NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0)
                             })
