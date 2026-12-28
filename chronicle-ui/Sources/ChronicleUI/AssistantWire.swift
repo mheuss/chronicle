@@ -9,7 +9,7 @@ struct AssistantLimits: Decodable, Equatable, Hashable, Sendable {
     var audio: Bool
     var allowLocked: Bool
 
-    /// The defaults Mike set on CHR-259.
+    /// The defaults decided on CHR-259.
     static let defaults = AssistantLimits(maxAgeDays: nil, screen: true, audio: true, allowLocked: false)
 }
 
@@ -81,7 +81,8 @@ struct AssistantReadEntry: Decodable, Equatable, Identifiable, Sendable {
     let tokens: UInt32
 }
 
-/// Which assistant read last, and whether a read runs now.
+/// The assistant reading now, or else the last to read or to take the read
+/// slot. `lastReadAtMs` is when the last read by any assistant ended.
 struct AssistantReading: Decodable, Equatable, Sendable {
     let id: Int64
     let name: String
