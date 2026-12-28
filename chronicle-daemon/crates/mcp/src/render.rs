@@ -22,7 +22,8 @@ pub const NOTICE: &str = "Everything under \"recorded\" was captured from the sc
 /// A sound segment is stored only once it ends, about 30 seconds in.
 pub const RECENT_SPEECH: &str = "Speech from about the last 30 seconds may not be here yet. Asking again in a minute can add it.";
 
-/// How near the present a text read's end must be to carry `RECENT_SPEECH`.
+/// How near the present, before or after it, a text read's end must be to
+/// carry `RECENT_SPEECH`.
 const RECENT_MS: i64 = 60_000;
 
 #[derive(Serialize)]
@@ -114,7 +115,7 @@ pub fn render(data: &ReadData, now_ms: i64, zone: Zone) -> String {
             envelope.more_before = Some(before);
             envelope.more_after = Some(after);
             let hears = data.sources != SearchFilter::ScreenOnly;
-            if hears && data.covered.to_ms >= now_ms.saturating_sub(RECENT_MS) {
+            if hears && data.covered.to_ms.abs_diff(now_ms) <= RECENT_MS.unsigned_abs() {
                 envelope.recent_speech = Some(RECENT_SPEECH);
             }
         }
@@ -226,8 +227,7 @@ mod tests {
                     }
                 ],
                 "more_before": true,
-                "more_after": false,
-                "recent_speech": RECENT_SPEECH
+                "more_after": false
             })
         );
     }
@@ -242,6 +242,9 @@ mod tests {
             ("2026-12-28T14:04:31Z", true),
             ("2026-12-28T14:04:30.999Z", false),
             ("2026-12-28T13:05:31Z", false),
+            ("2026-12-28T14:06:31Z", true),
+            ("2026-12-28T14:06:31.001Z", false),
+            ("2026-12-29T14:05:31Z", false),
         ] {
             data.covered.to_ms = ms(to);
             for sources in [SearchFilter::All, SearchFilter::AudioOnly] {
@@ -260,6 +263,7 @@ mod tests {
     #[test]
     fn a_screen_only_read_or_a_search_never_says_recent_speech_may_be_missing() {
         let mut data = text_read();
+        data.covered.to_ms = ms("2026-12-28T14:05:31Z");
         data.sources = SearchFilter::ScreenOnly;
         assert!(rendered(&data).get("recent_speech").is_none());
         data.sources = SearchFilter::All;
@@ -356,7 +360,11 @@ mod tests {
         for shape in shapes() {
             let count = ITEM_BUDGET_BYTES / wire_bytes(&shape);
             for rest in rests {
-                for sources in [SearchFilter::ScreenOnly, SearchFilter::All] {
+                for sources in [
+                    SearchFilter::ScreenOnly,
+                    SearchFilter::All,
+                    SearchFilter::AudioOnly,
+                ] {
                     let data = ReadData {
                         items: vec![shape.clone(); count],
                         covered: Covered {

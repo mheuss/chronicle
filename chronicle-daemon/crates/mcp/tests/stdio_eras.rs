@@ -89,7 +89,10 @@ impl Helper {
                 let line = line.map_err(|error| format!("reading stdout: {error}"))?;
                 let value = serde_json::from_str::<Value>(&line)
                     .ok()
-                    .filter(|value| value["jsonrpc"] == "2.0")
+                    .filter(|value| {
+                        value["jsonrpc"] == "2.0"
+                            && (value.get("id").is_some() || value.get("method").is_some())
+                    })
                     .ok_or_else(|| format!("stdout line that isn't a JSON-RPC message: {line}"))?;
                 if sender.send(value).is_err() {
                     return Ok(());
@@ -116,12 +119,10 @@ impl Helper {
         loop {
             let value = match self.replies.recv_timeout(Duration::from_secs(10)) {
                 Ok(value) => value,
-                Err(mpsc::RecvTimeoutError::Disconnected) if self.reader.is_finished() => {
-                    panic!(
-                        "stdout ended, or held a line that isn't JSON-RPC, before the reply to {id}"
-                    )
-                }
-                Err(_) => panic!("no reply to {id} within 10 s"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                    "stdout ended, or held a line that isn't JSON-RPC, before the reply to {id}"
+                ),
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("no reply to {id} within 10 s"),
             };
             if &value["id"] == id {
                 return value;
@@ -158,13 +159,13 @@ impl Helper {
             .unwrap()
             .read_to_string(&mut stderr)
             .unwrap();
+        if let Err(error) = reader.join().expect("the stdout reader didn't panic") {
+            panic!("{error}");
+        }
         assert!(
             status.success(),
             "the helper exited with {status}: {stderr}"
         );
-        if let Err(error) = reader.join().expect("the stdout reader didn't panic") {
-            panic!("{error}");
-        }
         stderr
     }
 }
