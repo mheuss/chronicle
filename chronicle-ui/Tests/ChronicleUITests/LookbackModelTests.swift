@@ -2171,6 +2171,30 @@ struct LookbackPanesTests {
         #expect(ids == ["A"])
     }
 
+    /// A new pane would end a drag that began on the old one.
+    @Test func oneDisplayFollowsItsNewIdOnlyWhenTheScrubEnds() async {
+        w.runs = [range(-6 * hour, 600_000)]
+        w.displays = ["A": [range(-6 * hour, -hour)], "C": [range(-50 * 60_000, 600_000)]]
+        await w.openScreen(-3 * hour, display: "A")
+        w.model.move(to: B + 1_000, scrubbing: true)
+        await w.settle()
+        #expect(ids == ["A"])
+        w.model.move(to: B + 1_000, scrubbing: false)
+        await w.settle()
+        #expect(ids == ["C"])
+    }
+
+    /// The new id starts 5 s after the old one ends, inside one run.
+    @Test func oneDisplayFollowsItsNewIdDuringPlay() async {
+        w.runs = [range(-6 * hour, 600_000)]
+        w.displays = ["A": [range(-6 * hour, -hour)], "C": [range(-hour + 5_000, 600_000)]]
+        await w.openScreen(-hour - 2_000, display: "A")
+        #expect(w.model.displayId == "A")
+        w.model.play()
+        for _ in 0..<6 { await w.advance(2_500) }
+        #expect(await waitUntil { w.model.displayId == "C" })
+    }
+
     /// A ends exactly where C starts, and A's id sorts first.
     @Test func theDisplayRecordedAtTheTimeWinsOverOneThatJustEnded() async {
         w.runs = [range(-6 * hour, 600_000)]

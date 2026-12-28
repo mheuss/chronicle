@@ -501,6 +501,8 @@ final class LookbackModel {
         timeNotice = nil
         typedMs = nil
         if soundIsElsewhere { move(to: positionMs, scrubbing: false) }
+        // The opened display keeps its pane only at the moment it opened.
+        opened = nil
         endIntent()
         phase = .playing
         switch sound?.state {
@@ -898,8 +900,8 @@ final class LookbackModel {
             if names != displayNames { displayNames = names }
         }
         guard isSideBySide else {
-            // A monitor with a new id goes on in the same pane.
-            if isKnown, let display = displayId, display != opened, let standIn = standIns[display] {
+            // A monitor with a new id goes on in its place. A new pane would end a drag.
+            if isKnown, !isScrubbing, let display = displayId, display != opened, let standIn = standIns[display] {
                 displayId = standIn
             }
             return setPanes([displayId])
