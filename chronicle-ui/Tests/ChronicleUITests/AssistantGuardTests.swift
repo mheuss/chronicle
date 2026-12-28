@@ -21,7 +21,16 @@ enum AssistantGuards {
     static let entryPoints = [
         "onOpenURL", "handlesExternalEvents", "application(_:open",
         "NSAppleEventManager", "UNUserNotificationCenter", "CommandLine.arguments", "ProcessInfo.processInfo.arguments",
+        "DistributedNotificationCenter", "CFNotificationCenter", "NSUserNotification",
     ]
+
+    /// What no view file may hold.
+    static let viewTokenNeedles = ["AssistantToken", "withSecret", "takeToken("]
+
+    /// The refused keys that `plist` has.
+    static func refusedKeys(in plist: [String: Any]) -> [String] {
+        refusedPlistKeys.filter { plist[$0] != nil }
+    }
 
     /// `application(_ <any name>: NSApplication, open…`, across line breaks.
     static let openDelegatePattern = #"application\(\s*_\s+\w+\s*:\s*NSApplication\s*,\s*open"#
@@ -106,6 +115,9 @@ struct AssistantGuardTests {
         #expect(Self.tokenTakes("guard let target = requests.take() else { return }").isEmpty)
         #expect(!Self.tokenTakes("let t = services.setup?.handover?.take()").isEmpty)
         #expect(!Self.tokenTakes("let t = setup.takeToken()").isEmpty)
+        #expect(G.refusedKeys(in: ["CFBundleURLTypes": [Any](), "CFBundleName": "x"]) == ["CFBundleURLTypes"])
+        #expect(G.hits(G.viewTokenNeedles, in: "let t: AssistantToken? = nil") == ["AssistantToken"])
+        #expect(!G.hits(G.entryPoints, in: "DistributedNotificationCenter.default()").isEmpty)
     }
 
     @Test("Info.plist has no outside entry point")
@@ -113,9 +125,7 @@ struct AssistantGuardTests {
         let data = try Data(contentsOf: G.sources.appendingPathComponent("Info.plist"))
         let plist = try #require(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
         #expect(!plist.isEmpty)
-        for key in G.refusedPlistKeys {
-            #expect(plist[key] == nil, "\(key)")
-        }
+        #expect(G.refusedKeys(in: plist) == [])
     }
 
     @Test("no source file has an outside entry point")
@@ -173,10 +183,7 @@ struct AssistantGuardTests {
     @Test("no view holds the token")
     func noViewHoldsTheToken() throws {
         for name in ["AssistantsTab.swift", "SettingsView.swift", "MenuBarIcon.swift"] {
-            let text = try G.text(name)
-            for needle in ["AssistantToken", "withSecret", "takeToken("] {
-                #expect(!text.contains(needle), "\(name): \(needle)")
-            }
+            #expect(G.hits(G.viewTokenNeedles, in: try G.text(name)) == [], "\(name)")
         }
     }
 }
