@@ -8,7 +8,7 @@ use std::time::Duration;
 use chronicle_ipc::assist::{AssistErrorCode, AssistReply};
 use chronicle_ipc::{LogLimiter, SearchFilter};
 use chronicle_storage::assistants::{CommitOutcome, NewReadLogEntry};
-use chronicle_storage::{Storage, StorageError};
+use chronicle_storage::{AssistItem, AssistSource, Storage, StorageError};
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -185,24 +185,6 @@ pub struct NotReady {
     pub sound: u32,
 }
 
-/// One item of a reply. It has one moment, `at_ms`.
-#[derive(Clone, Serialize)]
-pub struct TextItem {
-    pub source: Source,
-    pub at_ms: i64,
-    /// The picture's real capture time, when it differs from `at_ms`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub captured_ms: Option<i64>,
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub app: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub window_title: Option<String>,
-    /// The item's own text was cut at a line end.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub text_cut: bool,
-}
-
 /// Why a read returned no output.
 pub enum ReadError {
     /// The read's arguments are out of bounds.
@@ -317,11 +299,108 @@ pub fn encode(output: &ReadOutput) -> Vec<u8> {
     serde_json::to_vec(&envelope).expect("a read reply always serializes")
 }
 
+/// One item of a reply. It has one moment, `at_ms`.
+#[derive(Clone)]
+pub struct TextItem {
+    pub source: Source,
+    pub at_ms: i64,
+    /// The picture's real capture time, when it differs from `at_ms`.
+    pub captured_ms: Option<i64>,
+    pub text: String,
+    pub app: Option<String>,
+    pub window_title: Option<String>,
+    /// The item's text was cut to fit: at a line end, or at a character for a
+    /// text of one line.
+    pub text_cut: bool,
+}
+
+/// An item as `encode` writes it. `item_bytes` and `view_bytes` measure the same
+/// struct, so a size can't drift from the reply.
+#[derive(Serialize)]
+pub struct ItemView<'a> {
+    source: Source,
+    at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    captured_ms: Option<i64>,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_title: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    text_cut: bool,
+}
+
+impl<'a> From<&'a TextItem> for ItemView<'a> {
+    fn from(item: &'a TextItem) -> Self {
+        Self {
+            source: item.source,
+            at_ms: item.at_ms,
+            captured_ms: item.captured_ms,
+            text: &item.text,
+            app: item.app.as_deref(),
+            window_title: item.window_title.as_deref(),
+            text_cut: item.text_cut,
+        }
+    }
+}
+
+impl<'a> From<&'a AssistItem> for ItemView<'a> {
+    fn from(item: &'a AssistItem) -> Self {
+        Self {
+            source: Source::from(item.source),
+            at_ms: item.at_ms,
+            captured_ms: item.captured_ms,
+            text: &item.text,
+            app: item.app.as_deref(),
+            window_title: item.window_title.as_deref(),
+            text_cut: item.text_cut,
+        }
+    }
+}
+
+impl Serialize for TextItem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ItemView::from(self).serialize(serializer)
+    }
+}
+
+impl From<AssistSource> for Source {
+    fn from(source: AssistSource) -> Self {
+        match source {
+            AssistSource::Screen => Source::Screen,
+            AssistSource::Mic => Source::Mic,
+            AssistSource::System => Source::System,
+        }
+    }
+}
+
+impl From<AssistItem> for TextItem {
+    fn from(item: AssistItem) -> Self {
+        Self {
+            source: Source::from(item.source),
+            at_ms: item.at_ms,
+            captured_ms: item.captured_ms,
+            text: item.text,
+            app: item.app,
+            window_title: item.window_title,
+            text_cut: item.text_cut,
+        }
+    }
+}
+
 /// The JSON bytes of one item plus a comma. `encode` writes no comma before
 /// the first item, so a sum is one byte over, never under.
 pub fn item_bytes(item: &TextItem) -> usize {
-    let json = serde_json::to_vec(item).expect("a text item always serializes");
-    json.len() + 1
+    view_bytes(&ItemView::from(item))
+}
+
+/// `item_bytes` of the item a view shows.
+pub fn view_bytes(view: &ItemView<'_>) -> usize {
+    serde_json::to_vec(view)
+        .expect("a text item always serializes")
+        .len()
+        + 1
 }
 
 /// A reply's text tokens: its JSON bytes divided by 4, rounded up.
@@ -776,6 +855,72 @@ mod tests {
     use crate::assist::registry::EXPIRY_MS;
     use crate::assist::stub::*;
     use crate::assist::testing::{self, ALL, HOUR_MS, MIDNIGHT_MS, NOON_MS};
+    use chronicle_storage::{AssistItem, AssistSource};
+
+    /// Made-up numbers for the random tests.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 33) % n
+        }
+    }
+
+    /// Items with every optional field set or not, and text that JSON escapes.
+    fn storage_items() -> Vec<AssistItem> {
+        const TEXTS: [&str; 8] = [
+            "",
+            "a \"quote\"",
+            "\u{1}\u{1f}\u{7f}",
+            "\u{1F600} \u{1F680}",
+            "中文 文字",
+            "line one\nline two",
+            "back\\slash",
+            "</script> & <b>",
+        ];
+        let sources = [
+            AssistSource::Screen,
+            AssistSource::Mic,
+            AssistSource::System,
+        ];
+        let mut random = Lcg(5);
+        let name = |random: &mut Lcg| {
+            (random.below(2) == 0).then(|| TEXTS[random.below(8) as usize].to_owned())
+        };
+        let mut items = Vec::new();
+        for i in 0..500 {
+            let source = sources[random.below(3) as usize];
+            let lines = random.below(4);
+            let text: Vec<&str> = (0..lines)
+                .map(|_| TEXTS[random.below(8) as usize])
+                .collect();
+            items.push(AssistItem {
+                source,
+                at_ms: i * 1_000,
+                captured_ms: (random.below(2) == 0).then_some(i * 1_000 - 7),
+                text: text.join("\n"),
+                app: name(&mut random),
+                window_title: name(&mut random),
+                text_cut: random.below(2) == 0,
+            });
+        }
+        items
+    }
+
+    #[test]
+    fn the_item_view_of_a_storage_item_measures_its_text_item() {
+        for stored in storage_items() {
+            let view = view_bytes(&ItemView::from(&stored));
+            let item = TextItem::from(stored);
+            assert_eq!(view, item_bytes(&item));
+            let written = serde_json::to_vec(&item).unwrap();
+            assert_eq!(written, serde_json::to_vec(&ItemView::from(&item)).unwrap());
+        }
+    }
 
     #[tokio::test]
     async fn a_read_scope_holds_the_present_its_earliest_time_came_from() {
