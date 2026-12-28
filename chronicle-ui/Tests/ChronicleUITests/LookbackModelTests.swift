@@ -2079,6 +2079,23 @@ struct LookbackPanesTests {
         #expect(await waitUntil { frame("1") != nil })
     }
 
+    /// Display 3 has nothing nearby, so only the opened result gives it a pane.
+    @Test func aRemovedResultKeepsItsPaneAfterAReconnect() async {
+        w.displays["3"] = [range(-9 * LookbackWorld.day, -9 * LookbackWorld.day + 600_000)]
+        await w.openScreen()
+        w.model.setSideBySide(true)
+        await w.settle()
+        await w.model.open(.screen(rowId: 77, displayId: "3", ms: B + 1_000))
+        await w.settle()
+        #expect(ids == ["1", "2", "3"])
+        w.model.choose("1")
+        await w.model.connectionChanged(false)
+        await w.model.connectionChanged(true)
+        await w.settle()
+        #expect(ids == ["1", "2", "3"])
+        #expect(w.model.panes.first { $0.displayId == "3" }?.picture == .removed)
+    }
+
     /// Display 3 starts after the last timeline reply. The player stands paused.
     @Test func aPaneAddedLaterLoadsItsPictureAtOnce() async {
         await openBoth()

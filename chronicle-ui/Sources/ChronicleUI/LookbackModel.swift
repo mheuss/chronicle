@@ -333,7 +333,8 @@ final class LookbackModel {
             guard mine == generation else { return }
             displayId = display
             chosen = display
-            opened = display
+            // A reconnect keeps the pane of a removed result on another display.
+            opened = known?.displayId ?? display
             updateDisplays()
             if let frames {
                 try await frames.load(fromMs: ms - Self.loadBeforeMs, toMs: ms + Self.loadAfterMs, stepMs: 0)
