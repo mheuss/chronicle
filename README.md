@@ -165,7 +165,7 @@ cd chronicle-daemon
 cargo run --release
 ```
 
-Wait for the `IPC server listening` log line, then in a second terminal from
+Wait for the `ipc.sock listening` log line, then in a second terminal from
 the repo root launch the UI:
 
 ```sh

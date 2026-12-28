@@ -3,6 +3,11 @@
 //! SQLite database with FTS5 full-text search indexes for OCR text and
 //! audio transcripts. Manages on-disk media files (screenshots, audio).
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "the guard covers the daemon only; a library crate limits its own per-item lines (ADR-029)"
+)]
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,17 +17,20 @@ use r2d2_sqlite::SqliteConnectionManager;
 
 use crate::media::{MediaManager, MediaTotal, StaleOnDrop};
 
+pub(crate) mod assist_reader;
 pub mod assistants;
 pub(crate) mod audio;
 pub(crate) mod capture_spans;
 /// Error types for storage operations.
 pub mod error;
 pub(crate) mod files;
+pub mod line_repeats;
 pub mod media;
 /// Data models, configuration, and query types.
 pub mod models;
 pub(crate) mod playback_cache;
 pub mod playback_timeline;
+pub(crate) mod read_text;
 pub(crate) mod retention;
 pub(crate) mod schema;
 pub(crate) mod screen_rows;
@@ -30,6 +38,10 @@ pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
 
+pub use assist_reader::{
+    AssistError, AssistItem, AssistOutput, AssistReader, AssistScope, AssistSearch, AssistSource,
+    AssistText, NotReady, Rest,
+};
 pub use assistants::{
     AssistPruneStats, AssistantRow, CommitOutcome, NewReadLogEntry, ReadLogEntry,
 };
@@ -63,6 +75,9 @@ const MEDIA_BYTES_KEY: &str = "media_bytes";
 
 /// SQLite-backed storage engine for screenshots, audio, and full-text search.
 pub struct Storage {
+    /// Before the pool, so that it closes first. SQLite clears the write log
+    /// only when the last connection to close can write.
+    assist: AssistReader,
     pub(crate) pool: Pool<SqliteConnectionManager>,
     pub(crate) base_dir: PathBuf,
     media_mgr: MediaManager,
@@ -71,6 +86,69 @@ pub struct Storage {
     /// Rows of `capture_spans` this process has open. A row a crash left open
     /// is not one of them.
     open_spans: Arc<Mutex<HashSet<i64>>>,
+    /// A db, WAL or SHM metadata failure was logged, and no `status` call has
+    /// read all three since.
+    metadata_failure_logged: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The database file's size and its WAL and SHM sidecars' sizes, with the
+/// first failed read and the file it names. A missing sidecar is normal.
+fn db_file_sizes(
+    db_path: &std::path::Path,
+) -> (u64, u64, u64, Option<(&'static str, std::io::Error)>) {
+    let mut failure: Option<(&'static str, std::io::Error)> = None;
+    let db_size_bytes = match std::fs::metadata(db_path) {
+        Ok(m) => m.len(),
+        Err(e) => {
+            failure.get_or_insert(("database", e));
+            0
+        }
+    };
+    let wal_size = match std::fs::metadata(db_path.with_extension("db-wal")) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            failure.get_or_insert(("WAL", e));
+            0
+        }
+        Err(_) => 0,
+    };
+    let shm_size = match std::fs::metadata(db_path.with_extension("db-shm")) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            failure.get_or_insert(("SHM", e));
+            0
+        }
+        Err(_) => 0,
+    };
+    (db_size_bytes, wal_size, shm_size, failure)
+}
+
+/// Logs a metadata failure unless one is logged already, and the recovery once
+/// every read works. Returns whether it logged.
+fn note_metadata(
+    logged: &std::sync::atomic::AtomicBool,
+    failure: Option<(&str, &std::io::Error)>,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    match failure {
+        Some((file, e)) => {
+            let first = !logged.swap(true, Ordering::Relaxed);
+            if first {
+                log::warn!(
+                    "failed to read {file} file metadata: {e}; later failures aren't logged \
+                     until every read works"
+                );
+            }
+            first
+        }
+        None => {
+            let was = logged.swap(false, Ordering::Relaxed);
+            if was {
+                log::info!("database, WAL and SHM metadata reads again");
+            }
+            was
+        }
+    }
 }
 
 impl Storage {
@@ -120,13 +198,17 @@ impl Storage {
         let base_dir = config.base_dir;
         let media_mgr = MediaManager::new(base_dir.clone())?;
         let playback = Arc::new(playback_cache::PlaybackCache::new(media_mgr.clone()));
+        let open_spans = Arc::default();
+        let assist = AssistReader::new(base_dir.join("chronicle.db"), Arc::clone(&open_spans));
         Ok(Self {
             pool,
             base_dir,
             media_mgr,
             media_total: Arc::default(),
             playback,
-            open_spans: Arc::default(),
+            open_spans,
+            assist,
+            metadata_failure_logged: Arc::default(),
         })
     }
 
@@ -565,6 +647,11 @@ impl Storage {
         .await?
     }
 
+    /// Reads for assistants. They use none of the pool's connections.
+    pub fn assist_reader(&self) -> &AssistReader {
+        &self.assist
+    }
+
     // --- Playback operations ---
 
     /// Decode the audio segment `id` to a cached WAV, or reuse the cached one.
@@ -945,6 +1032,7 @@ impl Storage {
         let media_bytes = self.media_bytes().await?;
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
+        let metadata_failure_logged = Arc::clone(&self.metadata_failure_logged);
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
 
@@ -979,29 +1067,11 @@ impl Storage {
 
             // DB file size (include WAL and SHM sidecars)
             let db_path = media_mgr.base_dir().join("chronicle.db");
-            let db_size_bytes = match std::fs::metadata(&db_path) {
-                Ok(m) => m.len(),
-                Err(e) => {
-                    log::warn!("failed to read db metadata at {}: {}", db_path.display(), e);
-                    0
-                }
-            };
-            let wal_size = match std::fs::metadata(db_path.with_extension("db-wal")) {
-                Ok(m) => m.len(),
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    log::warn!("failed to read WAL metadata: {}", e);
-                    0
-                }
-                Err(_) => 0, // WAL file not existing is normal
-            };
-            let shm_size = match std::fs::metadata(db_path.with_extension("db-shm")) {
-                Ok(m) => m.len(),
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    log::warn!("failed to read SHM metadata: {}", e);
-                    0
-                }
-                Err(_) => 0,
-            };
+            let (db_size_bytes, wal_size, shm_size, failure) = db_file_sizes(&db_path);
+            note_metadata(
+                &metadata_failure_logged,
+                failure.as_ref().map(|(file, e)| (*file, e)),
+            );
             let db_size_bytes = db_size_bytes + wal_size + shm_size;
 
             let total_disk_usage_bytes = db_size_bytes.saturating_add(media_bytes);
@@ -1106,6 +1176,40 @@ mod tests {
     use super::*;
     use crate::screen_timeline::EndReason;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_missing_database_file_names_the_database() {
+        let dir = tempdir().unwrap();
+        let (db_size, _, _, failure) = db_file_sizes(&dir.path().join("chronicle.db"));
+        assert_eq!(db_size, 0);
+        assert_eq!(failure.map(|(file, _)| file), Some("database"));
+    }
+
+    #[test]
+    fn a_failed_sidecar_read_names_its_file() {
+        for (ext, label) in [("db-wal", "WAL"), ("db-shm", "SHM")] {
+            let dir = tempdir().unwrap();
+            let db = dir.path().join("chronicle.db");
+            std::fs::write(&db, b"x").unwrap();
+            // A link to itself fails to read with a loop error, not NotFound.
+            let side = db.with_extension(ext);
+            std::os::unix::fs::symlink(&side, &side).unwrap();
+            let (db_size, _, _, failure) = db_file_sizes(&db);
+            assert_eq!(db_size, 1);
+            assert_eq!(failure.map(|(file, _)| file), Some(label));
+        }
+    }
+
+    #[test]
+    fn metadata_failures_log_once_until_a_read_works() {
+        let logged = std::sync::atomic::AtomicBool::new(false);
+        let e = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(note_metadata(&logged, Some(("WAL", &e()))));
+        assert!(!note_metadata(&logged, Some(("WAL", &e()))));
+        assert!(note_metadata(&logged, None));
+        assert!(!note_metadata(&logged, None));
+        assert!(note_metadata(&logged, Some(("WAL", &e()))));
+    }
 
     fn span_write(id: Option<i64>, end: i64, reason: Option<EndReason>) -> SpanWrite {
         SpanWrite {

@@ -2,6 +2,11 @@
 //! fires once: `take` deletes its trigger file before the hang starts, and
 //! never reads the file or follows a symlink.
 
+#![allow(
+    clippy::disallowed_macros,
+    reason = "debug-build fault hooks, one line each"
+)]
+
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 

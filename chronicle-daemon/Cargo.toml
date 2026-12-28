@@ -37,6 +37,9 @@ oslog = "0.2"
 # DEFAULT_LOG_FILTER mean the same thing on both backends.
 env_filter = "1"
 anyhow = "1"
+# Serialize derives for the assistant read reply. Already in the lockfile
+# through chronicle-ipc.
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # objc2 + NSString for the AVCaptureDevice permission check in permissions.rs
 # and the power source in power.rs,
