@@ -152,6 +152,26 @@ struct AssistantsModelTests {
         #expect(model.reads.map(\.id) == [20, 21])
     }
 
+    @Test("an older first page ending mid-load doesn't free Show more")
+    func olderFirstPageKeepsTheNewerLoadBusy() async {
+        daemon.readsPages = [Self.page(1...50)]
+        await model.loadFirstReads()
+        #expect(model.reads.count == 50)
+        daemon.holdReads = true
+        let model = self.model
+        let first = Task { await model.loadFirstReads() }
+        #expect(await waitUntil { daemon.readsParked == 1 })
+        let second = Task { await model.loadFirstReads() }
+        #expect(await waitUntil { daemon.readsParked == 2 })
+        daemon.releaseReads(at: 0, with: Self.page(1...50))
+        await first.value
+        daemon.holdReads = false
+        await model.showMoreReads()
+        #expect(daemon.readsCalls.filter { $0.before != nil }.isEmpty)
+        daemon.releaseReads(at: 0, with: Self.page(1...50))
+        await second.value
+    }
+
     @Test("an older Show more reply after a filter change is dropped")
     func staleShowMoreReplyIsDropped() async {
         daemon.readsPages = [Self.page(1...50)]
