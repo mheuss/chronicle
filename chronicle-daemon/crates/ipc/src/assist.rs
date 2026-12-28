@@ -95,6 +95,7 @@ pub struct SearchRequest {
     #[serde(default)]
     pub offset: u32,
     /// Asks for a smaller reply limit than the assistant's own, in tokens.
+    /// Left out, the reply may use the assistant's whole limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
 }
@@ -110,11 +111,13 @@ pub struct ReadTextRequest {
     #[serde(default = "all_sources")]
     pub filter: SearchFilter,
     /// Asks for a smaller reply limit than the assistant's own, in tokens.
+    /// Left out, the reply may use the assistant's whole limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
 }
 
-/// The smallest `max_tokens` a read may ask for.
+/// The smallest `max_tokens` a read may ask for. A smaller one is refused as
+/// `bad_request`.
 pub const MIN_MAX_TOKENS: u32 = 2_000;
 
 /// Where a read item's text came from. Both audio sources are transcripts.

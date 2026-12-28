@@ -16,6 +16,10 @@ impl SearchRead {
 }
 
 impl AssistRead for SearchRead {
+    fn max_tokens(&self) -> Option<u32> {
+        self.0.max_tokens
+    }
+
     fn tool(&self) -> &'static str {
         "search"
     }
@@ -51,6 +55,10 @@ impl TextRead {
 }
 
 impl AssistRead for TextRead {
+    fn max_tokens(&self) -> Option<u32> {
+        self.0.max_tokens
+    }
+
     fn tool(&self) -> &'static str {
         "read_text"
     }
@@ -104,5 +112,27 @@ mod tests {
         assert_eq!(text.tool(), "read_text");
         assert_eq!(text.query_for_log(), None);
         assert_eq!(text.wanted(), SearchFilter::ScreenOnly);
+    }
+
+    #[test]
+    fn each_read_passes_on_its_max_tokens() {
+        let search = SearchRead::new(SearchRequest {
+            query: ReadQuery::new("kettle"),
+            from_ms: 1,
+            to_ms: 2,
+            filter: SearchFilter::All,
+            limit: 20,
+            offset: 0,
+            max_tokens: Some(5_000),
+        });
+        assert_eq!(search.max_tokens(), Some(5_000));
+        let text = TextRead::new(ReadTextRequest {
+            from_ms: 1,
+            to_ms: 3,
+            at_ms: 2,
+            filter: SearchFilter::All,
+            max_tokens: Some(2_000),
+        });
+        assert_eq!(text.max_tokens(), Some(2_000));
     }
 }

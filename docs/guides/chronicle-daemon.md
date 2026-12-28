@@ -403,6 +403,12 @@ succeeds in the read log before it answers. A refused read leaves no entry.
   50 counts as 50. `offset` defaults to 0.
 - `read_text` needs `from_ms`, `to_ms` and `at_ms`. `filter` defaults to `all`.
   The range is at most 4 hours.
+- Both reads take an optional `max_tokens`, a smaller reply limit than the
+  assistant's own. A value under 2,000 is refused as `bad_request` before the
+  read takes the slot, and it leaves no read-log entry. A value over 20,000
+  counts as 20,000. When a first item doesn't fit a `max_tokens` budget, the
+  read gets `internal`. It gets `daily_cap_reached` only when what is left
+  today set the budget.
 - A field that either request doesn't know is refused as `bad_request`. So
   is a missing or mistyped field. `whoami` keeps ignoring extra fields.
 - The answer is one line whose `type` is `read`. Its `data` holds `items`,
