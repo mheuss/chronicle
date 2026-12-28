@@ -144,8 +144,7 @@ struct TranscriptDetailView: View {
         .onScrollGeometryChange(for: ScrollMetrics.self) { geometry in
             ScrollMetrics(
                 contentOffsetY: geometry.contentOffset.y, containerHeight: geometry.containerSize.height,
-                contentHeight: geometry.contentSize.height,
-                topInset: geometry.contentInsets.top, bottomInset: geometry.contentInsets.bottom)
+                contentHeight: geometry.contentSize.height)
         } action: { _, new in
             metrics = new
             keyTarget = TranscriptKey.pending(keyTarget: keyTarget, metrics: new)
@@ -214,7 +213,7 @@ struct TranscriptDetailView: View {
             return .handled
         case .scroll(let y, let animated):
             startKeyScroll(response, animated: animated) {
-                position.scrollTo(y: metrics.contentOffsetY(forOffset: y))
+                position.scrollTo(y: y)
             }
             return .handled
         case .edge(let edge, let animated):

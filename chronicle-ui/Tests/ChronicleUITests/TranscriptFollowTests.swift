@@ -437,32 +437,22 @@ struct TranscriptFollowBlockTests {
 
 @Suite("Transcript scroll metrics", .watchdog)
 struct ScrollMetricsTests {
-    @Test func insetsAreRemovedFromTheViewport() {
-        let m = ScrollMetrics(
-            contentOffsetY: -10, containerHeight: 300, contentHeight: 1200, topInset: 10, bottomInset: 44)
-        #expect(m == ScrollMetrics(offset: 0, viewport: 246, content: 1200, topInset: 10))
+    /// Numbers a Transcript window logged at the end of its text. Its bottom
+    /// inset was 48 pt, and the container height already left it out.
+    @Test func theLoggedEndIsTheMaximumOffset() {
+        let m = ScrollMetrics(contentOffsetY: 212, containerHeight: 287, contentHeight: 499)
+        #expect(m == ScrollMetrics(offset: 212, viewport: 287, content: 499))
+        #expect(m.maxOffset == m.offset)
     }
 
-    @Test func aViewportNeverGoesBelowZero() {
-        let m = ScrollMetrics(
-            contentOffsetY: -10, containerHeight: 30, contentHeight: 1200, topInset: 10, bottomInset: 44)
-        #expect(m == ScrollMetrics(offset: 0, viewport: 0, content: 1200, topInset: 10))
-    }
-
-    @Test func theOffsetCountsFromTheTopInset() {
-        let m = ScrollMetrics(
-            contentOffsetY: 90, containerHeight: 300, contentHeight: 1200, topInset: 10, bottomInset: 0)
-        #expect(m == ScrollMetrics(offset: 100, viewport: 290, content: 1200, topInset: 10))
+    @Test func theLoggedTopIsZero() {
+        let m = ScrollMetrics(contentOffsetY: 0, containerHeight: 287, contentHeight: 499)
+        #expect(m.offset == 0)
     }
 
     @Test func maxOffsetNeverGoesBelowZero() {
         #expect(ScrollMetrics(offset: 0, viewport: 300, content: 100).maxOffset == 0)
         #expect(ScrollMetrics(offset: 0, viewport: 200, content: 1200).maxOffset == 1000)
-    }
-
-    @Test func aTargetConvertsBackToAContentOffset() {
-        let m = ScrollMetrics(offset: 0, viewport: 200, content: 1200, topInset: 10)
-        #expect(m.contentOffsetY(forOffset: 100) == 90)
     }
 }
 
