@@ -26,7 +26,8 @@ enum AssistantFailure: Error, Equatable, Sendable {
     case mayHaveBeenAdded
     case unreadable
 
-    /// `sent` is true once the request may have reached the daemon.
+    /// `sent` is true for an add whose request may have reached the daemon, so a lost
+    /// connection reads as `.mayHaveBeenAdded`. Other requests pass false.
     init(_ error: Error, sent: Bool) {
         guard let ipc = error as? IPCError else {
             self = .daemon(nil)
