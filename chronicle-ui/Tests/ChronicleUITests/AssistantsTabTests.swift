@@ -23,12 +23,16 @@ struct AssistantsTabTests {
         #expect(AssistantsTab.initialAddFocus == .name)
     }
 
-    @Test("a stored change or a renewal reloads the list")
+    @Test("a stored change, a renewal or a gone assistant reloads the list")
     func outcomeRefreshes() {
         #expect(AssistantsTab.refreshesAfter(ApprovalGate.ChangeOutcome.stored(.defaults)))
+        #expect(AssistantsTab.refreshesAfter(ApprovalGate.ChangeOutcome.unknownAssistant))
         #expect(AssistantsTab.refreshesAfter(ApprovalGate.RenewOutcome.renewed(expiresAtMs: 1)))
+        #expect(AssistantsTab.refreshesAfter(ApprovalGate.RenewOutcome.unknownAssistant))
         #expect(!AssistantsTab.refreshesAfter(ApprovalGate.ChangeOutcome.busy))
         #expect(!AssistantsTab.refreshesAfter(ApprovalGate.ChangeOutcome.refused))
+        #expect(!AssistantsTab.refreshesAfter(ApprovalGate.RenewOutcome.refused))
+        #expect(!AssistantsTab.refreshesAfter(ApprovalGate.RenewOutcome.notExpired))
     }
 
     @Test("a read row is one sentence")
@@ -44,6 +48,14 @@ struct AssistantsTabTests {
         #expect(text.contains("321 tokens"))
         #expect(text.contains("4 results, r"))
         #expect(!text.contains("\n"))
+    }
+
+    @Test("a read row with no query or range")
+    func readRowWithoutQueryOrRange() {
+        let entry = AssistantReadEntry(id: 1, assistantId: 2, atMs: 5, tool: "timeline", query: nil,
+                                       resultCount: 4, fromMs: nil, toMs: nil, tokens: 9)
+        #expect(AssistantsTab.readRowText(entry: entry, name: "Claude", time: "t", range: nil)
+            == "t · Claude · timeline · 4 results · 9 tokens")
     }
 
     @Test("change messages")
@@ -87,6 +99,7 @@ struct AssistantsTabTests {
         #expect(!AssistantsTab.showsRetry(.pathTooLong))
         #expect(!AssistantsTab.showsRetry(.noAssistants))
         #expect(!AssistantsTab.showsRetry(.ok))
+        #expect(!AssistantsTab.showsRetry(.loading))
     }
 
     @Test("Add needs a name, a source and a free gate")

@@ -14,14 +14,19 @@ struct AssistantsTab: View {
         return next
     }
 
+    /// A stored change reloads the list, and so does one for an assistant that is gone.
     nonisolated static func refreshesAfter(_ outcome: ApprovalGate.ChangeOutcome) -> Bool {
-        if case .stored = outcome { return true }
-        return false
+        switch outcome {
+        case .stored, .unknownAssistant: true
+        default: false
+        }
     }
 
     nonisolated static func refreshesAfter(_ outcome: ApprovalGate.RenewOutcome) -> Bool {
-        if case .renewed = outcome { return true }
-        return false
+        switch outcome {
+        case .renewed, .unknownAssistant: true
+        default: false
+        }
     }
 
     nonisolated static func message(for outcome: ApprovalGate.ChangeOutcome) -> String? {
@@ -107,7 +112,7 @@ struct AssistantsTab: View {
             await refresh()
         }
         .onChange(of: connection.state) { _, state in
-            if state == .connected { Task { await refresh() } }
+            if state == .connected { Task { await reload() } }
         }
         .onDisappear { closeSetup() }
         .sheet(isPresented: $showingAdd, onDismiss: closeSetup) {
@@ -122,6 +127,7 @@ struct AssistantsTab: View {
         HStack {
             Text("Assistants").font(.headline)
             Spacer()
+            if refreshing || model.socketState == .loading { ProgressView().controlSize(.small) }
             Button("Refresh") { Task { await refresh() } }
                 .disabled(refreshing)
             Button("Add Assistant…") { startAdd() }
@@ -153,6 +159,7 @@ struct AssistantsTab: View {
                         Button("Renew") { renew(row, model: model) }
                             .accessibilityLabel(Text(verbatim: "Renew \(row.name)"))
                     }
+                    if removing.contains(row.id) { ProgressView().controlSize(.small) }
                     Button("Remove") { remove(row, model: model) }
                         .disabled(removing.contains(row.id))
                         .accessibilityLabel(Text(verbatim: "Remove \(row.name)"))
@@ -264,16 +271,18 @@ struct AssistantsTab: View {
         let working = setup.stage != .editing
         Text("Add an assistant").font(.headline)
         VStack(alignment: .leading, spacing: 2) {
-            Text("Name")
+            let nameError = setup.failure.flatMap { Self.isNameError($0) ? AssistantsCopy.message(for: $0) : nil }
+            Text("Name").accessibilityHidden(true)
             TextField("Name", text: $newName)
                 .labelsHidden()
                 .focused($focus, equals: .name)
                 .disabled(working)
-            if let failure = setup.failure, Self.isNameError(failure) {
-                Text(AssistantsCopy.message(for: failure)).foregroundStyle(.red)
+                .accessibilityHint(nameError ?? "")
+            if let nameError {
+                Text(nameError).foregroundStyle(.red)
             }
         }
-        limitControls($newLimits, name: "The new assistant")
+        limitControls($newLimits, name: "the new assistant")
             .disabled(working)
         if let failure = setup.failure, !Self.isNameError(failure) {
             Text(AssistantsCopy.message(for: failure)).foregroundStyle(.secondary)
@@ -291,6 +300,10 @@ struct AssistantsTab: View {
                 .disabled(working || !Self.addEnabled(name: newName, limits: newLimits, busy: services.gate.isBusy))
         }
         .onAppear { focus = Self.initialAddFocus }
+        // The name field was disabled while the add ran, which dropped its focus.
+        .onChange(of: setup.stage) { _, stage in
+            if stage == .editing { focus = .name }
+        }
     }
 
     @ViewBuilder
@@ -307,22 +320,21 @@ struct AssistantsTab: View {
         }
         HStack {
             if HandoverStep.showsCancel(handedOver: handedOver) {
-                Button("Cancel Setup") { runHandoverAction(HandoverStep.escape(handedOver: false), setup) }
+                Button("Cancel Setup") { runHandoverAction(HandoverStep.escape(handedOver: handedOver), setup) }
                     .keyboardShortcut(.cancelAction)
             } else {
-                // After a hand-over, Escape acts as Done. The button has no size and is hidden from VoiceOver.
-                Button("Done") { runHandoverAction(HandoverStep.escape(handedOver: true), setup) }
+                // After a hand-over, Escape acts as Done. The button has no size, takes no
+                // keyboard focus and is hidden from VoiceOver.
+                Button("Done") { runHandoverAction(HandoverStep.escape(handedOver: handedOver), setup) }
                     .keyboardShortcut(.cancelAction)
                     .frame(width: 0, height: 0)
                     .opacity(0)
+                    .focusable(false)
                     .accessibilityHidden(true)
             }
             Spacer()
             if HandoverStep.showsCopy(handedOver: handedOver) {
-                Button("Copy Token") {
-                    setup.copy()
-                    if setup.handedOver { focus = .done }
-                }
+                Button("Copy Token") { runHandoverAction(.copy, setup) }
                 .keyboardShortcut(HandoverStep.defaultAction(handedOver: handedOver) == .copy ? .defaultAction : nil)
                 .focused($focus, equals: .copy)
             }
@@ -336,18 +348,32 @@ struct AssistantsTab: View {
 
     // MARK: - Actions
 
+    /// The Refresh and Retry buttons: one at a time.
     private func refresh() async {
-        guard let model, !refreshing else { return }
+        guard !refreshing else { return }
         refreshing = true
         defer { refreshing = false }
+        await reload()
+    }
+
+    /// Reloads the list and the read log. A read-log filter for an assistant that is gone goes back to All.
+    private func reload() async {
+        guard let model else { return }
         await model.refresh()
+        await resetStaleFilter(model)
+    }
+
+    private func resetStaleFilter(_ model: AssistantsModel) async {
+        if let id = model.readsFilter, !model.assistants.contains(where: { $0.id == id }) {
+            await model.setReadsFilter(nil)
+        }
     }
 
     private func change(_ row: AssistantsModel.Row, to next: AssistantLimits, model: AssistantsModel) {
         Task {
             let outcome = await services.gate.change(id: row.id, to: next)
             changeMessage = Self.message(for: outcome)
-            if Self.refreshesAfter(outcome) { await model.refresh() }
+            if Self.refreshesAfter(outcome) { await reload() }
         }
     }
 
@@ -355,7 +381,7 @@ struct AssistantsTab: View {
         Task {
             let outcome = await services.gate.renew(id: row.id)
             changeMessage = Self.message(for: outcome)
-            if Self.refreshesAfter(outcome) { await model.refresh() }
+            if Self.refreshesAfter(outcome) { await reload() }
         }
     }
 
@@ -366,6 +392,7 @@ struct AssistantsTab: View {
             await model.remove(row.id)
             removing.remove(row.id)
             changeMessage = model.removeFailure.map(AssistantsCopy.message(for:))
+            await resetStaleFilter(model)
         }
     }
 
@@ -381,7 +408,7 @@ struct AssistantsTab: View {
         Task {
             await setup.add(name: newName, limits: newLimits)
             if setup.abandonFailed { changeMessage = AssistantsCopy.abandonFailed }
-            await model?.refresh()
+            await reload()
         }
     }
 
@@ -395,6 +422,7 @@ struct AssistantsTab: View {
         switch action {
         case .copy:
             setup.copy()
+            if setup.handedOver { focus = .done }
             return
         case .done:
             setup.finish()
@@ -404,13 +432,14 @@ struct AssistantsTab: View {
         showingAdd = false
     }
 
-    /// Closing the sheet or the tab abandons an unfinished setup. Safe to run more than once.
+    /// Closing the sheet or the tab abandons an unfinished setup. A setup that has
+    /// ended needs nothing: an abandon during the add reports from `add(_:)`.
     private func closeSetup() {
-        guard let setup else { return }
+        guard let setup, setup.isOpen else { return }
         Task {
             await setup.abandon()
             if setup.abandonFailed { changeMessage = AssistantsCopy.abandonFailed }
-            await model?.refresh()
+            await reload()
         }
     }
 }

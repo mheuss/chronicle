@@ -22,7 +22,7 @@ final class AssistantServices {
         self.quitLimit = quitLimit
     }
 
-    /// The open setup, or a new one.
+    /// The open setup, or a new one. Only the Assistants tab calls this.
     func startSetup() -> AssistantSetup {
         if let setup, setup.isOpen { return setup }
         if let setup, setup.cleanupPending { pending.append(setup) }
