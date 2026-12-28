@@ -475,6 +475,46 @@ enum TranscriptKey {
         }
     }
 
+    /// `.bottom` follows the content's current end, which a lazy list can move.
+    enum KeyTarget: Equatable {
+        case offset(CGFloat)
+        case top
+        case bottom
+    }
+
+    /// Where the next key starts: the last key's target while the text is
+    /// still on its way there, else where the text is.
+    static func origin(keyTarget: KeyTarget?, metrics: ScrollMetrics) -> CGFloat {
+        let y: CGFloat = switch keyTarget {
+        case .offset(let y): y
+        case .top: 0
+        case .bottom: metrics.maxOffset
+        case nil: metrics.offset
+        }
+        return min(max(0, y), metrics.maxOffset)
+    }
+
+    /// The key target to keep after a geometry change. Nil once the text is there.
+    static func pending(keyTarget: KeyTarget?, metrics: ScrollMetrics) -> KeyTarget? {
+        guard let keyTarget else { return nil }
+        let arrived = abs(metrics.offset - origin(keyTarget: keyTarget, metrics: metrics)) <= tolerance
+        return arrived ? nil : keyTarget
+    }
+
+    /// The key target an answer sets. Nil for answers that do not scroll.
+    static func keyTarget(after response: Response) -> KeyTarget? {
+        switch response {
+        case .scroll(let y, _): .offset(y)
+        case .edge(.top, _): .top
+        case .edge(.bottom, _): .bottom
+        case .playPause, .swallow, .ignore: nil
+        }
+    }
+
+    static func takesFocusOnLoad(playFocused: Bool, backFocused: Bool) -> Bool {
+        !playFocused && !backFocused
+    }
+
     private static func move(from: CGFloat, to target: CGFloat, animated: Bool, _ metrics: ScrollMetrics) -> Response {
         let clamped = min(max(0, target), metrics.maxOffset)
         return abs(clamped - from) <= tolerance ? .ignore : .scroll(to: clamped, animated: animated)

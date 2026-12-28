@@ -565,6 +565,83 @@ struct TranscriptKeyTests {
         #expect(Self.respond(.space, canPlay: false, preparing: true) == .ignore)
     }
 
+    @Test func originUsesThePendingTarget() {
+        #expect(TranscriptKey.origin(keyTarget: .offset(700), metrics: Self.metrics) == 700)
+    }
+
+    @Test func originFallsBackToTheOffset() {
+        #expect(TranscriptKey.origin(keyTarget: nil, metrics: Self.metrics) == 500)
+    }
+
+    @Test func originClampsATargetPastASmallerEnd() {
+        #expect(TranscriptKey.origin(keyTarget: .offset(1100), metrics: Self.metrics) == 1000)
+    }
+
+    @Test func originResolvesEdgesAgainstTheCurrentEnd() {
+        let grown = ScrollMetrics(offset: 1000, viewport: 200, content: 1400)
+        #expect(TranscriptKey.origin(keyTarget: .top, metrics: Self.metrics) == 0)
+        #expect(TranscriptKey.origin(keyTarget: .bottom, metrics: Self.metrics) == 1000)
+        #expect(TranscriptKey.origin(keyTarget: .bottom, metrics: grown) == 1200)
+    }
+
+    @Test func pendingClearsOnceTheOffsetArrives() {
+        let atBottom = ScrollMetrics(offset: 999.5, viewport: 200, content: 1200)
+        #expect(TranscriptKey.pending(keyTarget: .offset(500.5), metrics: Self.metrics) == nil)
+        #expect(TranscriptKey.pending(keyTarget: .bottom, metrics: atBottom) == nil)
+        #expect(TranscriptKey.pending(keyTarget: .offset(1100), metrics: atBottom) == nil)
+    }
+
+    @Test func pendingKeepsATargetNotYetReached() {
+        #expect(TranscriptKey.pending(keyTarget: .offset(700), metrics: Self.metrics) == .offset(700))
+        #expect(TranscriptKey.pending(keyTarget: .bottom, metrics: Self.metrics) == .bottom)
+        #expect(TranscriptKey.pending(keyTarget: .top, metrics: Self.metrics) == .top)
+        #expect(TranscriptKey.pending(keyTarget: nil, metrics: Self.metrics) == nil)
+    }
+
+    @Test func eachAnswerSetsTheNextKeyTarget() {
+        #expect(TranscriptKey.keyTarget(after: .scroll(to: 660, animated: true)) == .offset(660))
+        #expect(TranscriptKey.keyTarget(after: .edge(.top, animated: true)) == .top)
+        #expect(TranscriptKey.keyTarget(after: .edge(.bottom, animated: true)) == .bottom)
+        #expect(TranscriptKey.keyTarget(after: .playPause) == nil)
+    }
+
+    @Test func endThenUpStartsFromTheBottom() {
+        let target = TranscriptKey.keyTarget(after: Self.respond(.end))
+        let midway = ScrollMetrics(offset: 600, viewport: 200, content: 1200)
+        let from = TranscriptKey.origin(keyTarget: target, metrics: midway)
+        #expect(Self.respond(.upArrow, from: from, metrics: midway) == .scroll(to: 960, animated: false))
+    }
+
+    @Test func endThenGrowingContentThenUpStartsFromTheNewBottom() {
+        let target = TranscriptKey.keyTarget(after: Self.respond(.end))
+        let grown = ScrollMetrics(offset: 1000, viewport: 200, content: 1400)
+        let kept = TranscriptKey.pending(keyTarget: target, metrics: grown)
+        let from = TranscriptKey.origin(keyTarget: kept, metrics: grown)
+        #expect(Self.respond(.upArrow, from: from, metrics: grown) == .scroll(to: 1160, animated: false))
+        #expect(Self.respond(.downArrow, from: from, metrics: grown) == .ignore)
+    }
+
+    @Test func pageDownThenHomeGoesToTheTop() {
+        let target = TranscriptKey.keyTarget(after: Self.respond(.pageDown, from: 0))
+        let from = TranscriptKey.origin(keyTarget: target, metrics: Self.metrics)
+        #expect(Self.respond(.home, from: from) == .edge(.top, animated: true))
+    }
+
+    @Test func twoQuickPageDownsMoveTwoPages() {
+        let target = TranscriptKey.keyTarget(after: Self.respond(.pageDown, from: 0))
+        let barelyMoved = ScrollMetrics(offset: 20, viewport: 200, content: 1200)
+        let from = TranscriptKey.origin(keyTarget: target, metrics: barelyMoved)
+        #expect(Self.respond(.pageDown, from: from, metrics: barelyMoved) == .scroll(to: 320, animated: true))
+    }
+
+    @Test("the text takes focus on load only when no button has it", arguments: [
+        (false, false, true), (true, false, false), (false, true, false), (true, true, false),
+    ])
+    func theTextTakesFocusOnLoadOnlyWhenNoButtonHasIt(play: Bool, back: Bool, takes: Bool) {
+        let result = TranscriptKey.takesFocusOnLoad(playFocused: play, backFocused: back)
+        if takes { #expect(result) } else { #expect(!result) }
+    }
+
     @Test("other keys pass on", arguments: [
         KeyEquivalent.leftArrow, .rightArrow, .tab, .return, "a",
     ])
