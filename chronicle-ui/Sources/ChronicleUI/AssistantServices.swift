@@ -1,7 +1,7 @@
 #if CHRONICLE_ASSISTANTS
 import AppKit
 
-/// The app-owned assistant objects every window shares.
+/// The app-owned assistant objects.
 @MainActor @Observable
 final class AssistantServices {
     enum QuitReply: Equatable { case now, later }
@@ -11,7 +11,7 @@ final class AssistantServices {
     let gate: ApprovalGate
     let clearer: ClipboardClearer
     private(set) var setup: AssistantSetup?
-    /// Earlier setups abandoned while their add was in flight.
+    /// Earlier setups that were abandoned and are still cleaning up.
     @ObservationIgnored private var pending: [AssistantSetup] = []
     @ObservationIgnored private let quitLimit: Duration
 
@@ -22,7 +22,7 @@ final class AssistantServices {
         self.quitLimit = quitLimit
     }
 
-    /// The open setup, or a new one. Only the Assistants tab calls this.
+    /// The open setup, or a new one.
     func startSetup() -> AssistantSetup {
         if let setup, setup.isOpen { return setup }
         if let setup, setup.cleanupPending { pending.append(setup) }
@@ -76,7 +76,7 @@ final class AssistantServices {
 @MainActor
 final class ChronicleAppDelegate: NSObject, NSApplicationDelegate {
     var assistants: AssistantServices?
-    /// Closes the daemon connection. It runs after an open setup has ended.
+    /// Closes the daemon connection. It runs after an open setup has ended, or after `quitLimit`.
     var disconnect: (@MainActor () -> Void)?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
