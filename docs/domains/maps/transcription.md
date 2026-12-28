@@ -37,6 +37,9 @@
 ## Depended On By
 
 - pipeline — `chronicle-daemon/src/pipeline.rs` — `decode_opus_16k_mono`
+- pipeline — `chronicle-daemon/src/pipeline.rs` — `log_attached`
+- pipeline — `chronicle-daemon/src/main.rs` — `install_log_hook`
+- pipeline — `chronicle-daemon/src/logging.rs` — `WHISPER_TARGET`
 - pipeline — `chronicle-daemon/src/pipeline/sinks.rs` — `EngineHandle`
 - pipeline — `chronicle-daemon/src/main.rs` — `ProvisionerContext`
 - IPC — `chronicle-daemon/src/ipc_handler.rs` — `TranscriptionStatusCell`
@@ -45,6 +48,7 @@
 
 - SEAM-opus-segment-file — audio — `audio` writes an Ogg/Opus file at 48 kHz and hand-builds its OpusHead; this domain hand-parses that header, reading pre-skip as a u16 LE at byte offset 10 in the 48 kHz domain, and neither crate imports the other in production; `audio` decides what lands on disk — owner: audio — `chronicle-daemon/crates/transcription/src/lib.rs` — `decode_opus_mono`
 - SEAM-transcription-wire — IPC — this domain converts its own state into IPC's independently-declared `TranscriptionState`, `TranscriptionStats` and `ModelEntry`, and decides which provisioning states exist — owner: transcription — `chronicle-daemon/src/provisioning.rs` — `TranscriptionStatusCell`
+- SEAM-whisper-log-target — pipeline — the daemon's unified-logging backend drops Debug and Trace records whose target is exactly this domain's `WHISPER_TARGET`, which keeps whisper's token lines out of the unified log; this domain decides the target and sends every whisper.cpp and ggml line under it — owner: transcription — `chronicle-daemon/src/logging.rs` — `whisper_debug`
 
 ## How The Existing Documents Saw This
 
