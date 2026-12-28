@@ -7,8 +7,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::error::{Result, StorageError};
 use crate::playback_cache::{VALID_ROW_SQL, rows_overlapping};
 use crate::screen_timeline::{
-    Break, EndReason, Picture, Rules, Runs, Span, Stretch, breaks, coverage, frames, merge_spans,
-    place, runs, starts, uncovered,
+    Break, EndReason, Picture, Placed, Rules, Runs, Span, Stretch, breaks, coverage, frames,
+    merge_spans, place, runs, starts, uncovered,
 };
 
 /// The present, as one request sees it.
@@ -321,6 +321,55 @@ pub(crate) fn timeline(
     })
 }
 
+/// The recorded time of a display around `[lo, hi)`, and every picture that
+/// stands anywhere in it with the time it stands for. The list can also hold
+/// pictures outside the range, and their times can be wrong.
+fn placed_around(
+    conn: &Connection,
+    display: &str,
+    mut lo: i64,
+    mut hi: i64,
+    now: &Now<'_>,
+    oldest: i64,
+) -> Result<(Vec<Stretch>, Vec<Placed>)> {
+    let rules = Rules {
+        spans_since: spans_since(conn)?,
+        capture_interval_ms: now.capture_interval_ms,
+    };
+    let spans = spans_of(conn, display, now)?;
+    // Two picture times on each side. The nearer one can stand inside the
+    // range, and the time it stands for depends on the farther one.
+    for _ in 0..2 {
+        lo = time_before(conn, display, lo)?.unwrap_or(lo);
+        hi = time_from(conn, display, hi)?.map_or(hi, |t| t.saturating_add(1));
+    }
+    let mut pictures = Vec::new();
+    pictures_in(conn, display, lo, hi, &mut pictures)?;
+    let covered = coverage(&spans, &pictures, rules, oldest);
+    let placed = place(&covered, &pictures);
+    Ok((covered, placed))
+}
+
+/// The row id of the picture that stood on each display at `t`. It can be one
+/// captured shortly after `t`, as in the timeline. The caller holds the
+/// transaction.
+pub(crate) fn standing_at(conn: &Connection, t: i64, now: &Now<'_>) -> Result<Vec<i64>> {
+    let Some(oldest) = oldest(conn)? else {
+        return Ok(Vec::new());
+    };
+    let mut ids = Vec::new();
+    for display in display_ids(conn)? {
+        let (_, placed) = placed_around(conn, &display, t, t + 1, now, oldest)?;
+        ids.extend(
+            placed
+                .iter()
+                .find(|p| p.from <= t && t < p.to)
+                .map(|p| p.id),
+        );
+    }
+    Ok(ids)
+}
+
 pub(crate) fn frames_in(
     conn: &Connection,
     display: &str,
@@ -337,29 +386,13 @@ pub(crate) fn frames_in(
             more: false,
         });
     };
-    let rules = Rules {
-        spans_since: spans_since(&snapshot)?,
-        capture_interval_ms: now.capture_interval_ms,
-    };
-    let spans = spans_of(&snapshot, display, now)?;
-
     // Whole steps, so a step's picture doesn't depend on the range.
     let (mut lo, mut hi) = (from, to);
     if step > 0 {
         lo = from.div_euclid(step) * step;
         hi = (to - 1).div_euclid(step) * step + step;
     }
-    // Two picture times on each side. The nearer one can stand inside the
-    // range, and the time it stands for depends on the farther one.
-    for _ in 0..2 {
-        lo = time_before(&snapshot, display, lo)?.unwrap_or(lo);
-        hi = time_from(&snapshot, display, hi)?.map_or(hi, |t| t.saturating_add(1));
-    }
-    let mut pictures = Vec::new();
-    pictures_in(&snapshot, display, lo, hi, &mut pictures)?;
-
-    let covered = coverage(&spans, &pictures, rules, oldest);
-    let placed = place(&covered, &pictures);
+    let (covered, placed) = placed_around(&snapshot, display, lo, hi, now, oldest)?;
     let (chosen, complete_to) = frames(&covered, &placed, from, to, step);
     // Later pictures can still come, so the list stops at now, or at the end
     // of coverage if that is later.
@@ -833,6 +866,44 @@ mod tests {
     }
 
     #[test]
+    fn what_stood_on_screen_is_what_the_player_shows() {
+        let none = HashSet::new();
+        let now = at(TO, &none);
+        let mut found = 0;
+        for seed in 1..=300 {
+            let mut r = Random(seed);
+            let conn = random_store(&mut r);
+            let mut shown = Vec::new();
+            for display in display_ids(&conn).unwrap() {
+                let whole = frames_in(&conn, &display, FROM, TO, 0, &now).unwrap();
+                assert!(!whole.more);
+                shown.push(whole.frames);
+            }
+            let starts = shown.iter().filter_map(|frames| frames.first());
+            let mut times: Vec<i64> = starts
+                .flat_map(|f| [f.shown_from - 1, f.shown_from])
+                .collect();
+            times.extend((0..20).map(|_| random_range(&mut r, 100_000).0));
+            for t in times {
+                let expected: Vec<i64> = shown
+                    .iter()
+                    .filter_map(|frames| {
+                        frames.iter().find(|f| f.shown_from <= t && t < f.shown_to)
+                    })
+                    .map(|f| f.screenshot_id)
+                    .collect();
+                found += expected.len();
+                assert_eq!(
+                    standing_at(&conn, t, &now).unwrap(),
+                    expected,
+                    "seed {seed} at {t}"
+                );
+            }
+        }
+        assert!(found > 500, "{found}");
+    }
+
+    #[test]
     fn recorded_time_and_frames_agree() {
         let none = HashSet::new();
         let now = at(TO, &none);
@@ -851,5 +922,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_plans_of_a_frames_request() {
+        let mut conn = setup_db();
+        span(&conn, "1", SINCE, SINCE + 60_000, None);
+        picture(&conn, "1", SINCE);
+        let none = HashSet::new();
+        let seen = schema::trace(&mut conn);
+        frames_in(&conn, "1", SINCE, SINCE + 9_000, 0, &at(SINCE, &none)).unwrap();
+        let ran = seen.lock().unwrap().clone();
+        let plans = schema::plans(&conn, &ran);
+        assert_eq!(
+            plans,
+            [
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_timestamp",
+                "SEARCH audio_segments USING INDEX idx_audio_timestamp",
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_display_time (display_id=? AND timestamp<?)",
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_display_time (display_id=? AND timestamp>?)",
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_display_time (display_id=? AND timestamp<?)",
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_display_time (display_id=? AND timestamp>?)",
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_display_time (display_id=? AND timestamp>? AND timestamp<?)",
+                "SEARCH screenshots USING INTEGER PRIMARY KEY (rowid=?)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_picture_stands_until_the_next_one_or_a_break() {
+        let conn = setup_db();
+        span(&conn, "1", SINCE, SINCE + 60_000, Some(EndReason::Paused));
+        span(&conn, "2", SINCE, SINCE + 90_000, None);
+        let one = picture(&conn, "1", SINCE + 1_000);
+        let two = picture(&conn, "2", SINCE + 1_000);
+        let next = picture(&conn, "1", SINCE + 30_000);
+        let none = HashSet::new();
+        let now = at(SINCE + 600_000, &none);
+        for (t, ids) in [
+            (1_000, vec![one, two]),
+            (29_999, vec![one, two]),
+            (30_000, vec![next, two]),
+            (59_999, vec![next, two]),
+            (60_000, vec![two]),
+            (90_000, vec![]),
+        ] {
+            assert_eq!(standing_at(&conn, SINCE + t, &now).unwrap(), ids, "{t}");
+        }
+        assert!(standing_at(&setup_db(), SINCE, &now).unwrap().is_empty());
     }
 }
