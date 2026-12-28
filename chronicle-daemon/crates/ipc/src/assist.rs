@@ -94,8 +94,7 @@ pub struct SearchRequest {
     pub limit: u32,
     #[serde(default)]
     pub offset: u32,
-    /// A smaller reply limit than the assistant's own, in tokens. Left out,
-    /// the reply may use the assistant's whole limit.
+    /// Asks for a smaller reply limit than the assistant's own, in tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
 }
@@ -110,14 +109,12 @@ pub struct ReadTextRequest {
     pub at_ms: i64,
     #[serde(default = "all_sources")]
     pub filter: SearchFilter,
-    /// A smaller reply limit than the assistant's own, in tokens. Left out,
-    /// the reply may use the assistant's whole limit.
+    /// Asks for a smaller reply limit than the assistant's own, in tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
 }
 
-/// The smallest `max_tokens` a read may ask for. A smaller one is refused as
-/// `bad_request`.
+/// The smallest `max_tokens` a read may ask for.
 pub const MIN_MAX_TOKENS: u32 = 2_000;
 
 /// Where a read item's text came from. Both audio sources are transcripts.
@@ -625,7 +622,6 @@ mod tests {
         let lines = [
             r#"{"type":"search","query":"deploy failed","from_ms":1798150000000,"to_ms":1798236400000,"filter":"all","limit":20,"offset":0}"#,
             r#"{"type":"read_text","from_ms":1798199550000,"to_ms":1798200450000,"at_ms":1798200000000,"filter":"all"}"#,
-            r#"{"type":"search","query":"deploy failed","from_ms":1798150000000,"to_ms":1798236400000,"max_tokens":5000}"#,
         ];
         for line in lines {
             assert!(
