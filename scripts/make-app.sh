@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build and sign Chronicle.app from the daemon and UI builds.
+# Build and sign Chronicle.app from the daemon, MCP helper and UI builds.
 #
 # Usage:
 #   scripts/make-app.sh           # debug build (default)
