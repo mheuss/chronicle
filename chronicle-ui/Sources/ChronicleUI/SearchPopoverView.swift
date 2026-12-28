@@ -8,6 +8,9 @@ struct SearchPopoverView: View {
     @Environment(LookbackRequests.self) private var lookback
     @Environment(BackgroundService.self) private var background
     @Environment(OnboardingWindowController.self) private var onboarding
+    #if CHRONICLE_ASSISTANTS
+    @Environment(AssistantServices.self) private var assistants
+    #endif
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
@@ -105,10 +108,16 @@ struct SearchPopoverView: View {
                 .buttonStyle(.borderless)
                 Spacer()
                 Button {
-                    #if !CHRONICLE_ASSISTANTS
+                    #if CHRONICLE_ASSISTANTS
+                    Task {
+                        await assistants.quitClosingSheet(
+                            sheetOpen: { NSApp.windows.contains { $0.attachedSheet != nil } },
+                            terminate: { NSApp.terminate(nil) })
+                    }
+                    #else
                     connection.disconnect()
-                    #endif
                     NSApp.terminate(nil)
+                    #endif
                 } label: {
                     Label("Quit", systemImage: "power")
                 }

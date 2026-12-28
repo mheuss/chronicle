@@ -1,5 +1,5 @@
 #if CHRONICLE_ASSISTANTS
-import Foundation
+import AppKit
 import LocalAuthentication
 
 /// The assistant requests, behind a protocol so tests can use a fake.
@@ -45,6 +45,8 @@ final class DeviceOwnerApprover: Approver {
                 cont.resume(returning: success)
             }
         }
+        // The prompt leaves another app in front. Bring Chronicle's window back so the user can go on.
+        NSApp.activate(ignoringOtherApps: true)
         return ok ? .approved : .refused
     }
 

@@ -11,6 +11,8 @@ final class AssistantServices {
     let gate: ApprovalGate
     let clearer: ClipboardClearer
     private(set) var setup: AssistantSetup?
+    /// Goes up by one each time Quit asks the Assistants tab to close its add sheet.
+    private(set) var closeSheetRequests = 0
     /// Earlier setups that were still cleaning up when a new one started.
     @ObservationIgnored private var pending: [AssistantSetup] = []
     @ObservationIgnored private let quitLimit: Duration
@@ -30,6 +32,23 @@ final class AssistantServices {
         let fresh = AssistantSetup(gate: gate, clearer: clearer)
         setup = fresh
         return fresh
+    }
+
+    /// Chronicle's Quit. AppKit won't quit while a window shows a sheet, so this first asks the
+    /// tab to close the add sheet, which ends its setup the way Cancel Setup does. It waits at most
+    /// `quitLimit` for the sheet to go, then terminates.
+    func quitClosingSheet(sheetOpen: @MainActor () -> Bool, terminate: @MainActor () -> Void) async {
+        if sheetOpen() {
+            closeSheetRequests += 1
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: quitLimit)
+            while sheetOpen() {
+                let left = clock.now.duration(to: deadline)
+                guard left > .zero else { break }
+                do { try await Task.sleep(for: min(.milliseconds(10), left)) } catch { break }
+            }
+        }
+        terminate()
     }
 
     /// Clears a token that is still on the clipboard, and says whether a setup needs time to end.

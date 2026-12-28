@@ -46,6 +46,9 @@ struct ChronicleApp: App {
                 .environment(searchFilter)
                 .environment(background)
                 .environment(onboarding)
+                #if CHRONICLE_ASSISTANTS
+                .environment(assistants)
+                #endif
         } label: {
             MenuBarIcon(connection: connection, background: background)
                 .task {

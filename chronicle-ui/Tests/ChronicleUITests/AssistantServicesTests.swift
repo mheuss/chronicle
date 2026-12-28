@@ -43,6 +43,41 @@ struct AssistantServicesTests {
         return (done, task)
     }
 
+    @Test("Quit asks the tab to close the add sheet, then terminates once it's gone")
+    func quitClosesTheSheetFirst() async {
+        let services = services()
+        let sheetOpen = Flag()
+        sheetOpen.value = true
+        let terminated = Flag()
+        let quit = Task {
+            await services.quitClosingSheet(sheetOpen: { sheetOpen.value }, terminate: { terminated.value = true })
+        }
+        #expect(await waitUntil { services.closeSheetRequests == 1 })
+        #expect(!terminated.value)
+        sheetOpen.value = false
+        await quit.value
+        #expect(terminated.value)
+    }
+
+    @Test("Quit with no sheet terminates at once")
+    func quitWithNoSheetTerminatesAtOnce() async {
+        let services = services()
+        let terminated = Flag()
+        await services.quitClosingSheet(sheetOpen: { false }, terminate: { terminated.value = true })
+        #expect(terminated.value)
+    }
+
+    @Test("Quit still terminates after the limit if the sheet stays")
+    func quitTerminatesAfterTheLimit() async {
+        let services = services(quitLimit: .milliseconds(200))
+        let terminated = Flag()
+        let clock = ContinuousClock()
+        let start = clock.now
+        await services.quitClosingSheet(sheetOpen: { true }, terminate: { terminated.value = true })
+        #expect(terminated.value)
+        #expect(start.duration(to: clock.now) < .seconds(2))
+    }
+
     @Test("startSetup holds one open setup")
     func startSetupHoldsOneOpenSetup() {
         let services = services()

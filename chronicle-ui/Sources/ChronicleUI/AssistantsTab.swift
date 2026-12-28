@@ -84,7 +84,9 @@ struct AssistantsTab: View {
     @Environment(AssistantServices.self) private var services
     @State private var model: AssistantsModel?
     @State private var setup: AssistantSetup?
-    @State private var showingAdd = false
+    /// The setup the add sheet shows. Presenting from an item means the sheet's content gets it
+    /// directly, never a value from before it was set.
+    @State private var presented: AssistantSetup?
     @State private var newName = ""
     @State private var newLimits = AssistantLimits.defaults
     @State private var changeMessage: String?
@@ -115,9 +117,8 @@ struct AssistantsTab: View {
             if state == .connected { Task { await reload() } }
         }
         .onDisappear { closeSetup() }
-        .sheet(isPresented: $showingAdd, onDismiss: closeSetup) {
-            if let setup { addSheet(setup) }
-        }
+        .onChange(of: services.closeSheetRequests) { _, _ in presented = nil }
+        .sheet(item: $presented, onDismiss: closeSetup) { setup in addSheet(setup) }
     }
 
     // MARK: - List
@@ -175,14 +176,19 @@ struct AssistantsTab: View {
     /// The four limit controls. Each label names the assistant for VoiceOver.
     private func limitControls(_ limits: Binding<AssistantLimits>, name: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Picker("How far back", selection: Binding(
-                get: { limits.wrappedValue.maxAgeDays },
-                set: { v in limits.wrappedValue = Self.edited(limits.wrappedValue) { $0.maxAgeDays = v } })) {
-                ForEach(AssistantsCopy.pickerOptions(stored: limits.wrappedValue.maxAgeDays), id: \.self) { days in
-                    Text(AssistantsCopy.howFarBackLabel(days)).tag(days)
+            HStack {
+                // The visible title is its own Text, so VoiceOver reads only the label below.
+                Text("How far back").accessibilityHidden(true)
+                Picker("How far back", selection: Binding(
+                    get: { limits.wrappedValue.maxAgeDays },
+                    set: { v in limits.wrappedValue = Self.edited(limits.wrappedValue) { $0.maxAgeDays = v } })) {
+                    ForEach(AssistantsCopy.pickerOptions(stored: limits.wrappedValue.maxAgeDays), id: \.self) { days in
+                        Text(AssistantsCopy.howFarBackLabel(days)).tag(days)
+                    }
                 }
+                .labelsHidden()
+                .accessibilityLabel(Text(verbatim: "How far back \(name) may read"))
             }
-            .accessibilityLabel(Text(verbatim: "How far back \(name) may read"))
             Toggle("Screen text", isOn: Binding(
                 get: { limits.wrappedValue.screen },
                 set: { v in limits.wrappedValue = Self.edited(limits.wrappedValue) { $0.screen = v } }))
@@ -264,6 +270,12 @@ struct AssistantsTab: View {
         }
         .padding()
         .frame(width: 420)
+        // After a hand-over there is no Cancel button to carry Escape, so it is handled here.
+        .onExitCommand {
+            if setup.stage == .handingOver && setup.handedOver {
+                runHandoverAction(HandoverStep.escape(handedOver: true), setup)
+            }
+        }
     }
 
     @ViewBuilder
@@ -322,15 +334,6 @@ struct AssistantsTab: View {
             if HandoverStep.showsCancel(handedOver: handedOver) {
                 Button("Cancel Setup") { runHandoverAction(HandoverStep.escape(handedOver: handedOver), setup) }
                     .keyboardShortcut(.cancelAction)
-            } else {
-                // After a hand-over, Escape acts as Done. The button has no size, takes no
-                // keyboard focus and is hidden from VoiceOver.
-                Button("Done") { runHandoverAction(HandoverStep.escape(handedOver: handedOver), setup) }
-                    .keyboardShortcut(.cancelAction)
-                    .frame(width: 0, height: 0)
-                    .opacity(0)
-                    .focusable(false)
-                    .accessibilityHidden(true)
             }
             Spacer()
             if HandoverStep.showsCopy(handedOver: handedOver) {
@@ -400,8 +403,9 @@ struct AssistantsTab: View {
         newName = ""
         newLimits = .defaults
         changeMessage = nil
-        setup = services.startSetup()
-        showingAdd = true
+        let fresh = services.startSetup()
+        setup = fresh
+        presented = fresh
     }
 
     private func add(_ setup: AssistantSetup) {
@@ -414,7 +418,7 @@ struct AssistantsTab: View {
 
     private func runAddSheetAction(_ action: AddSheet.Action) {
         switch action {
-        case .cancel: showingAdd = false
+        case .cancel: presented = nil
         }
     }
 
@@ -422,14 +426,15 @@ struct AssistantsTab: View {
         switch action {
         case .copy:
             setup.copy()
-            if setup.handedOver { focus = .done }
+            // Done is enabled on the next update, so focus moves then.
+            if setup.handedOver { DispatchQueue.main.async { focus = .done } }
             return
         case .done:
             setup.finish()
         case .cancelSetup:
             break
         }
-        showingAdd = false
+        presented = nil
     }
 
     /// Closing the sheet or the tab abandons an unfinished setup. A setup that has
@@ -443,4 +448,5 @@ struct AssistantsTab: View {
         }
     }
 }
+extension AssistantSetup: Identifiable {}
 #endif
