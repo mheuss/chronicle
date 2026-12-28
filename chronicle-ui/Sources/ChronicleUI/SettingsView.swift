@@ -675,7 +675,7 @@ struct EscapeInSheet: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onChange(of: isOpen) { _, open in
+            .onChange(of: isOpen, initial: true) { _, open in
                 if open { install() } else { remove() }
             }
             .onDisappear { remove() }
@@ -684,8 +684,9 @@ struct EscapeInSheet: ViewModifier {
     private func install() {
         remove()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // The monitor runs only while its owner's sheet is open, and one tab
-            // shows at a time, so Escape in another sheet is not ours.
+            // This acts on Escape in any sheet while `isOpen`. The retention alert
+            // and the add sheet rarely overlap, but if the alert opens under the
+            // add sheet, the alert takes the first Escape.
             guard Self.isCancelKey(event), event.window?.sheetParent != nil else {
                 return event
             }
