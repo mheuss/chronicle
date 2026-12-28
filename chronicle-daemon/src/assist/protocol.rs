@@ -263,7 +263,7 @@ fn parse_hello(line: &[u8]) -> Result<AssistHello, &'static str> {
 fn parse_request(line: &[u8]) -> Result<AssistRequest, &'static str> {
     let text = std::str::from_utf8(line).map_err(|_| "bad_utf8")?;
     serde_json::from_str(text.trim()).map_err(|e| match e.classify() {
-        Category::Data => "unknown_request",
+        Category::Data => "bad_request_shape",
         _ => "bad_json",
     })
 }
@@ -300,6 +300,48 @@ fn warn_limited_at(limit: &LogLimiter, elapsed: Duration, line: std::fmt::Argume
 mod read_tests {
     use std::sync::Arc;
     use std::time::Duration;
+
+    use chronicle_ipc::{
+        CancellationToken, LineProtocol, SearchFilter, ServerLimits, StreamServer,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+    use super::*;
+    use crate::assist::layer::{LastReader, REPLY_TOKENS, Source};
+    use crate::assist::registry::Limits;
+    use crate::assist::stub::*;
+    use crate::assist::testing::{self, ALL, HOUR_MS, NOON_MS, TestToken};
+    use crate::session_lock::LockReading;
+
+    fn protocol_for(h: &Harness) -> Arc<AssistProtocol> {
+        let layer = Arc::clone(&h.layer);
+        Arc::new(AssistProtocol::new(
+            Arc::clone(&h.registry),
+            h.lock.probe(),
+            layer,
+        ))
+    }
+
+    /// How much the slow helper's pipe holds each way. Its reply is about
+    /// 80,000 bytes.
+    const PIPE_BYTES: usize = 1024;
+
+    /// Serves one in-memory pipe that holds `capacity` bytes each way, sends
+    /// the hello on it, and reads the answer.
+    async fn connect(
+        server: &StreamServer<AssistProtocol>,
+        capacity: usize,
+        token: &TestToken,
+    ) -> BufReader<DuplexStream> {
+        let (client, served) = tokio::io::duplex(capacity);
+        server.serve(served);
+        let mut conn = BufReader::new(client);
+        let hello = format!("{{\"type\":\"hello\",\"token\":\"{}\"}}\n", token.as_str());
+        conn.get_mut().write_all(hello.as_bytes()).await.unwrap();
+        let mut ack = Vec::new();
+        conn.read_until(b'\n', &mut ack).await.unwrap();
+        conn
+    }
 
     async fn reply_value(protocol: &AssistProtocol, id: i64, line: &str) -> serde_json::Value {
         let reply = protocol.handle_line(&id, line.as_bytes()).await;
@@ -493,48 +535,6 @@ mod read_tests {
             assert_eq!(value["code"], "bad_request", "{line}");
         }
         assert!(h.log(id).await.is_empty(), "a refused read logs nothing");
-    }
-
-    use chronicle_ipc::{
-        CancellationToken, LineProtocol, SearchFilter, ServerLimits, StreamServer,
-    };
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
-
-    use super::*;
-    use crate::assist::layer::{LastReader, REPLY_TOKENS, Source};
-    use crate::assist::registry::Limits;
-    use crate::assist::stub::*;
-    use crate::assist::testing::{self, ALL, HOUR_MS, NOON_MS, TestToken};
-    use crate::session_lock::LockReading;
-
-    fn protocol_for(h: &Harness) -> Arc<AssistProtocol> {
-        let layer = Arc::clone(&h.layer);
-        Arc::new(AssistProtocol::new(
-            Arc::clone(&h.registry),
-            h.lock.probe(),
-            layer,
-        ))
-    }
-
-    /// How much the slow helper's pipe holds each way. Its reply is about
-    /// 80,000 bytes.
-    const PIPE_BYTES: usize = 1024;
-
-    /// Serves one in-memory pipe that holds `capacity` bytes each way, sends
-    /// the hello on it, and reads the answer.
-    async fn connect(
-        server: &StreamServer<AssistProtocol>,
-        capacity: usize,
-        token: &TestToken,
-    ) -> BufReader<DuplexStream> {
-        let (client, served) = tokio::io::duplex(capacity);
-        server.serve(served);
-        let mut conn = BufReader::new(client);
-        let hello = format!("{{\"type\":\"hello\",\"token\":\"{}\"}}\n", token.as_str());
-        conn.get_mut().write_all(hello.as_bytes()).await.unwrap();
-        let mut ack = Vec::new();
-        conn.read_until(b'\n', &mut ack).await.unwrap();
-        conn
     }
 
     #[tokio::test]
@@ -1156,10 +1156,14 @@ mod tests {
     async fn a_request_that_fails_to_parse_gets_bad_request_and_a_fixed_class() {
         let f = fixture(ALL).await;
         let (protocol, _) = f.protocol(LockReading::Unlocked).await;
-        let cases: [(&[u8], &str); 3] = [
+        let cases: [(&[u8], &str); 4] = [
             (
                 br#"{"type":"read_everything","query":"my bank password"}"#,
-                "unknown_request",
+                "bad_request_shape",
+            ),
+            (
+                br#"{"type":"search","query":"a","from_ms":1,"to_ms":2,"limt":3}"#,
+                "bad_request_shape",
             ),
             (br#"{"type":"#, "bad_json"),
             (&[0xff, b'{'], "bad_utf8"),

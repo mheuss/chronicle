@@ -385,28 +385,46 @@ pub struct ItemView<'a> {
 
 impl<'a> From<&'a TextItem> for ItemView<'a> {
     fn from(item: &'a TextItem) -> Self {
+        let TextItem {
+            source,
+            at_ms,
+            captured_ms,
+            text,
+            app,
+            window_title,
+            text_cut,
+        } = item;
         Self {
-            source: item.source,
-            at_ms: item.at_ms,
-            captured_ms: item.captured_ms,
-            text: &item.text,
-            app: item.app.as_deref(),
-            window_title: item.window_title.as_deref(),
-            text_cut: item.text_cut,
+            source: *source,
+            at_ms: *at_ms,
+            captured_ms: *captured_ms,
+            text,
+            app: app.as_deref(),
+            window_title: window_title.as_deref(),
+            text_cut: *text_cut,
         }
     }
 }
 
 impl<'a> From<&'a AssistItem> for ItemView<'a> {
     fn from(item: &'a AssistItem) -> Self {
+        let AssistItem {
+            source,
+            at_ms,
+            captured_ms,
+            text,
+            app,
+            window_title,
+            text_cut,
+        } = item;
         Self {
-            source: Source::from(item.source),
-            at_ms: item.at_ms,
-            captured_ms: item.captured_ms,
-            text: &item.text,
-            app: item.app.as_deref(),
-            window_title: item.window_title.as_deref(),
-            text_cut: item.text_cut,
+            source: Source::from(*source),
+            at_ms: *at_ms,
+            captured_ms: *captured_ms,
+            text,
+            app: app.as_deref(),
+            window_title: window_title.as_deref(),
+            text_cut: *text_cut,
         }
     }
 }
@@ -1173,11 +1191,11 @@ mod tests {
     #[test]
     fn the_item_view_of_a_storage_item_measures_its_text_item() {
         for stored in storage_items() {
-            let view = view_bytes(&ItemView::from(&stored));
+            let view = serde_json::to_vec(&ItemView::from(&stored)).unwrap();
+            let size = view_bytes(&ItemView::from(&stored));
             let item = TextItem::from(stored);
-            assert_eq!(view, item_bytes(&item));
-            let written = serde_json::to_vec(&item).unwrap();
-            assert_eq!(written, serde_json::to_vec(&ItemView::from(&item)).unwrap());
+            assert_eq!(view, serde_json::to_vec(&item).unwrap());
+            assert_eq!(size, item_bytes(&item));
         }
     }
 
