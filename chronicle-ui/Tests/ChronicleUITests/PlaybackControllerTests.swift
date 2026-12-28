@@ -228,6 +228,7 @@ struct PlaybackControllerTests {
         h.controller.togglePlaying()
         await h.waitUntil { h.controller.state == .ready }
         #expect(h.requests == [Harness.start, resumeAt])
+        #expect(h.controller.isPlaying)
     }
 
     @Test func noRunAtTheMatchedStartKeepsItsStop() async {
