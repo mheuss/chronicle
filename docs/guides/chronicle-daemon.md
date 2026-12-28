@@ -406,9 +406,10 @@ succeeds in the read log before it answers. A refused read leaves no entry.
 - Both reads take an optional `max_tokens`, a smaller reply limit than the
   assistant's own. A value under 2,000 is refused as `bad_request` before the
   read takes the slot, and it leaves no read-log entry. A value over 20,000
-  counts as 20,000. When a first item doesn't fit a `max_tokens` budget, the
-  read gets `internal`. It gets `daily_cap_reached` only when what is left
-  today set the budget.
+  counts as 20,000. When not even the first search match fits a `max_tokens`
+  budget, or the first moment with text even when cut, the read gets
+  `internal`. It gets `daily_cap_reached` only when what is left today set the
+  budget.
 - A field that either request doesn't know is refused as `bad_request`. So
   is a missing or mistyped field. `whoami` keeps ignoring extra fields.
 - The answer is one line whose `type` is `read`. Its `data` holds `items`,
