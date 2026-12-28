@@ -13,14 +13,6 @@ struct AssistantsTab: View {
         return next
     }
 
-    /// A stored change reloads the list, and so does one for an assistant that is gone.
-    nonisolated static func refreshesAfter(_ outcome: ApprovalGate.ChangeOutcome) -> Bool {
-        switch outcome {
-        case .stored, .unknownAssistant: true
-        default: false
-        }
-    }
-
     nonisolated static func storedLimits(_ outcome: ApprovalGate.ChangeOutcome) -> AssistantLimits? {
         if case .stored(let limits) = outcome { return limits }
         return nil
@@ -90,7 +82,6 @@ struct AssistantsTab: View {
     /// The setup the add sheet shows. Presenting from an item means the sheet's content gets it
     /// directly, never a value from before it was set.
     @State private var presented: AssistantSetup?
-    @State private var limitsRevision = 0
     @State private var newName = ""
     @State private var newLimits = AssistantLimits.defaults
     @State private var changeMessage: String?
@@ -177,7 +168,6 @@ struct AssistantsTab: View {
                 Text(verbatim: row.approval).foregroundStyle(.secondary)
                 limitControls(Binding(get: { row.limits }, set: { change(row, to: $0, model: model) }),
                               name: row.name)
-                    .id(limitsRevision)
             }
         }
     }
@@ -312,9 +302,14 @@ struct AssistantsTab: View {
         }
         if !working && services.gate.isBusy {
             Text(AssistantsCopy.busy).foregroundStyle(.secondary)
+        } else if !working && connection.state != .connected {
+            Text(AssistantsCopy.message(for: .notConnected)).foregroundStyle(.secondary)
         }
         HStack {
-            if working { ProgressView().controlSize(.small).accessibilityLabel("Waiting for approval") }
+            if working {
+                ProgressView().controlSize(.small)
+                    .accessibilityLabel(setup.stage == .approving ? "Waiting for approval" : "Adding")
+            }
             Spacer()
             Button("Cancel") { presented = nil }
                 .keyboardShortcut(.cancelAction)
@@ -388,10 +383,10 @@ struct AssistantsTab: View {
         Task {
             let outcome = await services.gate.change(id: row.id, to: next)
             if let stored = Self.storedLimits(outcome) { model.storeLimits(stored, for: row.id) }
-            // A switch or menu shows the user's click until redrawn, so redraw from the stored limits.
-            limitsRevision += 1
             changeMessage = Self.message(for: outcome)
-            if Self.refreshesAfter(outcome) { await reload() }
+            // A switch or menu shows the user's click until the row is set again, so every outcome
+            // reloads the row from the daemon's limits.
+            await reload()
         }
     }
 

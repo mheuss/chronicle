@@ -55,6 +55,7 @@ final class ClipboardClearer {
     var ownedCountForTesting: Int? { owned }
     var hasTimerForTesting: Bool { timer != nil }
     var holdsAwakeForTesting: Bool { awake != nil }
+    private(set) var awakeBeginsForTesting = 0
     /// Timer runs that have ended, cancelled ones included.
     private(set) var timerEndsForTesting = 0
     #endif
@@ -68,6 +69,9 @@ final class ClipboardClearer {
         if awake == nil {
             awake = ProcessInfo.processInfo.beginActivity(
                 options: .userInitiatedAllowingIdleSystemSleep, reason: "Clearing a copied token")
+            #if DEBUG
+            awakeBeginsForTesting += 1
+            #endif
         }
         timer = Task { [weak self, sleep] in
             await sleep(Self.clearAfter)

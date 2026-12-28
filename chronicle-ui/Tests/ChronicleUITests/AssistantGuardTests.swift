@@ -152,6 +152,10 @@ struct AssistantGuardTests {
         #expect(!G.hits(G.entryPoints, in: "NSUserNotificationCenter.default.delegate = self").isEmpty)
         #expect(!G.hits(G.entryPoints, in: "UNUserNotificationCenter.current().delegate = self").isEmpty)
         #expect(!G.gatedWhole("#if CHRONICLE_ASSISTANTS\nlet x = 1\n#elseif DEBUG\nlet leak = 1\n#endif\n"))
+        #expect(G.callersOutside(["A.swift"], needle: "extension ApprovalGate",
+                                 files: ["B.swift": "extension ApprovalGate { func f() async { _ = await add(name: n, limits: l) } }"]) == ["B.swift"])
+        #expect(G.callersOutside(["A.swift"], needle: ".init(gate:",
+                                 files: ["B.swift": "let s: AssistantSetup = .init(gate: g, clearer: c)"]) == ["B.swift"])
         #expect(G.callersOutside(["A.swift"], needle: "AssistantSetup.init(",
                                  files: ["B.swift": "AssistantSetup.init(gate: g, clearer: c)"]) == ["B.swift"])
     }
@@ -200,6 +204,9 @@ struct AssistantGuardTests {
         #expect(G.callersOutside(["AssistantsTab.swift", "AssistantServices.swift"], needle: "startSetup(", files: files) == [])
         #expect(G.callersOutside(["AssistantServices.swift", "AssistantSetup.swift"], needle: "AssistantSetup(", files: files) == [])
         #expect(G.callersOutside([], needle: "AssistantSetup.init(", files: files) == [])
+        #expect(G.callersOutside(["AssistantServices.swift"], needle: ".init(gate:", files: files) == [])
+        #expect(G.callersOutside(["ApprovalGate.swift"], needle: "extension ApprovalGate", files: files) == [])
+        #expect(G.callersOutside(["AssistantSetup.swift"], needle: "extension AssistantSetup", files: files) == [])
         // Anchors: each needle still names a real call, so a rename can't leave a scan matching nothing.
         let setup = try #require(files["AssistantSetup.swift"])
         let tab = try #require(files["AssistantsTab.swift"])

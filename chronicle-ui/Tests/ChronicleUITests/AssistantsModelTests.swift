@@ -44,6 +44,20 @@ struct AssistantsModelTests {
         #expect(model.rows.map(\.id) == [1, 2])
     }
 
+    @Test("a list reply already in flight can't undo stored limits")
+    func inFlightListCantUndoStoredLimits() async {
+        daemon.list = [info(id: 1)]
+        await model.refresh()
+        daemon.holdList = true
+        let load = Task { await model.loadList() }
+        #expect(await waitUntil { daemon.listParked == 1 })
+        let tight = AssistantLimits(maxAgeDays: 7, screen: true, audio: false, allowLocked: false)
+        model.storeLimits(tight, for: 1)
+        daemon.releaseList(with: [info(id: 1)])
+        await load.value
+        #expect(model.rows.map(\.limits) == [tight])
+    }
+
     @Test("remove sends one remove and reloads the list")
     func removeSendsOneRemoveAndRefreshes() async {
         daemon.list = [info(id: 3)]

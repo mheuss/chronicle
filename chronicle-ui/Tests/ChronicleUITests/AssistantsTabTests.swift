@@ -33,14 +33,10 @@ struct AssistantsTabTests {
         #expect(AssistantsTab.initialAddFocus == .name)
     }
 
-    @Test("a stored change, a renewal or a gone assistant reloads the list")
+    @Test("a renewal or a gone assistant reloads the list")
     func outcomeRefreshes() {
-        #expect(AssistantsTab.refreshesAfter(ApprovalGate.ChangeOutcome.stored(.defaults)))
-        #expect(AssistantsTab.refreshesAfter(ApprovalGate.ChangeOutcome.unknownAssistant))
         #expect(AssistantsTab.refreshesAfter(ApprovalGate.RenewOutcome.renewed(expiresAtMs: 1)))
         #expect(AssistantsTab.refreshesAfter(ApprovalGate.RenewOutcome.unknownAssistant))
-        #expect(!AssistantsTab.refreshesAfter(ApprovalGate.ChangeOutcome.busy))
-        #expect(!AssistantsTab.refreshesAfter(ApprovalGate.ChangeOutcome.refused))
         #expect(!AssistantsTab.refreshesAfter(ApprovalGate.RenewOutcome.refused))
         #expect(!AssistantsTab.refreshesAfter(ApprovalGate.RenewOutcome.notExpired))
     }

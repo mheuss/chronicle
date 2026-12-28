@@ -142,6 +142,17 @@ struct TokenHandoverTests {
         #expect(await waitUntil { !clearer.holdsAwakeForTesting })
     }
 
+    @Test("a second copy keeps the one awake hold")
+    func secondCopyKeepsOneAwakeHold() async throws {
+        #expect(handover.copy(using: clearer))
+        let second = TokenHandover(id: 8, token: try testToken(), daemon: daemon)
+        #expect(second.copy(using: clearer))
+        #expect(clearer.awakeBeginsForTesting == 1)
+        #expect(await waitUntil { sleep.started == 2 })
+        sleep.fire()
+        #expect(await waitUntil { !clearer.holdsAwakeForTesting })
+    }
+
     @Test("the timer leaves a newer item alone")
     func leavesANewerItemAlone() async {
         #expect(handover.copy(using: clearer))
