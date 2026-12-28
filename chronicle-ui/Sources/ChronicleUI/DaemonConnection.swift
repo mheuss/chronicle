@@ -392,6 +392,59 @@ final class DaemonConnection {
         return response
     }
 
+    #if CHRONICLE_ASSISTANTS
+    /// The fixed text of a malformed `assistant_add` reply's error. A decode
+    /// error could quote the reply, and that reply holds the token.
+    static let unreadableAddReply = "assistant_add reply unreadable"
+
+    func assistantAdd(name: String, limits: AssistantLimits) async throws -> AssistantAddReply {
+        struct Req: Encodable, Sendable { let type = "assistant_add"; let name: String; let limits: AssistantLimits }
+        do {
+            return try await sendRequest(Req(name: name, limits: limits), expecting: AssistantAddReply.self)
+        } catch IPCError.malformedResponse {
+            throw IPCError.malformedResponse(Self.unreadableAddReply)
+        }
+    }
+
+    func assistantList() async throws -> AssistantListReply {
+        try await sendRequest(IPCRequest(type: "assistant_list"), expecting: AssistantListReply.self)
+    }
+
+    func assistantChange(id: Int64, limits: AssistantLimits) async throws -> AssistantChangeReply {
+        struct Req: Encodable, Sendable { let type = "assistant_change"; let id: Int64; let limits: AssistantLimits }
+        return try await sendRequest(Req(id: id, limits: limits), expecting: AssistantChangeReply.self)
+    }
+
+    func assistantRenew(id: Int64) async throws -> AssistantRenewReply {
+        struct Req: Encodable, Sendable { let type = "assistant_renew"; let id: Int64 }
+        return try await sendRequest(Req(id: id), expecting: AssistantRenewReply.self)
+    }
+
+    func assistantRemove(id: Int64) async throws -> AssistantRemoveReply {
+        struct Req: Encodable, Sendable { let type = "assistant_remove"; let id: Int64 }
+        return try await sendRequest(Req(id: id), expecting: AssistantRemoveReply.self)
+    }
+
+    func assistantReads(id: Int64?, before: ReadCursor?, limit: UInt32) async throws -> AssistantReadsReply {
+        struct Req: Encodable, Sendable {
+            let type = "assistant_reads"
+            let id: Int64?
+            let before: ReadCursor?
+            let limit: UInt32
+
+            func encode(to encoder: Encoder) throws {
+                enum K: String, CodingKey { case type, id, before, limit }
+                var c = encoder.container(keyedBy: K.self)
+                try c.encode(type, forKey: .type)
+                try c.encodeIfPresent(id, forKey: .id)
+                try c.encodeIfPresent(before, forKey: .before)
+                try c.encode(limit, forKey: .limit)
+            }
+        }
+        return try await sendRequest(Req(id: id, before: before, limit: limit), expecting: AssistantReadsReply.self)
+    }
+    #endif
+
     /// Search screenshots, audio transcripts, or both, as `filter` says.
     /// Returns up to `limit` hits, newest first within each section. A list
     /// with no sections is newest first too.
@@ -950,44 +1003,46 @@ struct StatusResponse: Decodable, Sendable {
     /// throw that away and show the user nothing. The rest of the snapshot
     /// stays as it was and the next poll replaces all of it.
     func replacingTranscription(_ stats: TranscriptionStats) -> StatusResponse {
-        StatusResponse(
-            type: type,
-            ok: ok,
-            data: StatusData(
-                uptimeSecs: data.uptimeSecs,
-                version: data.version,
-                capture: data.capture,
-                ocr: data.ocr,
-                audio: data.audio,
-                storage: data.storage,
-                transcription: stats,
-                permissions: data.permissions))
+        var copy = StatusData(
+            uptimeSecs: data.uptimeSecs,
+            version: data.version,
+            capture: data.capture,
+            ocr: data.ocr,
+            audio: data.audio,
+            storage: data.storage,
+            transcription: stats,
+            permissions: data.permissions)
+        #if CHRONICLE_ASSISTANTS
+        copy.assistantReading = data.assistantReading
+        #endif
+        return StatusResponse(type: type, ok: ok, data: copy)
     }
 
     /// A copy with a new retention setting, leaving every other field alone.
     /// Without a storage block there is nothing to change.
     func replacingRetention(_ retention: Retention) -> StatusResponse {
         guard let storage = data.storage else { return self }
-        return StatusResponse(
-            type: type,
-            ok: ok,
-            data: StatusData(
-                uptimeSecs: data.uptimeSecs,
-                version: data.version,
-                capture: data.capture,
-                ocr: data.ocr,
-                audio: data.audio,
-                storage: StorageStats(
-                    dbSizeBytes: storage.dbSizeBytes,
-                    totalDiskUsageBytes: storage.totalDiskUsageBytes,
-                    screenshotCount: storage.screenshotCount,
-                    audioSegmentCount: storage.audioSegmentCount,
-                    oldestEntryMs: storage.oldestEntryMs,
-                    retention: retention,
-                    mediaServed: storage.mediaServed,
-                    mediaAbsent: storage.mediaAbsent),
-                transcription: data.transcription,
-                permissions: data.permissions))
+        var copy = StatusData(
+            uptimeSecs: data.uptimeSecs,
+            version: data.version,
+            capture: data.capture,
+            ocr: data.ocr,
+            audio: data.audio,
+            storage: StorageStats(
+                dbSizeBytes: storage.dbSizeBytes,
+                totalDiskUsageBytes: storage.totalDiskUsageBytes,
+                screenshotCount: storage.screenshotCount,
+                audioSegmentCount: storage.audioSegmentCount,
+                oldestEntryMs: storage.oldestEntryMs,
+                retention: retention,
+                mediaServed: storage.mediaServed,
+                mediaAbsent: storage.mediaAbsent),
+            transcription: data.transcription,
+            permissions: data.permissions)
+        #if CHRONICLE_ASSISTANTS
+        copy.assistantReading = data.assistantReading
+        #endif
+        return StatusResponse(type: type, ok: ok, data: copy)
     }
 }
 
@@ -1004,6 +1059,10 @@ struct StatusData: Decodable, Sendable {
     /// Optional, so a daemon built before CHR-97 decodes to nil. A `var` with
     /// a default keeps existing memberwise call sites compiling.
     var permissions: Permissions? = nil
+    #if CHRONICLE_ASSISTANTS
+    /// Optional, so a reply from a daemon without assistants still decodes.
+    var assistantReading: AssistantReading? = nil
+    #endif
 }
 
 struct CaptureStats: Codable, Sendable {
@@ -1206,6 +1265,16 @@ enum DaemonErrorCode: String, Codable, Sendable {
     case requestTooLarge = "request_too_large"
     case invalidUtf8 = "invalid_utf8"
     case invalidRequest = "invalid_request"
+    #if CHRONICLE_ASSISTANTS
+    case noSource = "no_source"
+    case badLimits = "bad_limits"
+    case badName = "bad_name"
+    case nameTaken = "name_taken"
+    case tooManyAssistants = "too_many_assistants"
+    case unknownAssistant = "unknown_assistant"
+    case assistSocketFailed = "assist_socket_failed"
+    case assistantsUnavailable = "assistants_unavailable"
+    #endif
     case unknown
 
     init(from decoder: Decoder) throws {

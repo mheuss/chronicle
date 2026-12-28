@@ -51,6 +51,9 @@ jobs:
           persist-credentials: false
       - name: Build
         run: swift build --only-use-versions-from-resolved-file
+      # A release build leaves CHRONICLE_ASSISTANTS undefined. This checks that the UI compiles without it.
+      - name: Build without the assistants flag
+        run: swift build -c release --only-use-versions-from-resolved-file
       # Must not set CHRONICLE_TEST_WATCHDOG_*; check-watchdog.sh owns those.
       - name: Test
         run: swift test --only-use-versions-from-resolved-file

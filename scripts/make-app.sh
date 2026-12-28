@@ -6,6 +6,7 @@
 #   scripts/make-app.sh           # debug build (default)
 #   scripts/make-app.sh release   # release build
 #   scripts/make-app.sh dist      # release build, then a notarized DMG
+#   ASSISTANTS=1 scripts/make-app.sh release   # release build with the assistants feature
 #
 # Produces: dist/Chronicle.app, and for dist also dist/Chronicle-<version>.dmg
 # One-time setup: docs/guides/signing-and-notarization.md
@@ -34,6 +35,15 @@ esac
 BUILD_CONFIG="$CONFIG"
 if [ "$CONFIG" = "dist" ]; then
     BUILD_CONFIG="release"
+fi
+ASSISTANTS="${ASSISTANTS:-0}"
+case "$ASSISTANTS" in
+    0|1) ;;
+    *) echo "ASSISTANTS must be 0 or 1, not '$ASSISTANTS'." >&2; exit 1 ;;
+esac
+if [ "$ASSISTANTS" = 1 ] && [ "$CONFIG" = "dist" ]; then
+    echo "ASSISTANTS=1 can't be used with dist: the assistants feature stays out of shipped builds until CHR-265's checks pass." >&2
+    exit 2
 fi
 
 GUIDE="docs/guides/signing-and-notarization.md"
@@ -139,6 +149,9 @@ SWIFT_ARGS=(-c "$BUILD_CONFIG")
 if [ "$CONFIG" = "dist" ]; then
     CARGO_ARGS+=(--locked)
     SWIFT_ARGS+=(--only-use-versions-from-resolved-file)
+fi
+if [ "$ASSISTANTS" = 1 ] && [ "$CONFIG" = "release" ]; then
+    SWIFT_ARGS+=(-Xswiftc -DCHRONICLE_ASSISTANTS)
 fi
 METADATA="$(cargo metadata --no-deps --format-version 1 --manifest-path "$MANIFEST")"
 VERSION="$(/usr/bin/python3 -c 'import json, sys

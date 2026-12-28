@@ -8,6 +8,9 @@ struct SearchPopoverView: View {
     @Environment(LookbackRequests.self) private var lookback
     @Environment(BackgroundService.self) private var background
     @Environment(OnboardingWindowController.self) private var onboarding
+    #if CHRONICLE_ASSISTANTS
+    @Environment(AssistantServices.self) private var assistants
+    #endif
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
     @Environment(\.dismiss) private var dismiss
@@ -105,8 +108,22 @@ struct SearchPopoverView: View {
                 .buttonStyle(.borderless)
                 Spacer()
                 Button {
+                    #if CHRONICLE_ASSISTANTS
+                    Task {
+                        await assistants.quitClosingSheet(
+                            sheetOpen: {
+                                NSApp.windows.contains { $0.attachedSheet?.preventsApplicationTerminationWhenModal == true }
+                            },
+                            // Terminate from a run loop timer, not this task. When the delegate answers "later",
+                            // terminate waits in a nested run loop, and the reply's task can't run until this one ends.
+                            terminate: {
+                                NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0)
+                            })
+                    }
+                    #else
                     connection.disconnect()
                     NSApp.terminate(nil)
+                    #endif
                 } label: {
                     Label("Quit", systemImage: "power")
                 }

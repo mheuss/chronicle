@@ -22,6 +22,9 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             generalTab.tabItem { Label("General", systemImage: "gear") }
+            #if CHRONICLE_ASSISTANTS
+            AssistantsTab().tabItem { Label("Assistants", systemImage: "sparkles") }
+            #endif
         }
         .padding(20)
         .task {
@@ -74,7 +77,7 @@ struct SettingsView: View {
         ) { asked in
             // Return cancels. A click reaches the other button. So do Tab and
             // Space when macOS's Keyboard navigation setting is on. Setting
-            // Return takes Escape away from Cancel, so `EscapeCancelsAlert`
+            // Return takes Escape away from Cancel, so `EscapeInSheet`
             // puts it back.
             Button("Cancel", role: .cancel) { retention.cancel() }
                 .keyboardShortcut(.defaultAction)
@@ -85,7 +88,7 @@ struct SettingsView: View {
         } message: { asked in
             Text(RetentionCopy.question(days: asked.days, loss: asked.loss).message)
         }
-        .modifier(EscapeCancelsAlert(isOpen: retention.isAsking) { retention.cancel() })
+        .modifier(EscapeInSheet(isOpen: retention.isAsking) { retention.cancel() })
     }
 
     private var retentionQuestion: RetentionCopy.Question? {
@@ -661,16 +664,16 @@ struct SettingsView: View {
     }
 }
 
-/// Lets Escape cancel an alert whose Cancel button has Return as its key. A
-/// SwiftUI alert button keeps only one of the two.
-private struct EscapeCancelsAlert: ViewModifier {
+/// Runs `onEscape` on Escape in a sheet while `isOpen`, whatever has keyboard focus. For sheets
+/// where no button carries Escape.
+struct EscapeInSheet: ViewModifier {
     let isOpen: Bool
-    let cancel: @MainActor () -> Void
+    let onEscape: @MainActor () -> Void
     @State private var monitor: Any?
 
     func body(content: Content) -> some View {
         content
-            .onChange(of: isOpen) { _, open in
+            .onChange(of: isOpen, initial: true) { _, open in
                 if open { install() } else { remove() }
             }
             .onDisappear { remove() }
@@ -679,12 +682,12 @@ private struct EscapeCancelsAlert: ViewModifier {
     private func install() {
         remove()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // The alert is the app's only sheet. Escape in any other window is
-            // not ours.
+            // Acts on Escape in any sheet while `isOpen`. If the retention alert opens
+            // under the add sheet, either sheet may take the first Escape.
             guard Self.isCancelKey(event), event.window?.sheetParent != nil else {
                 return event
             }
-            MainActor.assumeIsolated { cancel() }
+            MainActor.assumeIsolated { onEscape() }
             return nil
         }
     }

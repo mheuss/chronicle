@@ -13,9 +13,17 @@ struct ChronicleApp: App {
     @State private var textFetches = TextFetchGate()
     @State private var background: BackgroundService
     @State private var onboarding: OnboardingWindowController
+    #if CHRONICLE_ASSISTANTS
+    @NSApplicationDelegateAdaptor(ChronicleAppDelegate.self) private var appDelegate
+    @State private var assistants: AssistantServices
+    #endif
 
     init() {
         let connection = DaemonConnection()
+        #if CHRONICLE_ASSISTANTS
+        _assistants = State(initialValue: AssistantServices(
+            daemon: connection, approver: DeviceOwnerApprover(), pasteboard: GeneralPasteboard()))
+        #endif
         let mic = MicController(daemon: connection)
         let background = BackgroundService()
         let reader = ScreenRecordingPermission()
@@ -38,12 +46,19 @@ struct ChronicleApp: App {
                 .environment(searchFilter)
                 .environment(background)
                 .environment(onboarding)
+                #if CHRONICLE_ASSISTANTS
+                .environment(assistants)
+                #endif
         } label: {
             MenuBarIcon(connection: connection, background: background)
                 .task {
                     CaptureListingWindow.create()
                     background.onAgentRegistered = { [connection] in connection.reconnectNow() }
                     Task { await onboarding.launchCheck() }
+                    #if CHRONICLE_ASSISTANTS
+                    appDelegate.assistants = assistants
+                    appDelegate.disconnect = { [connection] in connection.disconnect() }
+                    #endif
                     connection.connect()
                     await background.reconcileOnLaunch()
                 }
@@ -65,6 +80,9 @@ struct ChronicleApp: App {
                 // able to spend a stale dismissal — see
                 // `TranscriptionAlertState.provisionRequested()`.
                 .environment(transcriptionAlert)
+                #if CHRONICLE_ASSISTANTS
+                .environment(assistants)
+                #endif
                 .frame(minWidth: 480, minHeight: 320)
         }
 
