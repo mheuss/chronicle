@@ -392,6 +392,59 @@ final class DaemonConnection {
         return response
     }
 
+    #if CHRONICLE_ASSISTANTS
+    /// The fixed text of a malformed `assistant_add` reply's error. A decode
+    /// error could quote the reply, and that reply holds the token.
+    static let unreadableAddReply = "assistant_add reply unreadable"
+
+    func assistantAdd(name: String, limits: AssistantLimits) async throws -> AssistantAddReply {
+        struct Req: Encodable, Sendable { let type = "assistant_add"; let name: String; let limits: AssistantLimits }
+        do {
+            return try await sendRequest(Req(name: name, limits: limits), expecting: AssistantAddReply.self)
+        } catch IPCError.malformedResponse {
+            throw IPCError.malformedResponse(Self.unreadableAddReply)
+        }
+    }
+
+    func assistantList() async throws -> AssistantListReply {
+        try await sendRequest(IPCRequest(type: "assistant_list"), expecting: AssistantListReply.self)
+    }
+
+    func assistantChange(id: Int64, limits: AssistantLimits) async throws -> AssistantChangeReply {
+        struct Req: Encodable, Sendable { let type = "assistant_change"; let id: Int64; let limits: AssistantLimits }
+        return try await sendRequest(Req(id: id, limits: limits), expecting: AssistantChangeReply.self)
+    }
+
+    func assistantRenew(id: Int64) async throws -> AssistantRenewReply {
+        struct Req: Encodable, Sendable { let type = "assistant_renew"; let id: Int64 }
+        return try await sendRequest(Req(id: id), expecting: AssistantRenewReply.self)
+    }
+
+    func assistantRemove(id: Int64) async throws -> AssistantRemoveReply {
+        struct Req: Encodable, Sendable { let type = "assistant_remove"; let id: Int64 }
+        return try await sendRequest(Req(id: id), expecting: AssistantRemoveReply.self)
+    }
+
+    func assistantReads(id: Int64?, before: ReadCursor?, limit: UInt32) async throws -> AssistantReadsReply {
+        struct Req: Encodable, Sendable {
+            let type = "assistant_reads"
+            let id: Int64?
+            let before: ReadCursor?
+            let limit: UInt32
+
+            func encode(to encoder: Encoder) throws {
+                enum K: String, CodingKey { case type, id, before, limit }
+                var c = encoder.container(keyedBy: K.self)
+                try c.encode(type, forKey: .type)
+                try c.encodeIfPresent(id, forKey: .id)
+                try c.encodeIfPresent(before, forKey: .before)
+                try c.encode(limit, forKey: .limit)
+            }
+        }
+        return try await sendRequest(Req(id: id, before: before, limit: limit), expecting: AssistantReadsReply.self)
+    }
+    #endif
+
     /// Search screenshots, audio transcripts, or both, as `filter` says.
     /// Returns up to `limit` hits, newest first within each section. A list
     /// with no sections is newest first too.
