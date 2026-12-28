@@ -1170,11 +1170,8 @@ impl DaemonHandler {
         }
     }
 
-    /// The assistant that holds the read slot now, or else the one whose read
-    /// ran last, or else the last one that took the slot, named from the map
-    /// now. None until a read has taken the slot. None again once that
-    /// assistant has been removed and pruned from the map. One snapshot of the
-    /// layer gives the reader, the end time and `reading`.
+    /// The layer's last reader, named from the map as it is now. None until a
+    /// read takes the slot, and again once that assistant is pruned.
     fn assistant_reading(&self) -> Option<chronicle_ipc::AssistantReading> {
         let a = self.assistants.as_ref()?;
         let reader = a.layer.last_reader()?;

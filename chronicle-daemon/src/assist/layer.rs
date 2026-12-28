@@ -429,9 +429,7 @@ struct Finished {
     slot: SlotHold,
 }
 
-/// The read that holds the slot now, or else the last read that ran, or else
-/// the last assistant that took the slot, from one snapshot of the layer's
-/// state.
+/// One snapshot of who is reading, or who read last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LastReader {
     /// The assistant that holds the slot now, or whose read ran last, or that
@@ -518,9 +516,7 @@ impl Layer {
         (stopped, release)
     }
 
-    /// The read that holds the slot now, or else the last read that ran, or
-    /// else the last assistant that took the slot, when no read has run. None
-    /// until a read has taken the slot.
+    /// None until a read has taken the slot.
     pub fn last_reader(&self) -> Option<LastReader> {
         let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
         let ended_at_ms = readers.last.map(|(_, ended_at_ms)| ended_at_ms);

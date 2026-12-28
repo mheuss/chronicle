@@ -118,7 +118,6 @@ impl AssistSocket {
         self.protocol.close(id);
     }
 
-    /// Whether the socket is open now.
     pub fn is_open(&self) -> bool {
         self.server.is_some()
     }
@@ -742,7 +741,6 @@ mod tests {
         cancel.cancel();
     }
 
-    /// A removal closes that assistant's connections and frees their slots.
     /// Another assistant's connections stay open.
     // Real time: the connections are real sockets.
     #[tokio::test]
