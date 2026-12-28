@@ -11,12 +11,21 @@ use chronicle_ipc::{
 use serde_json::error::Category;
 
 use super::layer::{AssistRead, Layer};
+use super::reads::{SearchRead, TextRead};
 use super::registry::{Entry, Limits, MIN_TOKENS_LEFT, Registry};
 use super::token::hash_presented;
 use crate::session_lock::LockReading;
 
 /// Reads the screen lock state. Tests pass their own.
 pub type LockProbe = Arc<dyn Fn() -> LockReading + Send + Sync>;
+
+/// What one request line asks for, from its one parse.
+enum Routed {
+    Read(Arc<dyn AssistRead>),
+    Whoami,
+    /// The fixed class of why the line didn't parse.
+    Refused(&'static str),
+}
 
 /// The line that routes to a test's read.
 #[cfg(test)]
@@ -116,21 +125,6 @@ impl AssistProtocol {
         limit.allow(elapsed.unwrap_or_else(|| limit.elapsed()))
     }
 
-    fn reply(&self, id: i64, line: &[u8]) -> Vec<u8> {
-        match parse_request(line) {
-            Ok(AssistRequest::Whoami) => self.whoami(id).to_line(),
-            Err(class) => {
-                warn_limited(
-                    &self.warn_log,
-                    format_args!(
-                        "assist.sock: assistant {id} sent a request that failed to parse: {class}"
-                    ),
-                );
-                AssistReply::error(AssistErrorCode::BadRequest).to_line()
-            }
-        }
-    }
-
     /// The name, limits, tokens left, expiry and whether reads may run now,
     /// from the map, the clock and the lock probe, with no database read. It
     /// writes nothing and doesn't count as use.
@@ -208,13 +202,23 @@ impl LineProtocol for AssistProtocol {
     fn handle_line(&self, peer: &Self::Peer, line: &[u8]) -> impl Future<Output = Vec<u8>> + Send {
         let id = *peer;
         #[cfg(test)]
-        let read = self.test_read_for(id, line).or_else(|| read_for(line));
+        let stub = self.test_read_for(id, line);
         #[cfg(not(test))]
-        let read = read_for(line);
+        let stub = None;
+        let routed = stub.map_or_else(|| route(line), Routed::Read);
         async move {
-            match read {
-                Some(read) => self.layer.serve(id, read).await,
-                None => self.reply(id, line),
+            match routed {
+                Routed::Read(read) => self.layer.serve(id, read).await,
+                Routed::Whoami => self.whoami(id).to_line(),
+                Routed::Refused(class) => {
+                    warn_limited(
+                        &self.warn_log,
+                        format_args!(
+                            "assist.sock: assistant {id} sent a request that failed to parse: {class}"
+                        ),
+                    );
+                    AssistReply::error(AssistErrorCode::BadRequest).to_line()
+                }
             }
         }
     }
@@ -264,11 +268,13 @@ fn parse_request(line: &[u8]) -> Result<AssistRequest, &'static str> {
     })
 }
 
-/// The read a line asks for, or none for a line that `AssistProtocol::reply`
-/// answers. A line that fails to parse goes to `reply`, which logs its class.
-fn read_for(line: &[u8]) -> Option<Arc<dyn AssistRead>> {
-    match parse_request(line).ok()? {
-        AssistRequest::Whoami => None,
+/// The route of one line, from its one parse.
+fn route(line: &[u8]) -> Routed {
+    match parse_request(line) {
+        Ok(AssistRequest::Whoami) => Routed::Whoami,
+        Ok(AssistRequest::Search(request)) => Routed::Read(Arc::new(SearchRead::new(request))),
+        Ok(AssistRequest::ReadText(request)) => Routed::Read(Arc::new(TextRead::new(request))),
+        Err(class) => Routed::Refused(class),
     }
 }
 

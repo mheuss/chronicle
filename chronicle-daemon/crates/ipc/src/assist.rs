@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::HelloTag;
+use crate::{HelloTag, ReadQuery, SearchFilter};
 
 /// The first line on `assist.sock`. It has no `Debug`, so formatting the
 /// hello can't print the token.
@@ -68,6 +68,44 @@ impl AssistErrorCode {
 pub enum AssistRequest {
     /// The assistant's own name, limits and use.
     Whoami,
+    Search(SearchRequest),
+    ReadText(ReadTextRequest),
+}
+
+fn all_sources() -> SearchFilter {
+    SearchFilter::All
+}
+
+fn twenty() -> u32 {
+    20
+}
+
+/// `search`: matches in `[from_ms, to_ms)`, newest first. An unknown field is
+/// refused, so a misspelled one can't fall back to its default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRequest {
+    pub query: ReadQuery,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    #[serde(default = "all_sources")]
+    pub filter: SearchFilter,
+    #[serde(default = "twenty")]
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u32,
+}
+
+/// `read_text`: the text in `[from_ms, to_ms)`, nearest to `at_ms` first. An
+/// unknown field is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadTextRequest {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub at_ms: i64,
+    #[serde(default = "all_sources")]
+    pub filter: SearchFilter,
 }
 
 /// The `whoami` answer. It holds the name, so its `Debug` leaves the name out.
@@ -136,6 +174,79 @@ impl AssistReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn search() -> SearchRequest {
+        SearchRequest {
+            query: crate::ReadQuery::new("deploy failed"),
+            from_ms: 1_798_150_000_000,
+            to_ms: 1_798_236_400_000,
+            filter: crate::SearchFilter::ScreenOnly,
+            limit: 5,
+            offset: 10,
+        }
+    }
+
+    #[test]
+    fn search_and_read_text_requests_parse_with_their_defaults() {
+        let full = r#"{"type":"search","query":"deploy failed","from_ms":1798150000000,"to_ms":1798236400000,"filter":"screen","limit":5,"offset":10}"#;
+        assert_eq!(
+            serde_json::from_str::<AssistRequest>(full).unwrap(),
+            AssistRequest::Search(search())
+        );
+        let short = r#"{"type":"search","query":"kettle","from_ms":1,"to_ms":2}"#;
+        let AssistRequest::Search(parsed) = serde_json::from_str(short).unwrap() else {
+            panic!("a search");
+        };
+        assert_eq!(parsed.filter, crate::SearchFilter::All);
+        assert_eq!((parsed.limit, parsed.offset), (20, 0));
+        let text = r#"{"type":"read_text","from_ms":1,"to_ms":3,"at_ms":2}"#;
+        assert_eq!(
+            serde_json::from_str::<AssistRequest>(text).unwrap(),
+            AssistRequest::ReadText(ReadTextRequest {
+                from_ms: 1,
+                to_ms: 3,
+                at_ms: 2,
+                filter: crate::SearchFilter::All,
+            })
+        );
+    }
+
+    #[test]
+    fn a_read_request_with_an_unknown_wrong_or_missing_field_is_refused() {
+        let lines = [
+            r#"{"type":"search","query":"a","from_ms":1,"to_ms":2,"limt":3}"#,
+            r#"{"type":"search","from_ms":1,"to_ms":2}"#,
+            r#"{"type":"search","query":"a","from_ms":1,"to_ms":2,"limit":-1}"#,
+            r#"{"type":"search","query":"a","from_ms":"1","to_ms":2}"#,
+            r#"{"type":"search","query":"a","from_ms":1,"to_ms":2,"filter":"video"}"#,
+            r#"{"type":"read_text","from_ms":1,"to_ms":3}"#,
+            r#"{"type":"read_text","from_ms":1,"to_ms":3,"at_ms":2,"minutes":15}"#,
+        ];
+        for line in lines {
+            assert!(
+                serde_json::from_str::<AssistRequest>(line).is_err(),
+                "{line}"
+            );
+        }
+        let whoami = r#"{"type":"whoami","extra":1}"#;
+        assert_eq!(
+            serde_json::from_str::<AssistRequest>(whoami).unwrap(),
+            AssistRequest::Whoami,
+            "whoami keeps its own rule"
+        );
+    }
+
+    #[test]
+    fn read_requests_round_trip_and_hide_the_query_in_debug() {
+        let request = AssistRequest::Search(search());
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AssistRequest>(&json).unwrap(),
+            request
+        );
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("deploy"), "{shown}");
+    }
 
     const CODES: [(AssistErrorCode, &str); 13] = [
         (AssistErrorCode::Unauthorized, "unauthorized"),

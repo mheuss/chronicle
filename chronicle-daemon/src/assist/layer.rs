@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 //! The scope layer of `assist.sock`. It stands between an assistant's read
 //! and storage.
 
@@ -48,26 +47,6 @@ impl Source {
     }
 }
 
-/// A query an assistant sent. Its `Debug` hides the text.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Query(String);
-
-impl Query {
-    pub fn new(text: String) -> Self {
-        Self(text)
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for Query {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Query(…)")
-    }
-}
-
 /// What one read may see, and the present it runs at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadScope {
@@ -92,12 +71,14 @@ impl ReadScope {
         }
     }
 
+    #[cfg(test)]
     /// The earliest time the read may return. None means everything
     /// Chronicle keeps.
     pub fn earliest_ms(&self) -> Option<i64> {
         self.earliest_ms
     }
 
+    #[cfg(test)]
     pub fn sources(&self) -> SearchFilter {
         self.sources
     }
@@ -124,6 +105,7 @@ impl ScopedStore {
         Self { storage, scope }
     }
 
+    #[cfg(test)]
     pub fn scope(&self) -> &ReadScope {
         &self.scope
     }
@@ -461,6 +443,7 @@ impl From<AssistItem> for TextItem {
 
 /// The JSON bytes of one item plus a comma. `encode` writes no comma before
 /// the first item, so a sum is one byte over, never under.
+#[cfg(test)]
 pub fn item_bytes(item: &TextItem) -> usize {
     view_bytes(&ItemView::from(item))
 }
@@ -1370,13 +1353,6 @@ mod tests {
         for (error, cap_set_budget, code) in cases {
             assert_eq!(read_error_code(1, &error, cap_set_budget, &warn_log), code);
         }
-    }
-
-    #[test]
-    fn a_query_hides_its_text_in_debug() {
-        let query = Query::new("my bank password".to_owned());
-        assert_eq!(format!("{query:?}"), "Query(…)");
-        assert_eq!(query.as_str(), "my bank password");
     }
 
     #[tokio::test]
