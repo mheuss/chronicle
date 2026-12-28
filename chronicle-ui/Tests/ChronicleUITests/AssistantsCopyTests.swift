@@ -48,16 +48,27 @@ struct AssistantsCopyTests {
     @Test("the add prompt names every limit")
     func addReasonNamesEveryLimit() {
         #expect(AssistantsCopy.addReason(name: "Claude", limits: .defaults)
-            == "add \"Claude\" as an assistant that may read screen text and transcripts from everything Chronicle keeps, not while the screen is locked. Approval ends after 30 days unused.")
+            == "add \"Claude\" as an assistant that may read screen text and transcripts from everything Chronicle keeps, not while the screen is locked. Approval ends after 30 days unused")
     }
 
     @Test("the renew and loosen prompts")
     func renewAndLoosenReasons() {
         let l = AssistantLimits(maxAgeDays: 7, screen: true, audio: false, allowLocked: true)
         #expect(AssistantsCopy.renewReason(name: "Claude", limits: l)
-            == "renew \"Claude\", an assistant that may read screen text from the last week, also while the screen is locked. Approval ends after 30 days unused.")
+            == "renew \"Claude\", an assistant that may read screen text from the last week, also while the screen is locked. Approval ends after 30 days unused")
         #expect(AssistantsCopy.loosenReason(name: "Claude", limits: l)
-            == "let \"Claude\" read screen text from the last week, also while the screen is locked.")
+            == "let \"Claude\" read screen text from the last week, also while the screen is locked")
+    }
+
+    @Test("no reason ends with a period, since macOS adds one")
+    func reasonsEndWithoutAPeriod() {
+        for limits in [AssistantLimits.defaults, AssistantLimits(maxAgeDays: 7, screen: true, audio: false, allowLocked: true)] {
+            for reason in [AssistantsCopy.addReason(name: "A", limits: limits),
+                           AssistantsCopy.renewReason(name: "A", limits: limits),
+                           AssistantsCopy.loosenReason(name: "A", limits: limits)] {
+                #expect(!reason.hasSuffix("."), "\(reason)")
+            }
+        }
     }
 
     @Test("a long query is cut at 80 characters")

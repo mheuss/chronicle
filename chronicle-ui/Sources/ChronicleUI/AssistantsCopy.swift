@@ -63,15 +63,15 @@ enum AssistantsCopy {
     }
 
     static func addReason(name: String, limits: AssistantLimits) -> String {
-        "add \"\(name)\" as an assistant that may read \(reach(limits)). Approval ends after 30 days unused."
+        "add \"\(name)\" as an assistant that may read \(reach(limits)). Approval ends after 30 days unused"
     }
 
     static func renewReason(name: String, limits: AssistantLimits) -> String {
-        "renew \"\(name)\", an assistant that may read \(reach(limits)). Approval ends after 30 days unused."
+        "renew \"\(name)\", an assistant that may read \(reach(limits)). Approval ends after 30 days unused"
     }
 
     static func loosenReason(name: String, limits: AssistantLimits) -> String {
-        "let \"\(name)\" read \(reach(limits))."
+        "let \"\(name)\" read \(reach(limits))"
     }
 
     private static func reach(_ l: AssistantLimits) -> String {
