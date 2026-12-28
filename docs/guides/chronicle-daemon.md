@@ -405,11 +405,11 @@ succeeds in the read log before it answers. A refused read leaves no entry.
   The range is at most 4 hours.
 - Both reads take an optional `max_tokens`, a smaller reply limit than the
   assistant's own. A value under 2,000 is refused as `bad_request` before the
-  read takes the slot, and it leaves no read-log entry. A value over 20,000
-  counts as 20,000. When not even the first search match fits a `max_tokens`
-  budget, or the first moment with text even when cut, the read gets
-  `internal`. It gets `daily_cap_reached` only when what is left today set the
-  budget.
+  read takes the slot. It leaves no read-log entry. A value over 20,000 counts
+  as 20,000. A `max_tokens` budget can be too small for even the first search
+  match. It can also be too small for the first moment with text, even when cut.
+  The read gets `internal` in both cases. It gets `daily_cap_reached` only when
+  what is left today set the budget.
 - A field that either request doesn't know is refused as `bad_request`. So
   is a missing or mistyped field. `whoami` keeps ignoring extra fields.
 - The answer is one line whose `type` is `read`. Its `data` holds `items`,
@@ -437,8 +437,8 @@ shape.
 
 `chronicle-mcp` is a small program inside `Chronicle.app/Contents/MacOS`. An AI
 assistant starts it and talks MCP to it over stdin and stdout. It answers two
-read-only tools, `search` and `read_around`, by asking the daemon over
-`assist.sock`. Its code is in `crates/mcp`.
+read-only tools by asking the daemon over `assist.sock`. The tools are `search`
+and `read_around`. Its code is in `crates/mcp`.
 
 - **The token.** The assistant's server config sets `CHRONICLE_ASSIST_TOKEN`.
   The helper reads it once and removes it from its environment before any
@@ -456,14 +456,14 @@ read-only tools, `search` and `read_around`, by asking the daemon over
   `time_zone`.
 - **Results.** Each result is one text block of compact JSON. Captured text,
   app names and window titles sit under `recorded`. The helper asks for
-  `max_tokens` 5,000, so the largest reply stays under the 48,000 characters
+  `max_tokens` 5,000. That keeps the largest reply under the 48,000 characters
   that Claude Code keeps inline.
 - **Protocol versions.** rmcp serves MCP 2026-07-28 through `server/discover`
   and 2025-11-25 through `initialize`.
 - **A screen larger than one reply.** One reply holds about 5,000 tokens. A
-  screen with more text than that comes back marked `text_cut`, and asking
-  again with fewer minutes returns the same cut text. The helper can't read
-  such a screen in full.
+  screen with more text than that comes back marked `text_cut`. Asking again
+  with fewer minutes returns the same cut text. The helper can't read such a
+  screen in full.
 
 The helper logs nothing. Its errors are fixed sentences, such as "Chronicle
 isn't running, or no assistant is set up in it." That one covers both cases,
@@ -639,9 +639,9 @@ tells you which device is selected.
 The daemon binary depends on every crate above except `chronicle-mcp`. That
 includes `chronicle-transcription`. `provisioning.rs` loads and calls it, and
 `transcription-metal` is a default feature. `chronicle-mcp` is a program of its
-own. At runtime the crates are independent of each other with three exceptions:
-`chronicle-capture` depends on `chronicle-audio`, `chronicle-storage` depends on
-`chronicle-ipc`, and so does `chronicle-mcp`. Test builds add two more edges.
+own. At runtime the crates are independent of each other with three exceptions.
+`chronicle-capture` depends on `chronicle-audio`. `chronicle-storage` and
+`chronicle-mcp` each depend on `chronicle-ipc`. Test builds add two more edges.
 `chronicle-transcription` takes `chronicle-audio` as a dev-dependency for
 `OggOpusEncoder`. It takes `chronicle-storage` as one for `data_root`. So
 `cargo test -p chronicle-transcription` builds both.

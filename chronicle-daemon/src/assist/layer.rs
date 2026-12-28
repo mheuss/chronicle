@@ -315,9 +315,7 @@ pub(super) fn reply_limit(tokens_left: u64) -> u32 {
     u32::try_from(left).unwrap_or(REPLY_TOKENS)
 }
 
-/// A read's reply limit, and whether what is left today set it. `asked` is
-/// capped at `REPLY_TOKENS`. The limit is the smaller of that and
-/// `reply_limit(tokens_left)`.
+/// A read's reply limit, and whether what is left today set it.
 pub(super) fn read_budget(tokens_left: u64, asked: Option<u32>) -> (u32, bool) {
     let wanted = asked.map_or(REPLY_TOKENS, |asked| asked.min(REPLY_TOKENS));
     let left = reply_limit(tokens_left);

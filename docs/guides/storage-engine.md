@@ -14,8 +14,9 @@ The database file lives at `<base_dir>/chronicle.db`. Media files live under
 playback live under `<base_dir>/playback-cache/`. On macOS the default base
 directory is the App Group container
 `~/Library/Group Containers/7TJEE2YF4G.chronicle`.
-`StorageConfig::from_env()` resolves it with `data_root`, which `chronicle-ipc`
-defines and storage re-exports. An absolute `CHRONICLE_DATA_DIR` overrides it.
+`StorageConfig::from_env()` resolves it with `data_root`. `chronicle-ipc`
+defines that function and storage re-exports it. An absolute
+`CHRONICLE_DATA_DIR` overrides it.
 
 Every connection of the pool sets WAL mode. That lets the UI search while the daemon
 writes.

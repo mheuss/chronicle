@@ -12,8 +12,8 @@ const TOKEN_VAR: &str = "CHRONICLE_ASSIST_TOKEN";
 
 fn main() -> ExitCode {
     let token = Token::from_value(std::env::var(TOKEN_VAR).ok());
-    // SAFETY: this runs before the runtime is built. Nothing has started a
-    // thread yet. No other thread can read the environment meanwhile.
+    // SAFETY: nothing has started a thread yet, so no other thread can read
+    // the environment.
     unsafe { std::env::remove_var(TOKEN_VAR) };
     let client = Client::from_env(token);
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()

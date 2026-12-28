@@ -71,7 +71,6 @@ impl Client {
         Self::new(token, root.ok().map(|root| root.join(SOCKET_NAME)))
     }
 
-    /// The same client with another deadline.
     pub fn with_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = deadline;
         self

@@ -662,11 +662,9 @@ mod tests {
         assert!(server.run("write", None).await.is_none());
     }
 
-    /// A stand-in text read over `moments`, the times a new screen was
-    /// captured. The screen that stood at the range's start comes first. It was
-    /// captured before the start and has the start as its time. Then come the moments
-    /// nearest `at_ms` inside the range, until two slots are full. The moment
-    /// `big` takes both slots. It says what it left before and after.
+    /// A stand-in text read over `moments`, the times new screens were captured.
+    /// The screen standing at the range's start comes first. Room is two
+    /// screens, and `big` takes both.
     fn simulated_read(request: &Value, moments: &[i64], big: i64) -> String {
         let from = request["from_ms"].as_i64().unwrap();
         let to = request["to_ms"].as_i64().unwrap();

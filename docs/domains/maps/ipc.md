@@ -12,9 +12,9 @@
 - inside: declaring the assistant socket's hello, requests, replies and error codes, and each code's fixed message — `chronicle-daemon/crates/ipc/src/assist.rs` — `AssistErrorCode`
 - inside: resolving Chronicle's data folder from `HOME` and `CHRONICLE_DATA_DIR`, and the app group ID that names it — `chronicle-daemon/crates/ipc/src/data_root.rs` — `data_root`
 - inside: grouping the MCP helper's modules — `chronicle-daemon/crates/mcp/src/lib.rs` — `time`
-- inside: the MCP helper's entry point: it takes the token from `CHRONICLE_ASSIST_TOKEN`, removes it from the environment and serves MCP over stdio — `chronicle-daemon/crates/mcp/src/main.rs` — `TOKEN_VAR`
+- inside: the MCP helper's entry point. It takes the token from `CHRONICLE_ASSIST_TOKEN`, removes it from the environment and serves MCP over stdio — `chronicle-daemon/crates/mcp/src/main.rs` — `TOKEN_VAR`
 - inside: reading and writing the MCP helper's ISO 8601 times in the Mac's zone at each call — `chronicle-daemon/crates/mcp/src/time.rs` — `Zone`
-- inside: the MCP helper's side of `assist.sock`: the token hello, one request and one reply per call, one call at a time — `chronicle-daemon/crates/mcp/src/client.rs` — `Client`
+- inside: the MCP helper's side of `assist.sock`. It sends the token hello and one request per call, and reads one reply. Calls run one at a time — `chronicle-daemon/crates/mcp/src/client.rs` — `Client`
 - inside: the fixed sentences the MCP helper gives an assistant when a call fails — `chronicle-daemon/crates/mcp/src/errors.rs` — `CallError`
 - inside: a stand-in `assist.sock`, built only into the MCP helper's tests — `chronicle-daemon/crates/mcp/src/fake.rs` — `FakeDaemon`
 - inside: the JSON an assistant gets for a read, with everything captured under `recorded` — `chronicle-daemon/crates/mcp/src/render.rs` — `render`
