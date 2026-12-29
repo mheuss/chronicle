@@ -86,15 +86,18 @@ final class ProcessRunner: ProcessRunning, @unchecked Sendable {
             }
         }
         lock.lock(); running[process.processIdentifier] = nil; lock.unlock()
-        // A grandchild can hold the pipe open. Take only what is already there.
+        // A grandchild can hold the pipe open, and keep writing. Don't wait for EOF: read until the
+        // pipe is empty, and at most one cap's worth, since the buffer keeps no more.
         for (pipe, buffer) in [(outPipe, out), (errPipe, err)] {
             pipe.fileHandleForReading.readabilityHandler = nil
             let fd = pipe.fileHandleForReading.fileDescriptor
             _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
             var chunk = [UInt8](repeating: 0, count: 65_536)
-            while true {
+            var drained = 0
+            while drained < Self.outputCap {
                 let n = read(fd, &chunk, chunk.count)
                 if n <= 0 { break }
+                drained += n
                 buffer.append(Data(chunk[0..<n]))
             }
         }

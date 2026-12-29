@@ -110,6 +110,18 @@ final class ProcessRunnerTests {
         #expect(ContinuousClock.now - start < .seconds(3))
     }
 
+    @Test("a grandchild that keeps writing doesn't hang us")
+    func aWritingGrandchildDoesNotHang() async throws {
+        let runner = ProcessRunner()
+        let start = ContinuousClock.now
+        let outcome = await runner.run(try stub(#"yes & echo $! > "$1/pid"; sleep 0.2; exit 0"#),
+                                       arguments: [folder.path], stdin: Data(), deadline: .seconds(10))
+        if let grandchild = pid() { kill(grandchild, SIGKILL) }
+        #expect(outcome.end == .exited(0))
+        #expect(outcome.stdout.count == ProcessRunner.outputCap)
+        #expect(ContinuousClock.now - start < .seconds(3))
+    }
+
     @Test("run after terminateAll is refused")
     func runAfterTerminateAllIsRefused() async throws {
         let runner = ProcessRunner()
