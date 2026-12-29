@@ -283,7 +283,6 @@ struct TranscriptDetailView: View {
         .pickerStyle(.segmented)
         .labelsHidden()
         .fixedSize()
-        .accessibilityLabel("Transcript source")
     }
 
     /// Resets first. `resumeFollowing()` returns before `show(_:)` when there
