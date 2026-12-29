@@ -104,8 +104,8 @@ final class AssistantSetup: Identifiable {
     /// The app didn't quit after all. A write that the quit made unknown on a setup still open has
     /// ended by now, so a later Cancel Setup removes the assistant as usual.
     func quitCalledOff() {
-        guard isOpen, !(handover?.isOperating ?? false) else { return }
-        writeUnknown = false
+        guard !(handover?.isOperating ?? false) else { return }
+        if isOpen { writeUnknown = false }
         // Quit recorded no owner for a write that landed during it. A newer owner since then keeps the client.
         if handedOver, let wroteTo, let handover, owners?.owner(of: wroteTo) == nil {
             owners?.setOwner(handover.id, for: wroteTo)

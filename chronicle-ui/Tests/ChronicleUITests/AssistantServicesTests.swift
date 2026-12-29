@@ -555,6 +555,49 @@ struct AssistantServicesTests {
         #expect(daemon.removes == [1])
     }
 
+    @Test("a called-off quit records the owner for a setup cancelled mid-write")
+    func calledOffQuitRecordsAPendingSetupsOwner() async {
+        let owners = FakeOwnerStore()
+        let services = quitServices(owners: owners, quitLimit: .milliseconds(200))
+        let setup = await handingOver(services)
+        let writer = FakeWriter()
+        writer.hold = true
+        let up = Task { await setup.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        let cancel = Task { await setup.abandon() }
+        #expect(await waitUntil { setup.cleanupPending })
+        let quit = Task { await services.quitClosingSheet(sheetOpen: { true }, terminate: {}) }
+        #expect(await waitUntil { services.quitting })
+        writer.release()
+        #expect(await up.value == .written)
+        await cancel.value
+        await quit.value
+        #expect(!services.quitting)
+        #expect(setup.stage == .done)
+        #expect(owners.owner(of: .claudeDesktop) == 1)
+    }
+
+    @Test("a called-off quit records the owner for a setup the quit abandoned mid-write")
+    func calledOffQuitRecordsAQuitAbandonedSetupsOwner() async {
+        let owners = FakeOwnerStore()
+        let services = quitServices(owners: owners, quitLimit: .milliseconds(200))
+        let setup = await handingOver(services)
+        let writer = FakeWriter()
+        writer.hold = true
+        let up = Task { await setup.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        let quit = Task { await services.quitClosingSheet(sheetOpen: { true }, terminate: {}) }
+        #expect(await waitUntil { services.quitting })
+        await setup.abandon()
+        #expect(setup.stage == .abandoned)
+        writer.release()
+        #expect(await up.value == .written)
+        await quit.value
+        #expect(!services.quitting)
+        #expect(owners.owner(of: .claudeDesktop) == 1)
+        #expect(daemon.removes.isEmpty)
+    }
+
     @Test("a second Quit gets the full sheet wait again")
     func secondQuitGetsTheFullSheetWait() async {
         let runner = FakeRunner()

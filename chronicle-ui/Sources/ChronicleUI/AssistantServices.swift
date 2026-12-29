@@ -19,6 +19,8 @@ final class AssistantServices {
     private(set) var closeSheetRequests = 0
     /// Earlier setups that were still cleaning up when a new one started.
     @ObservationIgnored private var pending: [AssistantSetup] = []
+    /// Setups with a write running when the quit began. A called-off quit records their owners, whatever their stage.
+    @ObservationIgnored private var quitWrites: [AssistantSetup] = []
     @ObservationIgnored private let quitLimit: Duration
     /// Set by `beginQuit()`, once per quit. The sheet wait and the clean-up wait both end here.
     @ObservationIgnored private var quitDeadline: ContinuousClock.Instant?
@@ -62,7 +64,8 @@ final class AssistantServices {
         guard !quitting else { return }
         quitting = true
         quitDeadline = ContinuousClock.now.advanced(by: quitLimit)
-        for setup in unfinished {
+        quitWrites = unfinished.filter { $0.writingTo != nil }
+        for setup in quitWrites {
             if let client = setup.writingTo { owners.clearOwner(of: client) }
         }
         runner.terminateAll()
@@ -107,12 +110,15 @@ final class AssistantServices {
         terminate()
     }
 
-    /// Leaves the quitting state, for a quit that won't happen. A setup the quit already ended stays as it is.
+    /// Leaves the quitting state, for a quit that won't happen. A setup the quit already ended keeps or loses its
+    /// assistant as the quit left it. Only the owner of a write that landed during the quit is recorded.
     func cancelQuit() {
         guard quitting else { return }
         quitting = false
         runner.reopen()
-        for setup in unfinished where setup.isOpen { setup.quitCalledOff() }
+        let open = unfinished.filter(\.isOpen)
+        for setup in open + quitWrites.filter({ s in !open.contains { $0 === s } }) { setup.quitCalledOff() }
+        quitWrites = []
     }
 
     /// Clears a token that is still on the clipboard, and says whether a setup needs time to end.
