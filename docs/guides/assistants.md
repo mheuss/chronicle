@@ -67,8 +67,9 @@ yourself.
 ## Set up other assistants by hand
 
 For any other assistant, click Copy Token in the hand-over step. The token
-stays on the clipboard for 1 minute. Then Chronicle clears it. Paste it into
-the assistant's settings as the value of `CHRONICLE_ASSIST_TOKEN`.
+stays on the clipboard for up to 1 minute. Then Chronicle clears it. Quitting
+Chronicle clears it too, so paste it first. Paste it into the assistant's
+settings as the value of `CHRONICLE_ASSIST_TOKEN`.
 
 Every assistant needs the same three things:
 
