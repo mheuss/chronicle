@@ -290,6 +290,7 @@ struct AssistantSetupTests {
         #expect(await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) == .failed(.desktopRunning))
         #expect(!s.handedOver)
         #expect(s.lastWriteFailure == .desktopRunning)
+        #expect(s.wroteTo == nil)
         #expect(HandoverStep.showsCancel(handedOver: s.handedOver))
     }
 
