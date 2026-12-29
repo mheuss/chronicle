@@ -115,6 +115,38 @@ enum AssistantsCopy {
     static let removedAssistant = "Removed assistant"
     static let handover = "It can be handed over only once."
     static let copied = "Copied. It clears from the clipboard in 1 minute."
+    static let guideURL = URL(string: "https://github.com/mheuss/chronicle/blob/main/docs/guides/assistants.md")!
+    static let byHandNote = "Other assistants can be set up by hand."
+    static let desktopDone = "Open Claude Desktop to start using Chronicle."
+    static let codeDone = "Claude Code can now use Chronicle in a folder you trust."
+
+    static func setUpAgainConfirm(name: String) -> String {
+        "Set up \(name) again? Chronicle removes \(name) first, then adds it again with the same limits."
+    }
+
+    static func cleanupFailed(_ client: AssistantClient) -> String {
+        client == .claudeDesktop
+            ? "Chronicle was removed. Claude Desktop still lists it. Quit Claude Desktop. Then delete the chronicle entry from its settings file by hand."
+            : "Chronicle was removed. Claude Code still lists it. Run claude mcp remove chronicle --scope user."
+    }
+
+    static func message(for failure: ClientWriteFailure) -> String {
+        switch failure {
+        case .desktopRunning: "Quit Claude Desktop, then click Set Up Claude Desktop again."
+        case .desktopNotFound: "Claude Desktop's settings folder wasn't found. Open Claude Desktop once, quit it, then try again."
+        case .fileIsLink, .fileNotRegular: "Claude Desktop's settings file is a link or not a plain file. Chronicle left it alone. Add the server by hand."
+        case .fileUnreadable, .fileTooLarge: "Claude Desktop's settings file couldn't be read. Chronicle left it alone."
+        case .serversNotObject: "Chronicle can't change Claude Desktop's server list in its current form. It left the list alone."
+        case .saveFailed: "Chronicle couldn't save Claude Desktop's settings."
+        case .noHelper: "This Chronicle build has no assistant helper."
+        case .claudeNotFound: "Claude Code wasn't found. Set it up by hand with Copy Token and the guide."
+        case .claudeTooOld: "This Claude Code is too old. Update it, or set it up by hand with Copy Token and the guide."
+        case .claudeTimedOut: "Claude Code didn't answer in time. Try again."
+        case .claudeCouldNotAdd: "Claude Code couldn't add Chronicle."
+        case .claudeEntryRemoved: "Chronicle's old Claude Code settings were removed, and adding the new ones failed. Click Set Up Claude Code again, or use Copy Token and the guide."
+        case .interrupted: "The setup ended before it finished."
+        }
+    }
     static let copyFailed = "Couldn't copy the token. Try again."
 
     static func rangeText(fromMs: Int64?, toMs: Int64?, dateText: (Int64) -> String) -> String? {

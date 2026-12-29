@@ -3,9 +3,12 @@ import Foundation
 
 /// The hand-over step's buttons and keys, as pure functions of whether the token was handed over.
 enum HandoverStep {
-    enum Action: Equatable { case copy, done, cancelSetup }
+    enum Action: Equatable { case copy, done, cancelSetup, setUp(AssistantClient) }
 
     static func showsCancel(handedOver: Bool) -> Bool { !handedOver }
+    static func showsClientButtons(handedOver: Bool) -> Bool { !handedOver }
+    /// Copy Token and both client buttons wait while a client write runs.
+    static func actionsEnabled(writing: Bool) -> Bool { !writing }
     static func showsCopy(handedOver: Bool) -> Bool { !handedOver }
     static func doneEnabled(handedOver: Bool) -> Bool { handedOver }
     static func escape(handedOver: Bool) -> Action { handedOver ? .done : .cancelSetup }

@@ -20,6 +20,37 @@ struct PendingLimits: Equatable {
 struct AssistantsTab: View {
     enum Field: Hashable { case name, copy, done }
 
+    nonisolated static func clientName(_ client: AssistantClient) -> String {
+        client == .claudeDesktop ? "Claude Desktop" : "Claude Code"
+    }
+
+    /// A row's line for one client it owns. Nil for a state Chronicle can't read.
+    nonisolated static func clientLabel(_ client: AssistantClient, _ state: ClientEntryState) -> String? {
+        switch state {
+        case .setUp: "Set up in \(clientName(client))"
+        case .missing: "\(clientName(client)) lost Chronicle's settings"
+        case .unknown: nil
+        }
+    }
+
+    nonisolated static func cleanupMessage(_ failure: AssistantClient?) -> String? {
+        failure.map(AssistantsCopy.cleanupFailed)
+    }
+
+    /// The line after a hand-over: which client now has Chronicle, or the clipboard line after Copy Token.
+    nonisolated static func doneLine(wroteTo: AssistantClient?) -> String {
+        switch wroteTo {
+        case .claudeDesktop: AssistantsCopy.desktopDone
+        case .claudeCode: AssistantsCopy.codeDone
+        case nil: AssistantsCopy.copied
+        }
+    }
+
+    /// A busy or refused second click sets no failure, so it shows nothing.
+    nonisolated static func failureLine(_ failure: ClientWriteFailure?) -> String? {
+        failure.map(AssistantsCopy.message(for:))
+    }
+
     static let initialAddFocus: Field = .name
 
     nonisolated static func edited(_ base: AssistantLimits, _ change: (inout AssistantLimits) -> Void) -> AssistantLimits {
@@ -106,6 +137,7 @@ struct AssistantsTab: View {
     @State private var refreshing = false
     @State private var removing: Set<Int64> = []
     @State private var retryingReads = false
+    @State private var confirmingSetUpAgain: AssistantsModel.Row?
     @FocusState private var focus: Field?
 
     var body: some View {
@@ -123,7 +155,13 @@ struct AssistantsTab: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .task {
-            if model == nil { model = AssistantsModel(daemon: connection) }
+            if model == nil {
+                model = AssistantsModel(
+                    daemon: connection, owners: services.owners, status: services.status,
+                    cleanups: [.claudeDesktop: services.writer(for: .claudeDesktop),
+                               .claudeCode: services.writer(for: .claudeCode)],
+                    locks: services.locks)
+            }
             await refresh()
         }
         .onChange(of: connection.state) { _, state in
@@ -163,6 +201,9 @@ struct AssistantsTab: View {
         if let changeMessage {
             Text(verbatim: changeMessage).foregroundStyle(.secondary)
         }
+        if let cleanup = Self.cleanupMessage(model.cleanupFailure) {
+            Text(cleanup).foregroundStyle(.secondary)
+        }
     }
 
     private func assistantRow(_ row: AssistantsModel.Row, model: AssistantsModel) -> some View {
@@ -184,6 +225,25 @@ struct AssistantsTab: View {
                 }
                 Text(verbatim: row.lastUse).foregroundStyle(.secondary)
                 Text(verbatim: row.approval).foregroundStyle(.secondary)
+                ForEach(AssistantClient.allCases, id: \.self) { client in
+                    if let state = row.clients[client], let label = Self.clientLabel(client, state) {
+                        Text(verbatim: label).foregroundStyle(.secondary)
+                            .accessibilityLabel(Text(verbatim: "\(row.name): \(label)"))
+                    }
+                }
+                if row.showsSetUpAgain {
+                    Button("Set Up Again") { confirmingSetUpAgain = row }
+                        .accessibilityLabel(Text(verbatim: "Set up \(row.name) again"))
+                        .confirmationDialog(
+                            Text(verbatim: AssistantsCopy.setUpAgainConfirm(name: row.name)),
+                            isPresented: Binding(get: { confirmingSetUpAgain?.id == row.id },
+                                                 set: { if !$0 { confirmingSetUpAgain = nil } })) {
+                            Button("Set Up Again") {
+                                Task { await model.runSetUpAgain(row, confirmed: true) { startAdd(name: $0, limits: $1) } }
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        }
+                }
                 limitControls(Binding(get: { pending.shown(id: row.id, stored: row.limits) },
                                       set: { change(row, to: $0, model: model) }),
                               name: row.name)
@@ -276,6 +336,11 @@ struct AssistantsTab: View {
             ForEach(AssistantsCopy.notes, id: \.self) { note in
                 Text(note).font(.callout).foregroundStyle(.secondary)
             }
+            HStack {
+                Text(AssistantsCopy.byHandNote).font(.callout).foregroundStyle(.secondary)
+                Button("Help") { NSWorkspace.shared.open(AssistantsCopy.guideURL) }
+                    .accessibilityLabel("Open the assistant setup guide")
+            }
         }
     }
 
@@ -353,10 +418,26 @@ struct AssistantsTab: View {
         if setup.socketPathTooLong {
             Text(AssistantsCopy.pathTooLong).foregroundStyle(.secondary)
         }
+        let writing = setup.writePending
         if setup.copyFailed {
             Text(AssistantsCopy.copyFailed).foregroundStyle(.secondary)
         } else if handedOver {
-            Text(AssistantsCopy.copied).foregroundStyle(.secondary)
+            Text(Self.doneLine(wroteTo: setup.wroteTo)).foregroundStyle(.secondary)
+        }
+        if !handedOver, let failure = Self.failureLine(setup.lastWriteFailure) {
+            Text(failure).foregroundStyle(.secondary)
+        }
+        if HandoverStep.showsClientButtons(handedOver: handedOver) {
+            HStack {
+                ForEach(AssistantClient.allCases, id: \.self) { client in
+                    Button("Set Up \(Self.clientName(client))") { runHandoverAction(.setUp(client), setup) }
+                        .disabled(!HandoverStep.actionsEnabled(writing: writing))
+                        .accessibilityLabel(Text(verbatim: "Set up \(setup.addedName) in \(Self.clientName(client))"))
+                }
+                if writing {
+                    ProgressView().controlSize(.small).accessibilityLabel("Setting up")
+                }
+            }
         }
         HStack {
             if HandoverStep.showsCancel(handedOver: handedOver) {
@@ -368,6 +449,7 @@ struct AssistantsTab: View {
                 Button("Copy Token") { runHandoverAction(.copy, setup) }
                     .keyboardShortcut(HandoverStep.defaultAction(handedOver: handedOver) == .copy ? .defaultAction : nil)
                     .focused($focus, equals: .copy)
+                    .disabled(!HandoverStep.actionsEnabled(writing: writing))
             }
             Button("Done") { runHandoverAction(.done, setup) }
                 .keyboardShortcut(HandoverStep.defaultAction(handedOver: handedOver) == .done ? .defaultAction : nil)
@@ -435,9 +517,9 @@ struct AssistantsTab: View {
         }
     }
 
-    private func startAdd() {
-        newName = ""
-        newLimits = .defaults
+    private func startAdd(name: String = "", limits: AssistantLimits = .defaults) {
+        newName = name
+        newLimits = limits
         changeMessage = nil
         let fresh = services.startSetup()
         setup = fresh
@@ -458,6 +540,14 @@ struct AssistantsTab: View {
             setup.copy()
             // Done is enabled on the next update, so focus moves then.
             if setup.handedOver { DispatchQueue.main.async { focus = .done } }
+            return
+        case .setUp(let client):
+            Task {
+                _ = await setup.setUp(client, using: services.writer(for: client))
+                // Done is enabled on the next update, so focus moves then.
+                if setup.handedOver { DispatchQueue.main.async { focus = .done } }
+                await reload()
+            }
             return
         case .done:
             setup.finish()

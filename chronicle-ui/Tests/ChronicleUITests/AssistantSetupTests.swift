@@ -248,6 +248,11 @@ struct AssistantSetupTests {
         #expect(HandoverStep.escape(handedOver: true) == .done)
         #expect(HandoverStep.defaultAction(handedOver: false) == .copy)
         #expect(HandoverStep.defaultAction(handedOver: true) == .done)
+        #expect(HandoverStep.showsCopy(handedOver: false))
+        #expect(HandoverStep.showsClientButtons(handedOver: false))
+        #expect(!HandoverStep.showsClientButtons(handedOver: true))
+        #expect(HandoverStep.actionsEnabled(writing: false))
+        #expect(!HandoverStep.actionsEnabled(writing: true))
     }
 
     // MARK: - Client setup

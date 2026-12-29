@@ -264,6 +264,8 @@ struct AssistantGuardTests {
         }
         #expect(try G.text("ClientSetupRecord.swift").contains("UserDefaults"))
         #expect(try G.text("ChronicleApp.swift").contains("owners: DefaultsClientOwnerStore()"))
+        #expect(try G.text("AssistantsTab.swift").contains("locks: services.locks"))
+        #expect(try G.text("AssistantsTab.swift").contains("cleanupMessage(model.cleanupFailure)"))
     }
 
     @Test("the registrar passes the entry only on stdin")

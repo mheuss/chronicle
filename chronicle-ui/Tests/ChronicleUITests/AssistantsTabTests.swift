@@ -159,5 +159,32 @@ struct AssistantsTabTests {
         #expect(!AssistantsTab.isNameError(.daemon(.noSource)))
         #expect(!AssistantsTab.isNameError(.mayHaveBeenAdded))
     }
+    @Test("a row's client label says the state")
+    func clientLabels() {
+        #expect(AssistantsTab.clientLabel(.claudeDesktop, .setUp) == "Set up in Claude Desktop")
+        #expect(AssistantsTab.clientLabel(.claudeCode, .setUp) == "Set up in Claude Code")
+        #expect(AssistantsTab.clientLabel(.claudeDesktop, .missing) == "Claude Desktop lost Chronicle's settings")
+        #expect(AssistantsTab.clientLabel(.claudeCode, .missing) == "Claude Code lost Chronicle's settings")
+        #expect(AssistantsTab.clientLabel(.claudeDesktop, .unknown) == nil)
+    }
+
+    @Test("a cleanup failure shows from the body")
+    func cleanupFailureShowsFromTheBody() {
+        #expect(AssistantsTab.cleanupMessage(.claudeDesktop) == AssistantsCopy.cleanupFailed(.claudeDesktop))
+        #expect(AssistantsTab.cleanupMessage(nil) == nil)
+    }
+
+    @Test("the hand-over line after a write names the client, and Copy's line shows only without one")
+    func handoverLines() {
+        #expect(AssistantsTab.doneLine(wroteTo: .claudeDesktop) == AssistantsCopy.desktopDone)
+        #expect(AssistantsTab.doneLine(wroteTo: .claudeCode) == AssistantsCopy.codeDone)
+        #expect(AssistantsTab.doneLine(wroteTo: nil) == AssistantsCopy.copied)
+    }
+
+    @Test("a second click's busy or interrupted shows no failure")
+    func busyShowsNothing() {
+        #expect(AssistantsTab.failureLine(nil) == nil)
+        #expect(AssistantsTab.failureLine(.desktopRunning) == AssistantsCopy.message(for: .desktopRunning))
+    }
 }
 #endif
