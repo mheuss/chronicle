@@ -27,7 +27,8 @@ final class AssistantSetup: Identifiable {
     /// or the remove. A quit that cuts off a write skips the clean-up.
     private(set) var cleanupPending = false
     /// True when an abandon may have left the assistant behind: its remove failed, or the
-    /// add's reply was lost or unreadable. The assistant may still be on the list. It stays
+    /// add's reply was lost or unreadable, or the abandon was cancelled while it waited for a write.
+    /// The assistant may still be on the list. It stays
     /// false when quit skips the remove for a cut-off write.
     private(set) var abandonFailed = false
 
@@ -37,7 +38,7 @@ final class AssistantSetup: Identifiable {
     private(set) var writePending = false
     /// The client a write is running for.
     private(set) var writingTo: AssistantClient?
-    /// True when a write was running or was cut off while the app quit.
+    /// True when a write was running or was cut off while the app quit, so the client may hold the entry.
     @ObservationIgnored private var writeUnknown = false
 
     var isOpen: Bool { stage != .done && stage != .abandoned }
@@ -93,6 +94,11 @@ final class AssistantSetup: Identifiable {
         }
     }
 
+    /// Failures after which the client may still hold Chronicle's entry.
+    private static func mayHaveWritten(_ failure: ClientWriteFailure) -> Bool {
+        [.interrupted, .claudeTimedOut, .saveFailed].contains(failure)
+    }
+
     func copy() {
         guard stage == .handingOver, !handedOver, !writePending, let handover else { return }
         copyFailed = !handover.copy(using: clearer)
@@ -118,7 +124,7 @@ final class AssistantSetup: Identifiable {
                 wroteTo = client
                 if isQuitting() { writeUnknown = true } else { owners?.setOwner(handover.id, for: client) }
             case .failed(let failure):
-                if isQuitting() { writeUnknown = true }
+                if isQuitting(), Self.mayHaveWritten(failure) { writeUnknown = true }
                 if failure == .claudeEntryRemoved { owners?.clearOwner(of: client) }
                 lastWriteFailure = failure
             case .busy:

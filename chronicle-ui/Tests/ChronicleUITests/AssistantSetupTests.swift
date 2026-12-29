@@ -389,6 +389,34 @@ struct AssistantSetupTests {
         #expect(daemon.removes.isEmpty)
     }
 
+    @Test("quit after a failure that wrote nothing still removes", arguments: [
+        ClientWriteFailure.desktopRunning, .fileIsLink, .serversNotObject, .claudeNotFound, .claudeTooOld,
+    ])
+    func quitAfterANothingWrittenFailureRemoves(failure: ClientWriteFailure) async {
+        let quitting = Flag()
+        let s = await handingOver(owners: FakeOwnerStore(), quitting: quitting)
+        let writer = FakeWriter()
+        writer.results = [.failed(failure)]
+        quitting.value = true
+        _ = await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper)
+        await s.abandon()
+        #expect(daemon.removes == [1])
+    }
+
+    @Test("quit after a write that may have landed skips the remove", arguments: [
+        ClientWriteFailure.interrupted, .claudeTimedOut, .saveFailed,
+    ])
+    func quitAfterAMaybeWrittenFailureSkips(failure: ClientWriteFailure) async {
+        let quitting = Flag()
+        let s = await handingOver(owners: FakeOwnerStore(), quitting: quitting)
+        let writer = FakeWriter()
+        writer.results = [.failed(failure)]
+        quitting.value = true
+        _ = await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper)
+        await s.abandon()
+        #expect(daemon.removes.isEmpty)
+    }
+
     @Test("Copy and a second setUp are refused while a setUp waits for the lock")
     func copyWhileASetupWaitsForTheLockIsRefused() async {
         let locks = ClientLocks()

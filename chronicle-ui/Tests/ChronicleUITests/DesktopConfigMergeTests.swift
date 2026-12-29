@@ -30,11 +30,18 @@ struct DesktopConfigMergeTests {
         #expect(c["command"] as? String == "/A/chronicle-mcp")
         #expect((c["args"] as? [String]) == [])
         #expect((c["env"] as? [String: String]) == ["CHRONICLE_ASSIST_TOKEN": "chra_test"])
+        #expect(c.keys.sorted() == ["args", "command", "env"])
     }
 
     @Test("no file gives only Chronicle")
     func noFileGivesOnlyChronicle() throws {
         try expectOnlyChronicle(try merged(nil).get())
+    }
+
+    @Test("a blank file counts as no file", arguments: ["", "   \n\t"])
+    func blankFileGivesOnlyChronicle(text: String) throws {
+        try expectOnlyChronicle(try merged(text).get())
+        #expect(try DesktopConfigMerge.removing(existing: Data(text.utf8)).get() == nil)
     }
 
     @Test("an empty object gains the servers")
@@ -88,6 +95,7 @@ struct DesktopConfigMergeTests {
     func outputIsSortedAndPretty() throws {
         let text = String(decoding: try merged(#"{"zeta":1,"alpha":2}"#).get(), as: UTF8.self)
         #expect(text.contains("\n"))
+        #expect(text.contains(#""/A/chronicle-mcp""#))
         let alpha = try #require(text.range(of: "\"alpha\""))
         let servers = try #require(text.range(of: "\"mcpServers\""))
         let zeta = try #require(text.range(of: "\"zeta\""))
