@@ -391,6 +391,7 @@ struct AssistantSetupTests {
 
     @Test("quit after a failure that wrote nothing still removes", arguments: [
         ClientWriteFailure.desktopRunning, .fileIsLink, .serversNotObject, .claudeNotFound, .claudeTooOld, .saveFailed,
+        .claudeCouldNotAdd, .claudeEntryRemoved,
     ])
     func quitAfterANothingWrittenFailureRemoves(failure: ClientWriteFailure) async {
         let quitting = Flag()

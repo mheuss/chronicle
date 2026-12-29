@@ -12,10 +12,11 @@ final class ClaudeCodeRegistrarTests {
     static let stubScript = """
     #!/bin/sh
     D="$STUB_DIR"
-    printf '%s\\n' "$*" >> "$D/calls"
+    { for a in "$@"; do printf '%s\\037' "$a"; done; echo; } >> "$D/calls"
     env >> "$D/envs"
     case "$1 $2" in
       "--version ")
+        if [ -f "$D/version_sleep" ]; then sleep 30; fi
         if [ -f "$D/version_exit" ]; then exit "$(cat "$D/version_exit")"; fi
         cat "$D/version"; exit 0 ;;
       "mcp add-json")
@@ -23,6 +24,7 @@ final class ClaudeCodeRegistrarTests {
         if [ -f "$D/add_sleep" ]; then sleep 30; fi
         exit "$(cat "$D/add_exit" 2>/dev/null || echo 0)" ;;
       "mcp remove")
+        if [ -f "$D/remove_sleep" ]; then sleep 30; fi
         exit "$(cat "$D/remove_exit" 2>/dev/null || echo 0)" ;;
     esac
     exit 9
@@ -48,7 +50,10 @@ final class ClaudeCodeRegistrarTests {
         (try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)) ?? ""
     }
 
-    var calls: [String] { read("calls").split(separator: "\n").map(String.init) }
+    /// Each call's argv, one array per call, so argument boundaries count.
+    var calls: [[String]] {
+        read("calls").split(separator: "\n").map { $0.split(separator: "\u{1F}").map(String.init) }
+    }
 
     @discardableResult
     func stub(named name: String = "claude", executable: Bool = true) throws -> String {
@@ -64,11 +69,12 @@ final class ClaudeCodeRegistrarTests {
         try Data(json.utf8).write(to: home.appendingPathComponent(".claude.json"))
     }
 
-    func registrar(candidates: [String], deadline: Duration = .seconds(10)) -> ClaudeCodeRegistrar {
+    func registrar(candidates: [String], deadline: Duration = .seconds(10),
+                   configDir: String? = nil) -> ClaudeCodeRegistrar {
         let env = ["STUB_DIR": folder.path, "HOME": home.path, "PATH": "/usr/bin:/bin",
                    ClientServerEntry.tokenVariable: "chra_test"]
         return ClaudeCodeRegistrar(runner: ProcessRunner(environment: env), home: home.path,
-                                   environment: ["CLAUDE_CONFIG_DIR": home.path], candidates: candidates,
+                                   environment: configDir.map { ["CLAUDE_CONFIG_DIR": $0] } ?? [:], candidates: candidates,
                                    deadline: deadline)
     }
 
@@ -106,11 +112,11 @@ final class ClaudeCodeRegistrarTests {
     func oldOrUnreadableVersionIsTooOld(output: String) async throws {
         if output == "exit1" { try set("version_exit", "1") } else { try set("version", output) }
         #expect(await registrar(candidates: [try stub()]).write(try entry()) == .failed(.claudeTooOld))
-        #expect(!calls.contains { $0.hasPrefix("mcp") })
+        #expect(!calls.contains { $0.first == "mcp" })
     }
 
     @Test("the floor version itself is accepted")
-    func floorVersionIsAccepted() throws {
+    func floorVersionIsAccepted() {
         #expect(ClaudeCodeRegistrar.atLeast([2, 1, 327], ClaudeCodeRegistrar.minimumVersion))
         #expect(!ClaudeCodeRegistrar.atLeast([2, 1, 326], ClaudeCodeRegistrar.minimumVersion))
         #expect(ClaudeCodeRegistrar.atLeast([3, 0, 0], ClaudeCodeRegistrar.minimumVersion))
@@ -119,7 +125,7 @@ final class ClaudeCodeRegistrarTests {
     @Test("adds with the entry on stdin only")
     func addsWithTheEntryOnStdinOnly() async throws {
         #expect(await registrar(candidates: [try stub()]).write(try entry()) == .written)
-        #expect(calls == ["--version", "mcp add-json chronicle - --scope user"])
+        #expect(calls == [["--version"], ["mcp", "add-json", "chronicle", "-", "--scope", "user"]])
         let stdin = try #require(try JSONSerialization.jsonObject(with: Data(read("stdin").utf8)) as? [String: Any])
         #expect((stdin["env"] as? [String: String])?["CHRONICLE_ASSIST_TOKEN"] == "chra_test")
         #expect(!read("calls").contains("chra_test"))
@@ -130,12 +136,12 @@ final class ClaudeCodeRegistrarTests {
     func removesFirstOnlyWhenTheEntryExists() async throws {
         try userEntry(#"{"mcpServers":{"chronicle":{"command":"/x"}}}"#)
         #expect(await registrar(candidates: [try stub()]).write(try entry()) == .written)
-        #expect(calls == ["--version", "mcp remove chronicle --scope user", "mcp add-json chronicle - --scope user"])
+        #expect(calls == [["--version"], ["mcp", "remove", "chronicle", "--scope", "user"], ["mcp", "add-json", "chronicle", "-", "--scope", "user"]])
 
         try FileManager.default.removeItem(at: folder.appendingPathComponent("calls"))
         try userEntry(#"{"projects":{"/p":{"mcpServers":{"chronicle":{"command":"/x"}}}}}"#)
         #expect(await registrar(candidates: [try stub()]).write(try entry()) == .written)
-        #expect(calls == ["--version", "mcp add-json chronicle - --scope user"])
+        #expect(calls == [["--version"], ["mcp", "add-json", "chronicle", "-", "--scope", "user"]])
     }
 
     @Test("a failed add after the remove is entryRemoved")
@@ -157,7 +163,7 @@ final class ClaudeCodeRegistrarTests {
     func failedAddIsCouldNotAdd() async throws {
         try set("add_exit", "1")
         #expect(await registrar(candidates: [try stub()]).write(try entry()) == .failed(.claudeCouldNotAdd))
-        #expect(calls.filter { $0.hasPrefix("mcp add-json") }.count == 1)
+        #expect(calls.filter { $0.starts(with: ["mcp", "add-json"]) }.count == 1)
     }
 
     @Test("a hung add times out")
@@ -173,7 +179,65 @@ final class ClaudeCodeRegistrarTests {
         try set("remove_exit", exit)
         let removed = await registrar(candidates: [try stub()]).removeEntry()
         #expect(exit == "0" ? removed : !removed)
-        #expect(calls == ["mcp remove chronicle --scope user"])
+        #expect(calls == [["mcp", "remove", "chronicle", "--scope", "user"]])
+    }
+
+    @Test("CLAUDE_CONFIG_DIR's config is read, not home's")
+    func configDirIsRead() async throws {
+        let dir = folder.appendingPathComponent("config")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(#"{"mcpServers":{"chronicle":{"command":"/x"}}}"#.utf8).write(to: dir.appendingPathComponent(".claude.json"))
+        #expect(await registrar(candidates: [try stub()], configDir: dir.path).write(try entry()) == .written)
+        #expect(calls == [["--version"], ["mcp", "remove", "chronicle", "--scope", "user"], ["mcp", "add-json", "chronicle", "-", "--scope", "user"]])
+    }
+
+    @Test("an empty CLAUDE_CONFIG_DIR falls back to home")
+    func emptyConfigDirFallsBackToHome() async throws {
+        try userEntry(#"{"mcpServers":{"chronicle":{"command":"/x"}}}"#)
+        #expect(await registrar(candidates: [try stub()], configDir: "").write(try entry()) == .written)
+        #expect(calls == [["--version"], ["mcp", "remove", "chronicle", "--scope", "user"], ["mcp", "add-json", "chronicle", "-", "--scope", "user"]])
+    }
+
+    @Test("a failed remove is couldNotAdd, and no add runs")
+    func failedRemoveIsCouldNotAdd() async throws {
+        try userEntry(#"{"mcpServers":{"chronicle":{"command":"/x"}}}"#)
+        try set("remove_exit", "1")
+        #expect(await registrar(candidates: [try stub()]).write(try entry()) == .failed(.claudeCouldNotAdd))
+        #expect(calls == [["--version"], ["mcp", "remove", "chronicle", "--scope", "user"]])
+    }
+
+    @Test("a hung remove times out, and no add runs")
+    func hungRemoveTimesOut() async throws {
+        try userEntry(#"{"mcpServers":{"chronicle":{"command":"/x"}}}"#)
+        try set("remove_sleep", "1")
+        let r = registrar(candidates: [try stub()], deadline: .seconds(1))
+        #expect(await r.write(try entry()) == .failed(.claudeTimedOut))
+        #expect(calls == [["--version"], ["mcp", "remove", "chronicle", "--scope", "user"]])
+    }
+
+    @Test("a hung version check times out")
+    func hungVersionTimesOut() async throws {
+        try set("version_sleep", "1")
+        let r = registrar(candidates: [try stub()], deadline: .seconds(1))
+        #expect(await r.write(try entry()) == .failed(.claudeTimedOut))
+        #expect(calls == [["--version"]])
+    }
+
+    @Test("a CLI that can't start is not found")
+    func couldNotStartIsNotFound() async throws {
+        let path = try stub()
+        try Data("#!/nonexistent/interpreter\n".utf8).write(to: URL(fileURLWithPath: path))
+        #expect(await registrar(candidates: [path]).write(try entry()) == .failed(.claudeNotFound))
+    }
+
+    @Test("an unreadable config skips the remove on write, and removeEntry still removes")
+    func unreadableConfig() async throws {
+        try userEntry("{ not json")
+        #expect(await registrar(candidates: [try stub()]).write(try entry()) == .written)
+        #expect(calls == [["--version"], ["mcp", "add-json", "chronicle", "-", "--scope", "user"]])
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("calls"))
+        #expect(await registrar(candidates: [try stub()]).removeEntry())
+        #expect(calls == [["mcp", "remove", "chronicle", "--scope", "user"]])
     }
 
     @Test("removeEntry with no user-scope entry is true and runs nothing")
