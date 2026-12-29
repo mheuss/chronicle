@@ -284,7 +284,9 @@ struct AssistantServicesTests {
 
     @Test("a cancelled quit wait returns at once")
     func cancelledFinishQuitReturns() async {
-        let services = services()
+        // A deadline far past the bound below, so only the cancel can end the wait in time, however busy the
+        // main actor is. A run that waited out the deadline would take 30 s.
+        let services = services(quitLimit: .seconds(30))
         _ = await handingOver(services)
         daemon.holdRemove = true
         let clock = ContinuousClock()
@@ -292,7 +294,7 @@ struct AssistantServicesTests {
         let quit = Task { await services.finishQuit() }
         quit.cancel()
         await quit.value
-        #expect(start.duration(to: clock.now) < .seconds(1))
+        #expect(start.duration(to: clock.now) < .seconds(10))
         daemon.releaseRemove()
         #expect(await waitUntil { daemon.removes == [1] })
     }
