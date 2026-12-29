@@ -286,13 +286,14 @@ struct TranscriptDetailView: View {
         .accessibilityLabel("Transcript source")
     }
 
-    /// Resets first. `resumeFollowing()` returns before `show(_:)` when no
-    /// block is left to show.
+    /// Resets first. `resumeFollowing()` returns before `show(_:)` when there
+    /// is no resume target.
     private func switchSource(to choice: SourceChoice) {
+        guard let follow, choice != follow.shown else { return }
         SourceSwitch.reset(keyTarget: &keyTarget, focus: &focus)
-        follow?.choose(choice)
+        follow.choose(choice)
         resumeFollowing()
-        switchScrollPending = follow?.resumeTarget == nil
+        switchScrollPending = follow.resumeTarget == nil
     }
 
     private func syncPlayHead() {
