@@ -24,9 +24,8 @@ Code. Each one writes the new assistant into that app's settings for you.
 settings while it runs. Click Set Up Claude Desktop, then open Claude Desktop.
 Chronicle adds an entry named `chronicle` to the app's server list. It may
 reorder the keys in that settings file. Nothing else in the file changes.
-Use Chronicle from a regular chat or from a Code session on Local. A cloud
-session can't start a program on your Mac, so Claude Desktop shows `chronicle`
-grayed out there.
+Use Chronicle from a regular chat. A cloud Code session can't start a program
+on your Mac, so Claude Desktop shows `chronicle` grayed out there.
 
 **Claude Code.** Click Set Up Claude Code. Chronicle runs Claude Code's own
 `claude mcp add-json` command to add the `chronicle` server for your user. The
@@ -34,7 +33,7 @@ token goes in on standard input, never on the command line. Claude Code starts
 Chronicle's helper only in a folder you have trusted.
 
 **Supported versions.** One-click setup needs Claude Code 2.1.358 or later.
-It was checked with Claude Desktop 2.42304.2. For an older Claude Code, use
+It was checked with Claude Desktop 20.3155.2. For an older Claude Code, use
 Copy Token and the steps below.
 
 **The name `chronicle` is Chronicle's.** Setup replaces any entry with that
