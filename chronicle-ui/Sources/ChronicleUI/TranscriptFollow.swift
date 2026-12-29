@@ -143,6 +143,27 @@ enum BlockLine: Equatable, Sendable {
     case note(String)
 }
 
+/// Which sources' blocks a Transcript window shows.
+enum SourceChoice: Hashable, Sendable {
+    case mic, system, both
+
+    static func opening(_ source: String) -> SourceChoice {
+        switch source {
+        case "mic": .mic
+        case "system": .system
+        default: .both
+        }
+    }
+
+    func includes(_ source: String) -> Bool {
+        switch self {
+        case .both: true
+        case .mic: source == "mic"
+        case .system: source == "system"
+        }
+    }
+}
+
 /// The text blocks of one Transcript window: the stored segments playback has
 /// reached, their text, and which ones sit at the play head.
 @MainActor
@@ -157,6 +178,7 @@ final class TranscriptFollow {
     /// Blocks added at least `loadingDelay` ago. It only matters for those still waiting.
     private(set) var overdue: Set<TranscriptRef> = []
     let hitRef: TranscriptRef
+    private(set) var shown: SourceChoice
 
     @ObservationIgnored private let gate: TextFetchGate
     @ObservationIgnored private let sleep: @MainActor (Duration) async -> Void
@@ -176,6 +198,7 @@ final class TranscriptFollow {
     ) {
         let ref = TranscriptRef(id: hit.id, startTimestampMs: hit.startTimestampMs)
         hitRef = ref
+        shown = .opening(hit.source)
         blocks = [FollowBlock(ref: ref, endMs: hit.endTimestampMs, source: hit.source,
                               answer: FollowBlock.answer(for: hit, ref: ref))]
         known = [ref]
@@ -214,7 +237,13 @@ final class TranscriptFollow {
         if self.isPlaying != isPlaying { self.isPlaying = isPlaying }
     }
 
+    func choose(_ choice: SourceChoice) {
+        shown = choice
+        askForSlot()
+    }
+
     func isVisible(_ block: FollowBlock) -> Bool {
+        guard shown.includes(block.source) else { return false }
         if block.ref == hitRef { return true }
         switch block.answer {
         case .noSpeech: return false
@@ -224,6 +253,16 @@ final class TranscriptFollow {
     }
 
     var visibleBlocks: [FollowBlock] { blocks.filter(isVisible) }
+
+    /// Both always shows the hit. Only Mic or System can leave the list empty.
+    var emptyNote: String? {
+        guard visibleBlocks.isEmpty else { return nil }
+        switch shown {
+        case .mic: return "No Mic text has played yet."
+        case .system: return "No System text has played yet."
+        case .both: return nil
+        }
+    }
 
     /// The visible blocks at the play head, in list order.
     var playing: [TranscriptRef] { visibleBlocks.filter { $0.covers(positionMs) }.map(\.ref) }
@@ -285,10 +324,10 @@ final class TranscriptFollow {
         gate.leave(ObjectIdentifier(self))
     }
 
-    /// The first waiting block at or after the play head, else the nearest
-    /// one before it.
+    /// The first waiting shown block at or after the play head, else the
+    /// nearest one before it.
     private func nextWaiting() -> FollowBlock? {
-        let waiting = blocks.filter { $0.answer == nil }
+        let waiting = blocks.filter { $0.answer == nil && shown.includes($0.source) }
         return waiting.first { $0.endMs > positionMs } ?? waiting.last
     }
 
@@ -330,8 +369,8 @@ final class TranscriptFollow {
         }
     }
 
-    /// A timeout leaves the block waiting. The model asks again at once. The gate's
-    /// count stops that after `TextFetchGate.maxTimeouts`.
+    /// A timeout leaves the block waiting. The model asks again at once if a shown
+    /// block still waits. The gate's count stops that after `TextFetchGate.maxTimeouts`.
     private func finish(_ ref: TranscriptRef, _ result: Result<AudioSegmentDetail?, any Error>) {
         inFlight = nil
         switch result {
@@ -405,9 +444,20 @@ struct FollowFocus: Equatable {
     /// The text took focus by click, so a waiting focus move must not take it away.
     mutating func textClicked() { waiting = false }
 
+    mutating func sourceSwitched() { waiting = false }
+
     private mutating func take() -> Bool {
         defer { waiting = false }
         return waiting
+    }
+}
+
+/// What a source switch resets in a Transcript window before following resumes.
+enum SourceSwitch {
+    /// Clears the key target even when no block is left to scroll to.
+    static func reset(keyTarget: inout TranscriptKey.KeyTarget?, focus: inout FollowFocus) {
+        keyTarget = nil
+        focus.sourceSwitched()
     }
 }
 

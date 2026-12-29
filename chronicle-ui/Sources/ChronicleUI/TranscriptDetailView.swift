@@ -18,6 +18,8 @@ struct TranscriptDetailView: View {
     @State private var metrics = ScrollMetrics()
     /// Where the last animated scroll key is sending the text, while it is on its way.
     @State private var keyTarget: TranscriptKey.KeyTarget?
+    /// A switch found nothing to scroll to yet. While following, the first resume target that loads gets the scroll.
+    @State private var switchScrollPending = false
 
     private struct LoadKey: Hashable {
         let ref: TranscriptRef
@@ -120,6 +122,9 @@ struct TranscriptDetailView: View {
                 "\(label) audio from \(start) to \(end), \(seconds) \(seconds == 1 ? "second" : "seconds")"
             )
             Spacer()
+            if let follow {
+                sourcePicker(follow)
+            }
         }
         .padding(8)
         .background(.thinMaterial)
@@ -130,6 +135,12 @@ struct TranscriptDetailView: View {
         let playing = Set(follow.playing)
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
+                if let note = follow.emptyNote {
+                    Text(note)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                }
                 ForEach(Array(visible.enumerated()), id: \.element.ref) { index, block in
                     FollowBlockRow(
                         block: block,
@@ -160,6 +171,11 @@ struct TranscriptDetailView: View {
         .onChange(of: follow.playing.first) { _, first in
             guard scroll.following, let first else { return }
             show(first)
+        }
+        .onChange(of: follow.resumeTarget) { _, target in
+            guard switchScrollPending, scroll.following, let target else { return }
+            switchScrollPending = false
+            show(target)
         }
         // Before the inset, so the key handler and tap leave "Back to playback" alone.
         .focusable()
@@ -242,9 +258,10 @@ struct TranscriptDetailView: View {
         }
     }
 
-    /// The button, Play and a seek all land here while the button can still
-    /// hold focus.
+    /// The button, Play, a seek and a source switch all land here while the
+    /// button can still hold focus.
     private func resumeFollowing() {
+        switchScrollPending = false
         let preparing = playback?.state == .preparing
         if focus.resumed(backFocused: backFocused, preparing: preparing) { playFocused = true }
         scroll.resume()
@@ -252,6 +269,30 @@ struct TranscriptDetailView: View {
               let target = follow?.resume(positionMs: playback.positionMs, isPlaying: playback.isPlaying)
         else { return }
         show(target)
+    }
+
+    private func sourcePicker(_ follow: TranscriptFollow) -> some View {
+        Picker("Transcript source", selection: Binding(
+            get: { follow.shown },
+            set: { switchSource(to: $0) }
+        )) {
+            Text("Mic").tag(SourceChoice.mic)
+            Text("System").tag(SourceChoice.system)
+            Text("Both").tag(SourceChoice.both)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize()
+    }
+
+    /// Resets first. `resumeFollowing()` returns before `show(_:)` when there
+    /// is no resume target.
+    private func switchSource(to choice: SourceChoice) {
+        guard let follow, choice != follow.shown else { return }
+        SourceSwitch.reset(keyTarget: &keyTarget, focus: &focus)
+        follow.choose(choice)
+        resumeFollowing()
+        switchScrollPending = follow.resumeTarget == nil
     }
 
     private func syncPlayHead() {
