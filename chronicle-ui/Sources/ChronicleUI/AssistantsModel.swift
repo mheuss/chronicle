@@ -205,7 +205,7 @@ final class AssistantsModel {
         await refresh()
     }
 
-    /// Takes Chronicle's entry out of each client `id` owned, one client lock at a time. Remove doesn't wait.
+    /// Takes Chronicle's entry out of each client `id` owned, each under that client's lock. Remove doesn't wait.
     private func startCleanups(for id: Int64) {
         guard let owners else { return }
         for client in AssistantClient.allCases where owners.owner(of: client) == id {
