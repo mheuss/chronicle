@@ -101,11 +101,11 @@ final class AssistantSetup: Identifiable {
     func setUp(_ client: AssistantClient, using writer: any ClientWriter,
                helperPath: String? = bundledHelperPath()) async -> ClientWriteResult {
         guard stage == .handingOver, !handedOver, let handover, !handover.isOperating else { return .failed(.interrupted) }
+        guard !writePending else { return .busy }
         guard let helperPath else {
             lastWriteFailure = .noHelper
             return .failed(.noHelper)
         }
-        guard !writePending else { return .busy }
         writePending = true
         defer { writePending = false }
         lastWriteFailure = nil
@@ -160,7 +160,11 @@ final class AssistantSetup: Identifiable {
                 if isQuitting() { writeUnknown = true; return }
                 cleanupPending = true
                 while handover.isOperating {
-                    do { try await Task.sleep(for: .milliseconds(10)) } catch { cleanupPending = false; return }
+                    do { try await Task.sleep(for: .milliseconds(10)) } catch {
+                        abandonFailed = true
+                        cleanupPending = false
+                        return
+                    }
                 }
                 // A write that landed while the setup was closing still counts as the hand-over.
                 if handedOver { stage = .done; cleanupPending = false; return }

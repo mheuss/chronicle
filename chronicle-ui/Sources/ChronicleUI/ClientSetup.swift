@@ -58,16 +58,17 @@ final class ClientLocks {
     #if DEBUG
     private(set) var resumesForTesting = 0
     func waitingForTesting(_ client: AssistantClient) -> Int { waiters[client]?.count ?? 0 }
+    var isHeldForTesting: Set<AssistantClient> { held }
     #endif
 
     /// Runs `body` while holding `client`'s lock. Nil means the task was cancelled while waiting.
     func with<T>(_ client: AssistantClient, _ body: () async -> T) async -> T? {
         guard await acquire(client) else { return nil }
         defer { release(client) }
+        // A waiter cancelled after the lock was handed to it gives the lock straight back.
+        if Task.isCancelled { return nil }
         return await body()
     }
-
-    var isHeldForTesting: Set<AssistantClient> { held }
 
     private func acquire(_ client: AssistantClient) async -> Bool {
         if !held.contains(client) {

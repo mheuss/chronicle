@@ -411,6 +411,24 @@ struct AssistantSetupTests {
         #expect(await up.value == .written)
     }
 
+    @Test("abandon during the lock wait removes at once, and the queued write never runs")
+    func abandonDuringTheLockWaitRemoves() async {
+        let locks = ClientLocks()
+        let s = await handingOver(owners: FakeOwnerStore(), locks: locks)
+        let release = Flag()
+        let holder = holdLock(locks, .claudeDesktop, until: release)
+        #expect(await waitUntil { locks.isHeldForTesting.contains(.claudeDesktop) })
+        let writer = FakeWriter()
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { s.writePending })
+        await s.abandon()
+        #expect(daemon.removes == [1])
+        release.value = true
+        _ = await holder.value
+        #expect(await up.value == .failed(.interrupted))
+        #expect(writer.entries.isEmpty)
+    }
+
     // MARK: - Client locks
 
     @MainActor
@@ -466,6 +484,30 @@ struct AssistantSetupTests {
         #expect(ran.lines == ["third"])
         #expect(locks.isHeldForTesting.isEmpty)
         #expect(locks.resumesForTesting == 2)
+    }
+
+    @MainActor
+    final class TaskBox { var task: Task<Int?, Never>? }
+
+    @Test("a waiter cancelled just before the release never runs")
+    func aWaiterCancelledAtReleaseNeverRuns() async {
+        let locks = ClientLocks()
+        let release = Flag()
+        let ran = Flag()
+        let box = TaskBox()
+        let first = Task { await locks.with(.claudeDesktop) { () async -> Int in
+            while !release.value { try? await Task.sleep(for: .milliseconds(5)) }
+            box.task?.cancel()
+            return 0
+        } }
+        #expect(await waitUntil { locks.isHeldForTesting.contains(.claudeDesktop) })
+        box.task = Task { await locks.with(.claudeDesktop) { () async -> Int in ran.value = true; return 2 } }
+        #expect(await waitUntil { locks.waitingForTesting(.claudeDesktop) == 1 })
+        release.value = true
+        _ = await first.value
+        #expect(await box.task?.value == nil)
+        #expect(!ran.value)
+        #expect(await waitUntil { locks.isHeldForTesting.isEmpty })
     }
 
     @Test("each waiter resumes once")
