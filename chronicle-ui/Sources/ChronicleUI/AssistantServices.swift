@@ -19,8 +19,8 @@ final class AssistantServices {
     private(set) var closeSheetRequests = 0
     /// Earlier setups that were still cleaning up when a new one started.
     @ObservationIgnored private var pending: [AssistantSetup] = []
-    /// Unfinished setups with a write running when the quit began. A called-off quit records the owner of
-    /// each one whose write landed, at any stage.
+    /// Unfinished setups with a write running when the quit began. A called-off quit records each landed
+    /// write's owner, at any stage, unless the client already has one.
     @ObservationIgnored private var quitWrites: [AssistantSetup] = []
     @ObservationIgnored private let quitLimit: Duration
     /// Set by `beginQuit()`, once per quit. The sheet wait and the clean-up wait both end here.
