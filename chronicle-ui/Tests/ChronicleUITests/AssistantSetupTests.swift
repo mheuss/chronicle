@@ -282,6 +282,40 @@ struct AssistantSetupTests {
         #expect(writer.entries.first?.command == Self.helper)
     }
 
+    @Test("a write that landed during a quit that was called off records its owner")
+    func aWriteDuringACalledOffQuitRecordsItsOwner() async {
+        let owners = FakeOwnerStore()
+        let quitting = Flag()
+        let s = await handingOver(owners: owners, quitting: quitting)
+        let writer = FakeWriter()
+        writer.hold = true
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        quitting.value = true
+        writer.release()
+        #expect(await up.value == .written)
+        #expect(owners.owner(of: .claudeDesktop) == nil)
+        s.quitCalledOff()
+        #expect(owners.owner(of: .claudeDesktop) == 1)
+    }
+
+    @Test("a called-off quit leaves a newer owner of that client alone")
+    func aCalledOffQuitLeavesANewerOwner() async {
+        let owners = FakeOwnerStore()
+        let quitting = Flag()
+        let s = await handingOver(owners: owners, quitting: quitting)
+        let writer = FakeWriter()
+        writer.hold = true
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        quitting.value = true
+        writer.release()
+        #expect(await up.value == .written)
+        owners.owners[.claudeDesktop] = 7
+        s.quitCalledOff()
+        #expect(owners.owner(of: .claudeDesktop) == 7)
+    }
+
     @Test("a failed setUp keeps the token and Cancel Setup")
     func setUpFailureKeepsCancelSetup() async {
         let s = await handingOver(owners: FakeOwnerStore())
