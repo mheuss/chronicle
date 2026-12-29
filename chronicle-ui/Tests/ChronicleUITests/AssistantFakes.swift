@@ -136,4 +136,62 @@ func info(id: Int64, name: String = "Claude", limits: AssistantLimits = .default
     AssistantInfo(id: id, name: name, limits: limits, addedAtMs: 0,
                   lastUsedAtMs: lastUsed, expiresAtMs: 1_000, expired: expired)
 }
+
+/// A flag an observation callback can set from any thread.
+nonisolated final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var set_ = false
+    var value: Bool { lock.withLock { set_ } }
+    func set() { lock.withLock { set_ = true } }
+}
+
+@MainActor
+final class FakeOwnerStore: ClientOwnerStore {
+    var owners: [AssistantClient: Int64] = [:]
+    func owner(of client: AssistantClient) -> Int64? { owners[client] }
+    func setOwner(_ id: Int64, for client: AssistantClient) { owners[client] = id }
+    func clearOwner(of client: AssistantClient) { owners[client] = nil }
+}
+
+@MainActor
+final class FakeWriter: ClientWriter {
+    let client: AssistantClient
+    var results: [ClientWriteResult] = [.written]
+    var hold = false
+    private(set) var entries: [ClientServerEntry] = []
+    private(set) var removes = 0
+    /// "write" and "remove", in the order they started.
+    private(set) var events: [String] = []
+    var removeSucceeds = true
+    var holdRemove = false
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var removeWaiter: CheckedContinuation<Void, Never>?
+    var isHolding: Bool { waiter != nil }
+    var isHoldingRemove: Bool { removeWaiter != nil }
+    init(_ client: AssistantClient = .claudeDesktop) { self.client = client }
+    func write(_ entry: ClientServerEntry) async -> ClientWriteResult {
+        entries.append(entry)
+        events.append("write")
+        if hold { await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in waiter = c } }
+        return results.isEmpty ? .written : results.removeFirst()
+    }
+    func release() { waiter?.resume(); waiter = nil }
+    func releaseRemove() { removeWaiter?.resume(); removeWaiter = nil }
+    func removeEntry() async -> Bool {
+        removes += 1
+        events.append("remove")
+        if holdRemove { await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in removeWaiter = c } }
+        return removeSucceeds
+    }
+}
+
+@MainActor
+final class FakeStatus: ClientStatusReading {
+    var states: [AssistantClient: ClientEntryState] = [:]
+    private(set) var calls: [Set<AssistantClient>] = []
+    func states(for clients: Set<AssistantClient>) async -> [AssistantClient: ClientEntryState] {
+        calls.append(clients)
+        return states.filter { clients.contains($0.key) }
+    }
+}
 #endif

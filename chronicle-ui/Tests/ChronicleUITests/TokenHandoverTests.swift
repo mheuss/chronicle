@@ -57,14 +57,6 @@ struct TokenHandoverTests {
         handover = TokenHandover(id: 7, token: try testToken(), daemon: daemon)
     }
 
-    @Test("take gives the token once")
-    func takeGivesTheTokenOnce() throws {
-        let token = try #require(handover.take())
-        #expect(token.withSecret { $0 } == "chra_test")
-        #expect(handover.take() == nil)
-        #expect(handover.handedOver)
-    }
-
     @Test("copy writes the token with both markers, on this Mac only")
     func copyWritesWithBothMarkersOnThisMacOnly() {
         #expect(handover.copy(using: clearer))
@@ -72,7 +64,6 @@ struct TokenHandoverTests {
         #expect(pasteboard.written.first?.0 == "chra_test")
         #expect(pasteboard.written.first?.1 == ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"])
         #expect(handover.handedOver)
-        #expect(handover.take() == nil)
     }
 
     @Test("a failed write keeps the token")
@@ -81,7 +72,8 @@ struct TokenHandoverTests {
         #expect(!handover.copy(using: clearer))
         #expect(!handover.handedOver)
         #expect(!clearer.hasTimerForTesting)
-        #expect(handover.take() != nil)
+        pasteboard.writeSucceeds = true
+        #expect(handover.copy(using: clearer))
     }
 
     @Test("a copy starts one 60-second clear timer")
@@ -183,7 +175,7 @@ struct TokenHandoverTests {
         #expect(await handover.abandon())
         #expect(await handover.abandon())
         #expect(daemon.removes == [7])
-        #expect(handover.take() == nil)
+        #expect(!handover.copy(using: clearer))
     }
 
     @Test("abandon after a hand-over sends nothing")
@@ -199,6 +191,101 @@ struct TokenHandoverTests {
         #expect(!(await handover.abandon()))
         #expect(!(await handover.abandon()))
         #expect(daemon.removes.count == 1)
+    }
+
+    @Test("use hands over only on written")
+    func useHandsOverOnlyOnWritten() async {
+        let writer = FakeWriter()
+        #expect(await handover.use(command: "/A/chronicle-mcp") { await writer.write($0) } == .written)
+        #expect(handover.handedOver)
+        #expect(await handover.use(command: "/A/chronicle-mcp") { await writer.write($0) } == .failed(.interrupted))
+        #expect(writer.entries.count == 1)
+    }
+
+    @Test("a failed use keeps the token")
+    func failedUseKeepsTheToken() async {
+        let writer = FakeWriter()
+        writer.results = [.failed(.saveFailed), .written]
+        #expect(await handover.use(command: "/A/chronicle-mcp") { await writer.write($0) } == .failed(.saveFailed))
+        #expect(!handover.handedOver)
+        #expect(await handover.use(command: "/A/chronicle-mcp") { await writer.write($0) } == .written)
+        #expect(handover.handedOver)
+    }
+
+    @Test("a second use while writing is busy")
+    func secondUseWhileWritingIsBusy() async {
+        let writer = FakeWriter()
+        writer.hold = true
+        let handover = self.handover
+        let first = Task { await handover.use(command: "/A/chronicle-mcp") { await writer.write($0) } }
+        #expect(await waitUntil { writer.isHolding })
+        #expect(await handover.use(command: "/A/chronicle-mcp") { await writer.write($0) } == .busy)
+        #expect(writer.entries.count == 1)
+        writer.release()
+        #expect(await first.value == .written)
+    }
+
+    @Test("copy while writing is refused")
+    func copyWhileWritingIsRefused() async {
+        let writer = FakeWriter()
+        writer.hold = true
+        let handover = self.handover
+        let first = Task { await handover.use(command: "/A/chronicle-mcp") { await writer.write($0) } }
+        #expect(await waitUntil { writer.isHolding })
+        #expect(!handover.copy(using: clearer))
+        #expect(pasteboard.written.isEmpty)
+        writer.release()
+        _ = await first.value
+        #expect(handover.handedOver)
+    }
+
+    @Test("a late completion hands over once")
+    func lateCompletionHandsOverOnce() async {
+        let writer = FakeWriter()
+        writer.hold = true
+        let handover = self.handover
+        let first = Task { await handover.use(command: "/A/chronicle-mcp") { await writer.write($0) } }
+        #expect(await waitUntil { writer.isHolding })
+        #expect(await handover.abandon())
+        writer.release()
+        _ = await first.value
+        #expect(handover.handedOver)
+        #expect(daemon.removes.isEmpty)
+        #expect(!handover.copy(using: clearer))
+    }
+
+    @Test("an abandon during a write does nothing, and a later one still removes")
+    func abandonDuringAWriteThenALaterAbandonRemoves() async {
+        let writer = FakeWriter()
+        writer.hold = true
+        writer.results = [.failed(.saveFailed)]
+        let handover = self.handover
+        let first = Task { await handover.use(command: "/A/chronicle-mcp") { await writer.write($0) } }
+        #expect(await waitUntil { writer.isHolding })
+        #expect(await handover.abandon())
+        #expect(daemon.removes.isEmpty)
+        writer.release()
+        _ = await first.value
+        #expect(await handover.abandon())
+        #expect(daemon.removes == [7])
+    }
+
+    @Test("an entry never prints its token")
+    func entryHidesTheToken() throws {
+        let entry = ClientServerEntry(command: "/A/chronicle-mcp", token: try testToken())
+        #expect(!String(describing: entry).contains("chra_test"))
+        #expect(!String(reflecting: entry).contains("chra_test"))
+        #expect(Mirror(reflecting: entry).children.count == 0)
+    }
+
+    @Test("an entry's stdin JSON carries the token")
+    func entryStdinCarriesTheToken() throws {
+        let entry = ClientServerEntry(command: "/A/chronicle-mcp", token: try testToken())
+        let object = try #require(try JSONSerialization.jsonObject(with: entry.secretStdinJSON()) as? [String: Any])
+        #expect(object["type"] as? String == "stdio")
+        #expect(object["command"] as? String == "/A/chronicle-mcp")
+        #expect((object["args"] as? [String]) == [])
+        #expect((object["env"] as? [String: String])?["CHRONICLE_ASSIST_TOKEN"] == "chra_test")
     }
 }
 

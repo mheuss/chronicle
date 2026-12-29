@@ -47,8 +47,15 @@
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureListingWindow.swift
 - chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift
+- chronicle-ui/Sources/ChronicleUI/ClaudeCodeRegistrar.swift
+- chronicle-ui/Sources/ChronicleUI/ClientConfigFiles.swift
+- chronicle-ui/Sources/ChronicleUI/ClientSetup.swift
+- chronicle-ui/Sources/ChronicleUI/ClientSetupRecord.swift
+- chronicle-ui/Sources/ChronicleUI/ClientSetupStatus.swift
 - chronicle-ui/Sources/ChronicleUI/ClipboardClearer.swift
 - chronicle-ui/Sources/ChronicleUI/ConnectedDisplays.swift
+- chronicle-ui/Sources/ChronicleUI/DesktopConfigMerge.swift
+- chronicle-ui/Sources/ChronicleUI/DesktopConfigWriter.swift
 - chronicle-ui/Sources/ChronicleUI/DisplayChoice.swift
 - chronicle-ui/Sources/ChronicleUI/FrameList.swift
 - chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
@@ -76,6 +83,7 @@
 - chronicle-ui/Sources/ChronicleUI/PipelineLoss.swift
 - chronicle-ui/Sources/ChronicleUI/PlaybackController.swift
 - chronicle-ui/Sources/ChronicleUI/PlayerBar.swift
+- chronicle-ui/Sources/ChronicleUI/ProcessRunner.swift
 - chronicle-ui/Sources/ChronicleUI/ResultRow.swift
 - chronicle-ui/Sources/ChronicleUI/RetentionCopy.swift
 - chronicle-ui/Sources/ChronicleUI/RetentionModel.swift

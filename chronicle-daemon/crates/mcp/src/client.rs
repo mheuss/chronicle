@@ -172,7 +172,7 @@ mod tests {
             filter: SearchFilter::All,
             limit: 20,
             offset,
-            max_tokens: Some(5_000),
+            max_tokens: Some(crate::render::MAX_TOKENS),
         })
     }
 
@@ -204,7 +204,7 @@ mod tests {
         let sent = fake.requests();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["type"], "search");
-        assert_eq!(sent[0]["max_tokens"], 5000);
+        assert_eq!(sent[0]["max_tokens"], crate::render::MAX_TOKENS);
     }
 
     #[test]

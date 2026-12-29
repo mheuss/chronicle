@@ -10,7 +10,7 @@ enum AssistantGuards {
     static let newFiles = [
         "AssistantWire.swift", "AssistantsCopy.swift", "ApprovalGate.swift", "TokenHandover.swift",
         "ClipboardClearer.swift", "AssistantSetup.swift", "AssistantServices.swift",
-        "AssistantsModel.swift", "AssistantSign.swift", "AssistantsTab.swift",
+        "AssistantsModel.swift", "AssistantSign.swift", "AssistantsTab.swift", "ClientSetup.swift", "DesktopConfigMerge.swift", "ClientConfigFiles.swift", "DesktopConfigWriter.swift", "ProcessRunner.swift", "ClaudeCodeRegistrar.swift", "ClientSetupRecord.swift", "ClientSetupStatus.swift",
     ]
 
     static let refusedPlistKeys = [
@@ -99,15 +99,6 @@ enum AssistantGuards {
 struct AssistantGuardTests {
     typealias G = AssistantGuards
 
-    /// Each `.take()` and `takeToken(` call in `text`. In `LookbackWindow.swift` only, its one
-    /// `requests.take()` is not counted.
-    static func tokenTakes(_ text: String, file: String = "") -> [String] {
-        let cleaned = file == "LookbackWindow.swift" ? text.replacingOccurrences(of: "requests.take()", with: "") : text
-        let regex = try! NSRegularExpression(pattern: #"\.take\(\)|takeToken\("#)
-        let range = NSRange(cleaned.startIndex..., in: cleaned)
-        return regex.matches(in: cleaned, range: range).compactMap { Range($0.range, in: cleaned).map { String(cleaned[$0]) } }
-    }
-
     private static func allFiles() throws -> [String: String] {
         var files: [String: String] = [:]
         for name in try G.allSwiftFiles() { files[name] = try G.text(name) }
@@ -131,16 +122,12 @@ struct AssistantGuardTests {
         }
         #expect(G.callersOutside(["A.swift"], needle: "AssistantSetup(",
                                  files: ["B.swift": "AssistantSetup(gate: g, clearer: c)"]) == ["B.swift"])
-        #expect(Self.tokenTakes("guard let target = requests.take() else { return }", file: "LookbackWindow.swift").isEmpty)
-        #expect(!Self.tokenTakes("let t = requests.take()", file: "Other.swift").isEmpty)
         #expect(G.matches(G.openDelegatePattern, in: "func application(_: NSApplication, open urls: [URL])"))
         #expect(G.matches(G.openDelegatePattern, in: "func application(_ a: AppKit.NSApplication, open urls: [URL])"))
         #expect(!G.hits(G.defaultsReads, in: "@SwiftUI.AppStorage(\"x\") var x = 1").isEmpty)
         #expect(!G.hits(G.approvedRequests, in: "try await connection.assistantRenew(id: 1)").isEmpty)
         #expect(!G.gatedWhole("#if CHRONICLE_ASSISTANTS\nlet x = 1\n#else\nlet x = 2\n#endif\n"))
         #expect(!G.gatedWhole("#if CHRONICLE_ASSISTANTS\nlet x = 1\n#endif\nlet y = 2\n#if X\n#endif\n"))
-        #expect(!Self.tokenTakes("let t = services.setup?.handover?.take()").isEmpty)
-        #expect(!Self.tokenTakes("let t = setup.takeToken()").isEmpty)
         #expect(G.refusedKeys(in: ["CFBundleURLTypes": [Any](), "CFBundleName": "x"]) == ["CFBundleURLTypes"])
         #expect(G.callersOutside(G.tokenHolders, needle: "AssistantToken",
                                  files: ["V.swift": "let t: AssistantToken? = nil"]) == ["V.swift"])
@@ -182,7 +169,9 @@ struct AssistantGuardTests {
     func approvalPathReadsNoDefaults() throws {
         for name in ["ApprovalGate.swift", "AssistantSetup.swift", "AssistantServices.swift", "AssistantsTab.swift",
                      "TokenHandover.swift", "ClipboardClearer.swift", "AssistantsCopy.swift", "AssistantWire.swift",
-                     "DaemonConnection.swift", "AssistantsModel.swift", "ChronicleApp.swift"] {
+                     "DaemonConnection.swift", "AssistantsModel.swift", "ChronicleApp.swift",
+                     "ClientSetup.swift", "DesktopConfigMerge.swift", "ClientConfigFiles.swift",
+                     "DesktopConfigWriter.swift", "ProcessRunner.swift", "ClaudeCodeRegistrar.swift"] {
             #expect(G.hits(G.defaultsReads, in: try G.text(name)).isEmpty, "\(name)")
         }
     }
@@ -242,23 +231,44 @@ struct AssistantGuardTests {
         }
     }
 
-    @Test("only the setup takes the token")
-    func onlyTheSetupTakesTheToken() throws {
-        let files = try Self.allFiles()
-        #expect(G.callersOutside(["AssistantSetup.swift"], needle: "takeToken(", files: files) == [])
-        for (name, text) in files where name != "AssistantSetup.swift" && name != "TokenHandover.swift" {
-            #expect(Self.tokenTakes(text, file: name).isEmpty, "\(name)")
+    @Test("only the setup record touches defaults among the client files")
+    func onlyTheRecordTouchesDefaults() throws {
+        for name in ["ClientSetup.swift", "ClientConfigFiles.swift", "DesktopConfigMerge.swift", "DesktopConfigWriter.swift",
+                     "ProcessRunner.swift", "ClaudeCodeRegistrar.swift", "ClientSetupStatus.swift"] {
+            #expect(G.hits(G.defaultsReads, in: try G.text(name)).isEmpty, "\(name)")
         }
-        let lookback = try #require(files["LookbackWindow.swift"])
-        #expect(lookback.components(separatedBy: "requests.take()").count == 2)
-        // Anchors: the scans still name the real calls.
-        let setup = try #require(files["AssistantSetup.swift"])
-        #expect(setup.contains("func takeToken("))
-        #expect(setup.contains("handover?.take()"))
+        #expect(try G.text("ClientSetupRecord.swift").contains("UserDefaults"))
+        #expect(try G.text("ChronicleApp.swift").contains("owners: DefaultsClientOwnerStore()"))
+        #expect(try G.text("AssistantsTab.swift").contains("locks: services.locks"))
+        #expect(try G.text("AssistantsTab.swift").contains("cleanupMessage(model.cleanupFailure)"))
     }
 
-    @Test("only the clearer reads the secret")
-    func onlyTheClearerReadsTheSecret() throws {
+    @Test("the registrar passes the entry only on stdin")
+    func registrarPassesTheEntryOnlyOnStdin() throws {
+        let text = try G.text("ClaudeCodeRegistrar.swift")
+        #expect(text.contains("stdin: entry.secretStdinJSON()"))
+        #expect(!text.contains("arguments: [entry"))
+        #expect(try G.text("ProcessRunner.swift").contains("for name in Self.strippedVariables { env[name] = nil }"))
+    }
+
+    @Test("only the two writers read a server entry's secret")
+    func onlyTheWritersReadTheEntrysSecret() throws {
+        let files = try Self.allFiles()
+        for needle in ["secretJSONObject(", "secretStdinJSON("] {
+            let callers = G.callersOutside(["AssistantWire.swift", "DesktopConfigMerge.swift", "ClaudeCodeRegistrar.swift"],
+                                           needle: needle, files: files)
+            #expect(callers == [], "\(needle)")
+        }
+        #expect(G.callersOutside(["AssistantWire.swift", "TokenHandover.swift"], needle: "ClientServerEntry(", files: files) == [])
+        #expect(G.callersOutside(["AssistantSetup.swift", "TokenHandover.swift"], needle: ".use(command:", files: files) == [])
+        #expect(try #require(files["AssistantWire.swift"]).contains("func secretJSONObject("))
+        #expect(try #require(files["AssistantWire.swift"]).contains("func secretStdinJSON("))
+        #expect(try #require(files["TokenHandover.swift"]).contains("func use(command:"))
+        #expect(try #require(files["AssistantSetup.swift"]).contains(".use(command:"))
+    }
+
+    @Test("only the clearer and the server entry read the secret")
+    func onlyTheClearerAndEntryReadTheSecret() throws {
         let files = try Self.allFiles()
         #expect(G.callersOutside(["AssistantWire.swift", "ClipboardClearer.swift"], needle: "withSecret", files: files) == [])
         #expect(try #require(files["ClipboardClearer.swift"]).contains("withSecret"))

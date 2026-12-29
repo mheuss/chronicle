@@ -116,6 +116,41 @@ enum AssistantsCopy {
     static let handover = "It can be handed over only once."
     static let copied = "Copied. It clears from the clipboard in 1 minute."
     static let copyFailed = "Couldn't copy the token. Try again."
+    static let guideURL = URL(string: "https://github.com/mheuss/chronicle/blob/main/docs/guides/assistants.md")!
+    static let byHandNote = "Other assistants can be set up by hand."
+    static let desktopDone = "Open Claude Desktop to start using Chronicle."
+    static let codeDone = "Claude Code can now use Chronicle in a folder you trust."
+
+    static func setUpAgainTitle(name: String) -> String { "Set up \(name) again?" }
+
+    static func setUpAgainConfirm(name: String) -> String {
+        "Chronicle removes \(name) first, with its Claude Desktop and Claude Code settings. Then it opens Add with the same name and limits."
+    }
+
+    static func cleanupFailed(_ client: AssistantClient) -> String {
+        client == .claudeDesktop
+            ? "Chronicle was removed. Claude Desktop may still list it. Quit Claude Desktop. Then delete the chronicle entry from its settings file by hand."
+            : "Chronicle was removed. Claude Code may still list it. Run claude mcp remove chronicle --scope user."
+    }
+
+    static func message(for failure: ClientWriteFailure) -> String {
+        switch failure {
+        case .desktopRunning: "Quit Claude Desktop, then click Set Up Claude Desktop again."
+        case .desktopNotFound: "Claude Desktop's settings folder wasn't found. Open Claude Desktop once, quit it, then try again."
+        case .fileIsLink, .fileNotRegular: "Claude Desktop's settings file is a link or not a plain file. Chronicle left it alone. Add the server by hand."
+        case .fileUnreadable: "Claude Desktop's settings file couldn't be read. Chronicle left it alone. Add the server by hand with Copy Token and the guide."
+        case .fileTooLarge: "Claude Desktop's settings file is too large for Chronicle to change. Chronicle left it alone. Add the server by hand with Copy Token and the guide."
+        case .serversNotObject: "Chronicle can't change Claude Desktop's server list in its current form. It left the list alone. Add the server by hand with Copy Token and the guide."
+        case .saveFailed: "Chronicle couldn't save Claude Desktop's settings. Try again, or set it up by hand with Copy Token and the guide."
+        case .noHelper: "This Chronicle build has no assistant helper. Use Copy Token and the guide, or install a full Chronicle build."
+        case .claudeNotFound: "Claude Code wasn't found. Set it up by hand with Copy Token and the guide."
+        case .claudeTooOld: "This Claude Code is too old. Update it, or set it up by hand with Copy Token and the guide."
+        case .claudeTimedOut: "Claude Code didn't answer in time. Try again."
+        case .claudeCouldNotAdd: "Claude Code couldn't add Chronicle. Try again, or set it up by hand with Copy Token and the guide."
+        case .claudeEntryRemoved: "Chronicle's old Claude Code settings were removed, and adding the new ones failed. Click Set Up Claude Code again, or use Copy Token and the guide."
+        case .interrupted: "The setup ended before it finished. Try again."
+        }
+    }
 
     static func rangeText(fromMs: Int64?, toMs: Int64?, dateText: (Int64) -> String) -> String? {
         guard let fromMs, let toMs else { return nil }
@@ -123,6 +158,7 @@ enum AssistantsCopy {
     }
 
     static func added(name: String) -> String { "\(name) was added. Hand its token over now. \(handover)" }
+    static func addedAndSetUp(name: String) -> String { "\(name) was added." }
 
     static func message(for failure: AssistantFailure) -> String {
         switch failure {

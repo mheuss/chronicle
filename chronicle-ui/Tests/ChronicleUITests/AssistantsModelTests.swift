@@ -63,17 +63,15 @@ struct AssistantsModelTests {
         daemon.list = [info(id: 3)]
         await model.refresh()
         daemon.list = []
-        await model.remove(3)
+        #expect(await model.remove(3) == nil)
         #expect(daemon.removes == [3])
         #expect(model.assistants.isEmpty)
-        #expect(model.removeFailure == nil)
     }
 
     @Test("a failed remove says why")
     func failedRemoveSaysWhy() async {
         daemon.removeError = IPCError.daemonError("x", code: .unknownAssistant)
-        await model.remove(3)
-        #expect(model.removeFailure == .daemon(.unknownAssistant))
+        #expect(await model.remove(3) == .daemon(.unknownAssistant))
     }
 
     @Test("socket states, case by case")
@@ -324,6 +322,303 @@ struct AssistantsModelTests {
         let text = try String(contentsOf: file, encoding: .utf8)
         #expect(!text.isEmpty)
         #expect(!text.contains("assistantChange("))
+    }
+    // MARK: - Client ownership (CHR-265)
+
+    static let helper = "/A/chronicle-mcp"
+
+    private func ownedModel(owners: FakeOwnerStore, status: FakeStatus = FakeStatus(),
+                            cleanups: [AssistantClient: any ClientWriter] = [:],
+                            locks: ClientLocks = ClientLocks()) -> AssistantsModel {
+        AssistantsModel(daemon: daemon, dateText: { "d\($0)" }, owners: owners, status: status,
+                        cleanups: cleanups, locks: locks)
+    }
+
+    private func setup(owners: FakeOwnerStore, locks: ClientLocks = ClientLocks()) -> AssistantSetup {
+        let clearer = ClipboardClearer(pasteboard: FakePasteboard(), sleep: { _ in })
+        return AssistantSetup(gate: ApprovalGate(daemon: daemon, approver: FakeApprover()), clearer: clearer,
+                              owners: owners, locks: locks)
+    }
+
+    private func row(_ id: Int64, clients: [AssistantClient: ClientEntryState] = [:]) -> AssistantsModel.Row {
+        AssistantsModel.Row(id: id, name: "A\(id)", limits: .defaults, lastUse: "", approval: "",
+                            showsRenew: false, clients: clients)
+    }
+
+    @Test("an owner moving to another row redraws the rows, even when the states stay the same")
+    func anOwnerMoveRedrawsTheRows() async {
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeCode] = 1
+        let status = FakeStatus()
+        status.states = [.claudeCode: .setUp]
+        daemon.list = [info(id: 1), info(id: 2)]
+        let m = ownedModel(owners: owners, status: status)
+        await m.refresh()
+        owners.owners[.claudeCode] = 2
+        let redrawn = Flag()
+        withObservationTracking { _ = m.rows } onChange: { redrawn.set() }
+        await m.loadClientStates()
+        #expect(redrawn.value)
+        #expect(m.rows[0].clients.isEmpty)
+        #expect(m.rows[1].clients == [.claudeCode: .setUp])
+    }
+
+    @Test("rows show their client's state")
+    func rowsShowTheirClientState() async {
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeDesktop] = 1
+        let status = FakeStatus()
+        status.states = [.claudeDesktop: .missing]
+        daemon.list = [info(id: 1), info(id: 2)]
+        let m = ownedModel(owners: owners, status: status)
+        await m.refresh()
+        #expect(m.rows[0].clients == [.claudeDesktop: .missing])
+        #expect(m.rows[1].clients.isEmpty)
+    }
+
+    @Test("Set Up Again shows only for a missing entry")
+    func setUpAgainOnlyWhenMissing() {
+        #expect(row(1, clients: [.claudeDesktop: .missing]).showsSetUpAgain)
+        #expect(!row(1, clients: [.claudeDesktop: .setUp]).showsSetUpAgain)
+        #expect(!row(1, clients: [.claudeDesktop: .unknown]).showsSetUpAgain)
+    }
+
+    @Test("refresh reads status once")
+    func refreshReadsStatusOnce() async {
+        let owners = FakeOwnerStore()
+        owners.owners = [.claudeDesktop: 1, .claudeCode: 2]
+        let status = FakeStatus()
+        daemon.list = [info(id: 1), info(id: 2)]
+        let m = ownedModel(owners: owners, status: status)
+        await m.refresh()
+        #expect(status.calls == [[.claudeDesktop, .claudeCode]])
+    }
+
+    @Test("Remove cleans up the client the assistant owns")
+    func removeCleansTheOwnedClient() async {
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeDesktop] = 1
+        let writer = FakeWriter()
+        writer.holdRemove = true
+        daemon.list = [info(id: 1)]
+        let status = FakeStatus()
+        let m = ownedModel(owners: owners, status: status, cleanups: [.claudeDesktop: writer])
+        await m.remove(1)
+        #expect(await waitUntil { writer.isHoldingRemove })
+        // The refresh reads once. The cleanup's reload waits for the cleanup.
+        #expect(status.calls.count == 1)
+        writer.releaseRemove()
+        await m.waitForCleanupsForTesting()
+        #expect(writer.removes == 1)
+        #expect(owners.owner(of: .claudeDesktop) == nil)
+        #expect(status.calls.count == 2)
+        #expect(status.calls.last == [])
+        #expect(m.cleanupTaskCountForTesting == 0)
+    }
+
+    @Test("a cleanup waiting behind a newer setup leaves the newer entry alone")
+    func aCleanupWaitingBehindANewSetupLeavesItAlone() async {
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeDesktop] = 1
+        let locks = ClientLocks()
+        let writer = FakeWriter()
+        writer.hold = true
+        daemon.nextId = 5
+        let s = setup(owners: owners, locks: locks)
+        await s.add(name: "Claude", limits: .defaults)
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        let m = ownedModel(owners: owners, cleanups: [.claudeDesktop: writer], locks: locks)
+        await m.remove(1)
+        #expect(await waitUntil { locks.waitingForTesting(.claudeDesktop) == 1 })
+        writer.release()
+        #expect(await up.value == .written)
+        await m.waitForCleanupsForTesting()
+        #expect(writer.removes == 0)
+        #expect(owners.owner(of: .claudeDesktop) == 5)
+        #expect(writer.events == ["write"])
+    }
+
+    @Test("Remove during that assistant's running write cleans up after the write records it")
+    func removeDuringItsOwnWriteCleansUpAfterIt() async {
+        let owners = FakeOwnerStore()
+        let locks = ClientLocks()
+        let writer = FakeWriter()
+        writer.hold = true
+        daemon.nextId = 5
+        let s = setup(owners: owners, locks: locks)
+        await s.add(name: "Claude", limits: .defaults)
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        let m = ownedModel(owners: owners, cleanups: [.claudeDesktop: writer], locks: locks)
+        await m.remove(5)
+        #expect(await waitUntil { locks.waitingForTesting(.claudeDesktop) == 1 })
+        writer.release()
+        #expect(await up.value == .written)
+        await m.waitForCleanupsForTesting()
+        #expect(writer.events == ["write", "remove"])
+        #expect(owners.owner(of: .claudeDesktop) == nil)
+    }
+
+    @Test("Remove doesn't wait for the client cleanup")
+    func removeDoesNotWaitForCleanup() async {
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeDesktop] = 1
+        let writer = FakeWriter()
+        writer.holdRemove = true
+        let m = ownedModel(owners: owners, cleanups: [.claudeDesktop: writer])
+        await m.remove(1)
+        #expect(await waitUntil { writer.isHoldingRemove })
+        writer.releaseRemove()
+        await m.waitForCleanupsForTesting()
+        #expect(writer.removes == 1)
+    }
+
+    @Test("a new setup waits for an old cleanup of the same client")
+    func aNewSetupWaitsForAnOldCleanup() async {
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeDesktop] = 1
+        let locks = ClientLocks()
+        let writer = FakeWriter()
+        writer.holdRemove = true
+        let m = ownedModel(owners: owners, cleanups: [.claudeDesktop: writer], locks: locks)
+        await m.remove(1)
+        #expect(await waitUntil { writer.isHoldingRemove })
+        daemon.nextId = 5
+        let s = setup(owners: owners, locks: locks)
+        await s.add(name: "Claude", limits: .defaults)
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { s.writePending })
+        #expect(writer.entries.isEmpty)
+        writer.releaseRemove()
+        #expect(await up.value == .written)
+        await m.waitForCleanupsForTesting()
+        #expect(writer.events == ["remove", "write"])
+        #expect(owners.owner(of: .claudeDesktop) == 5)
+        #expect(writer.entries.count == 1)
+    }
+
+    @Test("Remove leaves another assistant's client alone")
+    func removeLeavesAnotherOwnersClientAlone() async {
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeDesktop] = 2
+        let writer = FakeWriter()
+        let m = ownedModel(owners: owners, cleanups: [.claudeDesktop: writer])
+        await m.remove(1)
+        await m.waitForCleanupsForTesting()
+        #expect(writer.removes == 0)
+        #expect(owners.owner(of: .claudeDesktop) == 2)
+    }
+
+    @Test("a failed cleanup shows a message and still removes the assistant")
+    func cleanupFailureShowsAMessageAndStillRemoves() async {
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeDesktop] = 1
+        let writer = FakeWriter()
+        writer.removeSucceeds = false
+        let m = ownedModel(owners: owners, cleanups: [.claudeDesktop: writer])
+        await m.remove(1)
+        await m.waitForCleanupsForTesting()
+        #expect(m.cleanupFailure == .claudeDesktop)
+        #expect(daemon.removes == [1])
+        daemon.holdRemove = true
+        let next = Task { await m.remove(2) }
+        #expect(await waitUntil { daemon.removes == [1, 2] })
+        #expect(m.cleanupFailure == nil)
+        daemon.releaseRemove()
+        await next.value
+    }
+
+    @Test("a second setup takes the owner")
+    func secondSetupTakesTheOwner() async {
+        let owners = FakeOwnerStore()
+        let status = FakeStatus()
+        status.states = [.claudeDesktop: .setUp]
+        let writer = FakeWriter()
+        for _ in 0..<2 {
+            let s = setup(owners: owners)
+            await s.add(name: "Claude", limits: .defaults)
+            #expect(await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) == .written)
+        }
+        daemon.list = [info(id: 1), info(id: 2)]
+        let m = ownedModel(owners: owners, status: status)
+        await m.refresh()
+        #expect(m.rows[0].clients.isEmpty)
+        #expect(m.rows[1].clients == [.claudeDesktop: .setUp])
+    }
+
+    @MainActor
+    final class OpenLog { var calls: [(String, AssistantLimits)] = [] }
+
+    @Test("a confirmed Set Up Again removes, then opens Add with the old values")
+    func setUpAgainConfirmedRemovesThenOpensTheOldValues() async {
+        let m = ownedModel(owners: FakeOwnerStore())
+        let log = OpenLog()
+        #expect(await m.runSetUpAgain(row(3), confirmed: true) { log.calls.append(($0, $1)) } == nil)
+        #expect(daemon.removes == [3])
+        #expect(daemon.adds.isEmpty)
+        #expect(log.calls.count == 1)
+        #expect(log.calls.first?.0 == "A3")
+        #expect(log.calls.first?.1 == .defaults)
+    }
+
+    @Test("Set Up Again opens nothing when the remove fails")
+    func setUpAgainOpensNothingWhenTheRemoveFails() async {
+        daemon.removeError = IPCError.connectionClosed
+        let m = ownedModel(owners: FakeOwnerStore())
+        let log = OpenLog()
+        #expect(await m.runSetUpAgain(row(3), confirmed: true) { log.calls.append(($0, $1)) } == .notConnected)
+        #expect(log.calls.isEmpty)
+    }
+
+    @Test("a declined Set Up Again sends nothing")
+    func setUpAgainDeclinedSendsNothing() async {
+        let m = ownedModel(owners: FakeOwnerStore())
+        let log = OpenLog()
+        await m.runSetUpAgain(row(3), confirmed: false) { log.calls.append(($0, $1)) }
+        #expect(daemon.removes.isEmpty)
+        #expect(daemon.adds.isEmpty)
+        #expect(log.calls.isEmpty)
+    }
+
+    @Test("Set Up Again's steps need a confirm")
+    func setUpAgainStepsNeedAConfirm() {
+        #expect(AssistantsModel.setUpAgainSteps(for: row(3), confirmed: false).isEmpty)
+        #expect(AssistantsModel.setUpAgainSteps(for: row(3), confirmed: true)
+                == [.remove(3), .openAdd(name: "A3", limits: .defaults)])
+    }
+
+    @Test("Set Up Again cleans up as Remove does")
+    func setUpAgainCleansUpLikeRemove() async {
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeDesktop] = 1
+        let writer = FakeWriter()
+        let m = ownedModel(owners: owners, cleanups: [.claudeDesktop: writer])
+        #expect(await m.removeForSetUpAgain(1) == nil)
+        #expect(daemon.removes == [1])
+        await m.waitForCleanupsForTesting()
+        #expect(writer.removes == 1)
+        #expect(owners.owner(of: .claudeDesktop) == nil)
+    }
+
+    @Test("a failed remove leaves the client alone")
+    func failedRemoveLeavesTheClientAlone() async {
+        daemon.removeError = IPCError.connectionClosed
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeDesktop] = 1
+        let writer = FakeWriter()
+        let m = ownedModel(owners: owners, cleanups: [.claudeDesktop: writer])
+        await m.remove(1)
+        await m.waitForCleanupsForTesting()
+        #expect(writer.removes == 0)
+        #expect(owners.owner(of: .claudeDesktop) == 1)
+    }
+
+    @Test("Set Up Again stops when the remove fails")
+    func setUpAgainStopsWhenTheRemoveFails() async {
+        daemon.removeError = IPCError.connectionClosed
+        let m = ownedModel(owners: FakeOwnerStore())
+        #expect(await m.removeForSetUpAgain(1) == .notConnected)
     }
 }
 #endif

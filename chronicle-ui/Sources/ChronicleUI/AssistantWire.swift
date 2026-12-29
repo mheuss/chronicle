@@ -57,6 +57,38 @@ struct AssistantToken: Decodable, Sendable, CustomStringConvertible,
     var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }
 }
 
+/// Chronicle's stdio server entry for one client, with the token inside. Only
+/// `DesktopConfigMerge` and `ClaudeCodeRegistrar` call its two secret accessors.
+struct ClientServerEntry: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    static let tokenVariable = "CHRONICLE_ASSIST_TOKEN"
+
+    let command: String
+    private let token: AssistantToken
+
+    init(command: String, token: AssistantToken) {
+        self.command = command
+        self.token = token
+    }
+
+    /// The entry as a config file's `mcpServers` value.
+    func secretJSONObject() -> [String: Any] {
+        token.withSecret { ["command": command, "args": [String](), "env": [Self.tokenVariable: $0]] }
+    }
+
+    /// The entry as `claude mcp add-json` reads it on stdin.
+    func secretStdinJSON() -> Data {
+        token.withSecret { secret in
+            let object: [String: Any] = ["type": "stdio", "command": command, "args": [String](),
+                                         "env": [Self.tokenVariable: secret]]
+            return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
+        }
+    }
+
+    var description: String { "ClientServerEntry(chra_…)" }
+    var debugDescription: String { "ClientServerEntry(chra_…)" }
+    var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }
+}
+
 /// One assistant on the list. It never carries the token.
 struct AssistantInfo: Decodable, Equatable, Identifiable, Sendable {
     let id: Int64
