@@ -182,7 +182,7 @@ struct SourceChoiceTests {
     @Test("a window opens on its source, or on both", arguments: [
         ("mic", SourceChoice.mic), ("system", .system), ("radio", .both),
     ])
-    func aWindowOpensOnItsOwnSource(source: String, choice: SourceChoice) {
+    func aWindowOpensOnItsSourceOrBoth(source: String, choice: SourceChoice) {
         #expect(SourceChoice.opening(source) == choice)
     }
 
@@ -858,7 +858,7 @@ struct TranscriptFollowFetchTests {
     @Test func fetchesStartNearestThePlayHead() async {
         let texts = FakeTexts()
         let before = Made.segment(2, Made.start - 60_000)
-        let atHead = Made.segment(3, Made.start + 30_000, "system")
+        let atHead = Made.segment(3, Made.start + 30_000)
         let after = Made.segment(4, Made.start + 60_000)
         for s in [before, atHead, after] { texts.replies[s.id] = [.success(Made.detail(s))] }
         let hold = HeldRead()
@@ -869,6 +869,70 @@ struct TranscriptFollowFetchTests {
         #expect(await waitUntil { texts.calls == [3] })
         await hold.release()
         #expect(await waitUntil { texts.calls == [3, 4, 2] })
+    }
+
+    @Test func aHiddenSourceStartsNoFetch() async {
+        let texts = FakeTexts()
+        let system = Made.segment(2, Made.start + 30_000, "system")
+        let mic = Made.segment(3, Made.start + 60_000, "mic")
+        texts.replies[mic.id] = [.success(Made.detail(mic))]
+        let gate = TextFetchGate()
+        let f = follow(texts, gate: gate)
+        f.merge([system, mic])
+        #expect(await waitUntil { f.blocks.first { $0.ref == Made.ref(mic) }?.answer != nil && !gate.busy })
+        #expect(texts.calls == [3])
+    }
+
+    @Test func aSwitchFetchesTheNewSourceInPlayHeadOrder() async {
+        let texts = FakeTexts()
+        let before = Made.segment(2, Made.start - 60_000, "system")
+        let atHead = Made.segment(3, Made.start + 30_000, "system")
+        let after = Made.segment(4, Made.start + 60_000, "system")
+        for s in [before, atHead, after] { texts.replies[s.id] = [.success(Made.detail(s))] }
+        let gate = TextFetchGate()
+        let f = follow(texts, gate: gate)
+        f.update(positionMs: Made.start + 35_000, isPlaying: true)
+        f.merge([before, atHead, after])
+        #expect(!gate.busy)
+        #expect(texts.calls.isEmpty)
+        f.choose(.both)
+        #expect(await waitUntil { texts.calls == [3, 4, 2] && !gate.busy })
+    }
+
+    @Test func aSwitchWhileQueuedHandsTheSlotOnWhenNothingShownWaits() {
+        let texts = FakeTexts()
+        let gate = TextFetchGate()
+        let first = GateCaller(gate)
+        first.ask()
+        let f = follow(texts, gate: gate)
+        f.merge([Made.segment(2, Made.start + 30_000, "mic")])
+        let next = GateCaller(gate)
+        next.ask()
+        f.choose(.system)
+        withExtendedLifetime(f) { gate.release() }
+        #expect(next.starts == 1)
+        #expect(texts.calls.isEmpty)
+    }
+
+    @Test func aSourceHiddenMidFetchKeepsItsTextForASwitchBack() async {
+        let texts = FakeTexts()
+        let s = Made.segment(2, Made.start + 30_000, "mic")
+        let hold = HeldRead()
+        texts.holds[s.id] = hold
+        texts.replies[s.id] = [.success(Made.detail(s))]
+        let gate = TextFetchGate()
+        let f = follow(texts, gate: gate)
+        f.merge([s])
+        #expect(await waitUntil { texts.calls == [2] })
+        f.choose(.system)
+        await hold.release()
+        #expect(await waitUntil {
+            f.blocks.first { $0.ref == Made.ref(s) }?.answer == .text("made-up words") && !gate.busy
+        })
+        #expect(!f.visibleBlocks.contains { $0.ref == Made.ref(s) })
+        f.choose(.mic)
+        #expect(f.visibleBlocks.map(\.ref.id) == [1, 2])
+        #expect(texts.calls == [2])
     }
 
     @Test("each reply kind sets its answer", arguments: ReplyKind.allCases)
@@ -916,7 +980,7 @@ struct TranscriptFollowFetchTests {
     @Test func twoTimeoutsStopFetchesUntilAFirstFetchReply() async {
         let texts = FakeTexts(), otherTexts = FakeTexts()
         let s = Made.segment(2, Made.start + 30_000)
-        let o = Made.segment(5, Made.start + 30_000, "system")
+        let o = Made.segment(5, Made.start + 30_000)
         let gate = TextFetchGate()
         texts.replies[s.id] = [.failure(IPCError.replyTimedOut), .failure(IPCError.replyTimedOut)]
         let f = follow(texts, gate: gate)

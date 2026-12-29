@@ -326,10 +326,10 @@ final class TranscriptFollow {
         gate.leave(ObjectIdentifier(self))
     }
 
-    /// The first waiting block at or after the play head, else the nearest
-    /// one before it.
+    /// The first waiting shown block at or after the play head, else the
+    /// nearest one before it.
     private func nextWaiting() -> FollowBlock? {
-        let waiting = blocks.filter { $0.answer == nil }
+        let waiting = blocks.filter { $0.answer == nil && shown.includes($0.source) }
         return waiting.first { $0.endMs > positionMs } ?? waiting.last
     }
 
