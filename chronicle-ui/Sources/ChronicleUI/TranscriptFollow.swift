@@ -179,6 +179,7 @@ final class TranscriptFollow {
     /// Blocks added at least `loadingDelay` ago. It only matters for those still waiting.
     private(set) var overdue: Set<TranscriptRef> = []
     let hitRef: TranscriptRef
+    private(set) var shown: SourceChoice
 
     @ObservationIgnored private let gate: TextFetchGate
     @ObservationIgnored private let sleep: @MainActor (Duration) async -> Void
@@ -198,6 +199,7 @@ final class TranscriptFollow {
     ) {
         let ref = TranscriptRef(id: hit.id, startTimestampMs: hit.startTimestampMs)
         hitRef = ref
+        shown = .opening(hit.source)
         blocks = [FollowBlock(ref: ref, endMs: hit.endTimestampMs, source: hit.source,
                               answer: FollowBlock.answer(for: hit, ref: ref))]
         known = [ref]
@@ -236,7 +238,14 @@ final class TranscriptFollow {
         if self.isPlaying != isPlaying { self.isPlaying = isPlaying }
     }
 
+    /// Also starts loading the blocks of a newly shown source.
+    func choose(_ choice: SourceChoice) {
+        shown = choice
+        askForSlot()
+    }
+
     func isVisible(_ block: FollowBlock) -> Bool {
+        guard shown.includes(block.source) else { return false }
         if block.ref == hitRef { return true }
         switch block.answer {
         case .noSpeech: return false
@@ -246,6 +255,16 @@ final class TranscriptFollow {
     }
 
     var visibleBlocks: [FollowBlock] { blocks.filter(isVisible) }
+
+    /// Both always shows the hit. Only Mic or System can leave the list empty.
+    var emptyNote: String? {
+        guard visibleBlocks.isEmpty else { return nil }
+        switch shown {
+        case .mic: return "No Mic text has played yet."
+        case .system: return "No System text has played yet."
+        case .both: return nil
+        }
+    }
 
     /// The visible blocks at the play head, in list order.
     var playing: [TranscriptRef] { visibleBlocks.filter { $0.covers(positionMs) }.map(\.ref) }

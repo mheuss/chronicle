@@ -179,7 +179,7 @@ enum Made {
 
 @Suite("Transcript source choice", .watchdog)
 struct SourceChoiceTests {
-    @Test("a window opens on its own source", arguments: [
+    @Test("a window opens on its source, or on both", arguments: [
         ("mic", SourceChoice.mic), ("system", .system), ("radio", .both),
     ])
     func aWindowOpensOnItsOwnSource(source: String, choice: SourceChoice) {
@@ -240,6 +240,91 @@ struct TranscriptFollowBlockTests {
         #expect(f.playing == [Made.ref(next)])
     }
 
+    @Test func aMicWindowListsNoSystemBlock() {
+        let f = follow()
+        let system = Made.segment(2, Made.start, "system")
+        let mic = Made.segment(3, Made.start + 30_000, "mic")
+        f.merge([system, mic])
+        f.setAnswer(.text("a"), for: Made.ref(system))
+        f.setAnswer(.text("b"), for: Made.ref(mic))
+        #expect(f.shown == .mic)
+        #expect(f.visibleBlocks.map(\.ref.id) == [1, 3])
+    }
+
+    @Test func aSystemWindowListsNoMicBlock() {
+        let f = follow(hit: Made.segment(1, Made.start, "system"))
+        let mic = Made.segment(2, Made.start, "mic")
+        let system = Made.segment(3, Made.start + 30_000, "system")
+        f.merge([mic, system])
+        f.setAnswer(.text("a"), for: Made.ref(mic))
+        f.setAnswer(.text("b"), for: Made.ref(system))
+        #expect(f.shown == .system)
+        #expect(f.visibleBlocks.map(\.ref.id) == [1, 3])
+    }
+
+    @Test func anUnknownSourceOpensOnBoth() {
+        let f = follow(hit: Made.segment(1, Made.start, "radio"))
+        #expect(f.shown == .both)
+        #expect(f.visibleBlocks.map(\.ref.id) == [1])
+    }
+
+    @Test("the playing set and resume target count only shown blocks", arguments: [
+        (SourceChoice.mic, [Int64(1)], Int64(1)), (.system, [2], 2), (.both, [1, 2], 1),
+    ])
+    func thePlayingSetCountsOnlyShownBlocks(choice: SourceChoice, playing: [Int64], target: Int64) {
+        let f = follow()
+        let system = Made.segment(2, Made.start + 10_000, "system")
+        f.merge([system])
+        f.setAnswer(.text("a"), for: Made.ref(system))
+        f.choose(choice)
+        f.update(positionMs: Made.start + 20_000, isPlaying: true)
+        #expect(f.playing.map(\.id) == playing)
+        #expect(f.resumeTarget?.id == target)
+    }
+
+    @Test func theHitHidesWhenItsSourceIsOff() {
+        let f = follow()
+        f.choose(.system)
+        #expect(f.visibleBlocks.isEmpty)
+        #expect(f.playing.isEmpty)
+        #expect(f.resumeTarget == nil)
+        f.choose(.mic)
+        #expect(f.visibleBlocks.map(\.ref.id) == [1])
+    }
+
+    @Test func aSwitchMovesTheResumeTargetToTheNewSource() {
+        let f = follow()
+        let system = Made.segment(2, Made.start + 40_000, "system")
+        f.merge([system])
+        f.setAnswer(.text("a"), for: Made.ref(system))
+        #expect(f.resume(positionMs: Made.start + 50_000, isPlaying: true) == Made.ref(Made.hit))
+        f.choose(.system)
+        #expect(f.resume(positionMs: Made.start + 50_000, isPlaying: true) == Made.ref(system))
+    }
+
+    @Test("an empty list names the chosen source", arguments: [
+        ("mic", SourceChoice.system, "No System text has played yet."),
+        ("system", SourceChoice.mic, "No Mic text has played yet."),
+    ])
+    func anEmptyListNamesTheChosenSource(hitSource: String, choice: SourceChoice, note: String) {
+        let f = follow(hit: Made.segment(1, Made.start, hitSource))
+        #expect(f.emptyNote == nil)
+        f.choose(choice)
+        #expect(f.emptyNote == note)
+        f.choose(.both)
+        #expect(f.emptyNote == nil)
+    }
+
+    @Test func aShownBlockClearsTheEmptyNote() {
+        let f = follow()
+        let system = Made.segment(2, Made.start + 60_000, "system")
+        f.merge([system])
+        f.choose(.system)
+        #expect(f.emptyNote == "No System text has played yet.")
+        f.setAnswer(.text("a"), for: Made.ref(system))
+        #expect(f.emptyNote == nil)
+    }
+
     @Test func aWaitingBlockAwayFromThePlayHeadIsHidden() async {
         let f = follow()
         let later = Made.segment(2, Made.start + 30_000)
@@ -255,7 +340,7 @@ struct TranscriptFollowBlockTests {
             asked.durations.append(duration)
             await hold.wait()
         })
-        let other = Made.segment(2, Made.start, "system")
+        let other = Made.segment(2, Made.start)
         f.merge([other])
         #expect(!f.visibleBlocks.contains { $0.ref == Made.ref(other) })
         #expect(await waitUntil { asked.durations == [.seconds(1)] })
@@ -271,7 +356,7 @@ struct TranscriptFollowBlockTests {
         gate.record(.failure(IPCError.replyTimedOut))
         let hold = HeldRead()
         let f = follow(gate: gate, sleep: { _ in await hold.wait() })
-        let other = Made.segment(2, Made.start, "system")
+        let other = Made.segment(2, Made.start)
         f.merge([other])
         let block = f.visibleBlocks.first { $0.ref == Made.ref(other) }
         #expect(block.map(f.line(for:)) == .note("Couldn't load this text. Close this transcript and open it again to retry."))
@@ -299,7 +384,7 @@ struct TranscriptFollowBlockTests {
         #expect(f.line(for: f.blocks[0]) == .note("No speech was found in this audio"))
     }
 
-    @Test func theHitBlockAlwaysShows() {
+    @Test func theHitBlockShowsWhileItsSourceIsShown() {
         let f = follow(hitText: nil, transcribed: true)
         f.update(positionMs: Made.start + 600_000, isPlaying: true)
         #expect(f.visibleBlocks.map(\.ref.id) == [1])
@@ -320,6 +405,7 @@ struct TranscriptFollowBlockTests {
 
     @Test func thePlayingSetAtEdgesOverlapsAndGaps() {
         let f = follow()
+        f.choose(.both)
         let system = Made.segment(2, Made.start + 10_000, "system")
         let next = Made.segment(3, Made.start + 45_000)
         f.merge([system, next])
@@ -339,18 +425,18 @@ struct TranscriptFollowBlockTests {
 
     @Test func aResumeIntoAGapTakesTheNewPlayHead() {
         let f = follow()
-        let system = Made.segment(2, Made.start + 10_000, "system")
-        f.merge([system])
-        f.setAnswer(.text("a"), for: Made.ref(system))
+        let later = Made.segment(2, Made.start + 10_000)
+        f.merge([later])
+        f.setAnswer(.text("a"), for: Made.ref(later))
         f.update(positionMs: Made.start, isPlaying: false)
         let target = f.resume(positionMs: Made.start + 40_000, isPlaying: false)
-        #expect(target == Made.ref(system))
+        #expect(target == Made.ref(later))
         #expect(f.playing.isEmpty)
     }
 
     @Test func aNoSpeechBlockIsNeverShownOrHighlighted() {
         let f = follow()
-        let quiet = Made.segment(2, Made.start, "system")
+        let quiet = Made.segment(2, Made.start)
         f.merge([quiet])
         f.setAnswer(.noSpeech, for: Made.ref(quiet))
         #expect(f.visibleBlocks.map(\.ref.id) == [1])
