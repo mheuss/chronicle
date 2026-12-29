@@ -54,14 +54,17 @@ final class ProcessRunner: ProcessRunning, @unchecked Sendable {
         process.standardOutput = outPipe
         process.standardError = errPipe
         _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        let out = CappedBuffer(cap: Self.outputCap), err = CappedBuffer(cap: Self.outputCap)
-        outPipe.fileHandleForReading.readabilityHandler = { out.append($0.availableData) }
-        errPipe.fileHandleForReading.readabilityHandler = { err.append($0.availableData) }
+        let out = PipeCollector(outPipe.fileHandleForReading, cap: Self.outputCap)
+        let err = PipeCollector(errPipe.fileHandleForReading, cap: Self.outputCap)
         let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
+        process.terminationHandler = { [weak self] child in
+            // Drop the child before it can be signalled again, so terminateAll never kills a reused pid.
+            self?.lock.withLock { self?.running[child.processIdentifier] = nil }
+            exited.signal()
+        }
         do { try process.run() } catch {
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            errPipe.fileHandleForReading.readabilityHandler = nil
+            _ = out.finish()
+            _ = err.finish()
             return ProcessOutcome(end: .couldNotStart, stdout: Data(), stderr: Data())
         }
         lock.lock()
@@ -86,38 +89,64 @@ final class ProcessRunner: ProcessRunning, @unchecked Sendable {
             }
         }
         lock.lock(); running[process.processIdentifier] = nil; lock.unlock()
-        // A grandchild can hold the pipe open, and keep writing. Don't wait for EOF: read until the
-        // pipe is empty, and at most one cap's worth, since the buffer keeps no more.
-        for (pipe, buffer) in [(outPipe, out), (errPipe, err)] {
-            pipe.fileHandleForReading.readabilityHandler = nil
-            let fd = pipe.fileHandleForReading.fileDescriptor
-            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
-            var chunk = [UInt8](repeating: 0, count: 65_536)
-            var drained = 0
-            while drained < Self.outputCap {
-                let n = read(fd, &chunk, chunk.count)
-                if n <= 0 { break }
-                drained += n
-                buffer.append(Data(chunk[0..<n]))
-            }
-        }
-        let terminatedByUs = process.terminationReason == .uncaughtSignal
-        let end: ProcessOutcome.End = timedOut || terminatedByUs ? .timedOut : .exited(process.terminationStatus)
-        return ProcessOutcome(end: end, stdout: out.data, stderr: err.data)
+        let stdout = out.finish(), stderr = err.finish()
+        // A child ended by any signal, ours or its own crash, reports as timed out: the caller can't trust what it did.
+        let killedBySignal = process.terminationReason == .uncaughtSignal
+        let end: ProcessOutcome.End = timedOut || killedBySignal ? .timedOut : .exited(process.terminationStatus)
+        return ProcessOutcome(end: end, stdout: stdout, stderr: stderr)
     }
 }
 
-/// Keeps at most `cap` bytes and drops the rest. A chatty child can't fill memory.
-private final class CappedBuffer: @unchecked Sendable {
+/// Reads one pipe into at most `cap` bytes. The handler and `finish` read under one lock, so they never
+/// interleave, and a handler that runs after `finish` reads nothing. Reads are raw and non-blocking:
+/// `availableData` raises on an empty non-blocking pipe.
+private final class PipeCollector: @unchecked Sendable {
     private let lock = NSLock()
+    private let handle: FileHandle
     private var bytes = Data()
+    private var done = false
     private let cap: Int
-    init(cap: Int) { self.cap = cap }
-    func append(_ more: Data) {
-        lock.lock(); defer { lock.unlock() }
-        let room = cap - bytes.count
-        if room > 0 { bytes.append(more.prefix(room)) }
+
+    init(_ handle: FileHandle, cap: Int) {
+        self.handle = handle
+        self.cap = cap
+        let fd = handle.fileDescriptor
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        handle.readabilityHandler = { [weak self] _ in self?.pump() }
     }
-    var data: Data { lock.lock(); defer { lock.unlock() }; return bytes }
+
+    private func pump() {
+        lock.lock(); defer { lock.unlock() }
+        guard !done else { return }
+        // EOF: stop the handler, which Darwin would otherwise fire again and again.
+        if readAvailable(limit: Int.max) { handle.readabilityHandler = nil }
+    }
+
+    /// Stops reading and returns what was read. A grandchild can hold the pipe open and keep writing, so this
+    /// doesn't wait for EOF: it reads what is there, at most one cap's worth.
+    func finish() -> Data {
+        lock.lock(); defer { lock.unlock() }
+        if !done {
+            done = true
+            handle.readabilityHandler = nil
+            _ = readAvailable(limit: cap)
+        }
+        return bytes
+    }
+
+    /// Reads until the pipe is empty or `limit` bytes. True at EOF.
+    private func readAvailable(limit: Int) -> Bool {
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        var total = 0
+        while total < limit {
+            let n = read(handle.fileDescriptor, &chunk, chunk.count)
+            if n == 0 { return true }
+            if n < 0 { return false }
+            total += n
+            let room = cap - bytes.count
+            if room > 0 { bytes.append(contentsOf: chunk[0..<min(n, room)]) }
+        }
+        return false
+    }
 }
 #endif

@@ -107,6 +107,7 @@ final class ProcessRunnerTests {
         let outcome = await runner.run(try stub("sleep 30 & echo out; exit 0"),
                                        arguments: [], stdin: Data(), deadline: .seconds(10))
         #expect(outcome.end == .exited(0))
+        #expect(outcome.stdout == Data("out\n".utf8))
         #expect(ContinuousClock.now - start < .seconds(3))
     }
 
@@ -140,6 +141,19 @@ final class ProcessRunnerTests {
                                        stdin: Data(repeating: 0x61, count: 1_048_576), deadline: .seconds(1))
         #expect(outcome.end == .timedOut)
         #expect(ContinuousClock.now - start < .seconds(3))
+    }
+
+    @Test("a child that closes stdout early doesn't spin a core")
+    func aClosedStdoutDoesNotSpin() async throws {
+        let runner = ProcessRunner()
+        var before = rusage(), after = rusage()
+        getrusage(RUSAGE_SELF, &before)
+        let outcome = await runner.run(try stub("exec 1>&-; sleep 1"), arguments: [], stdin: Data(), deadline: .seconds(10))
+        getrusage(RUSAGE_SELF, &after)
+        #expect(outcome.end == .exited(0))
+        let cpu = Double(after.ru_utime.tv_sec - before.ru_utime.tv_sec + after.ru_stime.tv_sec - before.ru_stime.tv_sec)
+            + Double(after.ru_utime.tv_usec - before.ru_utime.tv_usec + after.ru_stime.tv_usec - before.ru_stime.tv_usec) / 1e6
+        #expect(cpu < 0.5)
     }
 
     @Test("a missing executable could not start")
