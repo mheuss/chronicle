@@ -460,8 +460,9 @@ and `read_around`. Its code is in `crates/mcp`.
   it.
 - **Results.** Each result is one text block of compact JSON. Captured text,
   app names and window titles sit under `recorded`. The helper asks for
-  `max_tokens` 4,500. That keeps the largest reply, escaped inside its
-  JSON-RPC response, at or under the 48,000 characters Claude Code keeps inline.
+  `max_tokens` 4,500. With that, the largest reply fits in the 48,000
+  characters Claude Code keeps inline. That count includes the escaping inside
+  its JSON-RPC response.
 - **Recent speech.** A sound segment is stored only once it ends, about 30
   seconds in. So a `read_around` result that includes sound and ends within a
   minute of the call carries `recent_speech`. It says the last 30 seconds of

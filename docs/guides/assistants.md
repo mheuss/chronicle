@@ -1,7 +1,7 @@
 # Setting Up AI Assistants
 
 This guide is for people who use Chronicle. It shows how to let an AI
-assistant read what Chronicle recorded, and what to watch out for.
+assistant read what Chronicle recorded. It also says what to watch out for.
 
 Each assistant you add in Chronicle gets its own token and its own limits. The
 limits say how far back it may read and whether it may read screen text or
@@ -13,7 +13,7 @@ two read-only tools, `search` and `read_around`.
 To add an assistant, open Chronicle's Settings, go to the Assistants tab, and
 click Add Assistant. Pick a name and the limits, then approve with Touch ID or
 your password. Chronicle then shows the hand-over step. The token can be handed
-over only once, so finish this step before you close the sheet.
+over only once. Finish this step before you close the sheet.
 
 ## One-click setup for Claude Desktop and Claude Code
 
@@ -23,10 +23,10 @@ Code. Each one writes the new assistant into that app's settings for you.
 **Claude Desktop.** Quit Claude Desktop first. Chronicle won't change its
 settings while it runs. Click Set Up Claude Desktop, then open Claude Desktop.
 Chronicle adds an entry named `chronicle` to the app's server list. It rewrites
-the settings file, so the file's layout and key order may change. Your other
+the settings file. The file's layout and key order may change. Your other
 settings keep their values.
 Use Chronicle from a regular chat. A cloud Code session can't start a program
-on your Mac, so Claude Desktop shows `chronicle` grayed out there.
+on your Mac. That is why Claude Desktop shows `chronicle` grayed out there.
 
 **Claude Code.** Click Set Up Claude Code. Chronicle runs Claude Code's own
 `claude mcp add-json` command to add the `chronicle` server for your user. The
@@ -38,8 +38,9 @@ It was checked with Claude Desktop 20.3155.2. For an older Claude Code, use
 Copy Token and the steps below.
 
 **The name `chronicle` is Chronicle's.** Setup replaces a `chronicle` entry in
-Claude Desktop, and one set for your user in Claude Code. A `chronicle` entry
-in a Claude Code project stays, and it wins in that project's folder. If you
+Claude Desktop. It also replaces one set for your user in Claude Code. A
+`chronicle` entry in a Claude Code project stays. It wins in that project's
+folder. If you
 already have a server called `chronicle` for something else, rename it first.
 
 **What the row shows.** After setup, the assistant's row in the Assistants tab
@@ -50,7 +51,7 @@ and limits.
 
 **Removing an assistant.** Remove takes the assistant off Chronicle's list.
 Its token stops working right away. Chronicle also takes its entry out of
-Claude Desktop and Claude Code. Quit Claude Desktop first, or its entry stays.
+Claude Desktop and Claude Code. Quit Claude Desktop first. Otherwise its entry stays.
 
 ### Removing a leftover entry by hand
 
@@ -65,7 +66,7 @@ yourself.
 ## Set up other assistants by hand
 
 For any other assistant, click Copy Token in the hand-over step. The token
-stays on the clipboard for 1 minute, then Chronicle clears it. Paste it into
+stays on the clipboard for 1 minute. Then Chronicle clears it. Paste it into
 the assistant's settings as the value of `CHRONICLE_ASSIST_TOKEN`.
 
 Every assistant needs the same three things:
@@ -75,7 +76,7 @@ Every assistant needs the same three things:
 - the variable `CHRONICLE_ASSIST_TOKEN`, set to the token
 
 The shapes below come from each project's own docs, read on 2026-12-29. The
-docs carry no version number, so the source file is named instead. Check them
+docs carry no version number. The source file is named instead. Check them
 if your version behaves differently.
 
 ### Codex

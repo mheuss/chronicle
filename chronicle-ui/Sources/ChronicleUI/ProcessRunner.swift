@@ -130,11 +130,11 @@ final class PipeCollector: @unchecked Sendable {
     private func pump() {
         lock.lock(); defer { lock.unlock() }
         guard !done else { return }
-        // EOF: stop the handler, which Darwin would otherwise fire again and again.
         #if DEBUG
         Self.pumpsForTesting.withLock { $0 += 1 }
         #endif
         // One cap's worth at a time, so the lock is never held for long. The handler fires again while data remains.
+        // EOF: stop the handler, which Darwin would otherwise fire again and again.
         if readAvailable(limit: cap) { handle.readabilityHandler = nil }
     }
 

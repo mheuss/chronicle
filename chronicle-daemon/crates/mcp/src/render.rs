@@ -9,10 +9,8 @@ use serde::Serialize;
 
 use crate::time::{self, Zone};
 
-/// The reply limit the helper asks the daemon for, in tokens. The worst wire
-/// item shape is a mic item with `captured_ms`. With its text escaped, a full
-/// page of them keeps the JSON-RPC frame at or under 48,000 characters up to
-/// 4,522 tokens.
+/// The reply limit the helper asks the daemon for, in tokens. At this cap a full page of the worst
+/// item shape, with its text escaped, keeps the JSON-RPC frame at or under 48,000 characters.
 pub const MAX_TOKENS: u32 = 4_500;
 const _: () = assert!(MAX_TOKENS >= MIN_MAX_TOKENS && MAX_TOKENS <= REPLY_TOKENS);
 

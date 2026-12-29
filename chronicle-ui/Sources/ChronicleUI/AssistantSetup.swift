@@ -30,17 +30,14 @@ final class AssistantSetup: Identifiable {
     /// True while an abandon is cleaning up: waiting for the late add reply, a running write,
     /// or the remove. A quit that cuts off a write skips the clean-up.
     private(set) var cleanupPending = false
-    /// True when an abandon may have left the assistant behind: its remove failed, or the
-    /// add's reply was lost or unreadable, or the abandon was cancelled while it waited for a write.
-    /// The assistant may still be on the list. It stays
-    /// false when quit skips the remove for a cut-off write.
+    /// True when an abandon may have left the assistant behind: a failed remove, a lost or unreadable
+    /// add reply, or a cancelled wait for a write. It stays false when quit skips the remove for a cut-off write.
     private(set) var abandonFailed = false
 
     private(set) var lastWriteFailure: ClientWriteFailure?
     private(set) var wroteTo: AssistantClient?
     /// True from a `setUp` call until it ends, lock wait included. Copy and a second `setUp` refuse while it is set.
     private(set) var writePending = false
-    /// The client a write is running for.
     private(set) var writingTo: AssistantClient?
     /// True when a write was running or was cut off while the app quit, so the client may hold the entry.
     @ObservationIgnored private var writeUnknown = false
@@ -99,9 +96,7 @@ final class AssistantSetup: Identifiable {
     }
 
     /// Failures after which the client may still hold Chronicle's entry, so quit keeps the assistant.
-    /// An abandon while a write runs during quit keeps the assistant, whatever the write returns. A Claude Code
-    /// add that ended with `claudeEntryRemoved` before the abandon is removed: an entry it left behind fails
-    /// harmlessly, since the daemon refuses a removed assistant's token.
+    /// Not `claudeEntryRemoved`: a leftover entry fails harmlessly, since the daemon refuses its token.
     private static func mayHaveWritten(_ failure: ClientWriteFailure) -> Bool {
         [.interrupted, .claudeTimedOut].contains(failure)
     }
