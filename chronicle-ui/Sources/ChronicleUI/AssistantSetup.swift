@@ -95,6 +95,8 @@ final class AssistantSetup: Identifiable {
     }
 
     /// Failures after which the client may still hold Chronicle's entry, so quit keeps the assistant.
+    /// A Claude Code add cut off after its remove reports `claudeEntryRemoved` and is removed: an entry
+    /// it left behind fails harmlessly, since the daemon refuses a removed assistant's token.
     private static func mayHaveWritten(_ failure: ClientWriteFailure) -> Bool {
         [.interrupted, .claudeTimedOut].contains(failure)
     }

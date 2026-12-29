@@ -96,7 +96,8 @@ final class ClaudeCodeRegistrar: ClientWriter {
         return remove.end == .exited(0)
     }
 
-    /// Whether `~/.claude.json` holds a user-scope `chronicle`. Nil when the file can't be read.
+    /// Whether Claude Code's `.claude.json` (in `CLAUDE_CONFIG_DIR`, else the home folder) holds a
+    /// user-scope `chronicle`. Nil when the file can't be read.
     func hasUserScopeEntry() async -> Bool? {
         let files = self.files, path = configPath
         return await ClientConfigFiles.offMain {
