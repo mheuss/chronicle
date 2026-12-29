@@ -390,7 +390,7 @@ struct AssistantSetupTests {
     }
 
     @Test("quit after a failure that wrote nothing still removes", arguments: [
-        ClientWriteFailure.desktopRunning, .fileIsLink, .serversNotObject, .claudeNotFound, .claudeTooOld,
+        ClientWriteFailure.desktopRunning, .fileIsLink, .serversNotObject, .claudeNotFound, .claudeTooOld, .saveFailed,
     ])
     func quitAfterANothingWrittenFailureRemoves(failure: ClientWriteFailure) async {
         let quitting = Flag()
@@ -404,7 +404,7 @@ struct AssistantSetupTests {
     }
 
     @Test("quit after a write that may have landed skips the remove", arguments: [
-        ClientWriteFailure.interrupted, .claudeTimedOut, .saveFailed,
+        ClientWriteFailure.interrupted, .claudeTimedOut,
     ])
     func quitAfterAMaybeWrittenFailureSkips(failure: ClientWriteFailure) async {
         let quitting = Flag()

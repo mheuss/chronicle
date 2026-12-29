@@ -94,10 +94,9 @@ final class AssistantSetup: Identifiable {
         }
     }
 
-    /// Failures that keep the assistant during quit. `interrupted` and `claudeTimedOut` may leave the
-    /// entry in the client. `saveFailed` is kept by hub decision, though the Desktop writer changes nothing when it returns it.
+    /// Failures after which the client may still hold Chronicle's entry, so quit keeps the assistant.
     private static func mayHaveWritten(_ failure: ClientWriteFailure) -> Bool {
-        [.interrupted, .claudeTimedOut, .saveFailed].contains(failure)
+        [.interrupted, .claudeTimedOut].contains(failure)
     }
 
     func copy() {
