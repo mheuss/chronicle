@@ -37,11 +37,16 @@ struct PosixConfigFileOps: ConfigFileOps {
         var info = stat()
         if lstat(path, &info) != 0 { return errno == ENOENT ? .missing : .refused(.fileUnreadable) }
         if (info.st_mode & S_IFMT) == S_IFLNK { return .refused(.fileIsLink) }
+        // O_NONBLOCK keeps a FIFO swapped in after the lstat from blocking the open. The checks run again on what opened.
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ELOOP { return .refused(.fileIsLink) }
+            return errno == ENOENT ? .missing : .refused(.fileUnreadable)
+        }
+        defer { close(fd) }
+        if fstat(fd, &info) != 0 { return .refused(.fileUnreadable) }
         if (info.st_mode & S_IFMT) != S_IFREG { return .refused(.fileNotRegular) }
         if info.st_size > off_t(limit) { return .refused(.fileTooLarge) }
-        let fd = open(path, O_RDONLY | O_NOFOLLOW)
-        guard fd >= 0 else { return .refused(.fileUnreadable) }
-        defer { close(fd) }
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 65_536)
         while true {
@@ -72,7 +77,8 @@ struct PosixConfigFileOps: ConfigFileOps {
                 return true
             }
         }
-        if ok { ok = fsync(fd) == 0 }
+        // F_FULLFSYNC flushes the drive's cache too. Some file systems refuse it, so fall back to fsync.
+        if ok { ok = fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 }
         close(fd)
         if ok { ok = rename(temp, path) == 0 }
         if !ok { unlink(temp) }

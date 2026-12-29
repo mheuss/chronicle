@@ -91,11 +91,29 @@ final class DesktopConfigWriterTests {
         #expect(try servers()["chronicle"] != nil)
     }
 
-    @Test("keeps an existing file's mode")
+    @Test("keeps an existing file's mode, even one the umask would strip")
     func keepsTheExistingMode() async throws {
-        try put("{}", mode: 0o644)
+        try put("{}", mode: 0o664)
         #expect(await writer().write(try entry()) == .written)
-        #expect(mode() == 0o644)
+        #expect(mode() == 0o664)
+    }
+
+    @Test("a save that can't land gives saveFailed and changes nothing")
+    func aFailedSaveGivesSaveFailed() async throws {
+        try put("{}")
+        #expect(chmod(folder.path, 0o555) == 0)
+        defer { _ = chmod(folder.path, 0o755) }
+        #expect(await writer().write(try entry()) == .failed(.saveFailed))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data("{}".utf8))
+    }
+
+    @Test("removeEntry fails when the second read can't parse")
+    func removeEntryFailsWhenTheRereadIsMalformed() async throws {
+        try put(#"{"mcpServers":{"chronicle":{"command":"/A"}}}"#)
+        let path = self.path
+        running.onCheck = { try? Data("{".utf8).write(to: URL(fileURLWithPath: path)) }
+        #expect(!(await writer().removeEntry()))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data("{".utf8))
     }
 
     @Test("refuses a symlink and leaves its target alone")
@@ -155,6 +173,7 @@ final class DesktopConfigWriterTests {
         let path = self.path
         running.onCheck = { unlink(path) }
         #expect(await writer().removeEntry())
+        #expect(!FileManager.default.fileExists(atPath: path))
     }
 
     @Test("removeEntry reads again after the running check")
