@@ -19,7 +19,7 @@ final class TokenHandover {
 
     /// The token, once. No production code calls this.
     func take() -> AssistantToken? {
-        guard !abandoned, let token else { return nil }
+        guard !isOperating, !abandoned, let token else { return nil }
         self.token = nil
         handedOver = true
         return token
@@ -28,7 +28,7 @@ final class TokenHandover {
     /// True while a client write runs. Copy and a second write are refused until it ends.
     private(set) var isOperating = false
 
-    /// Copies the token. The token is dropped only when the write succeeds.
+    /// Copies the token. The token is dropped only when the clipboard write succeeds.
     func copy(using clearer: ClipboardClearer) -> Bool {
         guard !isOperating, !abandoned, let token, clearer.copy(token) else { return false }
         self.token = nil

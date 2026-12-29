@@ -249,5 +249,253 @@ struct AssistantSetupTests {
         #expect(HandoverStep.defaultAction(handedOver: false) == .copy)
         #expect(HandoverStep.defaultAction(handedOver: true) == .done)
     }
+
+    // MARK: - Client setup
+
+    static let helper = "/A/chronicle-mcp"
+
+    private func handingOver(owners: FakeOwnerStore, locks: ClientLocks = ClientLocks(),
+                             quitting: Flag = Flag()) async -> AssistantSetup {
+        let sleep = self.sleep
+        let clearer = ClipboardClearer(pasteboard: pasteboard, sleep: { await sleep.sleep($0) })
+        let s = AssistantSetup(gate: ApprovalGate(daemon: daemon, approver: approver), clearer: clearer,
+                               owners: owners, locks: locks, isQuitting: { quitting.value })
+        await s.add(name: "Claude", limits: .defaults)
+        #expect(s.stage == .handingOver)
+        return s
+    }
+
+    @Test("setUp writes, hands over and records the owner")
+    func setUpWritesAndFinishesOnWritten() async {
+        let owners = FakeOwnerStore()
+        let s = await handingOver(owners: owners)
+        let writer = FakeWriter()
+        #expect(await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) == .written)
+        #expect(s.handedOver)
+        #expect(s.wroteTo == .claudeDesktop)
+        #expect(owners.owner(of: .claudeDesktop) == 1)
+        #expect(writer.entries.first?.command == Self.helper)
+    }
+
+    @Test("a failed setUp keeps the token and Cancel Setup")
+    func setUpFailureKeepsCancelSetup() async {
+        let s = await handingOver(owners: FakeOwnerStore())
+        let writer = FakeWriter()
+        writer.results = [.failed(.desktopRunning)]
+        #expect(await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) == .failed(.desktopRunning))
+        #expect(!s.handedOver)
+        #expect(s.lastWriteFailure == .desktopRunning)
+        #expect(HandoverStep.showsCancel(handedOver: s.handedOver))
+    }
+
+    @Test("a lost Claude Code entry clears its owner")
+    func entryRemovedClearsTheOwner() async {
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeCode] = 9
+        let s = await handingOver(owners: owners)
+        let writer = FakeWriter(.claudeCode)
+        writer.results = [.failed(.claudeEntryRemoved)]
+        _ = await s.setUp(.claudeCode, using: writer, helperPath: Self.helper)
+        #expect(owners.owner(of: .claudeCode) == nil)
+    }
+
+    @Test("setUp outside the hand-over does nothing")
+    func setUpOutsideHandingOverDoesNothing() async {
+        let writer = FakeWriter()
+        #expect(await setup.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) == .failed(.interrupted))
+        #expect(writer.entries.isEmpty)
+    }
+
+    @Test("abandon during a write waits, then removes when the write fails")
+    func abandonDuringWriteWaitsThenRemovesOnFailure() async {
+        let s = await handingOver(owners: FakeOwnerStore())
+        let writer = FakeWriter()
+        writer.hold = true
+        writer.results = [.failed(.saveFailed)]
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        let ab = Task { await s.abandon() }
+        #expect(await waitUntil { s.stage == .abandoned })
+        #expect(daemon.removes.isEmpty)
+        writer.release()
+        _ = await up.value
+        await ab.value
+        #expect(daemon.removes == [1])
+        #expect(s.stage == .abandoned)
+    }
+
+    @Test("abandon during a write that lands ends the setup as done")
+    func abandonDuringWriteWaitsThenEndsDoneOnSuccess() async {
+        let s = await handingOver(owners: FakeOwnerStore())
+        let writer = FakeWriter()
+        writer.hold = true
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        let ab = Task { await s.abandon() }
+        #expect(await waitUntil { s.stage == .abandoned })
+        writer.release()
+        _ = await up.value
+        await ab.value
+        #expect(daemon.removes.isEmpty)
+        #expect(s.stage == .done)
+    }
+
+    @Test("abandon during a write ends the setup at once, so Add starts a fresh one")
+    func abandonDuringWriteEndsTheSetupAtOnce() async {
+        let owners = FakeOwnerStore()
+        let services = AssistantServices(daemon: daemon, approver: approver, pasteboard: pasteboard, owners: owners)
+        let s = services.startSetup()
+        await s.add(name: "Claude", limits: .defaults)
+        let writer = FakeWriter()
+        writer.hold = true
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        let ab = Task { await s.abandon() }
+        #expect(await waitUntil { s.stage == .abandoned })
+        #expect(!s.isOpen)
+        #expect(services.startSetup() !== s)
+        writer.release()
+        _ = await up.value
+        await ab.value
+    }
+
+    @Test("quit during a write skips the remove and records no owner")
+    func quitDuringWriteSkipsTheRemove() async {
+        let owners = FakeOwnerStore()
+        let quitting = Flag()
+        let s = await handingOver(owners: owners, quitting: quitting)
+        let writer = FakeWriter()
+        writer.hold = true
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        quitting.value = true
+        await s.abandon()
+        #expect(s.stage == .abandoned)
+        writer.release()
+        _ = await up.value
+        #expect(daemon.removes.isEmpty)
+        #expect(owners.owner(of: .claudeDesktop) == nil)
+    }
+
+    @Test("quit after a cut-off write skips the remove")
+    func quitAfterACutOffWriteSkipsTheRemove() async {
+        let quitting = Flag()
+        let s = await handingOver(owners: FakeOwnerStore(), quitting: quitting)
+        let writer = FakeWriter()
+        writer.results = [.failed(.interrupted)]
+        quitting.value = true
+        _ = await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper)
+        await s.abandon()
+        #expect(daemon.removes.isEmpty)
+    }
+
+    @Test("Copy and a second setUp are refused while a setUp waits for the lock")
+    func copyWhileASetupWaitsForTheLockIsRefused() async {
+        let locks = ClientLocks()
+        let s = await handingOver(owners: FakeOwnerStore(), locks: locks)
+        let release = Flag()
+        let holder = Task { await locks.with(.claudeDesktop) { () async -> Int in
+            while !release.value { try? await Task.sleep(for: .milliseconds(5)) }
+            return 1
+        } }
+        #expect(await waitUntil { locks.isHeldForTesting.contains(.claudeDesktop) })
+        let writer = FakeWriter()
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { s.writePending })
+        s.copy()
+        #expect(!s.handedOver)
+        #expect(pasteboard.written.isEmpty)
+        #expect(await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) == .busy)
+        release.value = true
+        _ = await holder.value
+        #expect(await up.value == .written)
+    }
+
+    // MARK: - Client locks
+
+    @MainActor
+    final class Log { var lines: [String] = [] }
+
+    private func holdLock(_ locks: ClientLocks, _ client: AssistantClient, until release: Flag) -> Task<Int?, Never> {
+        Task { await locks.with(client) { () async -> Int in
+            while !release.value { try? await Task.sleep(for: .milliseconds(5)) }
+            return 0
+        } }
+    }
+
+    @Test("locks run in arrival order, one at a time")
+    func locksRunInArrivalOrder() async {
+        let locks = ClientLocks()
+        let log = Log()
+        let release = Flag()
+        let first = holdLock(locks, .claudeDesktop, until: release)
+        #expect(await waitUntil { locks.isHeldForTesting.contains(.claudeDesktop) })
+        var tasks: [Task<Int?, Never>] = []
+        for i in 2...3 {
+            tasks.append(Task { await locks.with(.claudeDesktop) { () async -> Int in
+                log.lines.append("start \(i)")
+                try? await Task.sleep(for: .milliseconds(20))
+                log.lines.append("end \(i)")
+                return i
+            } })
+            #expect(await waitUntil { locks.waitingForTesting(.claudeDesktop) == i - 1 })
+        }
+        release.value = true
+        _ = await first.value
+        for t in tasks { _ = await t.value }
+        #expect(log.lines == ["start 2", "end 2", "start 3", "end 3"])
+    }
+
+    @Test("a cancelled waiter doesn't stick the queue")
+    func aCancelledWaiterDoesNotStickTheQueue() async {
+        let locks = ClientLocks()
+        let release = Flag()
+        let ran = Log()
+        let first = holdLock(locks, .claudeDesktop, until: release)
+        #expect(await waitUntil { locks.isHeldForTesting.contains(.claudeDesktop) })
+        let second = Task { await locks.with(.claudeDesktop) { () async -> Int in ran.lines.append("second"); return 2 } }
+        #expect(await waitUntil { locks.waitingForTesting(.claudeDesktop) == 1 })
+        let third = Task { await locks.with(.claudeDesktop) { () async -> Int in ran.lines.append("third"); return 3 } }
+        #expect(await waitUntil { locks.waitingForTesting(.claudeDesktop) == 2 })
+        second.cancel()
+        #expect(await waitUntil { locks.waitingForTesting(.claudeDesktop) == 1 })
+        release.value = true
+        _ = await first.value
+        #expect(await second.value == nil)
+        #expect(await third.value == 3)
+        #expect(ran.lines == ["third"])
+        #expect(locks.isHeldForTesting.isEmpty)
+        #expect(locks.resumesForTesting == 2)
+    }
+
+    @Test("each waiter resumes once")
+    func eachWaiterResumesOnce() async {
+        let locks = ClientLocks()
+        let release = Flag()
+        let first = holdLock(locks, .claudeCode, until: release)
+        #expect(await waitUntil { locks.isHeldForTesting.contains(.claudeCode) })
+        let a = Task { await locks.with(.claudeCode) { () async -> Int in 1 } }
+        #expect(await waitUntil { locks.waitingForTesting(.claudeCode) == 1 })
+        let b = Task { await locks.with(.claudeCode) { () async -> Int in 2 } }
+        #expect(await waitUntil { locks.waitingForTesting(.claudeCode) == 2 })
+        a.cancel()
+        release.value = true
+        _ = await first.value
+        _ = await a.value
+        _ = await b.value
+        #expect(locks.resumesForTesting == 2)
+        #expect(locks.isHeldForTesting.isEmpty)
+    }
+
+    @Test("locks are per client")
+    func locksArePerClient() async {
+        let locks = ClientLocks()
+        let release = Flag()
+        let first = holdLock(locks, .claudeDesktop, until: release)
+        #expect(await waitUntil { locks.isHeldForTesting.contains(.claudeDesktop) })
+        #expect(await locks.with(.claudeCode) { () async -> Int in 7 } == 7)
+        release.value = true
+        _ = await first.value
+    }
 }
 #endif

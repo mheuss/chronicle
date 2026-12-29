@@ -10,6 +10,9 @@ final class AssistantServices {
 
     let gate: ApprovalGate
     let clearer: ClipboardClearer
+    let owners: any ClientOwnerStore
+    let locks = ClientLocks()
+    private(set) var quitting = false
     private(set) var setup: AssistantSetup?
     /// Goes up by one each time Quit asks the Assistants tab to close its add sheet.
     private(set) var closeSheetRequests = 0
@@ -18,9 +21,11 @@ final class AssistantServices {
     @ObservationIgnored private let quitLimit: Duration
 
     init(daemon: any AssistantDaemonClient, approver: any Approver, pasteboard: any Pasteboard,
+         owners: any ClientOwnerStore = InMemoryOwnerStore(),
          quitLimit: Duration = AssistantServices.defaultQuitLimit) {
         gate = ApprovalGate(daemon: daemon, approver: approver)
         clearer = ClipboardClearer(pasteboard: pasteboard)
+        self.owners = owners
         self.quitLimit = quitLimit
     }
 
@@ -29,7 +34,8 @@ final class AssistantServices {
         if let setup, setup.isOpen { return setup }
         if let setup, setup.cleanupPending { pending.append(setup) }
         pending.removeAll { !$0.cleanupPending }
-        let fresh = AssistantSetup(gate: gate, clearer: clearer)
+        let fresh = AssistantSetup(gate: gate, clearer: clearer, owners: owners, locks: locks,
+                                   isQuitting: { [weak self] in self?.quitting ?? false })
         setup = fresh
         return fresh
     }

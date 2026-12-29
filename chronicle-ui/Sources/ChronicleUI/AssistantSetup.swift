@@ -30,15 +30,31 @@ final class AssistantSetup: Identifiable {
     /// add's reply was lost or unreadable. The assistant may still be on the list.
     private(set) var abandonFailed = false
 
+    private(set) var lastWriteFailure: ClientWriteFailure?
+    private(set) var wroteTo: AssistantClient?
+    /// True from a `setUp` call until it ends, lock wait included. Copy and a second `setUp` refuse while it is set.
+    private(set) var writePending = false
+    /// The client a write is running for. Quit reads it to clear that client's owner.
+    private(set) var writingTo: AssistantClient?
+    /// True when a write was running or was cut off while the app quit.
+    @ObservationIgnored private var writeUnknown = false
+
     var isOpen: Bool { stage != .done && stage != .abandoned }
     var handedOver: Bool { handover?.handedOver ?? false }
 
     @ObservationIgnored private let gate: ApprovalGate
     @ObservationIgnored private let clearer: ClipboardClearer
+    @ObservationIgnored private let owners: (any ClientOwnerStore)?
+    @ObservationIgnored private let locks: ClientLocks
+    @ObservationIgnored private let isQuitting: @MainActor () -> Bool
 
-    init(gate: ApprovalGate, clearer: ClipboardClearer) {
+    init(gate: ApprovalGate, clearer: ClipboardClearer, owners: (any ClientOwnerStore)? = nil,
+         locks: ClientLocks = ClientLocks(), isQuitting: @escaping @MainActor () -> Bool = { false }) {
         self.gate = gate
         self.clearer = clearer
+        self.owners = owners
+        self.locks = locks
+        self.isQuitting = isQuitting
     }
 
     func add(name: String, limits: AssistantLimits) async {
@@ -77,8 +93,39 @@ final class AssistantSetup: Identifiable {
     }
 
     func copy() {
-        guard stage == .handingOver, !handedOver, let handover else { return }
+        guard stage == .handingOver, !handedOver, !writePending, let handover else { return }
         copyFailed = !handover.copy(using: clearer)
+    }
+
+    func setUp(_ client: AssistantClient, using writer: any ClientWriter,
+               helperPath: String? = bundledHelperPath()) async -> ClientWriteResult {
+        guard stage == .handingOver, !handedOver, let handover, !handover.isOperating else { return .failed(.interrupted) }
+        guard let helperPath else {
+            lastWriteFailure = .noHelper
+            return .failed(.noHelper)
+        }
+        guard !writePending else { return .busy }
+        writePending = true
+        defer { writePending = false }
+        lastWriteFailure = nil
+        let locked = await locks.with(client) { () async -> ClientWriteResult in
+            writingTo = client
+            defer { writingTo = nil }
+            let result = await handover.use(command: helperPath) { await writer.write($0) }
+            switch result {
+            case .written:
+                wroteTo = client
+                if isQuitting() { writeUnknown = true } else { owners?.setOwner(handover.id, for: client) }
+            case .failed(let failure):
+                if isQuitting() { writeUnknown = true }
+                if failure == .claudeEntryRemoved { owners?.clearOwner(of: client) }
+                lastWriteFailure = failure
+            case .busy:
+                break
+            }
+            return result
+        }
+        return locked ?? .failed(.interrupted)
     }
 
     func finish() {
@@ -108,6 +155,16 @@ final class AssistantSetup: Identifiable {
         case .handingOver:
             if handedOver { stage = .done; return }
             stage = .abandoned
+            if let handover, handover.isOperating {
+                if isQuitting() { writeUnknown = true; return }
+                cleanupPending = true
+                while handover.isOperating {
+                    do { try await Task.sleep(for: .milliseconds(10)) } catch { cleanupPending = false; return }
+                }
+                // A write that landed while the setup was closing still counts as the hand-over.
+                if handedOver { stage = .done; cleanupPending = false; return }
+            }
+            if writeUnknown { cleanupPending = false; return }
             cleanupPending = true
             if let handover, !(await handover.abandon()) { abandonFailed = true }
             cleanupPending = false

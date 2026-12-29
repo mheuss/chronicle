@@ -265,10 +265,13 @@ struct AssistantGuardTests {
         #expect(G.callersOutside(["AssistantWire.swift", "TokenHandover.swift"], needle: "ClientServerEntry(", files: files) == [])
         #expect(G.callersOutside(["AssistantSetup.swift", "TokenHandover.swift"], needle: ".use(command:", files: files) == [])
         #expect(try #require(files["AssistantWire.swift"]).contains("func secretJSONObject("))
+        #expect(try #require(files["AssistantWire.swift"]).contains("func secretStdinJSON("))
+        #expect(try #require(files["TokenHandover.swift"]).contains("func use(command:"))
+        #expect(try #require(files["AssistantSetup.swift"]).contains(".use(command:"))
     }
 
     @Test("only the clearer and the server entry read the secret")
-    func onlyTheClearerReadsTheSecret() throws {
+    func onlyTheClearerAndEntryReadTheSecret() throws {
         let files = try Self.allFiles()
         #expect(G.callersOutside(["AssistantWire.swift", "ClipboardClearer.swift"], needle: "withSecret", files: files) == [])
         #expect(try #require(files["ClipboardClearer.swift"]).contains("withSecret"))

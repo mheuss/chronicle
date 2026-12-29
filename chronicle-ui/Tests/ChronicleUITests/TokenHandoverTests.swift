@@ -262,6 +262,34 @@ struct TokenHandoverTests {
         #expect(!handover.copy(using: clearer))
     }
 
+    @Test("an abandon during a write does nothing, and a later one still removes")
+    func abandonDuringAWriteThenALaterAbandonRemoves() async {
+        let writer = FakeWriter()
+        writer.hold = true
+        writer.results = [.failed(.saveFailed)]
+        let handover = self.handover
+        let first = Task { await handover.use(command: "/A/chronicle-mcp") { await writer.write($0) } }
+        #expect(await waitUntil { writer.isHolding })
+        #expect(await handover.abandon())
+        #expect(daemon.removes.isEmpty)
+        writer.release()
+        _ = await first.value
+        #expect(await handover.abandon())
+        #expect(daemon.removes == [7])
+    }
+
+    @Test("take is refused while a write runs")
+    func takeWhileWritingIsRefused() async {
+        let writer = FakeWriter()
+        writer.hold = true
+        let handover = self.handover
+        let first = Task { await handover.use(command: "/A/chronicle-mcp") { await writer.write($0) } }
+        #expect(await waitUntil { writer.isHolding })
+        #expect(handover.take() == nil)
+        writer.release()
+        _ = await first.value
+    }
+
     @Test("an entry never prints its token")
     func entryHidesTheToken() throws {
         let entry = ClientServerEntry(command: "/A/chronicle-mcp", token: try testToken())

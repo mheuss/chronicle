@@ -138,6 +138,14 @@ func info(id: Int64, name: String = "Claude", limits: AssistantLimits = .default
 }
 
 @MainActor
+final class FakeOwnerStore: ClientOwnerStore {
+    var owners: [AssistantClient: Int64] = [:]
+    func owner(of client: AssistantClient) -> Int64? { owners[client] }
+    func setOwner(_ id: Int64, for client: AssistantClient) { owners[client] = id }
+    func clearOwner(of client: AssistantClient) { owners[client] = nil }
+}
+
+@MainActor
 final class FakeWriter: ClientWriter {
     let client: AssistantClient
     var results: [ClientWriteResult] = [.written]
