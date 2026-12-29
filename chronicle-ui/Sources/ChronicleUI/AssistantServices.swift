@@ -12,6 +12,7 @@ final class AssistantServices {
     let clearer: ClipboardClearer
     let owners: any ClientOwnerStore
     let locks = ClientLocks()
+    let status: ClientSetupStatus
     private(set) var quitting = false
     private(set) var setup: AssistantSetup?
     /// Goes up by one each time Quit asks the Assistants tab to close its add sheet.
@@ -19,14 +20,63 @@ final class AssistantServices {
     /// Earlier setups that were still cleaning up when a new one started.
     @ObservationIgnored private var pending: [AssistantSetup] = []
     @ObservationIgnored private let quitLimit: Duration
+    /// Set once, by the first `beginQuit()`. The sheet wait and the clean-up wait both end here.
+    @ObservationIgnored private var quitDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private let runner: any ProcessRunning
+    @ObservationIgnored private let desktopWriter: DesktopConfigWriter
+    @ObservationIgnored private let registrar: ClaudeCodeRegistrar
 
     init(daemon: any AssistantDaemonClient, approver: any Approver, pasteboard: any Pasteboard,
          owners: any ClientOwnerStore = InMemoryOwnerStore(),
+         runner: any ProcessRunning = ProcessRunner(),
+         desktopFolder: String = DesktopConfigWriter.defaultFolder(),
+         desktopFiles: any ConfigFileOps = PosixConfigFileOps(),
+         desktopRunning: any RunningAppCheck = WorkspaceRunningAppCheck(),
+         home: String = NSHomeDirectory(),
+         environment: [String: String] = ProcessInfo.processInfo.environment,
+         claudeCandidates: [String]? = nil,
          quitLimit: Duration = AssistantServices.defaultQuitLimit) {
         gate = ApprovalGate(daemon: daemon, approver: approver)
         clearer = ClipboardClearer(pasteboard: pasteboard)
         self.owners = owners
+        self.runner = runner
         self.quitLimit = quitLimit
+        desktopWriter = DesktopConfigWriter(folder: desktopFolder, files: desktopFiles, running: desktopRunning)
+        let registrar = ClaudeCodeRegistrar(runner: runner, home: home, environment: environment,
+                                            candidates: claudeCandidates)
+        self.registrar = registrar
+        status = ClientSetupStatus(desktopFolder: desktopFolder, home: home, environment: environment,
+                                   claudeFound: { [registrar] in registrar.findCLI() != nil })
+    }
+
+    func writer(for client: AssistantClient) -> any ClientWriter {
+        switch client {
+        case .claudeDesktop: return desktopWriter
+        case .claudeCode: return registrar
+        }
+    }
+
+    /// Enters the quitting state once: sets the one quit deadline, clears the owner of any client a write
+    /// is running for, and ends every claude child. It never takes a client lock.
+    func beginQuit() {
+        guard !quitting else { return }
+        quitting = true
+        quitDeadline = ContinuousClock.now.advanced(by: quitLimit)
+        for setup in unfinished {
+            if let client = setup.writingTo { owners.clearOwner(of: client) }
+        }
+        runner.terminateAll()
+    }
+
+    /// Sleeps in short steps until `done`, the quit deadline, or a cancel.
+    private func waitUntilQuitDeadline(_ done: @MainActor () -> Bool) async {
+        let clock = ContinuousClock()
+        let deadline = quitDeadline ?? clock.now.advanced(by: quitLimit)
+        while !done() {
+            let left = clock.now.duration(to: deadline)
+            guard left > .zero else { return }
+            do { try await Task.sleep(for: min(.milliseconds(10), left)) } catch { return }
+        }
     }
 
     /// The open setup, or a new one. Only the Assistants tab calls this.
@@ -41,23 +91,19 @@ final class AssistantServices {
     }
 
     /// AppKit won't quit over a sheet that blocks termination, so this has the tab close the add
-    /// sheet first. It waits at most `quitLimit`, then terminates.
+    /// sheet first. It waits at most until the quit deadline, then terminates.
     func quitClosingSheet(sheetOpen: @MainActor () -> Bool, terminate: @MainActor () -> Void) async {
+        beginQuit()
         if sheetOpen() {
             closeSheetRequests += 1
-            let clock = ContinuousClock()
-            let deadline = clock.now.advanced(by: quitLimit)
-            while sheetOpen() {
-                let left = clock.now.duration(to: deadline)
-                guard left > .zero else { break }
-                do { try await Task.sleep(for: min(.milliseconds(10), left)) } catch { break }
-            }
+            await waitUntilQuitDeadline { !sheetOpen() }
         }
         terminate()
     }
 
     /// Clears a token that is still on the clipboard, and says whether a setup needs time to end.
     func prepareToQuit() -> QuitReply {
+        beginQuit()
         clearer.clearIfStillOurs()
         return unfinished.isEmpty ? .now : .later
     }
@@ -66,8 +112,9 @@ final class AssistantServices {
         ((setup.map { [$0] } ?? []) + pending).filter { $0.isOpen || $0.cleanupPending }
     }
 
-    /// Abandons every unfinished setup, waiting at most `quitLimit`. It never awaits the requests themselves.
+    /// Abandons every unfinished setup, waiting at most until the quit deadline. It never awaits the requests themselves.
     func finishQuit() async {
+        beginQuit()
         let setups = unfinished
         guard !setups.isEmpty else { return }
         final class Slot { var done = false }
@@ -79,13 +126,7 @@ final class AssistantServices {
             }
             slot.done = true
         }
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: quitLimit)
-        while !slot.done {
-            let left = clock.now.duration(to: deadline)
-            guard left > .zero else { return }
-            do { try await Task.sleep(for: min(.milliseconds(10), left)) } catch { return }
-        }
+        await waitUntilQuitDeadline { slot.done }
     }
 }
 

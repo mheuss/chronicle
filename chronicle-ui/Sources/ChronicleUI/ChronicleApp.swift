@@ -23,7 +23,7 @@ struct ChronicleApp: App {
         #if CHRONICLE_ASSISTANTS
         _assistants = State(initialValue: AssistantServices(
             daemon: connection, approver: DeviceOwnerApprover(), pasteboard: GeneralPasteboard(),
-            owners: DefaultsClientOwnerStore()))
+            owners: DefaultsClientOwnerStore(), runner: ProcessRunner()))
         #endif
         let mic = MicController(daemon: connection)
         let background = BackgroundService()

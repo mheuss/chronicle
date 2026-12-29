@@ -295,5 +295,212 @@ struct AssistantServicesTests {
         daemon.releaseRemove()
         #expect(await waitUntil { daemon.removes == [1] })
     }
+    // MARK: - The quitting state (CHR-265)
+
+    static let helper = "/A/chronicle-mcp"
+
+    /// Counts terminateAll calls and runs nothing.
+    final class FakeRunner: ProcessRunning, @unchecked Sendable {
+        private let lock = NSLock()
+        private var ends = 0
+        var terminations: Int { lock.withLock { ends } }
+        func run(_ executable: URL, arguments: [String], stdin: Data, deadline: Duration) async -> ProcessOutcome {
+            ProcessOutcome(end: .couldNotStart, stdout: Data(), stderr: Data())
+        }
+        func terminateAll() { lock.withLock { ends += 1 } }
+    }
+
+    /// A Desktop config whose save blocks until the test lets it go.
+    final class StallingFileOps: ConfigFileOps, @unchecked Sendable {
+        private let lock = NSLock()
+        private var entered = false
+        private let gate = DispatchSemaphore(value: 0)
+        var inReplace: Bool { lock.withLock { entered } }
+        func read(_ path: String, limit: Int) -> ConfigRead { .missing }
+        func folderExists(_ path: String) -> Bool { true }
+        func replace(_ path: String, with data: Data, mode: mode_t) -> Bool {
+            lock.withLock { entered = true }
+            gate.wait()
+            return true
+        }
+        func letGo() { gate.signal() }
+    }
+
+    @MainActor
+    final class NotRunning: RunningAppCheck {
+        func isRunning(bundleId: String) -> Bool { false }
+    }
+
+    /// A temp folder with a stub `claude` whose add never ends and ignores SIGTERM.
+    final class StubCLI {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("chr265-\(UUID().uuidString)")
+        var path: String { folder.appendingPathComponent("claude").path }
+        var pidFile: String { folder.appendingPathComponent("pid").path }
+        init() throws {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let script = """
+            #!/bin/sh
+            case "$1" in
+              --version) echo "2.1.358 (Claude Code)"; exit 0 ;;
+            esac
+            if [ "$2" = "add-json" ]; then
+              trap "" TERM
+              echo $$ > "\(folder.path)/pid"
+              exec sleep 30
+            fi
+            exit 0
+            """
+            try Data(script.utf8).write(to: URL(fileURLWithPath: path))
+            chmod(path, 0o755)
+        }
+        var pid: pid_t? {
+            (try? String(contentsOfFile: pidFile, encoding: .utf8))
+                .flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        deinit { try? FileManager.default.removeItem(at: folder) }
+    }
+
+    private func quitServices(owners: any ClientOwnerStore = FakeOwnerStore(), runner: any ProcessRunning = ProcessRunner(),
+                              desktopFiles: any ConfigFileOps = PosixConfigFileOps(), claudeCandidates: [String] = [],
+                              home: String = NSTemporaryDirectory(),
+                              quitLimit: Duration = AssistantServices.defaultQuitLimit) -> AssistantServices {
+        AssistantServices(daemon: daemon, approver: approver, pasteboard: pasteboard, owners: owners,
+                          runner: runner, desktopFolder: "/nonexistent-chr265", desktopFiles: desktopFiles,
+                          desktopRunning: NotRunning(), home: home, environment: [:],
+                          claudeCandidates: claudeCandidates, quitLimit: quitLimit)
+    }
+
+    /// Runs Quit as the app does: the sheet closes after the tab abandons the setup, then the delegate asks.
+    /// Returns the time from the Quit click to the delegate's reply.
+    private func quitAsTheAppDoes(_ services: AssistantServices, setup: AssistantSetup) async -> Duration {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let sheetOpen = Flag()
+        sheetOpen.value = true
+        let closing = Task {
+            await services.quitClosingSheet(sheetOpen: { sheetOpen.value }, terminate: {})
+        }
+        #expect(await waitUntil { services.closeSheetRequests == 1 })
+        let dismissal = Task { await setup.abandon() }
+        sheetOpen.value = false
+        await closing.value
+        let delegate = ChronicleAppDelegate()
+        delegate.assistants = services
+        let replied = Flag()
+        if delegate.terminateReply(reply: { _ in replied.value = true }) == .terminateNow { replied.value = true }
+        #expect(await waitUntil(ticks: 300) { replied.value })
+        let took = start.duration(to: clock.now)
+        await dismissal.value
+        return took
+    }
+
+    @Test("a quit during a replacement write clears the old owner", arguments: AssistantClient.allCases)
+    func quitDuringAReplacementWriteClearsTheOldOwner(client: AssistantClient) async {
+        let owners = FakeOwnerStore()
+        owners.owners[client] = 1
+        let services = quitServices(owners: owners)
+        daemon.nextId = 2
+        let setup = await handingOver(services)
+        let writer = FakeWriter(client)
+        writer.hold = true
+        let up = Task { await setup.setUp(client, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        services.beginQuit()
+        #expect(owners.owner(of: client) == nil)
+        writer.release()
+        _ = await up.value
+        #expect(owners.owner(of: client) == nil)
+    }
+
+    @Test("a quit while a cleanup holds the lock still finishes in time")
+    func quitWhileACleanupHoldsTheLockStillFinishes() async {
+        let services = quitServices(quitLimit: .seconds(1))
+        let release = Flag()
+        let holder = Task { await services.locks.with(.claudeDesktop) { () async -> Int in
+            while !release.value { try? await Task.sleep(for: .milliseconds(5)) }
+            return 0
+        } }
+        #expect(await waitUntil { services.locks.isHeldForTesting.contains(.claudeDesktop) })
+        let setup = await handingOver(services)
+        let up = Task { await setup.setUp(.claudeDesktop, using: FakeWriter(), helperPath: Self.helper) }
+        #expect(await waitUntil { setup.writePending })
+        let took = await quitAsTheAppDoes(services, setup: setup)
+        #expect(took < .milliseconds(1_600))
+        release.value = true
+        _ = await holder.value
+        _ = await up.value
+    }
+
+    @Test("the sheet wait and the clean-up wait share one deadline")
+    func bothWaitsShareOneDeadline() async {
+        let services = quitServices(quitLimit: .seconds(1))
+        _ = await handingOver(services)
+        daemon.holdRemove = true
+        let clock = ContinuousClock()
+        let start = clock.now
+        await services.quitClosingSheet(sheetOpen: { true }, terminate: {})
+        let delegate = ChronicleAppDelegate()
+        delegate.assistants = services
+        let replied = Flag()
+        #expect(delegate.terminateReply(reply: { _ in replied.value = true }) == .terminateLater)
+        #expect(await waitUntil(ticks: 300) { replied.value })
+        #expect(start.duration(to: clock.now) < .milliseconds(1_600))
+        daemon.releaseRemove()
+    }
+
+    @Test("quitClosingSheet sets quitting before it asks the sheet to close")
+    func quitClosingSheetSetsQuittingFirst() async {
+        let services = quitServices()
+        let quittingAtFirstAsk = Flag()
+        let asked = Flag()
+        await services.quitClosingSheet(sheetOpen: {
+            if !asked.value { asked.value = true; quittingAtFirstAsk.value = services.quitting }
+            return false
+        }, terminate: {})
+        #expect(quittingAtFirstAsk.value)
+    }
+
+    @Test("prepareToQuit sets quitting and ends children once")
+    func prepareToQuitSetsQuittingAndEndsChildren() {
+        let runner = FakeRunner()
+        let services = quitServices(runner: runner)
+        _ = services.prepareToQuit()
+        _ = services.prepareToQuit()
+        #expect(services.quitting)
+        #expect(runner.terminations == 1)
+    }
+
+    @Test("a quit mid Claude Code write keeps the assistant, within the bound")
+    func quitMidCodeWriteKeepsTheAssistantWithinTheBound() async throws {
+        let cli = try StubCLI()
+        let owners = FakeOwnerStore()
+        let services = quitServices(owners: owners, claudeCandidates: [cli.path], home: cli.folder.path)
+        let setup = await handingOver(services)
+        let up = Task { await setup.setUp(.claudeCode, using: services.writer(for: .claudeCode), helperPath: Self.helper) }
+        #expect(await waitUntil { cli.pid != nil })
+        let child = try #require(cli.pid)
+        let took = await quitAsTheAppDoes(services, setup: setup)
+        #expect(took < .seconds(2))
+        #expect(await waitUntil(ticks: 50) { kill(child, 0) != 0 })
+        _ = await up.value
+        #expect(daemon.removes.isEmpty)
+        #expect(owners.owner(of: .claudeCode) == nil)
+    }
+
+    @Test("a quit mid Claude Desktop write keeps the assistant, within the bound")
+    func quitMidDesktopWriteKeepsTheAssistantWithinTheBound() async {
+        let files = StallingFileOps()
+        let owners = FakeOwnerStore()
+        let services = quitServices(owners: owners, desktopFiles: files)
+        let setup = await handingOver(services)
+        let up = Task { await setup.setUp(.claudeDesktop, using: services.writer(for: .claudeDesktop), helperPath: Self.helper) }
+        #expect(await waitUntil { files.inReplace })
+        let took = await quitAsTheAppDoes(services, setup: setup)
+        #expect(took < .seconds(2))
+        files.letGo()
+        _ = await up.value
+        #expect(daemon.removes.isEmpty)
+        #expect(owners.owner(of: .claudeDesktop) == nil)
+    }
 }
 #endif
