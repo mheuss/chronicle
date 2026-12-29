@@ -55,6 +55,9 @@ final class ClientSetupRecordTests {
         store.setOwner(1, for: .claudeDesktop)
         store.setOwner(2, for: .claudeCode)
         #expect(!String(describing: defaults.dictionaryRepresentation()).contains("chra_"))
+        // The stored shape is a contract with earlier builds: renaming the key or a client loses their owners.
+        #expect(defaults.dictionary(forKey: "assistantClientOwners") as? [String: Int64]
+                == ["claude-desktop": 1, "claude-code": 2])
     }
 }
 #endif
