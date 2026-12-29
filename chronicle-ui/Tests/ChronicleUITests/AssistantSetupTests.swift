@@ -456,6 +456,16 @@ struct AssistantSetupTests {
         #expect(daemon.removes == [1])
     }
 
+    @Test("a client write after a failed Copy clears the copy failure")
+    func setUpClearsACopyFailure() async {
+        let s = await handingOver(owners: FakeOwnerStore())
+        pasteboard.writeSucceeds = false
+        s.copy()
+        #expect(s.copyFailed)
+        #expect(await s.setUp(.claudeDesktop, using: FakeWriter(), helperPath: Self.helper) == .written)
+        #expect(!s.copyFailed)
+    }
+
     @Test("Copy and a second setUp are refused while a setUp waits for the lock")
     func copyWhileASetupWaitsForTheLockIsRefused() async {
         let locks = ClientLocks()

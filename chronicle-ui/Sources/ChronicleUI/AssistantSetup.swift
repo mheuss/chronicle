@@ -1,7 +1,8 @@
 #if CHRONICLE_ASSISTANTS
 import Foundation
 
-/// The hand-over step's buttons and keys, as pure functions of whether the token was handed over.
+/// The hand-over step's buttons and keys, as pure functions of whether the token was handed over
+/// and whether a write is running.
 enum HandoverStep {
     enum Action: Equatable { case copy, done, cancelSetup, setUp(AssistantClient) }
 
@@ -128,6 +129,7 @@ final class AssistantSetup: Identifiable {
         writePending = true
         defer { writePending = false }
         lastWriteFailure = nil
+        copyFailed = false
         let locked = await locks.with(client) { () async -> ClientWriteResult in
             // A write that reaches the lock while the app is quitting never starts, so this setup wrote nothing.
             if isQuitting() {

@@ -121,13 +121,13 @@ enum AssistantsCopy {
     static let codeDone = "Claude Code can now use Chronicle in a folder you trust."
 
     static func setUpAgainConfirm(name: String) -> String {
-        "Set up \(name) again? Chronicle removes \(name) first, then adds it again with the same limits."
+        "Set up \(name) again? Chronicle removes \(name) first, then opens Add with the same name and limits."
     }
 
     static func cleanupFailed(_ client: AssistantClient) -> String {
         client == .claudeDesktop
-            ? "Chronicle was removed. Claude Desktop still lists it. Quit Claude Desktop. Then delete the chronicle entry from its settings file by hand."
-            : "Chronicle was removed. Claude Code still lists it. Run claude mcp remove chronicle --scope user."
+            ? "Chronicle was removed. Claude Desktop may still list it. Quit Claude Desktop. Then delete the chronicle entry from its settings file by hand."
+            : "Chronicle was removed. Claude Code may still list it. Run claude mcp remove chronicle --scope user."
     }
 
     static func message(for failure: ClientWriteFailure) -> String {
