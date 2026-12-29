@@ -915,8 +915,7 @@ struct TranscriptFollowFetchTests {
         f.update(positionMs: Made.start + 35_000, isPlaying: true)
         f.merge([before, atHead, after])
         #expect(!gate.busy)
-        #expect(texts.calls.isEmpty)
-        f.choose(.both)
+        f.choose(.system)
         #expect(await waitUntil { texts.calls == [3, 4, 2] && !gate.busy })
     }
 
@@ -933,6 +932,25 @@ struct TranscriptFollowFetchTests {
         withExtendedLifetime(f) { gate.release() }
         #expect(next.starts == 1)
         #expect(texts.calls.isEmpty)
+    }
+
+    @Test func aSwitchWhileQueuedFetchesTheNewSourceOnItsTurn() async {
+        let texts = FakeTexts()
+        let system = Made.segment(3, Made.start + 60_000, "system")
+        texts.replies[system.id] = [.success(Made.detail(system))]
+        let gate = TextFetchGate()
+        let first = GateCaller(gate)
+        first.ask()
+        let f = follow(texts, gate: gate)
+        f.merge([Made.segment(2, Made.start + 30_000, "mic"), system])
+        let next = GateCaller(gate)
+        next.ask()
+        f.choose(.system)
+        gate.release()
+        #expect(await waitUntil {
+            f.blocks.first { $0.ref == Made.ref(system) }?.answer != nil && next.starts == 1
+        })
+        #expect(texts.calls == [3])
     }
 
     @Test func aSourceHiddenMidFetchKeepsItsTextForASwitchBack() async {

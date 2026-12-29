@@ -371,8 +371,8 @@ final class TranscriptFollow {
         }
     }
 
-    /// A timeout leaves the block waiting. The model asks again at once. The gate's
-    /// count stops that after `TextFetchGate.maxTimeouts`.
+    /// A timeout leaves the block waiting. The model asks again at once if a shown
+    /// block still waits. The gate's count stops that after `TextFetchGate.maxTimeouts`.
     private func finish(_ ref: TranscriptRef, _ result: Result<AudioSegmentDetail?, any Error>) {
         inFlight = nil
         switch result {
