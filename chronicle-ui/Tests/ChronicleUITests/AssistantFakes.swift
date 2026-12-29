@@ -137,6 +137,14 @@ func info(id: Int64, name: String = "Claude", limits: AssistantLimits = .default
                   lastUsedAtMs: lastUsed, expiresAtMs: 1_000, expired: expired)
 }
 
+/// A flag an observation callback can set from any thread.
+nonisolated final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var set_ = false
+    var value: Bool { lock.withLock { set_ } }
+    func set() { lock.withLock { set_ = true } }
+}
+
 @MainActor
 final class FakeOwnerStore: ClientOwnerStore {
     var owners: [AssistantClient: Int64] = [:]

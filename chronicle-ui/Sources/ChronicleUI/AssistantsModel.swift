@@ -36,6 +36,9 @@ final class AssistantsModel {
     private(set) var readsEnd = false
     private(set) var readsFailed = false
     private(set) var clientStates: [AssistantClient: ClientEntryState] = [:]
+    /// Which assistant owns each client, as of the last status read. The owner store isn't
+    /// observed, so rows read this copy to redraw when an owner moves.
+    private(set) var clientOwners: [AssistantClient: Int64] = [:]
     /// The client whose entry a Remove couldn't take out. The assistant itself is gone.
     private(set) var cleanupFailure: AssistantClient?
 
@@ -77,9 +80,8 @@ final class AssistantsModel {
     }
 
     private func clients(ownedBy id: Int64) -> [AssistantClient: ClientEntryState] {
-        guard let owners else { return [:] }
         var owned: [AssistantClient: ClientEntryState] = [:]
-        for client in AssistantClient.allCases where owners.owner(of: client) == id {
+        for client in AssistantClient.allCases where clientOwners[client] == id {
             owned[client] = clientStates[client] ?? .unknown
         }
         return owned
@@ -128,10 +130,13 @@ final class AssistantsModel {
         guard let owners, let status else { return }
         statusGeneration += 1
         let generation = statusGeneration
-        let owned = Set(AssistantClient.allCases.filter { owners.owner(of: $0) != nil })
-        let states = await status.states(for: owned)
+        let ownerIds = Dictionary(uniqueKeysWithValues: AssistantClient.allCases.compactMap { client in
+            owners.owner(of: client).map { (client, $0) }
+        })
+        let states = await status.states(for: Set(ownerIds.keys))
         // An older read that ends last could show a state from before a cleanup or a setup.
         guard generation == statusGeneration else { return }
+        clientOwners = ownerIds
         clientStates = states
     }
 

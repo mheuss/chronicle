@@ -345,6 +345,24 @@ struct AssistantsModelTests {
                             showsRenew: false, clients: clients)
     }
 
+    @Test("an owner moving to another row redraws the rows, even when the states stay the same")
+    func anOwnerMoveRedrawsTheRows() async {
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeCode] = 1
+        let status = FakeStatus()
+        status.states = [.claudeCode: .setUp]
+        daemon.list = [info(id: 1), info(id: 2)]
+        let m = ownedModel(owners: owners, status: status)
+        await m.refresh()
+        owners.owners[.claudeCode] = 2
+        let redrawn = Flag()
+        withObservationTracking { _ = m.rows } onChange: { redrawn.set() }
+        await m.loadClientStates()
+        #expect(redrawn.value)
+        #expect(m.rows[0].clients.isEmpty)
+        #expect(m.rows[1].clients == [.claudeCode: .setUp])
+    }
+
     @Test("rows show their client's state")
     func rowsShowTheirClientState() async {
         let owners = FakeOwnerStore()
