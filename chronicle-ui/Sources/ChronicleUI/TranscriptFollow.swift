@@ -147,7 +147,6 @@ enum BlockLine: Equatable, Sendable {
 enum SourceChoice: Hashable, CaseIterable, Sendable {
     case mic, system, both
 
-    /// A source other than mic or system opens on both.
     static func opening(_ source: String) -> SourceChoice {
         switch source {
         case "mic": .mic
@@ -238,7 +237,6 @@ final class TranscriptFollow {
         if self.isPlaying != isPlaying { self.isPlaying = isPlaying }
     }
 
-    /// Also asks for the fetch slot.
     func choose(_ choice: SourceChoice) {
         shown = choice
         askForSlot()
@@ -446,7 +444,6 @@ struct FollowFocus: Equatable {
     /// The text took focus by click, so a waiting focus move must not take it away.
     mutating func textClicked() { waiting = false }
 
-    /// A source switch drops a waiting move.
     mutating func sourceSwitched() { waiting = false }
 
     private mutating func take() -> Bool {
