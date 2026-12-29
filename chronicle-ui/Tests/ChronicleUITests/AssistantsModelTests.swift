@@ -557,7 +557,7 @@ struct AssistantsModelTests {
         owners.owners[.claudeDesktop] = 1
         let writer = FakeWriter()
         let m = ownedModel(owners: owners, cleanups: [.claudeDesktop: writer])
-        #expect(await m.removeForSetUpAgain(1))
+        #expect(await m.removeForSetUpAgain(1) == nil)
         #expect(daemon.removes == [1])
         await m.waitForCleanupsForTesting()
         #expect(writer.removes == 1)
@@ -581,7 +581,7 @@ struct AssistantsModelTests {
     func setUpAgainStopsWhenTheRemoveFails() async {
         daemon.removeError = IPCError.connectionClosed
         let m = ownedModel(owners: FakeOwnerStore())
-        #expect(!(await m.removeForSetUpAgain(1)))
+        #expect(await m.removeForSetUpAgain(1) == .notConnected)
     }
 }
 #endif

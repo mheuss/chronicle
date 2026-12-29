@@ -175,7 +175,9 @@ struct AssistantsCopyTests {
             let text = AssistantsCopy.message(for: failure)
             #expect(!text.isEmpty, "\(failure)")
             #expect(!text.contains("chra_"), "\(failure)")
-            #expect(text.range(of: #"(^|[\s~])/\w"#, options: .regularExpression) == nil, "\(failure)")
+            #expect(text.range(of: #"(^|[\s~])/\S"#, options: .regularExpression) == nil, "\(failure)")
+            // Each sentence says what to do next.
+            #expect(["again", "by hand", "Copy Token"].contains { text.contains($0) }, "\(failure)")
         }
     }
 
@@ -196,6 +198,7 @@ struct AssistantsCopyTests {
         let text = AssistantsCopy.setUpAgainConfirm(name: "Claude")
         #expect(text.contains("Claude"))
         #expect(text.contains("removes Claude first"))
+        #expect(text.contains("Claude Desktop and Claude Code settings"))
         #expect(AssistantsCopy.setUpAgainTitle(name: "Claude") == "Set up Claude again?")
     }
 
@@ -204,7 +207,7 @@ struct AssistantsCopyTests {
         for client in AssistantClient.allCases {
             let text = AssistantsCopy.cleanupFailed(client)
             #expect(!text.isEmpty)
-            #expect(text.range(of: #"(^|[\s~])/\w"#, options: .regularExpression) == nil)
+            #expect(text.range(of: #"(^|[\s~])/\S"#, options: .regularExpression) == nil)
         }
     }
 }

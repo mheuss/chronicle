@@ -199,16 +199,22 @@ final class AssistantsModel {
         }
     }
 
-    func remove(_ id: Int64) async {
+    /// Removes the assistant. Returns this call's failure, since another row's remove can change
+    /// `removeFailure` during the refresh.
+    @discardableResult
+    func remove(_ id: Int64) async -> AssistantFailure? {
         removeFailure = nil
         cleanupFailure = nil
+        var failure: AssistantFailure?
         do {
             _ = try await daemon.assistantRemove(id: id)
         } catch {
-            removeFailure = AssistantFailure(error, sent: false)
+            failure = AssistantFailure(error, sent: false)
         }
-        if removeFailure == nil { startCleanups(for: id) }
+        removeFailure = failure
+        if failure == nil { startCleanups(for: id) }
         await refresh()
+        return failure
     }
 
     /// Takes Chronicle's entry out of each client `id` owned, each under that client's lock. Remove doesn't wait.
@@ -241,9 +247,8 @@ final class AssistantsModel {
     #endif
 
     /// Set Up Again's remove. True when the assistant is gone, so the new Add can open.
-    func removeForSetUpAgain(_ id: Int64) async -> Bool {
+    func removeForSetUpAgain(_ id: Int64) async -> AssistantFailure? {
         await remove(id)
-        return removeFailure == nil
     }
 
     nonisolated static func setUpAgainSteps(for row: Row, confirmed: Bool) -> [SetUpAgainStep] {
@@ -251,13 +256,16 @@ final class AssistantsModel {
         return [.remove(row.id), .openAdd(name: row.name, limits: row.limits)]
     }
 
-    func runSetUpAgain(_ row: Row, confirmed: Bool, openAdd: (String, AssistantLimits) -> Void) async {
+    /// Runs Set Up Again's steps. Returns the remove's failure, and then opens nothing.
+    @discardableResult
+    func runSetUpAgain(_ row: Row, confirmed: Bool, openAdd: (String, AssistantLimits) -> Void) async -> AssistantFailure? {
         for step in Self.setUpAgainSteps(for: row, confirmed: confirmed) {
             switch step {
-            case .remove(let id): guard await removeForSetUpAgain(id) else { return }
+            case .remove(let id): if let failure = await removeForSetUpAgain(id) { return failure }
             case .openAdd(let name, let limits): openAdd(name, limits)
             }
         }
+        return nil
     }
 }
 #endif

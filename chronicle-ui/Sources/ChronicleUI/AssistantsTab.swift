@@ -138,6 +138,8 @@ struct AssistantsTab: View {
     @State private var removing: Set<Int64> = []
     @State private var retryingReads = false
     @State private var confirmingSetUpAgain: AssistantsModel.Row?
+    /// The confirmed row's name, kept after the dialog closes so its title doesn't empty mid-close.
+    @State private var setUpAgainName = ""
     @FocusState private var focus: Field?
 
     var body: some View {
@@ -195,14 +197,14 @@ struct AssistantsTab: View {
                 }
             }
         }
-        Group {
+        // One dialog on one view that is always there, so a row that changes or goes can't strand it.
+        VStack(alignment: .leading, spacing: 12) {
             ForEach(model.rows) { row in
                 assistantRow(row, model: model)
             }
         }
-        // One dialog for the list, so a row that stops showing Set Up Again can't strand it.
         .confirmationDialog(
-            Text(verbatim: AssistantsCopy.setUpAgainTitle(name: confirmingSetUpAgain?.name ?? "")),
+            Text(verbatim: AssistantsCopy.setUpAgainTitle(name: setUpAgainName)),
             isPresented: Binding(get: { confirmingSetUpAgain != nil },
                                  set: { if !$0 { confirmingSetUpAgain = nil } }),
             titleVisibility: .visible, presenting: confirmingSetUpAgain) { row in
@@ -245,7 +247,10 @@ struct AssistantsTab: View {
                     }
                 }
                 if row.showsSetUpAgain {
-                    Button("Set Up Again") { confirmingSetUpAgain = row }
+                    Button("Set Up Again") {
+                        setUpAgainName = row.name
+                        confirmingSetUpAgain = row
+                    }
                         .disabled(removing.contains(row.id))
                         .accessibilityLabel(Text(verbatim: "Set up \(row.name) again"))
                 }
@@ -516,9 +521,9 @@ struct AssistantsTab: View {
         guard !removing.contains(row.id) else { return }
         removing.insert(row.id)
         Task {
-            await model.remove(row.id)
+            let failure = await model.remove(row.id)
             removing.remove(row.id)
-            changeMessage = model.removeFailure.map(AssistantsCopy.message(for:))
+            changeMessage = failure.map(AssistantsCopy.message(for:))
             await resetStaleFilter(model)
         }
     }
@@ -528,9 +533,9 @@ struct AssistantsTab: View {
         guard !removing.contains(row.id) else { return }
         removing.insert(row.id)
         Task {
-            await model.runSetUpAgain(row, confirmed: true) { startAdd(name: $0, limits: $1) }
+            let failure = await model.runSetUpAgain(row, confirmed: true) { startAdd(name: $0, limits: $1) }
             removing.remove(row.id)
-            if let failure = model.removeFailure { changeMessage = AssistantsCopy.message(for: failure) }
+            if let failure { changeMessage = AssistantsCopy.message(for: failure) }
             await resetStaleFilter(model)
         }
     }
