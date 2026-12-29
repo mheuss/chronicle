@@ -99,15 +99,6 @@ enum AssistantGuards {
 struct AssistantGuardTests {
     typealias G = AssistantGuards
 
-    /// Each `.take()` and `takeToken(` call in `text`. In `LookbackWindow.swift` only, its one
-    /// `requests.take()` is not counted.
-    static func tokenTakes(_ text: String, file: String = "") -> [String] {
-        let cleaned = file == "LookbackWindow.swift" ? text.replacingOccurrences(of: "requests.take()", with: "") : text
-        let regex = try! NSRegularExpression(pattern: #"\.take\(\)|takeToken\("#)
-        let range = NSRange(cleaned.startIndex..., in: cleaned)
-        return regex.matches(in: cleaned, range: range).compactMap { Range($0.range, in: cleaned).map { String(cleaned[$0]) } }
-    }
-
     private static func allFiles() throws -> [String: String] {
         var files: [String: String] = [:]
         for name in try G.allSwiftFiles() { files[name] = try G.text(name) }
@@ -131,16 +122,12 @@ struct AssistantGuardTests {
         }
         #expect(G.callersOutside(["A.swift"], needle: "AssistantSetup(",
                                  files: ["B.swift": "AssistantSetup(gate: g, clearer: c)"]) == ["B.swift"])
-        #expect(Self.tokenTakes("guard let target = requests.take() else { return }", file: "LookbackWindow.swift").isEmpty)
-        #expect(!Self.tokenTakes("let t = requests.take()", file: "Other.swift").isEmpty)
         #expect(G.matches(G.openDelegatePattern, in: "func application(_: NSApplication, open urls: [URL])"))
         #expect(G.matches(G.openDelegatePattern, in: "func application(_ a: AppKit.NSApplication, open urls: [URL])"))
         #expect(!G.hits(G.defaultsReads, in: "@SwiftUI.AppStorage(\"x\") var x = 1").isEmpty)
         #expect(!G.hits(G.approvedRequests, in: "try await connection.assistantRenew(id: 1)").isEmpty)
         #expect(!G.gatedWhole("#if CHRONICLE_ASSISTANTS\nlet x = 1\n#else\nlet x = 2\n#endif\n"))
         #expect(!G.gatedWhole("#if CHRONICLE_ASSISTANTS\nlet x = 1\n#endif\nlet y = 2\n#if X\n#endif\n"))
-        #expect(!Self.tokenTakes("let t = services.setup?.handover?.take()").isEmpty)
-        #expect(!Self.tokenTakes("let t = setup.takeToken()").isEmpty)
         #expect(G.refusedKeys(in: ["CFBundleURLTypes": [Any](), "CFBundleName": "x"]) == ["CFBundleURLTypes"])
         #expect(G.callersOutside(G.tokenHolders, needle: "AssistantToken",
                                  files: ["V.swift": "let t: AssistantToken? = nil"]) == ["V.swift"])
@@ -244,17 +231,6 @@ struct AssistantGuardTests {
         }
     }
 
-    @Test("nothing outside the hand-over takes the raw token")
-    func nothingTakesTheRawToken() throws {
-        let files = try Self.allFiles()
-        for (name, text) in files where name != "TokenHandover.swift" {
-            #expect(Self.tokenTakes(text, file: name).isEmpty, "\(name)")
-        }
-        let lookback = try #require(files["LookbackWindow.swift"])
-        #expect(lookback.components(separatedBy: "requests.take()").count == 2)
-        // Anchor: the scan still names the real call.
-        #expect(try #require(files["TokenHandover.swift"]).contains("func take()"))
-    }
 
     @Test("only the setup record touches defaults among the client files")
     func onlyTheRecordTouchesDefaults() throws {

@@ -57,14 +57,6 @@ struct TokenHandoverTests {
         handover = TokenHandover(id: 7, token: try testToken(), daemon: daemon)
     }
 
-    @Test("take gives the token once")
-    func takeGivesTheTokenOnce() throws {
-        let token = try #require(handover.take())
-        #expect(token.withSecret { $0 } == "chra_test")
-        #expect(handover.take() == nil)
-        #expect(handover.handedOver)
-    }
-
     @Test("copy writes the token with both markers, on this Mac only")
     func copyWritesWithBothMarkersOnThisMacOnly() {
         #expect(handover.copy(using: clearer))
@@ -72,7 +64,6 @@ struct TokenHandoverTests {
         #expect(pasteboard.written.first?.0 == "chra_test")
         #expect(pasteboard.written.first?.1 == ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"])
         #expect(handover.handedOver)
-        #expect(handover.take() == nil)
     }
 
     @Test("a failed write keeps the token")
@@ -81,7 +72,8 @@ struct TokenHandoverTests {
         #expect(!handover.copy(using: clearer))
         #expect(!handover.handedOver)
         #expect(!clearer.hasTimerForTesting)
-        #expect(handover.take() != nil)
+        pasteboard.writeSucceeds = true
+        #expect(handover.copy(using: clearer))
     }
 
     @Test("a copy starts one 60-second clear timer")
@@ -183,7 +175,7 @@ struct TokenHandoverTests {
         #expect(await handover.abandon())
         #expect(await handover.abandon())
         #expect(daemon.removes == [7])
-        #expect(handover.take() == nil)
+        #expect(!handover.copy(using: clearer))
     }
 
     @Test("abandon after a hand-over sends nothing")
@@ -278,17 +270,6 @@ struct TokenHandoverTests {
         #expect(daemon.removes == [7])
     }
 
-    @Test("take is refused while a write runs")
-    func takeWhileWritingIsRefused() async {
-        let writer = FakeWriter()
-        writer.hold = true
-        let handover = self.handover
-        let first = Task { await handover.use(command: "/A/chronicle-mcp") { await writer.write($0) } }
-        #expect(await waitUntil { writer.isHolding })
-        #expect(handover.take() == nil)
-        writer.release()
-        _ = await first.value
-    }
 
     @Test("an entry never prints its token")
     func entryHidesTheToken() throws {

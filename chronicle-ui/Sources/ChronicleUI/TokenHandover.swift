@@ -17,14 +17,6 @@ final class TokenHandover {
         self.daemon = daemon
     }
 
-    /// The token, once. No production code calls this.
-    func take() -> AssistantToken? {
-        guard !isOperating, !abandoned, let token else { return nil }
-        self.token = nil
-        handedOver = true
-        return token
-    }
-
     /// True while a client write runs. Copy and a second write are refused until it ends.
     private(set) var isOperating = false
 
