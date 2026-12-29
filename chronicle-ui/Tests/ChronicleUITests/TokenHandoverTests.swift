@@ -270,7 +270,6 @@ struct TokenHandoverTests {
         #expect(daemon.removes == [7])
     }
 
-
     @Test("an entry never prints its token")
     func entryHidesTheToken() throws {
         let entry = ClientServerEntry(command: "/A/chronicle-mcp", token: try testToken())

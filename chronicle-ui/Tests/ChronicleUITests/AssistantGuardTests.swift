@@ -231,7 +231,6 @@ struct AssistantGuardTests {
         }
     }
 
-
     @Test("only the setup record touches defaults among the client files")
     func onlyTheRecordTouchesDefaults() throws {
         for name in ["ClientSetup.swift", "ClientConfigFiles.swift", "DesktopConfigMerge.swift", "DesktopConfigWriter.swift",

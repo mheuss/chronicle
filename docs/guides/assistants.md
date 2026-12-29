@@ -99,9 +99,10 @@ CHRONICLE_ASSIST_TOKEN = "paste the token here"
 
 GitHub Copilot in VS Code reads `~/.copilot/mcp-config.json` for servers you
 use in every workspace. If you set `COPILOT_HOME`, the file is
-`$COPILOT_HOME/mcp-config.json`. (Source: `docs/agents/reference/mcp-configuration.md`
-in the microsoft/vscode-docs repository. It calls the older `servers` format in
-`.vscode/mcp.json` deprecated.)
+`$COPILOT_HOME/mcp-config.json`. (Source:
+`docs/agents/reference/mcp-configuration.md` in the microsoft/vscode-docs
+repository. It calls the older `servers` format in `.vscode/mcp.json`
+deprecated.)
 
 ```json
 {

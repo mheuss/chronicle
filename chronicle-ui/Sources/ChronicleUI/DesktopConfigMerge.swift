@@ -3,7 +3,6 @@ import Foundation
 
 /// Adds or removes Chronicle's server in Claude Desktop's config. Every other key passes through.
 enum DesktopConfigMerge {
-
     static func merge(existing: Data?, entry: ClientServerEntry) -> Result<Data, ClientWriteFailure> {
         switch parse(existing) {
         case .failure(let failure): return .failure(failure)
