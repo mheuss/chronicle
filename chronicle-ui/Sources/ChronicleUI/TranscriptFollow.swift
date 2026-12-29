@@ -144,7 +144,7 @@ enum BlockLine: Equatable, Sendable {
 }
 
 /// Which sources' blocks a Transcript window shows.
-enum SourceChoice: Hashable, CaseIterable, Sendable {
+enum SourceChoice: Hashable, Sendable {
     case mic, system, both
 
     static func opening(_ source: String) -> SourceChoice {
