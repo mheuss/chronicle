@@ -152,16 +152,38 @@ final class FakeWriter: ClientWriter {
     var hold = false
     private(set) var entries: [ClientServerEntry] = []
     private(set) var removes = 0
+    /// "write" and "remove", in the order they started.
+    private(set) var events: [String] = []
     var removeSucceeds = true
+    var holdRemove = false
     private var waiter: CheckedContinuation<Void, Never>?
+    private var removeWaiter: CheckedContinuation<Void, Never>?
     var isHolding: Bool { waiter != nil }
+    var isHoldingRemove: Bool { removeWaiter != nil }
     init(_ client: AssistantClient = .claudeDesktop) { self.client = client }
     func write(_ entry: ClientServerEntry) async -> ClientWriteResult {
         entries.append(entry)
+        events.append("write")
         if hold { await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in waiter = c } }
         return results.isEmpty ? .written : results.removeFirst()
     }
     func release() { waiter?.resume(); waiter = nil }
-    func removeEntry() async -> Bool { removes += 1; return removeSucceeds }
+    func releaseRemove() { removeWaiter?.resume(); removeWaiter = nil }
+    func removeEntry() async -> Bool {
+        removes += 1
+        events.append("remove")
+        if holdRemove { await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in removeWaiter = c } }
+        return removeSucceeds
+    }
+}
+
+@MainActor
+final class FakeStatus: ClientStatusReading {
+    var states: [AssistantClient: ClientEntryState] = [:]
+    private(set) var calls: [Set<AssistantClient>] = []
+    func states(for clients: Set<AssistantClient>) async -> [AssistantClient: ClientEntryState] {
+        calls.append(clients)
+        return states.filter { clients.contains($0.key) }
+    }
 }
 #endif

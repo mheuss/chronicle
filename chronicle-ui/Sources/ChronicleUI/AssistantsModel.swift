@@ -14,6 +14,15 @@ final class AssistantsModel {
         let lastUse: String
         let approval: String
         let showsRenew: Bool
+        /// Each client this assistant owns, with whether it still has Chronicle's entry.
+        var clients: [AssistantClient: ClientEntryState] = [:]
+
+        var showsSetUpAgain: Bool { clients.values.contains(.missing) }
+    }
+
+    enum SetUpAgainStep: Equatable {
+        case remove(Int64)
+        case openAdd(name: String, limits: AssistantLimits)
     }
 
     static let readsPageSize: UInt32 = 50
@@ -27,17 +36,31 @@ final class AssistantsModel {
     private(set) var readsEnd = false
     private(set) var readsFailed = false
     private(set) var removeFailure: AssistantFailure?
+    private(set) var clientStates: [AssistantClient: ClientEntryState] = [:]
+    /// The client whose entry a Remove couldn't take out. The assistant itself is gone.
+    private(set) var cleanupFailure: AssistantClient?
 
     @ObservationIgnored private let daemon: any AssistantDaemonClient
+    @ObservationIgnored private let owners: (any ClientOwnerStore)?
+    @ObservationIgnored private let status: (any ClientStatusReading)?
+    @ObservationIgnored private let cleanups: [AssistantClient: any ClientWriter]
+    @ObservationIgnored private let locks: ClientLocks
+    @ObservationIgnored private var cleanupTasks: [Task<Void, Never>] = []
     @ObservationIgnored private let dateText: (Int64) -> String
     @ObservationIgnored private var listGeneration = 0
     @ObservationIgnored private var readsGeneration = 0
     @ObservationIgnored private var readsLoading = false
 
     init(daemon: any AssistantDaemonClient,
-         dateText: @escaping (Int64) -> String = AssistantsModel.defaultDateText) {
+         dateText: @escaping (Int64) -> String = AssistantsModel.defaultDateText,
+         owners: (any ClientOwnerStore)? = nil, status: (any ClientStatusReading)? = nil,
+         cleanups: [AssistantClient: any ClientWriter] = [:], locks: ClientLocks = ClientLocks()) {
         self.daemon = daemon
         self.dateText = dateText
+        self.owners = owners
+        self.status = status
+        self.cleanups = cleanups
+        self.locks = locks
     }
 
     nonisolated static func defaultDateText(_ ms: Int64) -> String {
@@ -49,8 +72,17 @@ final class AssistantsModel {
             Row(id: a.id, name: a.name, limits: a.limits,
                 lastUse: a.lastUsedAtMs.map { "Last used \(dateText($0))" } ?? AssistantsCopy.notUsedYet,
                 approval: a.expired ? AssistantsCopy.expired : "Approval ends \(dateText(a.expiresAtMs))",
-                showsRenew: a.expired)
+                showsRenew: a.expired, clients: clients(ownedBy: a.id))
         }
+    }
+
+    private func clients(ownedBy id: Int64) -> [AssistantClient: ClientEntryState] {
+        guard let owners else { return [:] }
+        var owned: [AssistantClient: ClientEntryState] = [:]
+        for client in AssistantClient.allCases where owners.owner(of: client) == id {
+            owned[client] = clientStates[client] ?? .unknown
+        }
+        return owned
     }
 
     var socketState: SocketState {
@@ -87,7 +119,15 @@ final class AssistantsModel {
 
     func refresh() async {
         await loadList()
+        await loadClientStates()
         await loadFirstReads()
+    }
+
+    /// Asks the status reader once for every client that has an owner.
+    func loadClientStates() async {
+        guard let owners, let status else { return }
+        let owned = Set(AssistantClient.allCases.filter { owners.owner(of: $0) != nil })
+        clientStates = await status.states(for: owned)
     }
 
     func loadList() async {
@@ -155,12 +195,62 @@ final class AssistantsModel {
 
     func remove(_ id: Int64) async {
         removeFailure = nil
+        cleanupFailure = nil
         do {
             _ = try await daemon.assistantRemove(id: id)
         } catch {
             removeFailure = AssistantFailure(error, sent: false)
         }
+        if removeFailure == nil { startCleanups(for: id) }
         await refresh()
+    }
+
+    /// Takes Chronicle's entry out of each client `id` owned, one client lock at a time. Remove doesn't wait.
+    private func startCleanups(for id: Int64) {
+        guard let owners else { return }
+        for client in AssistantClient.allCases where owners.owner(of: client) == id {
+            let writer = cleanups[client]
+            let locks = self.locks
+            cleanupTasks.append(Task { [weak self] in
+                _ = await locks.with(client) { () async -> Void in
+                    // A newer assistant may own the client by now. Then its entry stays.
+                    guard owners.owner(of: client) == id else { return }
+                    owners.clearOwner(of: client)
+                    if let writer, !(await writer.removeEntry()) { self?.cleanupFailure = client }
+                }
+                await self?.loadClientStates()
+            })
+        }
+    }
+
+    #if DEBUG
+    func waitForCleanupsForTesting() async {
+        while !cleanupTasks.isEmpty {
+            let tasks = cleanupTasks
+            cleanupTasks = []
+            for task in tasks { await task.value }
+        }
+    }
+    #endif
+
+    /// Set Up Again's remove. True when the assistant is gone, so the new Add can open.
+    func removeForSetUpAgain(_ id: Int64) async -> Bool {
+        await remove(id)
+        return removeFailure == nil
+    }
+
+    nonisolated static func setUpAgainSteps(for row: Row, confirmed: Bool) -> [SetUpAgainStep] {
+        guard confirmed else { return [] }
+        return [.remove(row.id), .openAdd(name: row.name, limits: row.limits)]
+    }
+
+    func runSetUpAgain(_ row: Row, confirmed: Bool, openAdd: (String, AssistantLimits) -> Void) async {
+        for step in Self.setUpAgainSteps(for: row, confirmed: confirmed) {
+            switch step {
+            case .remove(let id): guard await removeForSetUpAgain(id) else { return }
+            case .openAdd(let name, let limits): openAdd(name, limits)
+            }
+        }
     }
 }
 #endif
