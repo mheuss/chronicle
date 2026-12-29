@@ -61,7 +61,7 @@ final class ClientLocks {
     var isHeldForTesting: Set<AssistantClient> { held }
     #endif
 
-    /// Runs `body` while holding `client`'s lock. Nil means the task was cancelled while waiting.
+    /// Runs `body` while holding `client`'s lock. Nil means the task was cancelled before `body` started.
     func with<T>(_ client: AssistantClient, _ body: () async -> T) async -> T? {
         guard await acquire(client) else { return nil }
         defer { release(client) }
