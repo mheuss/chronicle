@@ -23,18 +23,19 @@ final class AssistantSetup: Identifiable {
     private(set) var socketPathTooLong = false
     private(set) var addedName = ""
     private(set) var handover: TokenHandover?
-    /// True after an abandon during `.adding`, or during `.handingOver` before the hand-over,
-    /// until the late add reply or the remove has been handled.
+    /// True while an abandon is cleaning up: waiting for the late add reply, a running write,
+    /// or the remove. A quit that cuts off a write skips the clean-up.
     private(set) var cleanupPending = false
     /// True when an abandon may have left the assistant behind: its remove failed, or the
-    /// add's reply was lost or unreadable. The assistant may still be on the list.
+    /// add's reply was lost or unreadable. The assistant may still be on the list. It stays
+    /// false when quit skips the remove for a cut-off write.
     private(set) var abandonFailed = false
 
     private(set) var lastWriteFailure: ClientWriteFailure?
     private(set) var wroteTo: AssistantClient?
     /// True from a `setUp` call until it ends, lock wait included. Copy and a second `setUp` refuse while it is set.
     private(set) var writePending = false
-    /// The client a write is running for. Quit reads it to clear that client's owner.
+    /// The client a write is running for.
     private(set) var writingTo: AssistantClient?
     /// True when a write was running or was cut off while the app quit.
     @ObservationIgnored private var writeUnknown = false
@@ -133,7 +134,7 @@ final class AssistantSetup: Identifiable {
         stage = .done
     }
 
-    /// Returns once an abandon's clean-up is done: the late add reply handled, or the remove returned.
+    /// Returns once an abandon's clean-up is done, or at once when there is none to do.
     /// Returns early if its task is cancelled.
     func waitUntilSettled() async {
         while cleanupPending {
