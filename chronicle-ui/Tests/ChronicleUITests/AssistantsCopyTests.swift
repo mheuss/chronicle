@@ -161,6 +161,7 @@ struct AssistantsCopyTests {
         #expect(AssistantsCopy.rangeText(fromMs: nil, toMs: 2, dateText: text) == nil)
         #expect(AssistantsCopy.rangeText(fromMs: 1, toMs: nil, dateText: text) == nil)
     }
+
     static let allWriteFailures: [ClientWriteFailure] = [
         .desktopRunning, .desktopNotFound, .fileIsLink, .fileNotRegular, .fileUnreadable, .fileTooLarge,
         .serversNotObject, .saveFailed, .noHelper, .claudeNotFound, .claudeTooOld, .claudeTimedOut,
@@ -174,7 +175,7 @@ struct AssistantsCopyTests {
             let text = AssistantsCopy.message(for: failure)
             #expect(!text.isEmpty, "\(failure)")
             #expect(!text.contains("chra_"), "\(failure)")
-            #expect(text.range(of: #"(^|\s)/\w"#, options: .regularExpression) == nil, "\(failure)")
+            #expect(text.range(of: #"(^|[\s~])/\w"#, options: .regularExpression) == nil, "\(failure)")
         }
     }
 
@@ -195,6 +196,7 @@ struct AssistantsCopyTests {
         let text = AssistantsCopy.setUpAgainConfirm(name: "Claude")
         #expect(text.contains("Claude"))
         #expect(text.contains("removes Claude first"))
+        #expect(AssistantsCopy.setUpAgainTitle(name: "Claude") == "Set up Claude again?")
     }
 
     @Test("a cleanup failure sentence names no file path")
@@ -202,7 +204,7 @@ struct AssistantsCopyTests {
         for client in AssistantClient.allCases {
             let text = AssistantsCopy.cleanupFailed(client)
             #expect(!text.isEmpty)
-            #expect(text.range(of: #"(^|\s)/\w"#, options: .regularExpression) == nil)
+            #expect(text.range(of: #"(^|[\s~])/\w"#, options: .regularExpression) == nil)
         }
     }
 }

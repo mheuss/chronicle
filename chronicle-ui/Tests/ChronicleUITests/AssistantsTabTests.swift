@@ -159,6 +159,7 @@ struct AssistantsTabTests {
         #expect(!AssistantsTab.isNameError(.daemon(.noSource)))
         #expect(!AssistantsTab.isNameError(.mayHaveBeenAdded))
     }
+
     @Test("a row's client label says the state")
     func clientLabels() {
         #expect(AssistantsTab.clientLabel(.claudeDesktop, .setUp) == "Set up in Claude Desktop")
@@ -181,8 +182,8 @@ struct AssistantsTabTests {
         #expect(AssistantsTab.doneLine(wroteTo: nil) == AssistantsCopy.copied)
     }
 
-    @Test("a second click's busy or interrupted shows no failure")
-    func busyShowsNothing() {
+    @Test("no failure shows no line, and a failure shows its sentence")
+    func failureLines() {
         #expect(AssistantsTab.failureLine(nil) == nil)
         #expect(AssistantsTab.failureLine(.desktopRunning) == AssistantsCopy.message(for: .desktopRunning))
     }

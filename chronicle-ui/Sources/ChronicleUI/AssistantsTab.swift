@@ -195,8 +195,21 @@ struct AssistantsTab: View {
                 }
             }
         }
-        ForEach(model.rows) { row in
-            assistantRow(row, model: model)
+        Group {
+            ForEach(model.rows) { row in
+                assistantRow(row, model: model)
+            }
+        }
+        // One dialog for the list, so a row that stops showing Set Up Again can't strand it.
+        .confirmationDialog(
+            Text(verbatim: AssistantsCopy.setUpAgainTitle(name: confirmingSetUpAgain?.name ?? "")),
+            isPresented: Binding(get: { confirmingSetUpAgain != nil },
+                                 set: { if !$0 { confirmingSetUpAgain = nil } }),
+            titleVisibility: .visible, presenting: confirmingSetUpAgain) { row in
+            Button("Set Up Again", role: .destructive) { setUpAgain(row, model: model) }
+            Button("Cancel", role: .cancel) {}
+        } message: { row in
+            Text(verbatim: AssistantsCopy.setUpAgainConfirm(name: row.name))
         }
         if let changeMessage {
             Text(verbatim: changeMessage).foregroundStyle(.secondary)
@@ -233,16 +246,8 @@ struct AssistantsTab: View {
                 }
                 if row.showsSetUpAgain {
                     Button("Set Up Again") { confirmingSetUpAgain = row }
+                        .disabled(removing.contains(row.id))
                         .accessibilityLabel(Text(verbatim: "Set up \(row.name) again"))
-                        .confirmationDialog(
-                            Text(verbatim: AssistantsCopy.setUpAgainConfirm(name: row.name)),
-                            isPresented: Binding(get: { confirmingSetUpAgain?.id == row.id },
-                                                 set: { if !$0 { confirmingSetUpAgain = nil } })) {
-                            Button("Set Up Again") {
-                                Task { await model.runSetUpAgain(row, confirmed: true) { startAdd(name: $0, limits: $1) } }
-                            }
-                            Button("Cancel", role: .cancel) {}
-                        }
                 }
                 limitControls(Binding(get: { pending.shown(id: row.id, stored: row.limits) },
                                       set: { change(row, to: $0, model: model) }),
@@ -435,7 +440,8 @@ struct AssistantsTab: View {
                         .accessibilityLabel(Text(verbatim: "Set up \(setup.addedName) in \(Self.clientName(client))"))
                 }
                 if writing {
-                    ProgressView().controlSize(.small).accessibilityLabel("Setting up")
+                    ProgressView().controlSize(.small)
+                        .accessibilityLabel(Text(verbatim: "Setting up \(setup.addedName)"))
                 }
             }
         }
@@ -517,6 +523,18 @@ struct AssistantsTab: View {
         }
     }
 
+    /// Removes the assistant, then opens Add with its name and limits. A failed remove shows like Remove's.
+    private func setUpAgain(_ row: AssistantsModel.Row, model: AssistantsModel) {
+        guard !removing.contains(row.id) else { return }
+        removing.insert(row.id)
+        Task {
+            await model.runSetUpAgain(row, confirmed: true) { startAdd(name: $0, limits: $1) }
+            removing.remove(row.id)
+            if let failure = model.removeFailure { changeMessage = AssistantsCopy.message(for: failure) }
+            await resetStaleFilter(model)
+        }
+    }
+
     private func startAdd(name: String = "", limits: AssistantLimits = .defaults) {
         newName = name
         newLimits = limits
@@ -544,8 +562,10 @@ struct AssistantsTab: View {
         case .setUp(let client):
             Task {
                 _ = await setup.setUp(client, using: services.writer(for: client))
-                // Done is enabled on the next update, so focus moves then.
-                if setup.handedOver { DispatchQueue.main.async { focus = .done } }
+                // Done is enabled on the next update, so focus moves then. After a failure the
+                // clicked button was disabled and lost focus, so Copy Token takes it.
+                let next: Field = setup.handedOver ? .done : .copy
+                DispatchQueue.main.async { focus = next }
                 await reload()
             }
             return
