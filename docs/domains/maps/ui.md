@@ -80,6 +80,7 @@
 - chronicle-ui/Sources/ChronicleUI/PipelineLoss.swift
 - chronicle-ui/Sources/ChronicleUI/PlaybackController.swift
 - chronicle-ui/Sources/ChronicleUI/PlayerBar.swift
+- chronicle-ui/Sources/ChronicleUI/ProcessRunner.swift
 - chronicle-ui/Sources/ChronicleUI/ResultRow.swift
 - chronicle-ui/Sources/ChronicleUI/RetentionCopy.swift
 - chronicle-ui/Sources/ChronicleUI/RetentionModel.swift
