@@ -177,6 +177,28 @@ enum Made {
     static let hit = segment(1, start)
 }
 
+@Suite("Transcript source choice", .watchdog)
+struct SourceChoiceTests {
+    @Test("a window opens on its own source", arguments: [
+        ("mic", SourceChoice.mic), ("system", .system), ("radio", .both),
+    ])
+    func aWindowOpensOnItsOwnSource(source: String, choice: SourceChoice) {
+        #expect(SourceChoice.opening(source) == choice)
+    }
+
+    @Test func eachChoiceIncludesOnlyItsSources() {
+        #expect(SourceChoice.mic.includes("mic"))
+        #expect(!SourceChoice.mic.includes("system"))
+        #expect(!SourceChoice.mic.includes("radio"))
+        #expect(SourceChoice.system.includes("system"))
+        #expect(!SourceChoice.system.includes("mic"))
+        #expect(!SourceChoice.system.includes("radio"))
+        #expect(SourceChoice.both.includes("mic"))
+        #expect(SourceChoice.both.includes("system"))
+        #expect(SourceChoice.both.includes("radio"))
+    }
+}
+
 @Suite("Transcript follow blocks", .watchdog)
 @MainActor
 struct TranscriptFollowBlockTests {

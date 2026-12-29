@@ -143,6 +143,28 @@ enum BlockLine: Equatable, Sendable {
     case note(String)
 }
 
+/// Which sources' blocks a Transcript window shows.
+enum SourceChoice: Hashable, CaseIterable, Sendable {
+    case mic, system, both
+
+    /// A source other than mic or system opens on both.
+    static func opening(_ source: String) -> SourceChoice {
+        switch source {
+        case "mic": .mic
+        case "system": .system
+        default: .both
+        }
+    }
+
+    func includes(_ source: String) -> Bool {
+        switch self {
+        case .both: true
+        case .mic: source == "mic"
+        case .system: source == "system"
+        }
+    }
+}
+
 /// The text blocks of one Transcript window: the stored segments playback has
 /// reached, their text, and which ones sit at the play head.
 @MainActor
