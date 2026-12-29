@@ -550,6 +550,27 @@ struct TranscriptFollowBlockTests {
         #expect(!now)
         #expect(!whenReady)
     }
+
+    @Test func aSourceSwitchCancelsAWaitingFocusMove() {
+        var focus = FollowFocus()
+        let now = focus.resumed(backFocused: true, preparing: true)
+        focus.sourceSwitched()
+        let switched = focus.resumed(backFocused: false, preparing: true)
+        let whenReady = focus.preparingEnded()
+        #expect(!now)
+        #expect(!switched)
+        #expect(!whenReady)
+    }
+
+    @Test func aSourceSwitchClearsTheKeyTargetAndAWaitingFocusMove() {
+        var keyTarget: TranscriptKey.KeyTarget? = .offset(400)
+        var focus = FollowFocus()
+        _ = focus.resumed(backFocused: true, preparing: true)
+        SourceSwitch.reset(keyTarget: &keyTarget, focus: &focus)
+        let whenReady = focus.preparingEnded()
+        #expect(keyTarget == nil)
+        #expect(!whenReady)
+    }
 }
 
 @Suite("Transcript scroll metrics", .watchdog)

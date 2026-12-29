@@ -446,9 +446,21 @@ struct FollowFocus: Equatable {
     /// The text took focus by click, so a waiting focus move must not take it away.
     mutating func textClicked() { waiting = false }
 
+    /// The source picker keeps focus through a switch. A waiting move must not take it away.
+    mutating func sourceSwitched() { waiting = false }
+
     private mutating func take() -> Bool {
         defer { waiting = false }
         return waiting
+    }
+}
+
+/// What a source switch resets in a Transcript window before following resumes.
+enum SourceSwitch {
+    /// Clears the key target even when no block is left to scroll to.
+    static func reset(keyTarget: inout TranscriptKey.KeyTarget?, focus: inout FollowFocus) {
+        keyTarget = nil
+        focus.sourceSwitched()
     }
 }
 
