@@ -439,6 +439,27 @@ struct AssistantsModelTests {
         #expect(writer.events == ["write"])
     }
 
+    @Test("Remove during that assistant's running write cleans up after the write records it")
+    func removeDuringItsOwnWriteCleansUpAfterIt() async {
+        let owners = FakeOwnerStore()
+        let locks = ClientLocks()
+        let writer = FakeWriter()
+        writer.hold = true
+        daemon.nextId = 5
+        let s = setup(owners: owners, locks: locks)
+        await s.add(name: "Claude", limits: .defaults)
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        let m = ownedModel(owners: owners, cleanups: [.claudeDesktop: writer], locks: locks)
+        await m.remove(5)
+        #expect(await waitUntil { locks.waitingForTesting(.claudeDesktop) == 1 })
+        writer.release()
+        #expect(await up.value == .written)
+        await m.waitForCleanupsForTesting()
+        #expect(writer.events == ["write", "remove"])
+        #expect(owners.owner(of: .claudeDesktop) == nil)
+    }
+
     @Test("Remove doesn't wait for the client cleanup")
     func removeDoesNotWaitForCleanup() async {
         let owners = FakeOwnerStore()

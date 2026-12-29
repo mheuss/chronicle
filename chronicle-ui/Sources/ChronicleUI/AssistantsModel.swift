@@ -219,20 +219,22 @@ final class AssistantsModel {
     }
 
     /// Takes Chronicle's entry out of each client `id` owned, each under that client's lock. Remove doesn't wait.
+    /// The owner is read under the lock, since a write still running for `id` records it there.
     private func startCleanups(for id: Int64) {
         guard let owners else { return }
-        for client in AssistantClient.allCases where owners.owner(of: client) == id {
+        for client in AssistantClient.allCases {
             let writer = cleanups[client]
             let locks = self.locks
             let key = UUID()
             cleanupTasks[key] = Task { [weak self] in
-                _ = await locks.with(client) { () async -> Void in
+                let cleaned = await locks.with(client) { () async -> Bool in
                     // A newer assistant may own the client by now. Then its entry stays.
-                    guard owners.owner(of: client) == id else { return }
+                    guard owners.owner(of: client) == id else { return false }
                     owners.clearOwner(of: client)
                     if let writer, !(await writer.removeEntry()) { self?.cleanupFailure = client }
+                    return true
                 }
-                await self?.loadClientStates()
+                if cleaned == true { await self?.loadClientStates() }
                 self?.cleanupTasks[key] = nil
             }
         }
