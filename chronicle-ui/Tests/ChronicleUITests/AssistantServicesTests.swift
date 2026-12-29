@@ -68,14 +68,15 @@ struct AssistantServicesTests {
         #expect(services.closeSheetRequests == 0)
     }
 
-    @Test("Quit still terminates after the limit if the sheet stays")
+    @Test("Quit is called off after the limit if the sheet stays, so the app keeps working")
     func quitTerminatesAfterTheLimit() async {
         let services = services(quitLimit: .milliseconds(200))
         let terminated = Flag()
         let clock = ContinuousClock()
         let start = clock.now
         await services.quitClosingSheet(sheetOpen: { true }, terminate: { terminated.value = true })
-        #expect(terminated.value)
+        #expect(!terminated.value)
+        #expect(!services.quitting)
         #expect(services.closeSheetRequests == 1)
         #expect(start.duration(to: clock.now) < .seconds(2))
     }
@@ -308,6 +309,9 @@ struct AssistantServicesTests {
             ProcessOutcome(end: .couldNotStart, stdout: Data(), stderr: Data())
         }
         func terminateAll() { lock.withLock { ends += 1 } }
+        private var reopens = 0
+        var reopenCount: Int { lock.withLock { reopens } }
+        func reopen() { lock.withLock { reopens += 1 } }
     }
 
     /// A Desktop config whose save blocks until the test lets it go.
@@ -438,7 +442,9 @@ struct AssistantServicesTests {
         daemon.holdRemove = true
         let clock = ContinuousClock()
         let start = clock.now
-        await services.quitClosingSheet(sheetOpen: { true }, terminate: {})
+        // The sheet closes half way, so the clean-up wait gets only what is left of the one deadline.
+        await services.quitClosingSheet(sheetOpen: { start.duration(to: clock.now) < .milliseconds(500) },
+                                        terminate: {})
         let delegate = ChronicleAppDelegate()
         delegate.assistants = services
         let replied = Flag()
@@ -508,6 +514,40 @@ struct AssistantServicesTests {
         #expect(cli.pid == nil)
         await setup.abandon()
         #expect(daemon.removes == [1])
+    }
+
+    @Test("after a called-off quit, a fresh Set Up works and Claude Code can run again")
+    func cancelledQuitLetsAFreshSetUpWork() async throws {
+        let cli = try StubCLI()
+        let services = quitServices(claudeCandidates: [cli.path], home: cli.folder.path,
+                                    quitLimit: .milliseconds(200))
+        await services.quitClosingSheet(sheetOpen: { true }, terminate: {})
+        #expect(!services.quitting)
+        let setup = await handingOver(services)
+        let writer = FakeWriter()
+        #expect(await setup.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) == .written)
+        #expect(writer.entries.count == 1)
+        setup.finish()
+        // The runner takes children again: the stub's version check runs, then its add blocks.
+        let other = await handingOver(services)
+        let up = Task { await other.setUp(.claudeCode, using: services.writer(for: .claudeCode), helperPath: Self.helper) }
+        #expect(await waitUntil { cli.pid != nil })
+        if let child = cli.pid { kill(child, SIGKILL) }
+        _ = await up.value
+    }
+
+    @Test("a second Quit gets the full sheet wait again")
+    func secondQuitGetsTheFullSheetWait() async {
+        let runner = FakeRunner()
+        let services = quitServices(runner: runner, quitLimit: .milliseconds(300))
+        await services.quitClosingSheet(sheetOpen: { true }, terminate: {})
+        #expect(runner.reopenCount == 1)
+        let clock = ContinuousClock()
+        let start = clock.now
+        await services.quitClosingSheet(sheetOpen: { true }, terminate: {})
+        #expect(start.duration(to: clock.now) >= .milliseconds(300))
+        #expect(services.closeSheetRequests == 2)
+        #expect(runner.terminations == 2)
     }
 
     @Test("a quit mid Claude Desktop write keeps the assistant, within the bound")

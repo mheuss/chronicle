@@ -133,6 +133,15 @@ final class ProcessRunnerTests {
         #expect(pid() == nil)
     }
 
+    @Test("reopen takes children again after terminateAll")
+    func reopenTakesChildrenAgain() async throws {
+        let runner = ProcessRunner()
+        runner.terminateAll()
+        runner.reopen()
+        let outcome = await runner.run(try stub("exit 4"), arguments: [], stdin: Data(), deadline: .seconds(10))
+        #expect(outcome.end == .exited(4))
+    }
+
     @Test("a child that never reads stdin times out")
     func aChildThatNeverReadsStdinTimesOut() async throws {
         let runner = ProcessRunner()

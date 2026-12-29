@@ -12,6 +12,8 @@ struct ProcessOutcome: Equatable, Sendable {
 protocol ProcessRunning: Sendable {
     func run(_ executable: URL, arguments: [String], stdin: Data, deadline: Duration) async -> ProcessOutcome
     func terminateAll()
+    /// Takes new children again after `terminateAll()`, for a quit that didn't happen.
+    func reopen()
 }
 
 /// Runs a child on its own thread, outside the cooperative pool. The token's variable never reaches it.
@@ -36,6 +38,8 @@ final class ProcessRunner: ProcessRunning, @unchecked Sendable {
         lock.lock(); stopped = true; let children = Array(running.values); lock.unlock()
         for child in children { kill(child.processIdentifier, SIGKILL) }
     }
+
+    func reopen() { lock.withLock { stopped = false } }
 
     func run(_ executable: URL, arguments: [String], stdin: Data, deadline: Duration) async -> ProcessOutcome {
         if lock.withLock({ stopped }) { return ProcessOutcome(end: .timedOut, stdout: Data(), stderr: Data()) }

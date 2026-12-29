@@ -20,7 +20,7 @@ final class AssistantServices {
     /// Earlier setups that were still cleaning up when a new one started.
     @ObservationIgnored private var pending: [AssistantSetup] = []
     @ObservationIgnored private let quitLimit: Duration
-    /// Set once, by the first `beginQuit()`. The sheet wait and the clean-up wait both end here.
+    /// Set by `beginQuit()`, once per quit. The sheet wait and the clean-up wait both end here.
     @ObservationIgnored private var quitDeadline: ContinuousClock.Instant?
     @ObservationIgnored private let runner: any ProcessRunning
     @ObservationIgnored private let desktopWriter: DesktopConfigWriter
@@ -56,7 +56,7 @@ final class AssistantServices {
         }
     }
 
-    /// Enters the quitting state once: sets the one quit deadline, clears the owner of any client a write
+    /// Enters the quitting state, once per quit: sets the one quit deadline, clears the owner of any client a write
     /// is running for, and ends every claude child. It never takes a client lock.
     func beginQuit() {
         guard !quitting else { return }
@@ -91,14 +91,26 @@ final class AssistantServices {
     }
 
     /// AppKit won't quit over a sheet that blocks termination, so this has the tab close the add
-    /// sheet first. It waits at most until the quit deadline, then terminates.
+    /// sheet first. It waits at most until the quit deadline. A sheet still open then would make AppKit
+    /// refuse the terminate, so the quit is called off and the app keeps working.
     func quitClosingSheet(sheetOpen: @MainActor () -> Bool, terminate: @MainActor () -> Void) async {
         beginQuit()
         if sheetOpen() {
             closeSheetRequests += 1
             await waitUntilQuitDeadline { !sheetOpen() }
+            if sheetOpen() {
+                cancelQuit()
+                return
+            }
         }
         terminate()
+    }
+
+    /// Leaves the quitting state, for a quit that won't happen. A setup the quit already ended stays as it is.
+    func cancelQuit() {
+        guard quitting else { return }
+        quitting = false
+        runner.reopen()
     }
 
     /// Clears a token that is still on the clipboard, and says whether a setup needs time to end.
