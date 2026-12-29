@@ -146,14 +146,12 @@ final class ProcessRunnerTests {
     @Test("a child that closes stdout early doesn't spin a core")
     func aClosedStdoutDoesNotSpin() async throws {
         let runner = ProcessRunner()
-        var before = rusage(), after = rusage()
-        getrusage(RUSAGE_SELF, &before)
+        let before = PipeCollector.pumpsForTesting.withLock { $0 }
         let outcome = await runner.run(try stub("exec 1>&-; sleep 1"), arguments: [], stdin: Data(), deadline: .seconds(10))
-        getrusage(RUSAGE_SELF, &after)
+        let pumps = PipeCollector.pumpsForTesting.withLock { $0 } - before
         #expect(outcome.end == .exited(0))
-        let cpu = Double(after.ru_utime.tv_sec - before.ru_utime.tv_sec + after.ru_stime.tv_sec - before.ru_stime.tv_sec)
-            + Double(after.ru_utime.tv_usec - before.ru_utime.tv_usec + after.ru_stime.tv_usec - before.ru_stime.tv_usec) / 1e6
-        #expect(cpu < 0.5)
+        // A spinning handler fires about a million times a second. A quiet one fires a few times.
+        #expect(pumps < 100)
     }
 
     @Test("a missing executable could not start")

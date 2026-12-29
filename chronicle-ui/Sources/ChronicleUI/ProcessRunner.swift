@@ -1,5 +1,6 @@
 #if CHRONICLE_ASSISTANTS
 import Foundation
+import os
 
 struct ProcessOutcome: Equatable, Sendable {
     enum End: Equatable, Sendable { case exited(Int32), timedOut, couldNotStart }
@@ -58,16 +59,20 @@ final class ProcessRunner: ProcessRunning, @unchecked Sendable {
         let err = PipeCollector(errPipe.fileHandleForReading, cap: Self.outputCap)
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { [weak self] child in
-            // Drop the child before it can be signalled again, so terminateAll never kills a reused pid.
+            // Drop the child as soon as we hear it ended, so terminateAll can't signal it after. Foundation
+            // reaps it a moment before this runs, so a kill in that gap stays possible, and harmless unless
+            // the pid is reused within it.
             self?.lock.withLock { self?.running[child.processIdentifier] = nil }
             exited.signal()
         }
+        // Hold the lock across the start and the insert, so the termination handler's removal comes after the insert.
+        lock.lock()
         do { try process.run() } catch {
+            lock.unlock()
             _ = out.finish()
             _ = err.finish()
             return ProcessOutcome(end: .couldNotStart, stdout: Data(), stderr: Data())
         }
-        lock.lock()
         running[process.processIdentifier] = process
         let lateStop = stopped
         lock.unlock()
@@ -100,12 +105,15 @@ final class ProcessRunner: ProcessRunning, @unchecked Sendable {
 /// Reads one pipe into at most `cap` bytes. The handler and `finish` read under one lock, so they never
 /// interleave, and a handler that runs after `finish` reads nothing. Reads are raw and non-blocking:
 /// `availableData` raises on an empty non-blocking pipe.
-private final class PipeCollector: @unchecked Sendable {
+final class PipeCollector: @unchecked Sendable {
     private let lock = NSLock()
     private let handle: FileHandle
     private var bytes = Data()
     private var done = false
     private let cap: Int
+    #if DEBUG
+    static let pumpsForTesting = OSAllocatedUnfairLock(initialState: 0)
+    #endif
 
     init(_ handle: FileHandle, cap: Int) {
         self.handle = handle
@@ -119,7 +127,11 @@ private final class PipeCollector: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !done else { return }
         // EOF: stop the handler, which Darwin would otherwise fire again and again.
-        if readAvailable(limit: Int.max) { handle.readabilityHandler = nil }
+        #if DEBUG
+        Self.pumpsForTesting.withLock { $0 += 1 }
+        #endif
+        // One cap's worth at a time, so the lock is never held for long. The handler fires again while data remains.
+        if readAvailable(limit: cap) { handle.readabilityHandler = nil }
     }
 
     /// Stops reading and returns what was read. A grandchild can hold the pipe open and keep writing, so this
