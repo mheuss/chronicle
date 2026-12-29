@@ -10,9 +10,9 @@ use serde::Serialize;
 use crate::time::{self, Zone};
 
 /// The reply limit the helper asks the daemon for, in tokens. The worst wire
-/// item shape, a mic item with `captured_ms`, keeps a full page under 48,000
-/// characters up to about 5,100.
-pub const MAX_TOKENS: u32 = 5_000;
+/// item shape is a mic item with `captured_ms`. With its text escaped, a full
+/// page of them keeps the JSON-RPC frame under 48,000 characters. That holds up to 4,522 tokens.
+pub const MAX_TOKENS: u32 = 4_500;
 const _: () = assert!(MAX_TOKENS >= MIN_MAX_TOKENS && MAX_TOKENS <= REPLY_TOKENS);
 
 /// The line every read result carries about captured text.
@@ -385,8 +385,71 @@ mod tests {
             }
         }
         assert!(
-            largest > 44_000,
+            largest >= 41_824,
             "the worst shape comes near the bound: {largest}"
+        );
+    }
+
+    const FRAME_FLOOR_CHARS: usize = 47_752;
+
+    /// The JSON-RPC response that carries `text`, as Claude Code receives it.
+    fn frame_chars(text: String) -> usize {
+        let result =
+            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)]);
+        json!({"jsonrpc": "2.0", "id": u32::MAX, "result": result})
+            .to_string()
+            .chars()
+            .count()
+    }
+
+    #[test]
+    fn every_item_shape_filling_the_budget_fits_inline_escaped() {
+        let longest = chrono_tz::TZ_VARIANTS
+            .iter()
+            .max_by_key(|tz| tz.name().len())
+            .copied()
+            .unwrap();
+        let zone = Zone::Named(longest);
+        let rests = [
+            ReadRest::Search {
+                next_offset: Some(u32::MAX),
+            },
+            ReadRest::Text {
+                before: false,
+                after: false,
+            },
+        ];
+        let mut largest = 0;
+        for shape in shapes() {
+            let count = ITEM_BUDGET_BYTES / wire_bytes(&shape);
+            for rest in rests {
+                for sources in [
+                    SearchFilter::ScreenOnly,
+                    SearchFilter::All,
+                    SearchFilter::AudioOnly,
+                ] {
+                    let data = ReadData {
+                        items: vec![shape.clone(); count],
+                        covered: Covered {
+                            from_ms: 0,
+                            to_ms: 0,
+                        },
+                        rest,
+                        not_ready: ReadNotReady {
+                            pictures: u32::MAX,
+                            sound: u32::MAX,
+                        },
+                        sources,
+                    };
+                    let chars = frame_chars(render(&data, 0, zone));
+                    assert!(chars <= INLINE_LIMIT_CHARS, "{shape:?}: {chars}");
+                    largest = largest.max(chars);
+                }
+            }
+        }
+        assert!(
+            largest >= FRAME_FLOOR_CHARS,
+            "the worst escaped frame comes near the bound: {largest}"
         );
     }
 
