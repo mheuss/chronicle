@@ -19,8 +19,8 @@ final class AssistantServices {
     private(set) var closeSheetRequests = 0
     /// Earlier setups that were still cleaning up when a new one started.
     @ObservationIgnored private var pending: [AssistantSetup] = []
-    /// Unfinished setups with a write running when the quit began. A called-off quit records their owners,
-    /// whatever their stage.
+    /// Unfinished setups with a write running when the quit began. A called-off quit records the owner of
+    /// each one whose write landed, at any stage.
     @ObservationIgnored private var quitWrites: [AssistantSetup] = []
     @ObservationIgnored private let quitLimit: Duration
     /// Set by `beginQuit()`, once per quit. The sheet wait and the clean-up wait both end here.
@@ -111,8 +111,8 @@ final class AssistantServices {
         terminate()
     }
 
-    /// Leaves the quitting state, for a quit that won't happen. A setup that ended during the quit stays as it
-    /// ended, except that the owner of a write that landed during the quit is recorded.
+    /// Leaves the quitting state, for a quit that won't happen. A setup cancelled or ended during the quit stays
+    /// as it ended. A write that landed during the quit still gets its owner, unless the client already has one.
     func cancelQuit() {
         guard quitting else { return }
         quitting = false
