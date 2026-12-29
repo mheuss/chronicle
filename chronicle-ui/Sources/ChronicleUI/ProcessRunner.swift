@@ -85,9 +85,7 @@ final class ProcessRunner: ProcessRunning, @unchecked Sendable {
             return ProcessOutcome(end: .couldNotStart, stdout: Data(), stderr: Data())
         }
         running[process.processIdentifier] = process
-        let lateStop = stopped
         lock.unlock()
-        if lateStop { kill(process.processIdentifier, SIGKILL) }
         // The stdin write runs on its own thread. A child that never reads can't hold it past the deadline.
         let writer = inPipe.fileHandleForWriting
         Thread {
