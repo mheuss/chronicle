@@ -242,8 +242,8 @@ struct AssistantGuardTests {
         }
     }
 
-    @Test("only the setup takes the token")
-    func onlyTheSetupTakesTheToken() throws {
+    @Test("nothing outside the hand-over takes the raw token")
+    func nothingTakesTheRawToken() throws {
         let files = try Self.allFiles()
         for (name, text) in files where name != "TokenHandover.swift" {
             #expect(Self.tokenTakes(text, file: name).isEmpty, "\(name)")
@@ -267,7 +267,7 @@ struct AssistantGuardTests {
         #expect(try #require(files["AssistantWire.swift"]).contains("func secretJSONObject("))
     }
 
-    @Test("only the clearer reads the secret")
+    @Test("only the clearer and the server entry read the secret")
     func onlyTheClearerReadsTheSecret() throws {
         let files = try Self.allFiles()
         #expect(G.callersOutside(["AssistantWire.swift", "ClipboardClearer.swift"], needle: "withSecret", files: files) == [])

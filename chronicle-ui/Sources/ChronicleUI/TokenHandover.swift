@@ -17,7 +17,7 @@ final class TokenHandover {
         self.daemon = daemon
     }
 
-    /// The token, once. `AssistantSetup` is the only caller.
+    /// The token, once. No production code calls this.
     func take() -> AssistantToken? {
         guard !abandoned, let token else { return nil }
         self.token = nil
@@ -25,7 +25,7 @@ final class TokenHandover {
         return token
     }
 
-    /// True while a client write runs. Copy and a second write wait for it.
+    /// True while a client write runs. Copy and a second write are refused until it ends.
     private(set) var isOperating = false
 
     /// Copies the token. The token is dropped only when the write succeeds.
@@ -50,8 +50,9 @@ final class TokenHandover {
         return result
     }
 
-    /// Removes the assistant if its token was never handed over. Runs at most once.
-    /// False means the remove failed. Calls after it returns give the same answer.
+    /// Removes the assistant if its token was never handed over. The remove runs at most once.
+    /// False means it failed, and later calls give the same answer. While a client write runs,
+    /// it does nothing and returns true, so a later call can still remove.
     @discardableResult
     func abandon() async -> Bool {
         guard !handedOver, !abandoned else { return !removeFailed }
