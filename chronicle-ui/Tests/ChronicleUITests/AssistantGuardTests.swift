@@ -10,7 +10,7 @@ enum AssistantGuards {
     static let newFiles = [
         "AssistantWire.swift", "AssistantsCopy.swift", "ApprovalGate.swift", "TokenHandover.swift",
         "ClipboardClearer.swift", "AssistantSetup.swift", "AssistantServices.swift",
-        "AssistantsModel.swift", "AssistantSign.swift", "AssistantsTab.swift", "ClientSetup.swift", "DesktopConfigMerge.swift", "ClientConfigFiles.swift", "DesktopConfigWriter.swift", "ProcessRunner.swift", "ClaudeCodeRegistrar.swift", "ClientSetupRecord.swift",
+        "AssistantsModel.swift", "AssistantSign.swift", "AssistantsTab.swift", "ClientSetup.swift", "DesktopConfigMerge.swift", "ClientConfigFiles.swift", "DesktopConfigWriter.swift", "ProcessRunner.swift", "ClaudeCodeRegistrar.swift", "ClientSetupRecord.swift", "ClientSetupStatus.swift",
     ]
 
     static let refusedPlistKeys = [
@@ -259,7 +259,7 @@ struct AssistantGuardTests {
     @Test("only the setup record touches defaults among the client files")
     func onlyTheRecordTouchesDefaults() throws {
         for name in ["ClientSetup.swift", "ClientConfigFiles.swift", "DesktopConfigMerge.swift", "DesktopConfigWriter.swift",
-                     "ProcessRunner.swift", "ClaudeCodeRegistrar.swift"] {
+                     "ProcessRunner.swift", "ClaudeCodeRegistrar.swift", "ClientSetupStatus.swift"] {
             #expect(G.hits(G.defaultsReads, in: try G.text(name)).isEmpty, "\(name)")
         }
         #expect(try G.text("ClientSetupRecord.swift").contains("UserDefaults"))
