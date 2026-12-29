@@ -430,6 +430,27 @@ struct AssistantSetupTests {
         #expect(daemon.removes.isEmpty)
     }
 
+    @Test("a write that reaches its lock after quit began never writes", arguments: AssistantClient.allCases)
+    func aWriteQueuedPastQuitNeverWrites(client: AssistantClient) async {
+        let locks = ClientLocks()
+        let quitting = Flag()
+        let s = await handingOver(owners: FakeOwnerStore(), locks: locks, quitting: quitting)
+        let release = Flag()
+        let holder = holdLock(locks, client, until: release)
+        #expect(await waitUntil { locks.isHeldForTesting.contains(client) })
+        let writer = FakeWriter(client)
+        let up = Task { await s.setUp(client, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { s.writePending })
+        quitting.value = true
+        release.value = true
+        _ = await holder.value
+        #expect(await up.value == .failed(.interrupted))
+        #expect(writer.entries.isEmpty)
+        #expect(s.lastWriteFailure == .interrupted)
+        await s.abandon()
+        #expect(daemon.removes == [1])
+    }
+
     @Test("Copy and a second setUp are refused while a setUp waits for the lock")
     func copyWhileASetupWaitsForTheLockIsRefused() async {
         let locks = ClientLocks()
