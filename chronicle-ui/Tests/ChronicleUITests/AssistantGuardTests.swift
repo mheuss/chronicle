@@ -10,7 +10,7 @@ enum AssistantGuards {
     static let newFiles = [
         "AssistantWire.swift", "AssistantsCopy.swift", "ApprovalGate.swift", "TokenHandover.swift",
         "ClipboardClearer.swift", "AssistantSetup.swift", "AssistantServices.swift",
-        "AssistantsModel.swift", "AssistantSign.swift", "AssistantsTab.swift", "ClientSetup.swift",
+        "AssistantsModel.swift", "AssistantSign.swift", "AssistantsTab.swift", "ClientSetup.swift", "DesktopConfigMerge.swift",
     ]
 
     static let refusedPlistKeys = [
@@ -182,7 +182,8 @@ struct AssistantGuardTests {
     func approvalPathReadsNoDefaults() throws {
         for name in ["ApprovalGate.swift", "AssistantSetup.swift", "AssistantServices.swift", "AssistantsTab.swift",
                      "TokenHandover.swift", "ClipboardClearer.swift", "AssistantsCopy.swift", "AssistantWire.swift",
-                     "DaemonConnection.swift", "AssistantsModel.swift", "ChronicleApp.swift"] {
+                     "DaemonConnection.swift", "AssistantsModel.swift", "ChronicleApp.swift",
+                     "ClientSetup.swift", "DesktopConfigMerge.swift"] {
             #expect(G.hits(G.defaultsReads, in: try G.text(name)).isEmpty, "\(name)")
         }
     }

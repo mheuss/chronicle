@@ -50,6 +50,7 @@
 - chronicle-ui/Sources/ChronicleUI/ClientSetup.swift
 - chronicle-ui/Sources/ChronicleUI/ClipboardClearer.swift
 - chronicle-ui/Sources/ChronicleUI/ConnectedDisplays.swift
+- chronicle-ui/Sources/ChronicleUI/DesktopConfigMerge.swift
 - chronicle-ui/Sources/ChronicleUI/DisplayChoice.swift
 - chronicle-ui/Sources/ChronicleUI/FrameList.swift
 - chronicle-ui/Sources/ChronicleUI/FrameLoader.swift

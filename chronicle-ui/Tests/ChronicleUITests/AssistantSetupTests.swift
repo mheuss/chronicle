@@ -429,6 +429,40 @@ struct AssistantSetupTests {
         #expect(writer.entries.isEmpty)
     }
 
+    @Test("a cancelled abandon during a write warns that the assistant may be left")
+    func cancelledAbandonDuringWriteSetsAbandonFailed() async {
+        let s = await handingOver(owners: FakeOwnerStore())
+        let writer = FakeWriter()
+        writer.hold = true
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        let ab = Task { await s.abandon() }
+        #expect(await waitUntil { s.cleanupPending })
+        ab.cancel()
+        await ab.value
+        #expect(s.abandonFailed)
+        #expect(!s.cleanupPending)
+        writer.release()
+        _ = await up.value
+    }
+
+    @Test("a second setUp with no helper while one waits is busy and leaves no failure")
+    func busyBeforeNoHelper() async {
+        let locks = ClientLocks()
+        let s = await handingOver(owners: FakeOwnerStore(), locks: locks)
+        let release = Flag()
+        let holder = holdLock(locks, .claudeDesktop, until: release)
+        #expect(await waitUntil { locks.isHeldForTesting.contains(.claudeDesktop) })
+        let writer = FakeWriter()
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { s.writePending })
+        #expect(await s.setUp(.claudeDesktop, using: writer, helperPath: nil) == .busy)
+        #expect(s.lastWriteFailure == nil)
+        release.value = true
+        _ = await holder.value
+        #expect(await up.value == .written)
+    }
+
     // MARK: - Client locks
 
     @MainActor
