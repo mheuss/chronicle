@@ -5,8 +5,8 @@ assistant read what Chronicle recorded. It also says what to watch out for.
 
 Each assistant you add in Chronicle gets its own token and its own limits. The
 limits say how far back it may read and whether it may read screen text or
-transcripts. They also say whether it may read while the Mac is locked. The assistant
-reaches Chronicle through a small helper inside the app,
+transcripts. They also say whether it may read while the Mac is locked. The
+assistant reaches Chronicle through a small helper inside the app,
 `/Applications/Chronicle.app/Contents/MacOS/chronicle-mcp`. The helper offers
 two read-only tools, `search` and `read_around`.
 
@@ -40,8 +40,8 @@ Copy Token and the steps below.
 **The name `chronicle` is Chronicle's.** Setup replaces a `chronicle` entry in
 Claude Desktop. It also replaces one set for your user in Claude Code. A
 `chronicle` entry in a Claude Code project stays. It wins in that project's
-folder. If you
-already have a server called `chronicle` for something else, rename it first.
+folder. If you already have a server called `chronicle` for something else,
+rename it first.
 
 **What the row shows.** After setup, the assistant's row in the Assistants tab
 says which apps it is set up in. If an app loses Chronicle's settings, the row
@@ -51,7 +51,8 @@ and limits.
 
 **Removing an assistant.** Remove takes the assistant off Chronicle's list.
 Its token stops working right away. Chronicle also takes its entry out of
-Claude Desktop and Claude Code. Quit Claude Desktop first. Otherwise its entry stays.
+Claude Desktop and Claude Code. Quit Claude Desktop first. Otherwise its
+entry stays.
 
 ### Removing a leftover entry by hand
 
@@ -109,6 +110,7 @@ in the microsoft/vscode-docs repository. It calls the older `servers` format in
       "type": "stdio",
       "command": "/Applications/Chronicle.app/Contents/MacOS/chronicle-mcp",
       "args": [],
+      "tools": ["*"],
       "env": { "CHRONICLE_ASSIST_TOKEN": "paste the token here" }
     }
   }
@@ -118,7 +120,8 @@ in the microsoft/vscode-docs repository. It calls the older `servers` format in
 ### Cursor
 
 Cursor reads `~/.cursor/mcp.json` for servers you use in every project.
-(Source: the Global Configuration part of Cursor's MCP page, cursor.com/docs/mcp.)
+(Source: the Global Configuration part of Cursor's MCP page,
+cursor.com/docs/mcp.)
 
 ```json
 {
