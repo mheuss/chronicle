@@ -3,14 +3,13 @@ import Foundation
 
 /// Adds or removes Chronicle's server in Claude Desktop's config. Every other key passes through.
 enum DesktopConfigMerge {
-    static let serverName = "chronicle"
 
     static func merge(existing: Data?, entry: ClientServerEntry) -> Result<Data, ClientWriteFailure> {
         switch parse(existing) {
         case .failure(let failure): return .failure(failure)
         case .success(var top):
             var servers = top["mcpServers"] as? [String: Any] ?? [:]
-            servers[serverName] = entry.secretJSONObject()
+            servers[ClientConfig.serverName] = entry.secretJSONObject()
             top["mcpServers"] = servers
             return encode(top)
         }
@@ -21,8 +20,8 @@ enum DesktopConfigMerge {
         switch parse(existing) {
         case .failure(let failure): return .failure(failure)
         case .success(var top):
-            guard var servers = top["mcpServers"] as? [String: Any], servers[serverName] != nil else { return .success(nil) }
-            servers[serverName] = nil
+            guard var servers = top["mcpServers"] as? [String: Any], servers[ClientConfig.serverName] != nil else { return .success(nil) }
+            servers[ClientConfig.serverName] = nil
             top["mcpServers"] = servers
             return encode(top).map { Optional($0) }
         }

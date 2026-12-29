@@ -7,6 +7,16 @@ enum AssistantClient: String, CaseIterable, Codable, Sendable {
     case claudeCode = "claude-code"
 }
 
+/// Shared by the writers and the status reader, so the two can't drift apart.
+enum ClientConfig {
+    nonisolated static let serverName = "chronicle"
+
+    nonisolated static func claudeCodePath(environment: [String: String], home: String) -> String {
+        let dir = environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? home
+        return (dir as NSString).appendingPathComponent(".claude.json")
+    }
+}
+
 /// Why a client write didn't happen.
 enum ClientWriteFailure: Error, Equatable, Sendable {
     case desktopRunning, desktopNotFound, fileIsLink, fileNotRegular, fileUnreadable, fileTooLarge

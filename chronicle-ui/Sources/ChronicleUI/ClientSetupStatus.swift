@@ -20,8 +20,7 @@ final class ClientSetupStatus: ClientStatusReading {
          helperPath: String? = bundledHelperPath(), files: any ConfigFileOps = PosixConfigFileOps(),
          claudeFound: @escaping @MainActor () -> Bool) {
         desktopPath = (desktopFolder as NSString).appendingPathComponent(DesktopConfigWriter.fileName)
-        let dir = environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? home
-        codePath = (dir as NSString).appendingPathComponent(".claude.json")
+        codePath = ClientConfig.claudeCodePath(environment: environment, home: home)
         self.helperPath = helperPath
         self.files = files
         self.claudeFound = claudeFound
@@ -52,7 +51,7 @@ final class ClientSetupStatus: ClientStatusReading {
             guard let top = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .unknown }
             if let raw = top["mcpServers"], !(raw is [String: Any]) { return .unknown }
             guard let servers = top["mcpServers"] as? [String: Any],
-                  let entry = servers[DesktopConfigMerge.serverName] as? [String: Any],
+                  let entry = servers[ClientConfig.serverName] as? [String: Any],
                   let helperPath, entry["command"] as? String == helperPath else { return .missing }
             return .setUp
         }

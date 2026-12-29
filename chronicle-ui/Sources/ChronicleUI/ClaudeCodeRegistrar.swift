@@ -5,7 +5,6 @@ import Foundation
 /// The CLI's output is never logged or shown: it could echo the entry back.
 @MainActor
 final class ClaudeCodeRegistrar: ClientWriter {
-    nonisolated static let serverName = "chronicle"
     /// The oldest version measured to read `add-json -` from stdin. Older ones may work, but the changelog
     /// doesn't say when that arrived.
     static let minimumVersion = [2, 1, 358]
@@ -29,8 +28,7 @@ final class ClaudeCodeRegistrar: ClientWriter {
         self.runner = runner
         self.deadline = deadline
         self.candidates = candidates ?? Self.defaultCandidates(home: home)
-        let dir = environment["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? home
-        configPath = (dir as NSString).appendingPathComponent(".claude.json")
+        configPath = ClientConfig.claudeCodePath(environment: environment, home: home)
         self.files = files
     }
 
@@ -76,7 +74,7 @@ final class ClaudeCodeRegistrar: ClientWriter {
         // fails with "already exists" if the old entry is still there.
         let known = await hasUserScopeEntry()
         if known != false {
-            let remove = await runner.run(cli, arguments: ["mcp", "remove", Self.serverName, "--scope", "user"],
+            let remove = await runner.run(cli, arguments: ["mcp", "remove", ClientConfig.serverName, "--scope", "user"],
                                           stdin: Data(), deadline: deadline)
             switch remove.end {
             case .timedOut: return .failed(.claudeTimedOut)
@@ -86,7 +84,7 @@ final class ClaudeCodeRegistrar: ClientWriter {
             case .exited: break
             }
         }
-        let add = await runner.run(cli, arguments: ["mcp", "add-json", Self.serverName, "-", "--scope", "user"],
+        let add = await runner.run(cli, arguments: ["mcp", "add-json", ClientConfig.serverName, "-", "--scope", "user"],
                                    stdin: entry.secretStdinJSON(), deadline: deadline)
         switch add.end {
         case .exited(0): return .written
@@ -100,7 +98,7 @@ final class ClaudeCodeRegistrar: ClientWriter {
     func removeEntry() async -> Bool {
         if await hasUserScopeEntry() == false { return true }
         guard let cli = findCLI() else { return false }
-        let remove = await runner.run(cli, arguments: ["mcp", "remove", Self.serverName, "--scope", "user"],
+        let remove = await runner.run(cli, arguments: ["mcp", "remove", ClientConfig.serverName, "--scope", "user"],
                                       stdin: Data(), deadline: deadline)
         return remove.end == .exited(0)
     }
@@ -116,7 +114,7 @@ final class ClaudeCodeRegistrar: ClientWriter {
             case .data(let data, _):
                 if ClientConfigFiles.isBlank(data) { return false }
                 guard let top = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-                return (top["mcpServers"] as? [String: Any])?[Self.serverName] != nil
+                return (top["mcpServers"] as? [String: Any])?[ClientConfig.serverName] != nil
             }
         }
     }
