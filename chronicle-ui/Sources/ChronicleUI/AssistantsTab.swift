@@ -188,21 +188,7 @@ struct AssistantsTab: View {
                 .disabled(refreshing)
             Button("Add Assistant…") { startAdd() }
         }
-        if let message = Self.socketMessage(model.socketState) {
-            HStack {
-                Text(message).foregroundStyle(.secondary)
-                if Self.showsRetry(model.socketState) {
-                    Button("Retry") { Task { await refresh() } }
-                        .disabled(refreshing)
-                }
-            }
-        }
-        // One dialog on one view that is always there, so a row that changes or goes can't strand it.
-        VStack(alignment: .leading, spacing: 12) {
-            ForEach(model.rows) { row in
-                assistantRow(row, model: model)
-            }
-        }
+        // One dialog on the header, which is always there, so a row that changes or goes can't strand it.
         .confirmationDialog(
             Text(verbatim: AssistantsCopy.setUpAgainTitle(name: setUpAgainName)),
             isPresented: Binding(get: { confirmingSetUpAgain != nil },
@@ -212,6 +198,18 @@ struct AssistantsTab: View {
             Button("Cancel", role: .cancel) {}
         } message: { row in
             Text(verbatim: AssistantsCopy.setUpAgainConfirm(name: row.name))
+        }
+        if let message = Self.socketMessage(model.socketState) {
+            HStack {
+                Text(message).foregroundStyle(.secondary)
+                if Self.showsRetry(model.socketState) {
+                    Button("Retry") { Task { await refresh() } }
+                        .disabled(refreshing)
+                }
+            }
+        }
+        ForEach(model.rows) { row in
+            assistantRow(row, model: model)
         }
         if let changeMessage {
             Text(verbatim: changeMessage).foregroundStyle(.secondary)

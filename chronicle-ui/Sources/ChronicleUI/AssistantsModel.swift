@@ -35,7 +35,6 @@ final class AssistantsModel {
     private(set) var readsFilter: Int64?
     private(set) var readsEnd = false
     private(set) var readsFailed = false
-    private(set) var removeFailure: AssistantFailure?
     private(set) var clientStates: [AssistantClient: ClientEntryState] = [:]
     /// The client whose entry a Remove couldn't take out. The assistant itself is gone.
     private(set) var cleanupFailure: AssistantClient?
@@ -199,11 +198,9 @@ final class AssistantsModel {
         }
     }
 
-    /// Removes the assistant. Returns this call's failure, since another row's remove can change
-    /// `removeFailure` during the refresh.
+    /// Removes the assistant. Returns this call's failure, so rows removed at once each get their own.
     @discardableResult
     func remove(_ id: Int64) async -> AssistantFailure? {
-        removeFailure = nil
         cleanupFailure = nil
         var failure: AssistantFailure?
         do {
@@ -211,7 +208,6 @@ final class AssistantsModel {
         } catch {
             failure = AssistantFailure(error, sent: false)
         }
-        removeFailure = failure
         if failure == nil { startCleanups(for: id) }
         await refresh()
         return failure
@@ -246,7 +242,7 @@ final class AssistantsModel {
     var cleanupTaskCountForTesting: Int { cleanupTasks.count }
     #endif
 
-    /// Set Up Again's remove. True when the assistant is gone, so the new Add can open.
+    /// Set Up Again's remove. Returns its failure, or nil when the assistant is gone, so the new Add can open.
     func removeForSetUpAgain(_ id: Int64) async -> AssistantFailure? {
         await remove(id)
     }

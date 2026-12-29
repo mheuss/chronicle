@@ -63,17 +63,15 @@ struct AssistantsModelTests {
         daemon.list = [info(id: 3)]
         await model.refresh()
         daemon.list = []
-        await model.remove(3)
+        #expect(await model.remove(3) == nil)
         #expect(daemon.removes == [3])
         #expect(model.assistants.isEmpty)
-        #expect(model.removeFailure == nil)
     }
 
     @Test("a failed remove says why")
     func failedRemoveSaysWhy() async {
         daemon.removeError = IPCError.daemonError("x", code: .unknownAssistant)
-        await model.remove(3)
-        #expect(model.removeFailure == .daemon(.unknownAssistant))
+        #expect(await model.remove(3) == .daemon(.unknownAssistant))
     }
 
     @Test("socket states, case by case")
@@ -517,7 +515,7 @@ struct AssistantsModelTests {
     func setUpAgainConfirmedRemovesThenOpensTheOldValues() async {
         let m = ownedModel(owners: FakeOwnerStore())
         let log = OpenLog()
-        await m.runSetUpAgain(row(3), confirmed: true) { log.calls.append(($0, $1)) }
+        #expect(await m.runSetUpAgain(row(3), confirmed: true) { log.calls.append(($0, $1)) } == nil)
         #expect(daemon.removes == [3])
         #expect(daemon.adds.isEmpty)
         #expect(log.calls.count == 1)
@@ -530,7 +528,7 @@ struct AssistantsModelTests {
         daemon.removeError = IPCError.connectionClosed
         let m = ownedModel(owners: FakeOwnerStore())
         let log = OpenLog()
-        await m.runSetUpAgain(row(3), confirmed: true) { log.calls.append(($0, $1)) }
+        #expect(await m.runSetUpAgain(row(3), confirmed: true) { log.calls.append(($0, $1)) } == .notConnected)
         #expect(log.calls.isEmpty)
     }
 
