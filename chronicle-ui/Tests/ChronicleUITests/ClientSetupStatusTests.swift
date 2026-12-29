@@ -78,6 +78,14 @@ final class ClientSetupStatusTests {
         #expect(await state(.claudeDesktop, status()) == .missing)
     }
 
+    @Test("a blank file is missing, as the merge treats it", arguments: ["", "  \n"])
+    func blankFileIsMissing(text: String) async throws {
+        try put(text, at: desktopPath)
+        try put(text, at: codePath)
+        let s = await status().states(for: [.claudeDesktop, .claudeCode])
+        #expect(s == [.claudeDesktop: .missing, .claudeCode: .missing])
+    }
+
     @Test("Desktop is unknown when its file can't be read", arguments: ["malformed", "symlink", "large"])
     func desktopUnknownWhenUnreadable(kind: String) async throws {
         switch kind {
