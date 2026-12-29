@@ -134,7 +134,7 @@ final class AssistantServices {
 @MainActor
 final class ChronicleAppDelegate: NSObject, NSApplicationDelegate {
     var assistants: AssistantServices?
-    /// Closes the daemon connection. It runs after an open setup has ended, or after `quitLimit`.
+    /// Closes the daemon connection. It runs after an open setup has ended, or by the quit deadline.
     var disconnect: (@MainActor () -> Void)?
 
     private var quitInFlight = false
@@ -143,7 +143,7 @@ final class ChronicleAppDelegate: NSObject, NSApplicationDelegate {
         terminateReply { sender.reply(toApplicationShouldTerminate: $0) }
     }
 
-    /// The quit decision. For `.terminateLater`, `reply(true)` runs once, after clean-up or `quitLimit`, then
+    /// The quit decision. For `.terminateLater`, `reply(true)` runs once, after clean-up or by the quit deadline, then
     /// the disconnect. A call made while a quit is running returns `.terminateLater` and drops its `reply`.
     func terminateReply(reply: @escaping @MainActor (Bool) -> Void) -> NSApplication.TerminateReply {
         guard !quitInFlight else { return .terminateLater }

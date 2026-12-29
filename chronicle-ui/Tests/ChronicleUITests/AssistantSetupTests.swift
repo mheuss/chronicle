@@ -383,8 +383,12 @@ struct AssistantSetupTests {
         let s = await handingOver(owners: FakeOwnerStore(), quitting: quitting)
         let writer = FakeWriter()
         writer.results = [.failed(.interrupted)]
+        writer.hold = true
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
         quitting.value = true
-        _ = await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper)
+        writer.release()
+        _ = await up.value
         await s.abandon()
         #expect(daemon.removes.isEmpty)
     }
@@ -398,8 +402,12 @@ struct AssistantSetupTests {
         let s = await handingOver(owners: FakeOwnerStore(), quitting: quitting)
         let writer = FakeWriter()
         writer.results = [.failed(failure)]
+        writer.hold = true
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
         quitting.value = true
-        _ = await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper)
+        writer.release()
+        _ = await up.value
         await s.abandon()
         #expect(daemon.removes == [1])
     }
@@ -412,8 +420,12 @@ struct AssistantSetupTests {
         let s = await handingOver(owners: FakeOwnerStore(), quitting: quitting)
         let writer = FakeWriter()
         writer.results = [.failed(failure)]
+        writer.hold = true
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
         quitting.value = true
-        _ = await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper)
+        writer.release()
+        _ = await up.value
         await s.abandon()
         #expect(daemon.removes.isEmpty)
     }

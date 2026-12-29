@@ -119,6 +119,8 @@ final class AssistantSetup: Identifiable {
         defer { writePending = false }
         lastWriteFailure = nil
         let locked = await locks.with(client) { () async -> ClientWriteResult in
+            // A write that reaches the lock after quit began never starts, so nothing can be in the client.
+            if isQuitting() { return .failed(.interrupted) }
             writingTo = client
             defer { writingTo = nil }
             let result = await handover.use(command: helperPath) { await writer.write($0) }

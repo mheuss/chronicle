@@ -479,12 +479,35 @@ struct AssistantServicesTests {
         let up = Task { await setup.setUp(.claudeCode, using: services.writer(for: .claudeCode), helperPath: Self.helper) }
         #expect(await waitUntil { cli.pid != nil })
         let child = try #require(cli.pid)
+        defer { kill(child, SIGKILL) }
         let took = await quitAsTheAppDoes(services, setup: setup)
         #expect(took < .seconds(2))
         #expect(await waitUntil(ticks: 50) { kill(child, 0) != 0 })
         _ = await up.value
         #expect(daemon.removes.isEmpty)
         #expect(owners.owner(of: .claudeCode) == nil)
+    }
+
+    @Test("a write that reaches its lock after quit began never runs, and the assistant is removed")
+    func aWriteQueuedPastQuitIsRemoved() async throws {
+        let cli = try StubCLI()
+        let services = quitServices(claudeCandidates: [cli.path], home: cli.folder.path)
+        let release = Flag()
+        let holder = Task { await services.locks.with(.claudeCode) { () async -> Int in
+            while !release.value { try? await Task.sleep(for: .milliseconds(5)) }
+            return 0
+        } }
+        #expect(await waitUntil { services.locks.isHeldForTesting.contains(.claudeCode) })
+        let setup = await handingOver(services)
+        let up = Task { await setup.setUp(.claudeCode, using: services.writer(for: .claudeCode), helperPath: Self.helper) }
+        #expect(await waitUntil { services.locks.waitingForTesting(.claudeCode) == 1 })
+        services.beginQuit()
+        release.value = true
+        _ = await holder.value
+        #expect(await up.value == .failed(.interrupted))
+        #expect(cli.pid == nil)
+        await setup.abandon()
+        #expect(daemon.removes == [1])
     }
 
     @Test("a quit mid Claude Desktop write keeps the assistant, within the bound")
