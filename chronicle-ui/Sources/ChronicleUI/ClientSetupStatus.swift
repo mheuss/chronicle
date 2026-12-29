@@ -48,8 +48,7 @@ final class ClientSetupStatus: ClientStatusReading {
         case .missing: return .missing
         case .refused: return .unknown
         case .data(let data, _):
-            // A blank file counts as none, as the merge treats it.
-            if data.allSatisfy({ [0x20, 0x09, 0x0A, 0x0D].contains($0) }) { return .missing }
+            if ClientConfigFiles.isBlank(data) { return .missing }
             guard let top = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .unknown }
             if let raw = top["mcpServers"], !(raw is [String: Any]) { return .unknown }
             guard let servers = top["mcpServers"] as? [String: Any],

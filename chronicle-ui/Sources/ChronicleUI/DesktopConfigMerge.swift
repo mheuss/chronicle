@@ -29,7 +29,7 @@ enum DesktopConfigMerge {
     }
 
     private static func parse(_ data: Data?) -> Result<[String: Any], ClientWriteFailure> {
-        guard let data, !data.allSatisfy({ [0x20, 0x09, 0x0A, 0x0D].contains($0) }) else { return .success([:]) }
+        guard let data, !ClientConfigFiles.isBlank(data) else { return .success([:]) }
         guard let object = try? JSONSerialization.jsonObject(with: data), let top = object as? [String: Any] else {
             return .failure(.fileUnreadable)
         }

@@ -283,6 +283,13 @@ final class ClaudeCodeRegistrarTests {
         #expect(calls == [["--version"]])
     }
 
+    @Test("a blank config has no entry, so the add runs alone")
+    func blankConfigHasNoEntry() async throws {
+        try userEntry(" \n")
+        #expect(await registrar(candidates: [try stub()]).write(try entry()) == .written)
+        #expect(calls == [["--version"], ["mcp", "add-json", "chronicle", "-", "--scope", "user"]])
+    }
+
     @Test("removeEntry with no user-scope entry is true and runs nothing")
     func removeEntryWithNoEntryIsTrue() async throws {
         #expect(await registrar(candidates: [try stub()]).removeEntry())

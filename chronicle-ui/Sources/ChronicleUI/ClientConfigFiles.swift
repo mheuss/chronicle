@@ -17,6 +17,9 @@ protocol ConfigFileOps: Sendable {
 
 enum ClientConfigFiles {
     static let readLimit = 1_048_576
+
+    /// A zero-byte or whitespace-only file. Every reader counts it as no config.
+    static func isBlank(_ data: Data) -> Bool { data.allSatisfy { [0x20, 0x09, 0x0A, 0x0D].contains($0) } }
     private static let queue = DispatchQueue(label: "dev.heuss.chronicle.client-config")
 
     /// Runs blocking file work on a queue outside the cooperative pool.

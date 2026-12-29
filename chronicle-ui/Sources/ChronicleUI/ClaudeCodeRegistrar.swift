@@ -114,6 +114,7 @@ final class ClaudeCodeRegistrar: ClientWriter {
             case .missing: return false
             case .refused: return nil
             case .data(let data, _):
+                if ClientConfigFiles.isBlank(data) { return false }
                 guard let top = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
                 return (top["mcpServers"] as? [String: Any])?[Self.serverName] != nil
             }

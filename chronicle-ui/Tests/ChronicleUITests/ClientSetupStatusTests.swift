@@ -78,7 +78,7 @@ final class ClientSetupStatusTests {
         #expect(await state(.claudeDesktop, status()) == .missing)
     }
 
-    @Test("a blank file is missing, as the merge treats it", arguments: ["", "  \n"])
+    @Test("a blank file is missing, as the merge treats it", arguments: ["", "  \n", "\t\r\n"])
     func blankFileIsMissing(text: String) async throws {
         try put(text, at: desktopPath)
         try put(text, at: codePath)
