@@ -384,11 +384,37 @@ struct AssistantsModelTests {
         owners.owners[.claudeDesktop] = 1
         let writer = FakeWriter()
         daemon.list = [info(id: 1)]
-        let m = ownedModel(owners: owners, cleanups: [.claudeDesktop: writer])
+        let status = FakeStatus()
+        let m = ownedModel(owners: owners, status: status, cleanups: [.claudeDesktop: writer])
         await m.remove(1)
         await m.waitForCleanupsForTesting()
         #expect(writer.removes == 1)
         #expect(owners.owner(of: .claudeDesktop) == nil)
+        // The refresh reads once, and the finished cleanup reads again.
+        #expect(status.calls.count == 2)
+    }
+
+    @Test("a cleanup waiting behind a newer setup leaves the newer entry alone")
+    func aCleanupWaitingBehindANewSetupLeavesItAlone() async {
+        let owners = FakeOwnerStore()
+        owners.owners[.claudeDesktop] = 1
+        let locks = ClientLocks()
+        let writer = FakeWriter()
+        writer.hold = true
+        daemon.nextId = 5
+        let s = setup(owners: owners, locks: locks)
+        await s.add(name: "Claude", limits: .defaults)
+        let up = Task { await s.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        let m = ownedModel(owners: owners, cleanups: [.claudeDesktop: writer], locks: locks)
+        await m.remove(1)
+        #expect(await waitUntil { locks.waitingForTesting(.claudeDesktop) == 1 })
+        writer.release()
+        #expect(await up.value == .written)
+        await m.waitForCleanupsForTesting()
+        #expect(writer.removes == 0)
+        #expect(owners.owner(of: .claudeDesktop) == 5)
+        #expect(writer.events == ["write"])
     }
 
     @Test("Remove doesn't wait for the client cleanup")
@@ -452,8 +478,11 @@ struct AssistantsModelTests {
         await m.waitForCleanupsForTesting()
         #expect(m.cleanupFailure == .claudeDesktop)
         #expect(daemon.removes == [1])
+        daemon.holdRemove = true
         let next = Task { await m.remove(2) }
-        #expect(await waitUntil { m.cleanupFailure == nil })
+        #expect(await waitUntil { daemon.removes == [1, 2] })
+        #expect(m.cleanupFailure == nil)
+        daemon.releaseRemove()
         await next.value
     }
 

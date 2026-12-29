@@ -45,7 +45,8 @@ final class AssistantsModel {
     @ObservationIgnored private let status: (any ClientStatusReading)?
     @ObservationIgnored private let cleanups: [AssistantClient: any ClientWriter]
     @ObservationIgnored private let locks: ClientLocks
-    @ObservationIgnored private var cleanupTasks: [Task<Void, Never>] = []
+    @ObservationIgnored private var cleanupTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var statusGeneration = 0
     @ObservationIgnored private let dateText: (Int64) -> String
     @ObservationIgnored private var listGeneration = 0
     @ObservationIgnored private var readsGeneration = 0
@@ -126,8 +127,13 @@ final class AssistantsModel {
     /// Asks the status reader once for every client that has an owner.
     func loadClientStates() async {
         guard let owners, let status else { return }
+        statusGeneration += 1
+        let generation = statusGeneration
         let owned = Set(AssistantClient.allCases.filter { owners.owner(of: $0) != nil })
-        clientStates = await status.states(for: owned)
+        let states = await status.states(for: owned)
+        // An older read that ends last could show a state from before a cleanup or a setup.
+        guard generation == statusGeneration else { return }
+        clientStates = states
     }
 
     func loadList() async {
@@ -211,7 +217,8 @@ final class AssistantsModel {
         for client in AssistantClient.allCases where owners.owner(of: client) == id {
             let writer = cleanups[client]
             let locks = self.locks
-            cleanupTasks.append(Task { [weak self] in
+            let key = UUID()
+            cleanupTasks[key] = Task { [weak self] in
                 _ = await locks.with(client) { () async -> Void in
                     // A newer assistant may own the client by now. Then its entry stays.
                     guard owners.owner(of: client) == id else { return }
@@ -219,17 +226,14 @@ final class AssistantsModel {
                     if let writer, !(await writer.removeEntry()) { self?.cleanupFailure = client }
                 }
                 await self?.loadClientStates()
-            })
+                self?.cleanupTasks[key] = nil
+            }
         }
     }
 
     #if DEBUG
     func waitForCleanupsForTesting() async {
-        while !cleanupTasks.isEmpty {
-            let tasks = cleanupTasks
-            cleanupTasks = []
-            for task in tasks { await task.value }
-        }
+        while let task = cleanupTasks.values.first { await task.value }
     }
     #endif
 
