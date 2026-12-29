@@ -18,7 +18,7 @@ struct TranscriptDetailView: View {
     @State private var metrics = ScrollMetrics()
     /// Where the last animated scroll key is sending the text, while it is on its way.
     @State private var keyTarget: TranscriptKey.KeyTarget?
-    /// A switch found nothing to scroll to yet. The first resume target that loads gets the scroll.
+    /// A switch found nothing to scroll to yet. While following, the first resume target that loads gets the scroll.
     @State private var switchScrollPending = false
 
     private struct LoadKey: Hashable {

@@ -446,7 +446,7 @@ struct FollowFocus: Equatable {
     /// The text took focus by click, so a waiting focus move must not take it away.
     mutating func textClicked() { waiting = false }
 
-    /// A waiting move must not take focus after a source switch.
+    /// A source switch drops a waiting move.
     mutating func sourceSwitched() { waiting = false }
 
     private mutating func take() -> Bool {
