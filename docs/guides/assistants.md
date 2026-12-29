@@ -22,8 +22,9 @@ Code. Each one writes the new assistant into that app's settings for you.
 
 **Claude Desktop.** Quit Claude Desktop first. Chronicle won't change its
 settings while it runs. Click Set Up Claude Desktop, then open Claude Desktop.
-Chronicle adds an entry named `chronicle` to the app's server list. It may
-reorder the keys in that settings file. Nothing else in the file changes.
+Chronicle adds an entry named `chronicle` to the app's server list. It rewrites
+the settings file, so the file's layout and key order may change. Your other
+settings keep their values.
 Use Chronicle from a regular chat. A cloud Code session can't start a program
 on your Mac, so Claude Desktop shows `chronicle` grayed out there.
 
@@ -36,9 +37,10 @@ Chronicle's helper only in a folder you have trusted.
 It was checked with Claude Desktop 20.3155.2. For an older Claude Code, use
 Copy Token and the steps below.
 
-**The name `chronicle` is Chronicle's.** Setup replaces any entry with that
-name. If you already have a server called `chronicle` for something else,
-rename it first.
+**The name `chronicle` is Chronicle's.** Setup replaces a `chronicle` entry in
+Claude Desktop, and one set for your user in Claude Code. A `chronicle` entry
+in a Claude Code project stays, and it wins in that project's folder. If you
+already have a server called `chronicle` for something else, rename it first.
 
 **What the row shows.** After setup, the assistant's row in the Assistants tab
 says which apps it is set up in. If an app loses Chronicle's settings, the row
@@ -115,7 +117,7 @@ in the microsoft/vscode-docs repository. It calls the older `servers` format in
 ### Cursor
 
 Cursor reads `~/.cursor/mcp.json` for servers you use in every project.
-(Source: the MCP page of Cursor's docs, docs.cursor.com/context/mcp.)
+(Source: the Global Configuration part of Cursor's MCP page, cursor.com/docs/mcp.)
 
 ```json
 {
@@ -182,7 +184,8 @@ In that case, set Claude Code up by hand with Copy Token, or run
   same cut text. The assistant can't read such a screen in full.
 - **Recent speech may be missing.** Chronicle saves speech in pieces about 30
   seconds long. Speech from about the last 30 seconds may not be there yet.
-  The reply says so when that may be the case.
+  A `read_around` reply says so when that may be the case. A `search` reply
+  doesn't.
 - **The server name is fixed.** Chronicle's setup uses the name `chronicle`.
 - **Each assistant has a daily cap.** An assistant can read only so many
   tokens a day. Once it reaches that, its reads stop until the next day.
