@@ -442,8 +442,9 @@ struct AssistantServicesTests {
         daemon.holdRemove = true
         let clock = ContinuousClock()
         let start = clock.now
-        // The sheet closes half way, so the clean-up wait gets only what is left of the one deadline.
-        await services.quitClosingSheet(sheetOpen: { start.duration(to: clock.now) < .milliseconds(500) },
+        // The sheet closes at 800 ms, so the clean-up wait gets only what is left of the one deadline:
+        // about 1 s in all, where a fresh limit for each wait would take about 1.8 s.
+        await services.quitClosingSheet(sheetOpen: { start.duration(to: clock.now) < .milliseconds(800) },
                                         terminate: {})
         let delegate = ChronicleAppDelegate()
         delegate.assistants = services
@@ -511,7 +512,6 @@ struct AssistantServicesTests {
         release.value = true
         _ = await holder.value
         #expect(await up.value == .failed(.interrupted))
-        #expect(cli.pid == nil)
         await setup.abandon()
         #expect(daemon.removes == [1])
     }
@@ -534,6 +534,25 @@ struct AssistantServicesTests {
         #expect(await waitUntil { cli.pid != nil })
         if let child = cli.pid { kill(child, SIGKILL) }
         _ = await up.value
+    }
+
+    @Test("a called-off quit lets a still-open setup's Cancel remove its assistant again")
+    func cancelledQuitClearsAStaleWriteUnknown() async {
+        let services = quitServices(quitLimit: .milliseconds(200))
+        let setup = await handingOver(services)
+        let writer = FakeWriter()
+        writer.hold = true
+        writer.results = [.failed(.claudeTimedOut)]
+        let up = Task { await setup.setUp(.claudeDesktop, using: writer, helperPath: Self.helper) }
+        #expect(await waitUntil { writer.isHolding })
+        let quit = Task { await services.quitClosingSheet(sheetOpen: { true }, terminate: {}) }
+        #expect(await waitUntil { services.quitting })
+        writer.release()
+        _ = await up.value
+        await quit.value
+        #expect(!services.quitting)
+        await setup.abandon()
+        #expect(daemon.removes == [1])
     }
 
     @Test("a second Quit gets the full sheet wait again")

@@ -102,6 +102,13 @@ final class AssistantSetup: Identifiable {
         [.interrupted, .claudeTimedOut].contains(failure)
     }
 
+    /// The app didn't quit after all. A write that the quit made unknown on a setup still open has
+    /// ended by now, so a later Cancel Setup removes the assistant as usual.
+    func quitCalledOff() {
+        guard isOpen, !(handover?.isOperating ?? false) else { return }
+        writeUnknown = false
+    }
+
     func copy() {
         guard stage == .handingOver, !handedOver, !writePending, let handover else { return }
         copyFailed = !handover.copy(using: clearer)

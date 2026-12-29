@@ -100,6 +100,7 @@ final class AssistantServices {
             await waitUntilQuitDeadline { !sheetOpen() }
             if sheetOpen() {
                 cancelQuit()
+                NSSound.beep()
                 return
             }
         }
@@ -111,6 +112,7 @@ final class AssistantServices {
         guard quitting else { return }
         quitting = false
         runner.reopen()
+        for setup in unfinished where setup.isOpen { setup.quitCalledOff() }
     }
 
     /// Clears a token that is still on the clipboard, and says whether a setup needs time to end.
