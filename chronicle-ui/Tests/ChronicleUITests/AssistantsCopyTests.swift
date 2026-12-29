@@ -152,6 +152,7 @@ struct AssistantsCopyTests {
         #expect(AssistantsCopy.abandonFailed == "The new assistant may still be on the list. If it shows Not used yet, remove it.")
         #expect(AssistantsCopy.readsFailed == "The read log couldn't be loaded.")
         #expect(AssistantsCopy.added(name: "Claude") == "Claude was added. Hand its token over now. It can be handed over only once.")
+        #expect(AssistantsCopy.addedAndSetUp(name: "Claude") == "Claude was added.")
     }
 
     @Test("a read's range needs both ends")

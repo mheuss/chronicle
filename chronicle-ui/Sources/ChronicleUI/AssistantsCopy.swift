@@ -157,6 +157,7 @@ enum AssistantsCopy {
     }
 
     static func added(name: String) -> String { "\(name) was added. Hand its token over now. \(handover)" }
+    static func addedAndSetUp(name: String) -> String { "\(name) was added." }
 
     static func message(for failure: AssistantFailure) -> String {
         switch failure {

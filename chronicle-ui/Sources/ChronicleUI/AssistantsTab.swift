@@ -37,6 +37,11 @@ struct AssistantsTab: View {
         failure.map(AssistantsCopy.cleanupFailed)
     }
 
+    /// A client's setup already handed the token over, so the hand-over instruction drops.
+    nonisolated static func addedLine(name: String, wroteTo: AssistantClient?) -> String {
+        wroteTo == nil ? AssistantsCopy.added(name: name) : AssistantsCopy.addedAndSetUp(name: name)
+    }
+
     /// The line after a hand-over: which client now has Chronicle, or the clipboard line after Copy Token.
     nonisolated static func doneLine(wroteTo: AssistantClient?) -> String {
         switch wroteTo {
@@ -422,7 +427,7 @@ struct AssistantsTab: View {
     @ViewBuilder
     private func handoverStep(_ setup: AssistantSetup) -> some View {
         let handedOver = setup.handedOver
-        Text(verbatim: AssistantsCopy.added(name: setup.addedName))
+        Text(verbatim: Self.addedLine(name: setup.addedName, wroteTo: setup.wroteTo))
         if setup.socketPathTooLong {
             Text(AssistantsCopy.pathTooLong).foregroundStyle(.secondary)
         }

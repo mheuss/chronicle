@@ -182,6 +182,13 @@ struct AssistantsTabTests {
         #expect(AssistantsTab.doneLine(wroteTo: nil) == AssistantsCopy.copied)
     }
 
+    @Test("after a client's setup the added line drops the hand-over instruction; before it or after Copy it keeps it")
+    func addedLineAfterSetUp() {
+        #expect(AssistantsTab.addedLine(name: "A", wroteTo: .claudeDesktop) == "A was added.")
+        #expect(AssistantsTab.addedLine(name: "A", wroteTo: .claudeCode) == "A was added.")
+        #expect(AssistantsTab.addedLine(name: "A", wroteTo: nil) == AssistantsCopy.added(name: "A"))
+    }
+
     @Test("no failure shows no line, and a failure shows its sentence")
     func failureLines() {
         #expect(AssistantsTab.failureLine(nil) == nil)
