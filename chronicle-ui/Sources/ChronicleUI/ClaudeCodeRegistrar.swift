@@ -6,7 +6,8 @@ import Foundation
 @MainActor
 final class ClaudeCodeRegistrar: ClientWriter {
     nonisolated static let serverName = "chronicle"
-    static let minimumVersion = [2, 1, 327]
+    /// The version Task 5 measured. Older ones may work, but nothing shows when `add-json -` arrived.
+    static let minimumVersion = [2, 1, 358]
     static let defaultDeadline: Duration = .seconds(15)
 
     let client = AssistantClient.claudeCode
@@ -61,20 +62,27 @@ final class ClaudeCodeRegistrar: ClientWriter {
         switch version.end {
         case .timedOut: return .failed(.claudeTimedOut)
         case .couldNotStart: return .failed(.claudeNotFound)
+        // 126 and 127: the CLI is there but can't run, such as an npm install whose `node` isn't on a Finder PATH.
+        case .exited(126), .exited(127): return .failed(.claudeNotFound)
         case .exited(let code):
             guard code == 0, let v = Self.parseVersion(version.stdout), Self.atLeast(v, Self.minimumVersion) else {
                 return .failed(.claudeTooOld)
             }
         }
         var removed = false
-        if await hasUserScopeEntry() == true {
+        // An unreadable config is treated as if the entry exists: a deliberate replace of the reserved name.
+        // Only a known entry makes a failed remove final. After an unknown one, the add goes on and
+        // fails with "already exists" if the old entry is still there.
+        let known = await hasUserScopeEntry()
+        if known != false {
             let remove = await runner.run(cli, arguments: ["mcp", "remove", Self.serverName, "--scope", "user"],
                                           stdin: Data(), deadline: deadline)
             switch remove.end {
             case .timedOut: return .failed(.claudeTimedOut)
             case .couldNotStart: return .failed(.claudeNotFound)
             case .exited(0): removed = true
-            case .exited: return .failed(.claudeCouldNotAdd)
+            case .exited where known == true: return .failed(.claudeCouldNotAdd)
+            case .exited: break
             }
         }
         let add = await runner.run(cli, arguments: ["mcp", "add-json", Self.serverName, "-", "--scope", "user"],

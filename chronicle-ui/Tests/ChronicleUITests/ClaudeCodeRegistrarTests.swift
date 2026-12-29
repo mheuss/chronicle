@@ -108,7 +108,7 @@ final class ClaudeCodeRegistrarTests {
         #expect(ClaudeCodeRegistrar.parseVersion(Data(Self.measuredVersion.utf8)) == [2, 1, 358])
     }
 
-    @Test("an old or unreadable version is too old", arguments: ["2.1.326 (Claude Code)\n", "garbage\n", "", "exit1"])
+    @Test("an old or unreadable version is too old", arguments: ["2.1.357 (Claude Code)\n", "garbage\n", "", "exit1"])
     func oldOrUnreadableVersionIsTooOld(output: String) async throws {
         if output == "exit1" { try set("version_exit", "1") } else { try set("version", output) }
         #expect(await registrar(candidates: [try stub()]).write(try entry()) == .failed(.claudeTooOld))
@@ -117,8 +117,9 @@ final class ClaudeCodeRegistrarTests {
 
     @Test("the floor version itself is accepted")
     func floorVersionIsAccepted() {
-        #expect(ClaudeCodeRegistrar.atLeast([2, 1, 327], ClaudeCodeRegistrar.minimumVersion))
-        #expect(!ClaudeCodeRegistrar.atLeast([2, 1, 326], ClaudeCodeRegistrar.minimumVersion))
+        #expect(ClaudeCodeRegistrar.minimumVersion == [2, 1, 358])
+        #expect(ClaudeCodeRegistrar.atLeast([2, 1, 358], ClaudeCodeRegistrar.minimumVersion))
+        #expect(!ClaudeCodeRegistrar.atLeast([2, 1, 357], ClaudeCodeRegistrar.minimumVersion))
         #expect(ClaudeCodeRegistrar.atLeast([3, 0, 0], ClaudeCodeRegistrar.minimumVersion))
     }
 
@@ -230,14 +231,47 @@ final class ClaudeCodeRegistrarTests {
         #expect(await registrar(candidates: [path]).write(try entry()) == .failed(.claudeNotFound))
     }
 
-    @Test("an unreadable config skips the remove on write, and removeEntry still removes")
+    @Test("an unreadable config is a deliberate replace, and removeEntry still removes")
     func unreadableConfig() async throws {
         try userEntry("{ not json")
         #expect(await registrar(candidates: [try stub()]).write(try entry()) == .written)
-        #expect(calls == [["--version"], ["mcp", "add-json", "chronicle", "-", "--scope", "user"]])
+        #expect(calls == [["--version"], ["mcp", "remove", "chronicle", "--scope", "user"], ["mcp", "add-json", "chronicle", "-", "--scope", "user"]])
         try FileManager.default.removeItem(at: folder.appendingPathComponent("calls"))
         #expect(await registrar(candidates: [try stub()]).removeEntry())
         #expect(calls == [["mcp", "remove", "chronicle", "--scope", "user"]])
+    }
+
+    @Test("a config over the read limit is a deliberate replace")
+    func largeConfigRemovesFirst() async throws {
+        var big = Data(#"{"mcpServers":{"chronicle":{"command":"/x"}},"pad":""#.utf8)
+        big.append(Data(repeating: 0x61, count: ClientConfigFiles.readLimit))
+        big.append(Data(#""}"#.utf8))
+        try big.write(to: home.appendingPathComponent(".claude.json"))
+        #expect(await registrar(candidates: [try stub()]).write(try entry()) == .written)
+        #expect(calls == [["--version"], ["mcp", "remove", "chronicle", "--scope", "user"], ["mcp", "add-json", "chronicle", "-", "--scope", "user"]])
+    }
+
+    @Test("after an unknown config, a failed remove goes on to the add")
+    func unknownConfigFailedRemoveStillAdds() async throws {
+        try userEntry("{ not json")
+        try set("remove_exit", "1")
+        #expect(await registrar(candidates: [try stub()]).write(try entry()) == .written)
+        #expect(calls == [["--version"], ["mcp", "remove", "chronicle", "--scope", "user"], ["mcp", "add-json", "chronicle", "-", "--scope", "user"]])
+    }
+
+    @Test("after an unknown config, a failed remove and a failed add is couldNotAdd")
+    func unknownConfigFailedRemoveFailedAdd() async throws {
+        try userEntry("{ not json")
+        try set("remove_exit", "1")
+        try set("add_exit", "1")
+        #expect(await registrar(candidates: [try stub()]).write(try entry()) == .failed(.claudeCouldNotAdd))
+    }
+
+    @Test("a CLI that can't run its interpreter is not found", arguments: ["126", "127"])
+    func cantRunIsNotFound(exit: String) async throws {
+        try set("version_exit", exit)
+        #expect(await registrar(candidates: [try stub()]).write(try entry()) == .failed(.claudeNotFound))
+        #expect(calls == [["--version"]])
     }
 
     @Test("removeEntry with no user-scope entry is true and runs nothing")
