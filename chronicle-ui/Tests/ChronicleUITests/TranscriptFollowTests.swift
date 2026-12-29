@@ -177,6 +177,28 @@ enum Made {
     static let hit = segment(1, start)
 }
 
+@Suite("Transcript source choice", .watchdog)
+struct SourceChoiceTests {
+    @Test("a window opens on its source, or on both", arguments: [
+        ("mic", SourceChoice.mic), ("system", .system), ("radio", .both),
+    ])
+    func aWindowOpensOnItsSourceOrBoth(source: String, choice: SourceChoice) {
+        #expect(SourceChoice.opening(source) == choice)
+    }
+
+    @Test func eachChoiceIncludesOnlyItsSources() {
+        #expect(SourceChoice.mic.includes("mic"))
+        #expect(!SourceChoice.mic.includes("system"))
+        #expect(!SourceChoice.mic.includes("radio"))
+        #expect(SourceChoice.system.includes("system"))
+        #expect(!SourceChoice.system.includes("mic"))
+        #expect(!SourceChoice.system.includes("radio"))
+        #expect(SourceChoice.both.includes("mic"))
+        #expect(SourceChoice.both.includes("system"))
+        #expect(SourceChoice.both.includes("radio"))
+    }
+}
+
 @Suite("Transcript follow blocks", .watchdog)
 @MainActor
 struct TranscriptFollowBlockTests {
@@ -218,6 +240,91 @@ struct TranscriptFollowBlockTests {
         #expect(f.playing == [Made.ref(next)])
     }
 
+    @Test func aMicWindowListsNoSystemBlock() {
+        let f = follow()
+        let system = Made.segment(2, Made.start, "system")
+        let mic = Made.segment(3, Made.start + 30_000, "mic")
+        f.merge([system, mic])
+        f.setAnswer(.text("a"), for: Made.ref(system))
+        f.setAnswer(.text("b"), for: Made.ref(mic))
+        #expect(f.shown == .mic)
+        #expect(f.visibleBlocks.map(\.ref.id) == [1, 3])
+    }
+
+    @Test func aSystemWindowListsNoMicBlock() {
+        let f = follow(hit: Made.segment(1, Made.start, "system"))
+        let mic = Made.segment(2, Made.start, "mic")
+        let system = Made.segment(3, Made.start + 30_000, "system")
+        f.merge([mic, system])
+        f.setAnswer(.text("a"), for: Made.ref(mic))
+        f.setAnswer(.text("b"), for: Made.ref(system))
+        #expect(f.shown == .system)
+        #expect(f.visibleBlocks.map(\.ref.id) == [1, 3])
+    }
+
+    @Test func anUnknownSourceOpensOnBoth() {
+        let f = follow(hit: Made.segment(1, Made.start, "radio"))
+        #expect(f.shown == .both)
+        #expect(f.visibleBlocks.map(\.ref.id) == [1])
+    }
+
+    @Test("the playing set and resume target count only shown blocks", arguments: [
+        (SourceChoice.mic, [Int64(1)], Int64(1)), (.system, [2], 2), (.both, [1, 2], 1),
+    ])
+    func thePlayingSetCountsOnlyShownBlocks(choice: SourceChoice, playing: [Int64], target: Int64) {
+        let f = follow()
+        let system = Made.segment(2, Made.start + 10_000, "system")
+        f.merge([system])
+        f.setAnswer(.text("a"), for: Made.ref(system))
+        f.choose(choice)
+        f.update(positionMs: Made.start + 20_000, isPlaying: true)
+        #expect(f.playing.map(\.id) == playing)
+        #expect(f.resumeTarget?.id == target)
+    }
+
+    @Test func theHitHidesWhenItsSourceIsOff() {
+        let f = follow()
+        f.choose(.system)
+        #expect(f.visibleBlocks.isEmpty)
+        #expect(f.playing.isEmpty)
+        #expect(f.resumeTarget == nil)
+        f.choose(.mic)
+        #expect(f.visibleBlocks.map(\.ref.id) == [1])
+    }
+
+    @Test func aSwitchMovesTheResumeTargetToTheNewSource() {
+        let f = follow()
+        let system = Made.segment(2, Made.start + 40_000, "system")
+        f.merge([system])
+        f.setAnswer(.text("a"), for: Made.ref(system))
+        #expect(f.resume(positionMs: Made.start + 50_000, isPlaying: true) == Made.ref(Made.hit))
+        f.choose(.system)
+        #expect(f.resume(positionMs: Made.start + 50_000, isPlaying: true) == Made.ref(system))
+    }
+
+    @Test("an empty list names the chosen source", arguments: [
+        ("mic", SourceChoice.system, "No System text has played yet."),
+        ("system", SourceChoice.mic, "No Mic text has played yet."),
+    ])
+    func anEmptyListNamesTheChosenSource(hitSource: String, choice: SourceChoice, note: String) {
+        let f = follow(hit: Made.segment(1, Made.start, hitSource))
+        #expect(f.emptyNote == nil)
+        f.choose(choice)
+        #expect(f.emptyNote == note)
+        f.choose(.both)
+        #expect(f.emptyNote == nil)
+    }
+
+    @Test func aShownBlockClearsTheEmptyNote() {
+        let f = follow()
+        let system = Made.segment(2, Made.start + 60_000, "system")
+        f.merge([system])
+        f.choose(.system)
+        #expect(f.emptyNote == "No System text has played yet.")
+        f.setAnswer(.text("a"), for: Made.ref(system))
+        #expect(f.emptyNote == nil)
+    }
+
     @Test func aWaitingBlockAwayFromThePlayHeadIsHidden() async {
         let f = follow()
         let later = Made.segment(2, Made.start + 30_000)
@@ -233,7 +340,7 @@ struct TranscriptFollowBlockTests {
             asked.durations.append(duration)
             await hold.wait()
         })
-        let other = Made.segment(2, Made.start, "system")
+        let other = Made.segment(2, Made.start)
         f.merge([other])
         #expect(!f.visibleBlocks.contains { $0.ref == Made.ref(other) })
         #expect(await waitUntil { asked.durations == [.seconds(1)] })
@@ -249,7 +356,7 @@ struct TranscriptFollowBlockTests {
         gate.record(.failure(IPCError.replyTimedOut))
         let hold = HeldRead()
         let f = follow(gate: gate, sleep: { _ in await hold.wait() })
-        let other = Made.segment(2, Made.start, "system")
+        let other = Made.segment(2, Made.start)
         f.merge([other])
         let block = f.visibleBlocks.first { $0.ref == Made.ref(other) }
         #expect(block.map(f.line(for:)) == .note("Couldn't load this text. Close this transcript and open it again to retry."))
@@ -277,7 +384,7 @@ struct TranscriptFollowBlockTests {
         #expect(f.line(for: f.blocks[0]) == .note("No speech was found in this audio"))
     }
 
-    @Test func theHitBlockAlwaysShows() {
+    @Test func theHitBlockShowsWhileItsSourceIsShown() {
         let f = follow(hitText: nil, transcribed: true)
         f.update(positionMs: Made.start + 600_000, isPlaying: true)
         #expect(f.visibleBlocks.map(\.ref.id) == [1])
@@ -298,6 +405,7 @@ struct TranscriptFollowBlockTests {
 
     @Test func thePlayingSetAtEdgesOverlapsAndGaps() {
         let f = follow()
+        f.choose(.both)
         let system = Made.segment(2, Made.start + 10_000, "system")
         let next = Made.segment(3, Made.start + 45_000)
         f.merge([system, next])
@@ -317,18 +425,18 @@ struct TranscriptFollowBlockTests {
 
     @Test func aResumeIntoAGapTakesTheNewPlayHead() {
         let f = follow()
-        let system = Made.segment(2, Made.start + 10_000, "system")
-        f.merge([system])
-        f.setAnswer(.text("a"), for: Made.ref(system))
+        let later = Made.segment(2, Made.start + 10_000)
+        f.merge([later])
+        f.setAnswer(.text("a"), for: Made.ref(later))
         f.update(positionMs: Made.start, isPlaying: false)
         let target = f.resume(positionMs: Made.start + 40_000, isPlaying: false)
-        #expect(target == Made.ref(system))
+        #expect(target == Made.ref(later))
         #expect(f.playing.isEmpty)
     }
 
     @Test func aNoSpeechBlockIsNeverShownOrHighlighted() {
         let f = follow()
-        let quiet = Made.segment(2, Made.start, "system")
+        let quiet = Made.segment(2, Made.start)
         f.merge([quiet])
         f.setAnswer(.noSpeech, for: Made.ref(quiet))
         #expect(f.visibleBlocks.map(\.ref.id) == [1])
@@ -440,6 +548,27 @@ struct TranscriptFollowBlockTests {
         focus.textClicked()
         let whenReady = focus.preparingEnded()
         #expect(!now)
+        #expect(!whenReady)
+    }
+
+    @Test func aSourceSwitchCancelsAWaitingFocusMove() {
+        var focus = FollowFocus()
+        let now = focus.resumed(backFocused: true, preparing: true)
+        focus.sourceSwitched()
+        let switched = focus.resumed(backFocused: false, preparing: true)
+        let whenReady = focus.preparingEnded()
+        #expect(!now)
+        #expect(!switched)
+        #expect(!whenReady)
+    }
+
+    @Test func aSourceSwitchClearsTheKeyTargetAndAWaitingFocusMove() {
+        var keyTarget: TranscriptKey.KeyTarget? = .offset(400)
+        var focus = FollowFocus()
+        _ = focus.resumed(backFocused: true, preparing: true)
+        SourceSwitch.reset(keyTarget: &keyTarget, focus: &focus)
+        let whenReady = focus.preparingEnded()
+        #expect(keyTarget == nil)
         #expect(!whenReady)
     }
 }
@@ -750,7 +879,7 @@ struct TranscriptFollowFetchTests {
     @Test func fetchesStartNearestThePlayHead() async {
         let texts = FakeTexts()
         let before = Made.segment(2, Made.start - 60_000)
-        let atHead = Made.segment(3, Made.start + 30_000, "system")
+        let atHead = Made.segment(3, Made.start + 30_000)
         let after = Made.segment(4, Made.start + 60_000)
         for s in [before, atHead, after] { texts.replies[s.id] = [.success(Made.detail(s))] }
         let hold = HeldRead()
@@ -761,6 +890,88 @@ struct TranscriptFollowFetchTests {
         #expect(await waitUntil { texts.calls == [3] })
         await hold.release()
         #expect(await waitUntil { texts.calls == [3, 4, 2] })
+    }
+
+    @Test func aHiddenSourceStartsNoFetch() async {
+        let texts = FakeTexts()
+        let system = Made.segment(2, Made.start + 30_000, "system")
+        let mic = Made.segment(3, Made.start + 60_000, "mic")
+        texts.replies[mic.id] = [.success(Made.detail(mic))]
+        let gate = TextFetchGate()
+        let f = follow(texts, gate: gate)
+        f.merge([system, mic])
+        #expect(await waitUntil { f.blocks.first { $0.ref == Made.ref(mic) }?.answer != nil && !gate.busy })
+        #expect(texts.calls == [3])
+    }
+
+    @Test func aSwitchFetchesTheNewSourceInPlayHeadOrder() async {
+        let texts = FakeTexts()
+        let before = Made.segment(2, Made.start - 60_000, "system")
+        let atHead = Made.segment(3, Made.start + 30_000, "system")
+        let after = Made.segment(4, Made.start + 60_000, "system")
+        for s in [before, atHead, after] { texts.replies[s.id] = [.success(Made.detail(s))] }
+        let gate = TextFetchGate()
+        let f = follow(texts, gate: gate)
+        f.update(positionMs: Made.start + 35_000, isPlaying: true)
+        f.merge([before, atHead, after])
+        #expect(!gate.busy)
+        f.choose(.system)
+        #expect(await waitUntil { texts.calls == [3, 4, 2] && !gate.busy })
+    }
+
+    @Test func aSwitchWhileQueuedHandsTheSlotOnWhenNothingShownWaits() {
+        let texts = FakeTexts()
+        let gate = TextFetchGate()
+        let first = GateCaller(gate)
+        first.ask()
+        let f = follow(texts, gate: gate)
+        f.merge([Made.segment(2, Made.start + 30_000, "mic")])
+        let next = GateCaller(gate)
+        next.ask()
+        f.choose(.system)
+        withExtendedLifetime(f) { gate.release() }
+        #expect(next.starts == 1)
+        #expect(texts.calls.isEmpty)
+    }
+
+    @Test func aSwitchWhileQueuedFetchesTheNewSourceOnItsTurn() async {
+        let texts = FakeTexts()
+        let system = Made.segment(3, Made.start + 60_000, "system")
+        texts.replies[system.id] = [.success(Made.detail(system))]
+        let gate = TextFetchGate()
+        let first = GateCaller(gate)
+        first.ask()
+        let f = follow(texts, gate: gate)
+        f.merge([Made.segment(2, Made.start + 30_000, "mic"), system])
+        let next = GateCaller(gate)
+        next.ask()
+        f.choose(.system)
+        gate.release()
+        #expect(await waitUntil {
+            f.blocks.first { $0.ref == Made.ref(system) }?.answer != nil && next.starts == 1
+        })
+        #expect(texts.calls == [3])
+    }
+
+    @Test func aSourceHiddenMidFetchKeepsItsTextForASwitchBack() async {
+        let texts = FakeTexts()
+        let s = Made.segment(2, Made.start + 30_000, "mic")
+        let hold = HeldRead()
+        texts.holds[s.id] = hold
+        texts.replies[s.id] = [.success(Made.detail(s))]
+        let gate = TextFetchGate()
+        let f = follow(texts, gate: gate)
+        f.merge([s])
+        #expect(await waitUntil { texts.calls == [2] })
+        f.choose(.system)
+        await hold.release()
+        #expect(await waitUntil {
+            f.blocks.first { $0.ref == Made.ref(s) }?.answer == .text("made-up words") && !gate.busy
+        })
+        #expect(!f.visibleBlocks.contains { $0.ref == Made.ref(s) })
+        f.choose(.mic)
+        #expect(f.visibleBlocks.map(\.ref.id) == [1, 2])
+        #expect(texts.calls == [2])
     }
 
     @Test("each reply kind sets its answer", arguments: ReplyKind.allCases)
@@ -808,7 +1019,7 @@ struct TranscriptFollowFetchTests {
     @Test func twoTimeoutsStopFetchesUntilAFirstFetchReply() async {
         let texts = FakeTexts(), otherTexts = FakeTexts()
         let s = Made.segment(2, Made.start + 30_000)
-        let o = Made.segment(5, Made.start + 30_000, "system")
+        let o = Made.segment(5, Made.start + 30_000)
         let gate = TextFetchGate()
         texts.replies[s.id] = [.failure(IPCError.replyTimedOut), .failure(IPCError.replyTimedOut)]
         let f = follow(texts, gate: gate)
