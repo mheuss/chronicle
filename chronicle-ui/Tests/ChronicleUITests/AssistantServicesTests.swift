@@ -558,7 +558,7 @@ struct AssistantServicesTests {
     @Test("a called-off quit records the owner for a setup cancelled mid-write")
     func calledOffQuitRecordsAPendingSetupsOwner() async {
         let owners = FakeOwnerStore()
-        let services = quitServices(owners: owners, quitLimit: .milliseconds(200))
+        let services = quitServices(owners: owners, quitLimit: .seconds(1))
         let setup = await handingOver(services)
         let writer = FakeWriter()
         writer.hold = true
@@ -570,6 +570,8 @@ struct AssistantServicesTests {
         #expect(await waitUntil { services.quitting })
         writer.release()
         #expect(await up.value == .written)
+        #expect(services.quitting)
+        #expect(owners.owner(of: .claudeDesktop) == nil)
         await cancel.value
         await quit.value
         #expect(!services.quitting)
@@ -580,7 +582,7 @@ struct AssistantServicesTests {
     @Test("a called-off quit records the owner for a setup the quit abandoned mid-write")
     func calledOffQuitRecordsAQuitAbandonedSetupsOwner() async {
         let owners = FakeOwnerStore()
-        let services = quitServices(owners: owners, quitLimit: .milliseconds(200))
+        let services = quitServices(owners: owners, quitLimit: .seconds(1))
         let setup = await handingOver(services)
         let writer = FakeWriter()
         writer.hold = true
@@ -592,6 +594,8 @@ struct AssistantServicesTests {
         #expect(setup.stage == .abandoned)
         writer.release()
         #expect(await up.value == .written)
+        #expect(services.quitting)
+        #expect(owners.owner(of: .claudeDesktop) == nil)
         await quit.value
         #expect(!services.quitting)
         #expect(owners.owner(of: .claudeDesktop) == 1)
