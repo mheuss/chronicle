@@ -25,12 +25,29 @@ final class TokenHandover {
         return token
     }
 
+    /// True while a client write runs. Copy and a second write wait for it.
+    private(set) var isOperating = false
+
     /// Copies the token. The token is dropped only when the write succeeds.
     func copy(using clearer: ClipboardClearer) -> Bool {
-        guard !abandoned, let token, clearer.copy(token) else { return false }
+        guard !isOperating, !abandoned, let token, clearer.copy(token) else { return false }
         self.token = nil
         handedOver = true
         return true
+    }
+
+    /// Hands a client writer this assistant's entry. The token is dropped only on `.written`.
+    func use(command: String, _ write: (ClientServerEntry) async -> ClientWriteResult) async -> ClientWriteResult {
+        guard !isOperating else { return .busy }
+        guard !abandoned, let token else { return .failed(.interrupted) }
+        isOperating = true
+        defer { isOperating = false }
+        let result = await write(ClientServerEntry(command: command, token: token))
+        if result == .written {
+            self.token = nil
+            handedOver = true
+        }
+        return result
     }
 
     /// Removes the assistant if its token was never handed over. Runs at most once.
@@ -38,6 +55,7 @@ final class TokenHandover {
     @discardableResult
     func abandon() async -> Bool {
         guard !handedOver, !abandoned else { return !removeFailed }
+        if isOperating { return true }
         abandoned = true
         token = nil
         do {

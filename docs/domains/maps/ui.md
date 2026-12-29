@@ -47,6 +47,7 @@
 - chronicle-ui/Sources/ChronicleUI/CaptureAvailabilityCopy.swift
 - chronicle-ui/Sources/ChronicleUI/CaptureListingWindow.swift
 - chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift
+- chronicle-ui/Sources/ChronicleUI/ClientSetup.swift
 - chronicle-ui/Sources/ChronicleUI/ClipboardClearer.swift
 - chronicle-ui/Sources/ChronicleUI/ConnectedDisplays.swift
 - chronicle-ui/Sources/ChronicleUI/DisplayChoice.swift

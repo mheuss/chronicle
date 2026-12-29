@@ -136,4 +136,24 @@ func info(id: Int64, name: String = "Claude", limits: AssistantLimits = .default
     AssistantInfo(id: id, name: name, limits: limits, addedAtMs: 0,
                   lastUsedAtMs: lastUsed, expiresAtMs: 1_000, expired: expired)
 }
+
+@MainActor
+final class FakeWriter: ClientWriter {
+    let client: AssistantClient
+    var results: [ClientWriteResult] = [.written]
+    var hold = false
+    private(set) var entries: [ClientServerEntry] = []
+    private(set) var removes = 0
+    var removeSucceeds = true
+    private var waiter: CheckedContinuation<Void, Never>?
+    var isHolding: Bool { waiter != nil }
+    init(_ client: AssistantClient = .claudeDesktop) { self.client = client }
+    func write(_ entry: ClientServerEntry) async -> ClientWriteResult {
+        entries.append(entry)
+        if hold { await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in waiter = c } }
+        return results.isEmpty ? .written : results.removeFirst()
+    }
+    func release() { waiter?.resume(); waiter = nil }
+    func removeEntry() async -> Bool { removes += 1; return removeSucceeds }
+}
 #endif

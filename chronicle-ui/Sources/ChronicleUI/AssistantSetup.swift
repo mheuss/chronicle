@@ -81,12 +81,6 @@ final class AssistantSetup: Identifiable {
         copyFailed = !handover.copy(using: clearer)
     }
 
-    /// For a hand-over that doesn't use the clipboard.
-    func takeToken() -> AssistantToken? {
-        guard stage == .handingOver else { return nil }
-        return handover?.take()
-    }
-
     func finish() {
         guard stage == .handingOver, handedOver else { return }
         stage = .done

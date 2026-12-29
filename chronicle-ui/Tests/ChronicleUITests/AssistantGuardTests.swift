@@ -10,7 +10,7 @@ enum AssistantGuards {
     static let newFiles = [
         "AssistantWire.swift", "AssistantsCopy.swift", "ApprovalGate.swift", "TokenHandover.swift",
         "ClipboardClearer.swift", "AssistantSetup.swift", "AssistantServices.swift",
-        "AssistantsModel.swift", "AssistantSign.swift", "AssistantsTab.swift",
+        "AssistantsModel.swift", "AssistantSign.swift", "AssistantsTab.swift", "ClientSetup.swift",
     ]
 
     static let refusedPlistKeys = [
@@ -245,16 +245,26 @@ struct AssistantGuardTests {
     @Test("only the setup takes the token")
     func onlyTheSetupTakesTheToken() throws {
         let files = try Self.allFiles()
-        #expect(G.callersOutside(["AssistantSetup.swift"], needle: "takeToken(", files: files) == [])
-        for (name, text) in files where name != "AssistantSetup.swift" && name != "TokenHandover.swift" {
+        for (name, text) in files where name != "TokenHandover.swift" {
             #expect(Self.tokenTakes(text, file: name).isEmpty, "\(name)")
         }
         let lookback = try #require(files["LookbackWindow.swift"])
         #expect(lookback.components(separatedBy: "requests.take()").count == 2)
-        // Anchors: the scans still name the real calls.
-        let setup = try #require(files["AssistantSetup.swift"])
-        #expect(setup.contains("func takeToken("))
-        #expect(setup.contains("handover?.take()"))
+        // Anchor: the scan still names the real call.
+        #expect(try #require(files["TokenHandover.swift"]).contains("func take()"))
+    }
+
+    @Test("only the two writers read a server entry's secret")
+    func onlyTheWritersReadTheEntrysSecret() throws {
+        let files = try Self.allFiles()
+        for needle in ["secretJSONObject(", "secretStdinJSON("] {
+            let callers = G.callersOutside(["AssistantWire.swift", "DesktopConfigMerge.swift", "ClaudeCodeRegistrar.swift"],
+                                           needle: needle, files: files)
+            #expect(callers == [], "\(needle)")
+        }
+        #expect(G.callersOutside(["AssistantWire.swift", "TokenHandover.swift"], needle: "ClientServerEntry(", files: files) == [])
+        #expect(G.callersOutside(["AssistantSetup.swift", "TokenHandover.swift"], needle: ".use(command:", files: files) == [])
+        #expect(try #require(files["AssistantWire.swift"]).contains("func secretJSONObject("))
     }
 
     @Test("only the clearer reads the secret")

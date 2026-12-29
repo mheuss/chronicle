@@ -237,14 +237,6 @@ struct AssistantSetupTests {
         #expect(setup.stage == .handingOver)
     }
 
-    @Test("the token can be taken only while handing over")
-    func takeTokenOnlyWhileHandingOver() async {
-        #expect(setup.takeToken() == nil)
-        await completeAdd()
-        #expect(setup.takeToken() != nil)
-        #expect(setup.takeToken() == nil)
-    }
-
     @Test("the hand-over step's buttons and keys")
     func handoverStepRules() {
         #expect(HandoverStep.showsCancel(handedOver: false))
