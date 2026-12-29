@@ -71,6 +71,13 @@ final class ProcessRunner: ProcessRunning, @unchecked Sendable {
         }
         // Hold the lock across the start and the insert, so the termination handler's removal comes after the insert.
         lock.lock()
+        // terminateAll can run between run()'s early check and this lock.
+        if stopped {
+            lock.unlock()
+            _ = out.finish()
+            _ = err.finish()
+            return ProcessOutcome(end: .timedOut, stdout: Data(), stderr: Data())
+        }
         do { try process.run() } catch {
             lock.unlock()
             _ = out.finish()
