@@ -69,7 +69,7 @@ struct AssistantServicesTests {
     }
 
     @Test("Quit is called off after the limit if the sheet stays, so the app keeps working")
-    func quitTerminatesAfterTheLimit() async {
+    func quitIsCalledOffAfterTheLimit() async {
         let services = services(quitLimit: .milliseconds(200))
         let terminated = Flag()
         let clock = ContinuousClock()

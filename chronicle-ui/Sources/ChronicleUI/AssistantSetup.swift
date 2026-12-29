@@ -119,7 +119,7 @@ final class AssistantSetup: Identifiable {
         defer { writePending = false }
         lastWriteFailure = nil
         let locked = await locks.with(client) { () async -> ClientWriteResult in
-            // A write that reaches the lock after quit began never starts, so this setup wrote nothing to the client.
+            // A write that reaches the lock while the app is quitting never starts, so this setup wrote nothing.
             if isQuitting() {
                 lastWriteFailure = .interrupted
                 return .failed(.interrupted)

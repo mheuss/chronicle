@@ -33,7 +33,7 @@ final class ProcessRunner: ProcessRunning, @unchecked Sendable {
 
     private var stopped = false
 
-    /// Kills every running child at once. Refuses new ones from then on.
+    /// Kills every running child at once. Refuses new ones until `reopen()`.
     func terminateAll() {
         lock.lock(); stopped = true; let children = Array(running.values); lock.unlock()
         for child in children { kill(child.processIdentifier, SIGKILL) }
