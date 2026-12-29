@@ -383,15 +383,21 @@ struct AssistantsModelTests {
         let owners = FakeOwnerStore()
         owners.owners[.claudeDesktop] = 1
         let writer = FakeWriter()
+        writer.holdRemove = true
         daemon.list = [info(id: 1)]
         let status = FakeStatus()
         let m = ownedModel(owners: owners, status: status, cleanups: [.claudeDesktop: writer])
         await m.remove(1)
+        #expect(await waitUntil { writer.isHoldingRemove })
+        // The refresh reads once. The cleanup's reload waits for the cleanup.
+        #expect(status.calls.count == 1)
+        writer.releaseRemove()
         await m.waitForCleanupsForTesting()
         #expect(writer.removes == 1)
         #expect(owners.owner(of: .claudeDesktop) == nil)
-        // The refresh reads once, and the finished cleanup reads again.
         #expect(status.calls.count == 2)
+        #expect(status.calls.last == [])
+        #expect(m.cleanupTaskCountForTesting == 0)
     }
 
     @Test("a cleanup waiting behind a newer setup leaves the newer entry alone")

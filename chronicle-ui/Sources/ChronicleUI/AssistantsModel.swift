@@ -233,8 +233,11 @@ final class AssistantsModel {
 
     #if DEBUG
     func waitForCleanupsForTesting() async {
-        while let task = cleanupTasks.values.first { await task.value }
+        // Await a snapshot, so a task that failed to remove itself can't spin this loop.
+        for task in Array(cleanupTasks.values) { await task.value }
     }
+
+    var cleanupTaskCountForTesting: Int { cleanupTasks.count }
     #endif
 
     /// Set Up Again's remove. True when the assistant is gone, so the new Add can open.
