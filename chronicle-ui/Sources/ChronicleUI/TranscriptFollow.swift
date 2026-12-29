@@ -238,7 +238,7 @@ final class TranscriptFollow {
         if self.isPlaying != isPlaying { self.isPlaying = isPlaying }
     }
 
-    /// Also starts loading the blocks of a newly shown source.
+    /// Also asks for the fetch slot.
     func choose(_ choice: SourceChoice) {
         shown = choice
         askForSlot()
