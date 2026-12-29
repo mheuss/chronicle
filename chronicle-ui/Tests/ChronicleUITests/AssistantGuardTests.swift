@@ -10,7 +10,7 @@ enum AssistantGuards {
     static let newFiles = [
         "AssistantWire.swift", "AssistantsCopy.swift", "ApprovalGate.swift", "TokenHandover.swift",
         "ClipboardClearer.swift", "AssistantSetup.swift", "AssistantServices.swift",
-        "AssistantsModel.swift", "AssistantSign.swift", "AssistantsTab.swift", "ClientSetup.swift", "DesktopConfigMerge.swift", "ClientConfigFiles.swift", "DesktopConfigWriter.swift", "ProcessRunner.swift", "ClaudeCodeRegistrar.swift",
+        "AssistantsModel.swift", "AssistantSign.swift", "AssistantsTab.swift", "ClientSetup.swift", "DesktopConfigMerge.swift", "ClientConfigFiles.swift", "DesktopConfigWriter.swift", "ProcessRunner.swift", "ClaudeCodeRegistrar.swift", "ClientSetupRecord.swift",
     ]
 
     static let refusedPlistKeys = [
@@ -254,6 +254,16 @@ struct AssistantGuardTests {
         #expect(lookback.components(separatedBy: "requests.take()").count == 2)
         // Anchor: the scan still names the real call.
         #expect(try #require(files["TokenHandover.swift"]).contains("func take()"))
+    }
+
+    @Test("only the setup record touches defaults among the client files")
+    func onlyTheRecordTouchesDefaults() throws {
+        for name in ["ClientSetup.swift", "ClientConfigFiles.swift", "DesktopConfigMerge.swift", "DesktopConfigWriter.swift",
+                     "ProcessRunner.swift", "ClaudeCodeRegistrar.swift"] {
+            #expect(G.hits(G.defaultsReads, in: try G.text(name)).isEmpty, "\(name)")
+        }
+        #expect(try G.text("ClientSetupRecord.swift").contains("UserDefaults"))
+        #expect(try G.text("ChronicleApp.swift").contains("owners: DefaultsClientOwnerStore()"))
     }
 
     @Test("the registrar passes the entry only on stdin")

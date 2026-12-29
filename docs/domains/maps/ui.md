@@ -50,6 +50,7 @@
 - chronicle-ui/Sources/ChronicleUI/ClaudeCodeRegistrar.swift
 - chronicle-ui/Sources/ChronicleUI/ClientConfigFiles.swift
 - chronicle-ui/Sources/ChronicleUI/ClientSetup.swift
+- chronicle-ui/Sources/ChronicleUI/ClientSetupRecord.swift
 - chronicle-ui/Sources/ChronicleUI/ClipboardClearer.swift
 - chronicle-ui/Sources/ChronicleUI/ConnectedDisplays.swift
 - chronicle-ui/Sources/ChronicleUI/DesktopConfigMerge.swift
