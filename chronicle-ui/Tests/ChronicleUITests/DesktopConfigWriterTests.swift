@@ -71,6 +71,17 @@ final class DesktopConfigWriterTests {
         try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: target)
     }
 
+    @Test("a merge that would grow the file past the read limit is refused and changes nothing")
+    func refusesAMergePastTheReadLimit() async throws {
+        let filler = String(repeating: "x", count: ClientConfigFiles.readLimit - 64)
+        let before = "{\"other\":\"\(filler)\"}"
+        try put(before)
+        #expect(before.utf8.count < ClientConfigFiles.readLimit)
+        #expect(await writer().write(try entry()) == .failed(.fileTooLarge))
+        #expect(try String(contentsOf: URL(fileURLWithPath: path), encoding: .utf8) == before)
+        #expect(contents() == [DesktopConfigWriter.fileName])
+    }
+
     @Test("refuses while Claude Desktop runs")
     func refusesWhileDesktopRuns() async throws {
         running.running = true

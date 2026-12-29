@@ -52,6 +52,8 @@ final class DesktopConfigWriter: ClientWriter {
             }
             switch DesktopConfigMerge.merge(existing: existing, entry: entry) {
             case .failure(let failure): return .failed(failure)
+            // A file past the read limit couldn't be read back for status or Remove.
+            case .success(let data) where data.count > ClientConfigFiles.readLimit: return .failed(.fileTooLarge)
             case .success(let data): return files.replace(path, with: data, mode: mode) ? .written : .failed(.saveFailed)
             }
         }
