@@ -10,7 +10,7 @@ enum AssistantGuards {
     static let newFiles = [
         "AssistantWire.swift", "AssistantsCopy.swift", "ApprovalGate.swift", "TokenHandover.swift",
         "ClipboardClearer.swift", "AssistantSetup.swift", "AssistantServices.swift",
-        "AssistantsModel.swift", "AssistantSign.swift", "AssistantsTab.swift", "ClientSetup.swift", "DesktopConfigMerge.swift", "ClientConfigFiles.swift", "DesktopConfigWriter.swift", "ProcessRunner.swift",
+        "AssistantsModel.swift", "AssistantSign.swift", "AssistantsTab.swift", "ClientSetup.swift", "DesktopConfigMerge.swift", "ClientConfigFiles.swift", "DesktopConfigWriter.swift", "ProcessRunner.swift", "ClaudeCodeRegistrar.swift",
     ]
 
     static let refusedPlistKeys = [
@@ -184,7 +184,7 @@ struct AssistantGuardTests {
                      "TokenHandover.swift", "ClipboardClearer.swift", "AssistantsCopy.swift", "AssistantWire.swift",
                      "DaemonConnection.swift", "AssistantsModel.swift", "ChronicleApp.swift",
                      "ClientSetup.swift", "DesktopConfigMerge.swift", "ClientConfigFiles.swift",
-                     "DesktopConfigWriter.swift", "ProcessRunner.swift"] {
+                     "DesktopConfigWriter.swift", "ProcessRunner.swift", "ClaudeCodeRegistrar.swift"] {
             #expect(G.hits(G.defaultsReads, in: try G.text(name)).isEmpty, "\(name)")
         }
     }
@@ -254,6 +254,14 @@ struct AssistantGuardTests {
         #expect(lookback.components(separatedBy: "requests.take()").count == 2)
         // Anchor: the scan still names the real call.
         #expect(try #require(files["TokenHandover.swift"]).contains("func take()"))
+    }
+
+    @Test("the registrar passes the entry only on stdin")
+    func registrarPassesTheEntryOnlyOnStdin() throws {
+        let text = try G.text("ClaudeCodeRegistrar.swift")
+        #expect(text.contains("stdin: entry.secretStdinJSON()"))
+        #expect(!text.contains("arguments: [entry"))
+        #expect(try G.text("ProcessRunner.swift").contains("for name in Self.strippedVariables { env[name] = nil }"))
     }
 
     @Test("only the two writers read a server entry's secret")
