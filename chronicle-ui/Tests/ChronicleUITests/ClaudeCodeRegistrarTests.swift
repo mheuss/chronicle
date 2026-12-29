@@ -6,7 +6,7 @@ import Testing
 @MainActor
 @Suite("Claude Code registrar", .serialized, .timeLimit(.minutes(1)), .watchdog)
 final class ClaudeCodeRegistrarTests {
-    /// Task 5's measured `claude --version` output.
+    /// The measured `claude --version` output.
     static let measuredVersion = "2.1.358 (Claude Code)\n"
 
     static let stubScript = """
@@ -52,7 +52,9 @@ final class ClaudeCodeRegistrarTests {
 
     /// Each call's argv, one array per call, so argument boundaries count.
     var calls: [[String]] {
-        read("calls").split(separator: "\n").map { $0.split(separator: "\u{1F}").map(String.init) }
+        read("calls").split(separator: "\n").map {
+            $0.split(separator: "\u{1F}", omittingEmptySubsequences: false).dropLast().map(String.init)
+        }
     }
 
     @discardableResult
@@ -249,6 +251,13 @@ final class ClaudeCodeRegistrarTests {
         try big.write(to: home.appendingPathComponent(".claude.json"))
         #expect(await registrar(candidates: [try stub()]).write(try entry()) == .written)
         #expect(calls == [["--version"], ["mcp", "remove", "chronicle", "--scope", "user"], ["mcp", "add-json", "chronicle", "-", "--scope", "user"]])
+    }
+
+    @Test("after an unknown config, a remove then a failed add is entryRemoved")
+    func unknownConfigRemovedThenFailedAdd() async throws {
+        try userEntry("{ not json")
+        try set("add_exit", "1")
+        #expect(await registrar(candidates: [try stub()]).write(try entry()) == .failed(.claudeEntryRemoved))
     }
 
     @Test("after an unknown config, a failed remove goes on to the add")

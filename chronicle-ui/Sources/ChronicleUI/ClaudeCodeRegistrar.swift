@@ -6,7 +6,8 @@ import Foundation
 @MainActor
 final class ClaudeCodeRegistrar: ClientWriter {
     nonisolated static let serverName = "chronicle"
-    /// The version Task 5 measured. Older ones may work, but nothing shows when `add-json -` arrived.
+    /// The oldest version measured to read `add-json -` from stdin. Older ones may work, but the changelog
+    /// doesn't say when that arrived.
     static let minimumVersion = [2, 1, 358]
     static let defaultDeadline: Duration = .seconds(15)
 
