@@ -1,6 +1,18 @@
 #if CHRONICLE_ASSISTANTS
 import AppKit
 
+/// The time source for the quit deadline. `now` is the time since the clock's own start.
+protocol QuitClock: Sendable {
+    var now: Duration { get }
+    func sleep(for duration: Duration) async throws
+}
+
+struct ContinuousQuitClock: QuitClock {
+    private let start = ContinuousClock.now
+    var now: Duration { start.duration(to: ContinuousClock.now) }
+    func sleep(for duration: Duration) async throws { try await Task.sleep(for: duration) }
+}
+
 /// The app-owned assistant objects.
 @MainActor @Observable
 final class AssistantServices {
@@ -24,7 +36,8 @@ final class AssistantServices {
     @ObservationIgnored private var quitWrites: [AssistantSetup] = []
     @ObservationIgnored private let quitLimit: Duration
     /// Set by `beginQuit()`, once per quit. The sheet wait and the clean-up wait both end here.
-    @ObservationIgnored private var quitDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private var quitDeadline: Duration?
+    @ObservationIgnored private let quitClock: any QuitClock
     @ObservationIgnored private let runner: any ProcessRunning
     @ObservationIgnored private let desktopWriter: DesktopConfigWriter
     @ObservationIgnored private let registrar: ClaudeCodeRegistrar
@@ -38,12 +51,14 @@ final class AssistantServices {
          home: String = NSHomeDirectory(),
          environment: [String: String] = ProcessInfo.processInfo.environment,
          claudeCandidates: [String]? = nil,
-         quitLimit: Duration = AssistantServices.defaultQuitLimit) {
+         quitLimit: Duration = AssistantServices.defaultQuitLimit,
+         quitClock: any QuitClock = ContinuousQuitClock()) {
         gate = ApprovalGate(daemon: daemon, approver: approver)
         clearer = ClipboardClearer(pasteboard: pasteboard)
         self.owners = owners
         self.runner = runner
         self.quitLimit = quitLimit
+        self.quitClock = quitClock
         desktopWriter = DesktopConfigWriter(folder: desktopFolder, files: desktopFiles, running: desktopRunning)
         let registrar = ClaudeCodeRegistrar(runner: runner, home: home, environment: environment,
                                             candidates: claudeCandidates)
@@ -64,7 +79,7 @@ final class AssistantServices {
     func beginQuit() {
         guard !quitting else { return }
         quitting = true
-        quitDeadline = ContinuousClock.now.advanced(by: quitLimit)
+        quitDeadline = quitClock.now + quitLimit
         quitWrites = unfinished.filter { $0.writingTo != nil }
         for setup in quitWrites {
             if let client = setup.writingTo { owners.clearOwner(of: client) }
@@ -74,12 +89,11 @@ final class AssistantServices {
 
     /// Sleeps in short steps until `done`, the quit deadline, or a cancel.
     private func waitUntilQuitDeadline(_ done: @MainActor () -> Bool) async {
-        let clock = ContinuousClock()
-        let deadline = quitDeadline ?? clock.now.advanced(by: quitLimit)
+        let deadline = quitDeadline ?? quitClock.now + quitLimit
         while !done() {
-            let left = clock.now.duration(to: deadline)
+            let left = deadline - quitClock.now
             guard left > .zero else { return }
-            do { try await Task.sleep(for: min(.milliseconds(10), left)) } catch { return }
+            do { try await quitClock.sleep(for: min(.milliseconds(10), left)) } catch { return }
         }
     }
 

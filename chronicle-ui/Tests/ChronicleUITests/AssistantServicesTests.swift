@@ -26,6 +26,16 @@ struct AssistantServicesTests {
         AssistantServices(daemon: daemon, approver: approver, pasteboard: pasteboard, quitLimit: quitLimit)
     }
 
+    /// A quit clock that moves only when a test advances it. Its sleep is a short real sleep, so a wait polls
+    /// and never parks. Each test moves it far past the deadline on the way out, so no wait outlives the test.
+    final class ManualQuitClock: QuitClock, @unchecked Sendable {
+        private let lock = NSLock()
+        private var current = Duration.zero
+        var now: Duration { lock.withLock { current } }
+        func advance(to time: Duration) { lock.withLock { current = time } }
+        func sleep(for duration: Duration) async throws { try await Task.sleep(for: .milliseconds(1)) }
+    }
+
     private func handingOver(_ services: AssistantServices) async -> AssistantSetup {
         let setup = services.startSetup()
         await setup.add(name: "Claude", limits: .defaults)
@@ -369,18 +379,18 @@ struct AssistantServicesTests {
     private func quitServices(owners: any ClientOwnerStore = FakeOwnerStore(), runner: any ProcessRunning = ProcessRunner(),
                               desktopFiles: any ConfigFileOps = PosixConfigFileOps(), claudeCandidates: [String] = [],
                               home: String = NSTemporaryDirectory(),
-                              quitLimit: Duration = AssistantServices.defaultQuitLimit) -> AssistantServices {
+                              quitLimit: Duration = AssistantServices.defaultQuitLimit,
+                              quitClock: any QuitClock = ContinuousQuitClock()) -> AssistantServices {
         AssistantServices(daemon: daemon, approver: approver, pasteboard: pasteboard, owners: owners,
                           runner: runner, desktopFolder: "/nonexistent-chr265", desktopFiles: desktopFiles,
                           desktopRunning: NotRunning(), home: home, environment: [:],
-                          claudeCandidates: claudeCandidates, quitLimit: quitLimit)
+                          claudeCandidates: claudeCandidates, quitLimit: quitLimit, quitClock: quitClock)
     }
 
     /// Runs Quit as the app does: the sheet closes after the tab abandons the setup, then the delegate asks.
-    /// Returns the time from the Quit click to the delegate's reply.
-    private func quitAsTheAppDoes(_ services: AssistantServices, setup: AssistantSetup) async -> Duration {
-        let clock = ContinuousClock()
-        let start = clock.now
+    /// Moves `clock` to `advanceTo`, if given, once the delegate has asked. Returns whether the delegate replied.
+    private func quitAsTheAppDoes(_ services: AssistantServices, setup: AssistantSetup, clock: ManualQuitClock,
+                                  advanceTo: Duration? = nil) async -> Bool {
         let sheetOpen = Flag()
         sheetOpen.value = true
         let closing = Task {
@@ -394,10 +404,10 @@ struct AssistantServicesTests {
         delegate.assistants = services
         let replied = Flag()
         if delegate.terminateReply(reply: { _ in replied.value = true }) == .terminateNow { replied.value = true }
-        #expect(await waitUntil(ticks: 300) { replied.value })
-        let took = start.duration(to: clock.now)
+        if let advanceTo { clock.advance(to: advanceTo) }
+        let didReply = await waitUntil(ticks: 300) { replied.value }
         await dismissal.value
-        return took
+        return didReply
     }
 
     @Test("a quit during a replacement write clears the old owner", arguments: AssistantClient.allCases)
@@ -420,7 +430,9 @@ struct AssistantServicesTests {
 
     @Test("a quit while a cleanup holds the lock still finishes in time")
     func quitWhileACleanupHoldsTheLockStillFinishes() async {
-        let services = quitServices(quitLimit: .seconds(1))
+        let clock = ManualQuitClock()
+        defer { clock.advance(to: .seconds(3_600)) }
+        let services = quitServices(quitLimit: .seconds(1), quitClock: clock)
         let release = Flag()
         let holder = Task { await services.locks.with(.claudeDesktop) { () async -> Int in
             while !release.value { try? await Task.sleep(for: .milliseconds(5)) }
@@ -430,8 +442,7 @@ struct AssistantServicesTests {
         let setup = await handingOver(services)
         let up = Task { await setup.setUp(.claudeDesktop, using: FakeWriter(), helperPath: Self.helper) }
         #expect(await waitUntil { setup.writePending })
-        let took = await quitAsTheAppDoes(services, setup: setup)
-        #expect(took < .milliseconds(1_600))
+        #expect(await quitAsTheAppDoes(services, setup: setup, clock: clock, advanceTo: .seconds(1)))
         release.value = true
         _ = await holder.value
         _ = await up.value
@@ -439,21 +450,31 @@ struct AssistantServicesTests {
 
     @Test("the sheet wait and the clean-up wait share one deadline")
     func bothWaitsShareOneDeadline() async {
-        let services = quitServices(quitLimit: .seconds(1))
+        let clock = ManualQuitClock()
+        defer { clock.advance(to: .seconds(3_600)) }
+        let services = quitServices(quitLimit: .seconds(1), quitClock: clock)
         _ = await handingOver(services)
         daemon.holdRemove = true
-        let clock = ContinuousClock()
-        let start = clock.now
-        // The sheet closes at 800 ms, so the clean-up wait gets only what is left of the one deadline:
-        // about 1 s in all, where a fresh limit for each wait would take about 1.8 s.
-        await services.quitClosingSheet(sheetOpen: { start.duration(to: clock.now) < .milliseconds(800) },
-                                        terminate: {})
+        let terminated = Flag()
+        let closing = Task {
+            await services.quitClosingSheet(sheetOpen: { clock.now < .milliseconds(800) },
+                                            terminate: { terminated.value = true })
+        }
+        #expect(await waitUntil { services.closeSheetRequests == 1 })
+        clock.advance(to: .milliseconds(800))
+        #expect(await waitUntil { terminated.value })
+        closing.cancel()
+        await closing.value
         let delegate = ChronicleAppDelegate()
         delegate.assistants = services
         let replied = Flag()
         #expect(delegate.terminateReply(reply: { _ in replied.value = true }) == .terminateLater)
+        // The clean-up wait ends at the deadline the sheet wait began, 1 s. It first runs at 999 ms, so a fresh
+        // deadline would end near 2 s.
+        clock.advance(to: .milliseconds(999))
+        #expect(!(await waitUntil(ticks: 20) { replied.value }))
+        clock.advance(to: .seconds(1))
         #expect(await waitUntil(ticks: 300) { replied.value })
-        #expect(start.duration(to: clock.now) < .milliseconds(1_600))
         daemon.releaseRemove()
     }
 
@@ -483,14 +504,16 @@ struct AssistantServicesTests {
     func quitMidCodeWriteKeepsTheAssistantWithinTheBound() async throws {
         let cli = try StubCLI()
         let owners = FakeOwnerStore()
-        let services = quitServices(owners: owners, claudeCandidates: [cli.path], home: cli.folder.path)
+        let clock = ManualQuitClock()
+        defer { clock.advance(to: .seconds(3_600)) }
+        let services = quitServices(owners: owners, claudeCandidates: [cli.path], home: cli.folder.path,
+                                    quitClock: clock)
         let setup = await handingOver(services)
         let up = Task { await setup.setUp(.claudeCode, using: services.writer(for: .claudeCode), helperPath: Self.helper) }
         #expect(await waitUntil { cli.pid != nil })
         let child = try #require(cli.pid)
         defer { kill(child, SIGKILL) }
-        let took = await quitAsTheAppDoes(services, setup: setup)
-        #expect(took < .seconds(2))
+        #expect(await quitAsTheAppDoes(services, setup: setup, clock: clock))
         #expect(await waitUntil(ticks: 50) { kill(child, 0) != 0 })
         _ = await up.value
         #expect(daemon.removes.isEmpty)
@@ -622,12 +645,13 @@ struct AssistantServicesTests {
     func quitMidDesktopWriteKeepsTheAssistantWithinTheBound() async {
         let files = StallingFileOps()
         let owners = FakeOwnerStore()
-        let services = quitServices(owners: owners, desktopFiles: files)
+        let clock = ManualQuitClock()
+        defer { clock.advance(to: .seconds(3_600)) }
+        let services = quitServices(owners: owners, desktopFiles: files, quitClock: clock)
         let setup = await handingOver(services)
         let up = Task { await setup.setUp(.claudeDesktop, using: services.writer(for: .claudeDesktop), helperPath: Self.helper) }
         #expect(await waitUntil { files.inReplace })
-        let took = await quitAsTheAppDoes(services, setup: setup)
-        #expect(took < .seconds(2))
+        #expect(await quitAsTheAppDoes(services, setup: setup, clock: clock))
         files.letGo()
         _ = await up.value
         #expect(daemon.removes.isEmpty)
