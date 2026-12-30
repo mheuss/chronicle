@@ -154,6 +154,16 @@ struct AssistantSetupTests {
         await add.value
     }
 
+    @Test("the added assistant's name never shows in the setup's own Mirror")
+    func addedNameNeverInMirror() async {
+        await setup.add(name: "SECRETNAME", limits: .defaults)
+        #expect(setup.addedName == "SECRETNAME")
+        // Only the setup's own fields: a dump would reach the fake daemon, which records the add.
+        for child in Mirror(reflecting: setup).children {
+            #expect(!String(reflecting: child.value).contains("SECRETNAME"), "\(child.label ?? "")")
+        }
+    }
+
     @Test("a second copy is ignored")
     func secondCopyIsIgnored() async {
         await completeAdd()

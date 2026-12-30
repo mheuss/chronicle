@@ -7,22 +7,46 @@ final class AssistantsModel {
     enum ListState: Equatable { case loading, loaded, unavailable, failed }
     enum SocketState: Equatable { case ok, noAssistants, closed, pathTooLong, listUnavailable, failed, loading }
 
+    /// Nothing prints its name.
     struct Row: Equatable, Identifiable {
         let id: Int64
-        let name: String
+        private let redactedName: RedactedText
         let limits: AssistantLimits
         let lastUse: String
         let approval: String
         let showsRenew: Bool
         /// Each client this assistant owns, with whether it still has Chronicle's entry.
-        var clients: [AssistantClient: ClientEntryState] = [:]
+        var clients: [AssistantClient: ClientEntryState]
 
+        var name: String { redactedName.value }
         var showsSetUpAgain: Bool { clients.values.contains(.missing) }
+
+        init(id: Int64, name: String, limits: AssistantLimits, lastUse: String, approval: String,
+             showsRenew: Bool, clients: [AssistantClient: ClientEntryState] = [:]) {
+            self.id = id
+            self.redactedName = RedactedText(name)
+            self.limits = limits
+            self.lastUse = lastUse
+            self.approval = approval
+            self.showsRenew = showsRenew
+            self.clients = clients
+        }
     }
 
-    enum SetUpAgainStep: Equatable {
+    /// Prints `openAdd` without its name.
+    enum SetUpAgainStep: Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
         case remove(Int64)
         case openAdd(name: String, limits: AssistantLimits)
+
+        var description: String {
+            switch self {
+            case .remove(let id): "remove(\(id))"
+            case .openAdd: "openAdd(…)"
+            }
+        }
+
+        var debugDescription: String { description }
+        var customMirror: Mirror { Mirror(self, children: [], displayStyle: .enum) }
     }
 
     static let readsPageSize: UInt32 = 50

@@ -94,20 +94,18 @@ struct AssistantWireTests {
         let reads = try decoder().decode(AssistantReadsReply.self, from: Data("""
         {"type":"assistant_reads","ok":true,"entries":[{"id":5,"assistant_id":3,"at_ms":40,"tool":"search","query":"SECRETQUERY","result_count":2,"from_ms":null,"to_ms":null,"tokens":12}]}
         """.utf8))
+        let reading = try decoder().decode(AssistantReading.self, from: Data("""
+        {"id":3,"name":"SECRETREADER","last_read_at_ms":99,"reading":true}
+        """.utf8))
         let info = try #require(list.assistants.first)
         let entry = try #require(reads.entries.first)
         #expect(info.name == "SECRETNAME")
         #expect(entry.query == "SECRETQUERY")
+        #expect(reading.name == "SECRETREADER")
         let cases: [(Any, String)] = [(info, "SECRETNAME"), (entry, "SECRETQUERY"),
-                                      (list, "SECRETNAME"), (reads, "SECRETQUERY")]
+                                      (list, "SECRETNAME"), (reads, "SECRETQUERY"), (reading, "SECRETREADER")]
         for (value, secret) in cases {
-            var dumped = ""
-            dump(value, to: &dumped)
-            var texts = [String(describing: value), String(reflecting: value), dumped]
-            texts += Mirror(reflecting: value).children.map { String(reflecting: $0.value) }
-            for text in texts {
-                #expect(!text.contains(secret), "\(text)")
-            }
+            expectNeverPrinted(secret, in: value)
         }
     }
 
@@ -122,6 +120,18 @@ struct AssistantWireTests {
         for (raw, code) in codes {
             #expect(try JSONDecoder().decode(DaemonErrorCode.self, from: Data("\"\(raw)\"".utf8)) == code)
         }
+    }
+}
+
+/// Fails when `secret` shows in `value`'s description, debugDescription, dump or
+/// the debugDescription of any of its Mirror's children.
+func expectNeverPrinted(_ secret: String, in value: Any, sourceLocation: SourceLocation = #_sourceLocation) {
+    var dumped = ""
+    dump(value, to: &dumped)
+    var texts = [String(describing: value), String(reflecting: value), dumped]
+    texts += Mirror(reflecting: value).children.map { String(reflecting: $0.value) }
+    for text in texts {
+        #expect(!text.contains(secret), "\(text)", sourceLocation: sourceLocation)
     }
 }
 #endif

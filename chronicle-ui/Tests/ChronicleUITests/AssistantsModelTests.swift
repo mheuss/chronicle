@@ -588,6 +588,17 @@ struct AssistantsModelTests {
                 == [.remove(3), .openAdd(name: "A3", limits: .defaults)])
     }
 
+    @Test("a row and a Set Up Again step never print the assistant's name")
+    func rowAndStepNeverPrintTheName() {
+        let row = AssistantsModel.Row(id: 3, name: "SECRETNAME", limits: .defaults, lastUse: "", approval: "",
+                                      showsRenew: false)
+        let step = AssistantsModel.SetUpAgainStep.openAdd(name: "SECRETNAME", limits: .defaults)
+        #expect(row.name == "SECRETNAME")
+        expectNeverPrinted("SECRETNAME", in: row)
+        expectNeverPrinted("SECRETNAME", in: step)
+        expectNeverPrinted("SECRETNAME", in: [step, .remove(3)])
+    }
+
     @Test("Set Up Again cleans up as Remove does")
     func setUpAgainCleansUpLikeRemove() async {
         let owners = FakeOwnerStore()

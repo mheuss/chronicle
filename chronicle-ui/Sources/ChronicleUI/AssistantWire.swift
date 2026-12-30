@@ -90,7 +90,7 @@ struct ClientServerEntry: Sendable, CustomStringConvertible, CustomDebugStringCo
 }
 
 /// A string that description, debugDescription, dump and Mirror never print.
-private struct RedactedText: Decodable, Equatable, Sendable, CustomStringConvertible,
+struct RedactedText: Decodable, Equatable, Sendable, CustomStringConvertible,
     CustomDebugStringConvertible, CustomReflectable {
     let value: String
 
@@ -167,12 +167,26 @@ struct AssistantReadEntry: Decodable, Equatable, Identifiable, Sendable {
 }
 
 /// The assistant reading now, or else the last to read or to take the read
-/// slot. `lastReadAtMs` is when the last read by any assistant ended.
+/// slot. `lastReadAtMs` is when the last read by any assistant ended. Nothing
+/// prints its name.
 struct AssistantReading: Decodable, Equatable, Sendable {
     let id: Int64
-    let name: String
+    private let redactedName: RedactedText
     let lastReadAtMs: Int64?
     let reading: Bool
+
+    var name: String { redactedName.value }
+
+    init(id: Int64, name: String, lastReadAtMs: Int64?, reading: Bool) {
+        self.id = id
+        self.redactedName = RedactedText(name)
+        self.lastReadAtMs = lastReadAtMs
+        self.reading = reading
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, redactedName = "name", lastReadAtMs, reading
+    }
 }
 
 struct AssistantAddReply: Decodable, Sendable {
