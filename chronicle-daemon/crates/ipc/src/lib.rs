@@ -2233,6 +2233,13 @@ mod tests {
     }
 
     #[test]
+    fn a_backlog_without_a_backfill_state_decodes_as_idle() {
+        let backlog: TranscriptionBacklog =
+            serde_json::from_str(r#"{"segments":3,"audio_ms":90000}"#).unwrap();
+        assert_eq!(backlog.backfill, BackfillState::Idle);
+    }
+
+    #[test]
     fn an_unknown_backfill_state_decodes_to_unknown() {
         let state: BackfillState = serde_json::from_str(r#""paused_for_lunch""#).unwrap();
         assert_eq!(state, BackfillState::Unknown);
