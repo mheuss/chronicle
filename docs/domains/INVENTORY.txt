@@ -13,10 +13,12 @@ chronicle-daemon/crates/capture/src/drops.rs
 chronicle-daemon/crates/capture/src/encoder.rs
 chronicle-daemon/crates/capture/src/engine.rs
 chronicle-daemon/crates/capture/src/error.rs
+chronicle-daemon/crates/capture/src/exclusion.rs
 chronicle-daemon/crates/capture/src/handler.rs
 chronicle-daemon/crates/capture/src/lib.rs
 chronicle-daemon/crates/capture/src/metadata.rs
 chronicle-daemon/crates/capture/src/pixel_buffer.rs
+chronicle-daemon/crates/capture/src/windows.rs
 chronicle-daemon/crates/ipc/src/assist.rs
 chronicle-daemon/crates/ipc/src/data_root.rs
 chronicle-daemon/crates/ipc/src/lib.rs

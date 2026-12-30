@@ -40,6 +40,12 @@ pub mod metadata;
 /// CoreVideo pixel buffer FFI.
 pub(crate) mod pixel_buffer;
 
+/// Deciding whether a frame may show an excluded app.
+pub mod exclusion;
+
+/// The window list and process lookups the exclusion gate reads.
+pub mod windows;
+
 pub use delegate::{StopCause, StreamStopped, stop_cause};
 pub use drops::{CaptureDropCounters, CaptureDropSnapshot};
 pub use encoder::encode_heif;
