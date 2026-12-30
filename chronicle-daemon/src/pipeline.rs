@@ -2481,6 +2481,43 @@ done"#,
         Arc::default()
     }
 
+    /// A gate that is always open: external power, live OCR idle.
+    fn open_gate() -> backfill::BackfillGate {
+        let live = crate::pipeline::sinks::LiveOcr::new();
+        live.finish();
+        backfill::BackfillGate::new(|| true, Arc::new(live))
+    }
+
+    /// A gate whose power source the test flips.
+    fn gate_with_power(
+        power: &Arc<std::sync::atomic::AtomicBool>,
+        live: &Arc<crate::pipeline::sinks::LiveOcr>,
+    ) -> backfill::BackfillGate {
+        let power = Arc::clone(power);
+        backfill::BackfillGate::new(
+            move || power.load(std::sync::atomic::Ordering::Relaxed),
+            Arc::clone(live),
+        )
+    }
+
+    fn idle_live_ocr() -> Arc<crate::pipeline::sinks::LiveOcr> {
+        let live = crate::pipeline::sinks::LiveOcr::new();
+        live.finish();
+        Arc::new(live)
+    }
+
+    /// Wait, under paused time, until something waits on `live`. Fails after
+    /// 1,000 polls instead of hanging.
+    async fn wait_for_ocr_waiter(live: &crate::pipeline::sinks::LiveOcr) {
+        for _ in 0..1_000 {
+            if live.has_waiter() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("nothing waited on live OCR");
+    }
+
     /// A backfill receiver whose sender is already gone. A closed backfill
     /// channel only disables its branch, so the loop behaves as before.
     fn no_backfill() -> mpsc::Receiver<crate::pipeline::sinks::BackfillJob> {
@@ -2548,6 +2585,7 @@ done"#,
             handle,
             storage,
             backfill_tx,
+            open_gate(),
             cancel.clone(),
         ));
         Worker {
@@ -5037,6 +5075,7 @@ done"#,
             Arc::new(crate::provisioning::EngineHandle::new()),
             Arc::clone(&storage),
             tx,
+            open_gate(),
             cancel.clone(),
         ));
         tokio::time::sleep(in_time).await;
@@ -5062,6 +5101,7 @@ done"#,
             handle_with(base_engine("x")),
             Arc::clone(&storage),
             tx,
+            open_gate(),
             cancel.clone(),
         ));
         tokio::time::sleep(in_time).await;
@@ -5078,6 +5118,7 @@ done"#,
             handle_with(base_engine("x")),
             Arc::clone(&storage),
             tx,
+            open_gate(),
             cancel.clone(),
         ));
         let job = rx.recv().await.expect("a pending row is sent");
@@ -5090,6 +5131,155 @@ done"#,
             job.reply.is_closed(),
             "the worker will discard this job unrun"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_sends_no_row_on_battery_and_resumes_on_power() {
+        let (storage, row_id, _opus_path, _dir) = persist_segment_with_opus().await;
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &idle_live_ocr()),
+            cancel.clone(),
+        ));
+        let waited = tokio::time::timeout(backfill::PASS_INTERVAL, rx.recv()).await;
+        assert!(waited.is_err(), "no row is sent on battery");
+        assert_eq!(
+            attempts(&storage, row_id).await,
+            0,
+            "waiting adds no attempt"
+        );
+
+        power.store(true, std::sync::atomic::Ordering::Relaxed);
+        let job = tokio::time::timeout(
+            backfill::POWER_RECHECK + std::time::Duration::from_secs(1),
+            rx.recv(),
+        )
+        .await
+        .expect("the row is sent within one recheck of power returning")
+        .unwrap();
+        assert_eq!(job.row_id, row_id);
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_sends_no_row_while_live_ocr_is_busy() {
+        let (storage, row_id, _opus_path, _dir) = persist_segment_with_opus().await;
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // A new LiveOcr counts one job until `finish`.
+        let live = Arc::new(crate::pipeline::sinks::LiveOcr::new());
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &live),
+            cancel.clone(),
+        ));
+        let waited = tokio::time::timeout(backfill::PASS_INTERVAL, rx.recv()).await;
+        assert!(waited.is_err(), "no row is sent while live OCR is busy");
+
+        live.finish();
+        let job = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the row is sent once live OCR goes idle")
+            .unwrap();
+        assert_eq!(job.row_id, row_id);
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_rechecks_power_after_live_ocr_goes_idle() {
+        let (storage, row_id, _opus_path, _dir) = persist_segment_with_opus().await;
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let live = Arc::new(crate::pipeline::sinks::LiveOcr::new());
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &live),
+            cancel.clone(),
+        ));
+        wait_for_ocr_waiter(&live).await;
+        // The switch lands while the gate waits on live OCR.
+        power.store(false, std::sync::atomic::Ordering::Relaxed);
+        live.finish();
+        let waited = tokio::time::timeout(backfill::PASS_INTERVAL, rx.recv()).await;
+        assert!(waited.is_err(), "the final check stops the send on battery");
+
+        power.store(true, std::sync::atomic::Ordering::Relaxed);
+        let job = tokio::time::timeout(
+            backfill::POWER_RECHECK + std::time::Duration::from_secs(1),
+            rx.recv(),
+        )
+        .await
+        .expect("the row is sent once power returns")
+        .unwrap();
+        assert_eq!(job.row_id, row_id);
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_stops_on_cancel_while_waiting_for_live_ocr() {
+        let (storage, _row, _opus_path, _dir) = persist_segment_with_opus().await;
+        let live = Arc::new(crate::pipeline::sinks::LiveOcr::new());
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (tx, _rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &live),
+            cancel.clone(),
+        ));
+        wait_for_ocr_waiter(&live).await;
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the wait on live OCR")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_sends_no_second_row_after_a_switch_to_battery() {
+        let (storage, first, _opus_path, dir) = persist_segment_with_opus().await;
+        let second = insert_pending_row(&storage, &dir.path().join("second.opus")).await;
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &idle_live_ocr()),
+            cancel.clone(),
+        ));
+        let job = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the first row is sent on power")
+            .unwrap();
+        assert_eq!(job.row_id, first);
+
+        // The row already sent runs on. The next one waits at the gate.
+        power.store(false, std::sync::atomic::Ordering::Relaxed);
+        job.reply
+            .send(crate::pipeline::sinks::BackfillOutcome::Transcribed)
+            .unwrap();
+        let waited = tokio::time::timeout(backfill::PASS_INTERVAL, rx.recv()).await;
+        assert!(waited.is_err(), "row {second} is not sent on battery");
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     /// `audio_pipeline.stop()` flushes the session's final partial segments, so they

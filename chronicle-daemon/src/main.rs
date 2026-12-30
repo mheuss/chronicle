@@ -1289,6 +1289,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::clone(&engine_handle),
         Arc::clone(&storage),
         backfill_tx,
+        pipeline::backfill::BackfillGate::new(power::on_external_power, Arc::clone(&live_ocr)),
         cancel.clone(),
     ));
     let ocr_backfill =

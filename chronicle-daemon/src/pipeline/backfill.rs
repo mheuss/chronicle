@@ -12,7 +12,7 @@ use chronicle_ipc::CancellationToken;
 use chronicle_storage::{MAX_TRANSCRIBE_ATTEMPTS, Storage};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::pipeline::sinks::{BackfillJob, BackfillOutcome};
+use crate::pipeline::sinks::{BackfillJob, BackfillOutcome, LiveOcr};
 use crate::provisioning::EngineHandle;
 
 /// How often to look for a loaded model while none is loaded.
@@ -20,8 +20,68 @@ pub const IDLE_POLL: Duration = Duration::from_secs(30);
 /// Wait between passes. A pass tries each row at most once, so this also
 /// spaces retries.
 pub const PASS_INTERVAL: Duration = Duration::from_secs(600);
+/// How often to read the power source again while waiting at the gate. Matches
+/// the OCR backfill.
+pub const POWER_RECHECK: Duration = Duration::from_secs(60);
 /// Rows read per query.
 const BATCH: u32 = 32;
+
+/// What the backfill waits for before it sends each row (CHR-73): external
+/// power and an idle live OCR, the same rule as the OCR backfill. It reads
+/// neither the screen lock nor the capture pause. On external power the
+/// backfill runs even while the screen is locked or capture is paused.
+pub struct BackfillGate {
+    on_external_power: Box<dyn Fn() -> bool + Send + Sync>,
+    live: Arc<LiveOcr>,
+    power_recheck: Duration,
+}
+
+impl BackfillGate {
+    pub fn new(
+        on_external_power: impl Fn() -> bool + Send + Sync + 'static,
+        live: Arc<LiveOcr>,
+    ) -> Self {
+        Self {
+            on_external_power: Box::new(on_external_power),
+            live,
+            power_recheck: POWER_RECHECK,
+        }
+    }
+
+    /// Returns `true` once the Mac is on external power and live OCR is idle,
+    /// or `false` when `cancel` fires first. A row sent after it returns runs
+    /// even if the power drops meanwhile.
+    async fn wait(&self, cancel: &CancellationToken) -> bool {
+        loop {
+            if !(self.on_external_power)() {
+                #[expect(clippy::disallowed_macros, reason = "once per power change")]
+                {
+                    log::info!("transcription backfill is paused until external power is back");
+                }
+                while !(self.on_external_power)() {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return false,
+                        _ = tokio::time::sleep(self.power_recheck) => {}
+                    }
+                }
+                #[expect(clippy::disallowed_macros, reason = "once per power change")]
+                {
+                    log::info!("transcription backfill resumes on external power");
+                }
+            }
+            // Wait for live OCR's notification. Time out to read the power source again.
+            let idle = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return false,
+                idle = tokio::time::timeout(self.power_recheck, self.live.idle()) => idle.is_ok(),
+            };
+            if idle && (self.on_external_power)() && self.live.is_idle() {
+                return true;
+            }
+        }
+    }
+}
 
 /// How a pass ended.
 enum PassEnd {
@@ -37,13 +97,14 @@ pub async fn backfill_loop(
     engine: Arc<EngineHandle>,
     storage: Arc<Storage>,
     tx: mpsc::Sender<BackfillJob>,
+    gate: BackfillGate,
     cancel: CancellationToken,
 ) {
     loop {
         // The pass decides the wait, so a model that loads between two checks
         // still gets `IDLE_POLL`, not a full `PASS_INTERVAL`.
         let wait = if engine.is_loaded() {
-            match run_pass(&storage, &tx, &cancel).await {
+            match run_pass(&storage, &tx, &gate, &cancel).await {
                 PassEnd::Stopped => break,
                 PassEnd::Done => PASS_INTERVAL,
             }
@@ -66,6 +127,7 @@ pub async fn backfill_loop(
 async fn run_pass(
     storage: &Storage,
     tx: &mpsc::Sender<BackfillJob>,
+    gate: &BackfillGate,
     cancel: &CancellationToken,
 ) -> PassEnd {
     let mut cursor = 0;
@@ -93,6 +155,9 @@ async fn run_pass(
             break PassEnd::Done;
         }
         for row in rows {
+            if !gate.wait(cancel).await {
+                break 'pass PassEnd::Stopped;
+            }
             cursor = row.id;
             let (reply_tx, reply_rx) = oneshot::channel();
             let job = BackfillJob {
