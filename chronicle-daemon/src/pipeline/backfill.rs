@@ -34,7 +34,6 @@ const BATCH: u32 = 32;
 pub struct BackfillGate {
     on_external_power: Box<dyn Fn() -> bool + Send + Sync>,
     live: Arc<LiveOcr>,
-    power_recheck: Duration,
 }
 
 impl BackfillGate {
@@ -45,7 +44,6 @@ impl BackfillGate {
         Self {
             on_external_power: Box::new(on_external_power),
             live,
-            power_recheck: POWER_RECHECK,
         }
     }
 
@@ -64,7 +62,7 @@ impl BackfillGate {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return false,
-                        _ = tokio::time::sleep(self.power_recheck) => {}
+                        _ = tokio::time::sleep(POWER_RECHECK) => {}
                     }
                 }
                 #[expect(clippy::disallowed_macros, reason = "once per power change")]
@@ -77,7 +75,7 @@ impl BackfillGate {
             let idle = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return false,
-                idle = tokio::time::timeout(self.power_recheck, self.live.idle()) => idle.is_ok(),
+                idle = tokio::time::timeout(POWER_RECHECK, self.live.idle()) => idle.is_ok(),
             };
             if idle && (self.on_external_power)() && self.live.is_idle() {
                 return true;
@@ -124,7 +122,7 @@ enum PassEnd {
 }
 
 /// Send pending rows to `transcribe_loop` one at a time while a model is
-/// loaded, until `cancel` fires.
+/// loaded, each after `gate` opens, until `cancel` fires.
 pub async fn backfill_loop(
     engine: Arc<EngineHandle>,
     storage: Arc<Storage>,

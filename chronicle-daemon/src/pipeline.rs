@@ -5170,7 +5170,10 @@ done"#,
         .unwrap();
         assert_eq!(job.row_id, row_id);
         cancel.cancel();
-        task.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the backfill loop")
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -5199,7 +5202,10 @@ done"#,
             .unwrap();
         assert_eq!(job.row_id, row_id);
         cancel.cancel();
-        task.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the backfill loop")
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -5234,7 +5240,10 @@ done"#,
         .unwrap();
         assert_eq!(job.row_id, row_id);
         cancel.cancel();
-        task.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the backfill loop")
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -5289,7 +5298,10 @@ done"#,
         let waited = tokio::time::timeout(backfill::PASS_INTERVAL, rx.recv()).await;
         assert!(waited.is_err(), "row {second} is not sent on battery");
         cancel.cancel();
-        task.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the backfill loop")
+            .unwrap();
     }
 
     /// Poll `status` until it reads `want`, under paused time. Fails after
@@ -5347,7 +5359,10 @@ done"#,
         tokio::time::sleep(backfill::POWER_RECHECK).await;
         assert_eq!(status.get(), BackfillState::Idle);
         cancel.cancel();
-        task.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the backfill loop")
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -5369,7 +5384,10 @@ done"#,
         tokio::time::sleep(backfill::IDLE_POLL * 2).await;
         assert_eq!(status.get(), chronicle_ipc::BackfillState::NoModel);
         cancel.cancel();
-        task.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the backfill loop")
+            .unwrap();
     }
 
     /// `audio_pipeline.stop()` flushes the session's final partial segments, so they
