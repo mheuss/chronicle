@@ -1,6 +1,6 @@
 # Domain: power
 
-**Status:** Decided 2026-09-16, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21, revised 2026-11-29, revised 2026-12-24
+**Status:** Decided 2026-09-16, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21, revised 2026-11-29, revised 2026-12-24, revised 2026-12-30
 **Owns:** Hearing the operating system report sleep, wake, a screen lock or an unlock, and saying so in one word. Also reading whether the Mac is on external power.
 **Code:** `chronicle-daemon/src/power.rs`, `chronicle-daemon/src/session_lock.rs`
 
@@ -33,6 +33,7 @@
 
 - pipeline — `chronicle-daemon/src/main.rs` — `spawn_power_observer`
 - pipeline — `chronicle-daemon/src/pipeline/ocr_backfill.rs` — `on_external_power`
+- pipeline — `chronicle-daemon/src/main.rs` — `on_external_power`
 - capture — `chronicle-daemon/src/capture_supervisor.rs` — `LockReading`
 - ipc — `chronicle-daemon/src/assist/protocol.rs` — `LockReading`
 - pipeline — `chronicle-daemon/src/main.rs` — `SessionLockWatcher`
