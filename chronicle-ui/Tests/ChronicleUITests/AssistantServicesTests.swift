@@ -33,7 +33,7 @@ struct AssistantServicesTests {
         private var current = Duration.zero
         var now: Duration { lock.withLock { current } }
         func advance(to time: Duration) { lock.withLock { current = time } }
-        func sleep(for duration: Duration) async throws { try await Task.sleep(for: .milliseconds(1)) }
+        func sleep(for duration: Duration) async throws { try await Task.sleep(for: duration) }
     }
 
     private func handingOver(_ services: AssistantServices) async -> AssistantSetup {
@@ -469,7 +469,7 @@ struct AssistantServicesTests {
         delegate.assistants = services
         let replied = Flag()
         #expect(delegate.terminateReply(reply: { _ in replied.value = true }) == .terminateLater)
-        // The clean-up wait ends at the deadline the sheet wait began, 1 s. It first runs at 999 ms, so a fresh
+        // The clean-up wait ends at the one quit deadline, 1 s. It first runs at 999 ms, so a fresh
         // deadline would end near 2 s.
         clock.advance(to: .milliseconds(999))
         #expect(!(await waitUntil(ticks: 20) { replied.value }))
