@@ -419,9 +419,8 @@ struct ConnectionSessionWriteTests {
         #expect(await waitUntil { session.ioThreadsForTesting.allSatisfy(\.isFinished) },
                 "the write's thread outlived close() with the peer still open")
 
-        // close() has already ended the write. A write blocked in write() gets
-        // EPIPE from shutdown alone (measured), and one still queued finds the
-        // session no longer live. This line just returns the peer descriptor.
+        // close() has already ended the write: shutdown alone gives a blocked
+        // write() EPIPE (measured). This line just returns the peer descriptor.
         Darwin.close(pair.serverFD)
         _ = try? await sendTask.value
         await session.waitUntilFinished()
