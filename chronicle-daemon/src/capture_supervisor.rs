@@ -959,17 +959,10 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             return ReconcileOutcome::NoChange;
         }
         self.record_failure(cause, ended_at);
-        let outcome = if self.runtime.is_none() {
-            ReconcileOutcome::NoChange
-        } else {
-            self.stop_capture(audio).await
-        };
-        if self.hold {
-            // After the stop retired every stream, so no frame can start a
-            // new exclusion hold behind the budget hold.
-            self.exclusion.on_budget_hold();
+        if self.runtime.is_none() {
+            return ReconcileOutcome::NoChange;
         }
-        outcome
+        self.stop_capture(audio).await
     }
 
     pub fn stall_heartbeat_period(&self) -> Duration {
@@ -1107,6 +1100,9 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             poisoned = engine_poisoned(engine_err);
         }
         *self.probe_holder.lock().unwrap() = None;
+        // After the stop retired every stream, so no frame can start a new
+        // exclusion hold behind it.
+        self.exclusion.on_capture_stopped();
 
         // Best-effort: finalize the system accumulator's partial segment so a
         // later restart does not produce one segment spanning the off-period.

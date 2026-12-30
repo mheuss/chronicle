@@ -1206,9 +1206,12 @@ impl ExclusionState {
         }
     }
 
-    /// The stream-failure budget held capture and its stop retired every
-    /// stream. Clear any exclusion hold but `SettingsUnreadable`.
-    pub fn on_budget_hold(&self) {
+    /// Capture stopped, by a pause, a lock, a Screen Recording loss or a
+    /// budget hold, and the stop retired every stream. Clear any exclusion
+    /// hold but `SettingsUnreadable`. An empty book covers nothing, so a hold
+    /// left in place would last the whole stop. The rechecks stop with it, so
+    /// the checker reads no windows while no stream runs.
+    pub fn on_capture_stopped(&self) {
         let mut inner = self.lock();
         self.clear_hold(&mut inner);
     }
@@ -3061,7 +3064,7 @@ mod tests {
         state.set_settings_unreadable(true);
         state.check_frame(a, 1, None);
         state.after_refresh(false);
-        state.on_budget_hold();
+        state.on_capture_stopped();
         assert_eq!(kind(&state), Some(HoldKind::SettingsUnreadable));
     }
 
@@ -3115,10 +3118,10 @@ mod tests {
         let (state, _sys, _rx) = held();
         let a = stream_on(&state, 1, 3);
         state.check_frame(a, 1, host_now());
-        state.on_budget_hold();
+        state.on_capture_stopped();
         assert_eq!(state.hold(), None);
         state.set_settings_unreadable(true);
-        state.on_budget_hold();
+        state.on_capture_stopped();
         assert_eq!(kind(&state), Some(HoldKind::SettingsUnreadable));
     }
 
@@ -3239,7 +3242,7 @@ mod tests {
         *sys.owners.lock().unwrap() = vec![10];
         state.check_frame(a, 1, host_now());
         assert!(state.check_lock().holding);
-        state.on_budget_hold();
+        state.on_capture_stopped();
         assert!(!state.check_lock().holding);
         state.check_frame(a, 1, host_now());
         assert!(state.check_lock().holding);
@@ -3653,5 +3656,36 @@ mod tests {
         state.set_excluded(["com.foo".to_string()]);
         assert!(!state.hides_process(51));
         assert!(state.target_for(&[], &[51]).listed.is_empty());
+    }
+
+    #[test]
+    fn a_pause_clears_the_exclusion_hold() {
+        let (state, _sys, _rx) = held_with(Duration::from_secs(60));
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        assert_eq!(kind(&state), Some(HoldKind::Launching));
+        state.retire_all(&[a]);
+        state.on_capture_stopped();
+        assert_eq!(state.hold(), None);
+        state.set_settings_unreadable(true);
+        state.on_capture_stopped();
+        assert_eq!(kind(&state), Some(HoldKind::SettingsUnreadable));
+    }
+
+    #[test]
+    fn the_checker_reads_no_windows_while_no_stream_runs() {
+        let (state, sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        assert!(
+            wait_for(|| sys.reads.load(Ordering::SeqCst) >= 2),
+            "rechecks run"
+        );
+        state.retire_all(&[a]);
+        state.on_capture_stopped();
+        std::thread::sleep(Duration::from_millis(50));
+        let reads = sys.reads.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(sys.reads.load(Ordering::SeqCst), reads);
     }
 }
