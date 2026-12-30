@@ -1,4 +1,4 @@
-//! Deciding whether a frame may show an excluded app.
+//! Mapping processes to apps, for app exclusion.
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,7 +24,7 @@ pub fn outermost_app(path: &str) -> Option<&str> {
     path.find(".app/").map(|i| &path[..i + 4])
 }
 
-/// What the gate needs from the system. `windows.rs` binds the real calls.
+/// The system calls app exclusion needs. `windows.rs` binds the real ones.
 pub trait SystemWindows: Send + Sync {
     /// Owner pids of on-screen windows, or `None` when the read failed.
     fn on_screen_owners(&self) -> Option<Vec<i32>>;
