@@ -811,7 +811,7 @@ pub(crate) fn pass_gate<T>(
     dropped: &AtomicU64,
     drops: &crate::CaptureDropCounters,
 ) {
-    let verdict = state.check_frame(item.stream_id, item.display_id, item.host_ns);
+    let verdict = state.check_frame_at(item.stream_id, item.display_id, item.host_ns, item.at);
     let GateItem { frame, slot, .. } = item;
     if verdict == Verdict::Safe {
         send_frame(out, frame, captured, dropped, drops);
@@ -1437,6 +1437,7 @@ mod tests {
             &a,
             1u8,
             crate::exclusion::host_now(),
+            crate::exclusion::FrameTime::now(),
             &AtomicU64::new(0),
             &drops,
         );
@@ -1457,10 +1458,38 @@ mod tests {
         let b = GateSender::new(tx, 2, 2);
         let drops = crate::CaptureDropCounters::default();
         let dropped = AtomicU64::new(0);
-        assert!(queue_frame(&a, 1u8, Some(1), &dropped, &drops));
-        assert!(queue_frame(&a, 2u8, Some(1), &dropped, &drops));
-        assert!(!queue_frame(&a, 3u8, Some(1), &dropped, &drops));
-        assert!(queue_frame(&b, 4u8, Some(1), &dropped, &drops));
+        assert!(queue_frame(
+            &a,
+            1u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
+        assert!(queue_frame(
+            &a,
+            2u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
+        assert!(!queue_frame(
+            &a,
+            3u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
+        assert!(queue_frame(
+            &b,
+            4u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
         assert_eq!(drops.snapshot().gate_queue_full, 1);
     }
 
@@ -1471,8 +1500,22 @@ mod tests {
         let b = GateSender::new(tx, 2, 2);
         let drops = crate::CaptureDropCounters::default();
         let dropped = AtomicU64::new(0);
-        assert!(queue_frame(&a, 1u8, Some(1), &dropped, &drops));
-        assert!(!queue_frame(&b, 2u8, Some(1), &dropped, &drops));
+        assert!(queue_frame(
+            &a,
+            1u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
+        assert!(!queue_frame(
+            &b,
+            2u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
         assert_eq!(drops.snapshot().gate_queue_full, 1);
         assert_eq!(b.queued(), 0, "a refused frame gives its slot back");
     }
@@ -1483,8 +1526,22 @@ mod tests {
         let a = GateSender::new(tx, 1, 1);
         let drops = crate::CaptureDropCounters::default();
         let dropped = AtomicU64::new(0);
-        queue_frame(&a, 1u8, Some(1), &dropped, &drops);
-        queue_frame(&a, 2u8, Some(1), &dropped, &drops);
+        queue_frame(
+            &a,
+            1u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops,
+        );
+        queue_frame(
+            &a,
+            2u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops,
+        );
         let item = rx.try_recv().unwrap();
         assert_eq!(a.queued(), 2, "a taken frame still holds its slot");
         let state = Arc::new(ExclusionState::new(Arc::new(NoWindows)));
@@ -1518,9 +1575,30 @@ mod tests {
         .unwrap();
         let dropped = AtomicU64::new(0);
         let now = crate::exclusion::host_now();
-        queue_frame(&a, 1u8, now, &dropped, &drops);
-        queue_frame(&gone, 2u8, now, &dropped, &drops);
-        queue_frame(&a, 3u8, now, &dropped, &drops);
+        queue_frame(
+            &a,
+            1u8,
+            now,
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops,
+        );
+        queue_frame(
+            &gone,
+            2u8,
+            now,
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops,
+        );
+        queue_frame(
+            &a,
+            3u8,
+            now,
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops,
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while (a.queued() > 0 || gone.queued() > 0) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));

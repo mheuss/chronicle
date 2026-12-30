@@ -354,6 +354,22 @@ pub struct HoldEvent {
     pub uptime: Instant,
 }
 
+/// When a frame was taken, on the wall clock and the uptime clock.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameTime {
+    pub wall_ms: i64,
+    pub uptime: Instant,
+}
+
+impl FrameTime {
+    pub fn now() -> Self {
+        Self {
+            wall_ms: unix_ms(),
+            uptime: Instant::now(),
+        }
+    }
+}
+
 /// How a hold changed.
 #[derive(PartialEq, Eq)]
 enum HoldChange {
@@ -644,29 +660,42 @@ impl ExclusionState {
         }
     }
 
-    /// Decides one frame from stream `stream`, taken at host time `host_ns`.
-    /// While the settings file can't be read, every frame drops and no refresh
-    /// is asked for. Otherwise, while the list is empty every frame passes,
-    /// with no snapshot. A drop sets the hold and requests a refresh. A frame
-    /// of a stream no longer in the book is dropped with neither. The next
-    /// accepted frame clears the hold.
+    /// `check_frame_at` with the frame stamped now.
+    #[cfg(test)]
     pub fn check_frame(
         self: &Arc<Self>,
         stream: StreamId,
         display_id: u32,
         host_ns: Option<HostNs>,
     ) -> Verdict {
+        self.check_frame_at(stream, display_id, host_ns, FrameTime::now())
+    }
+
+    /// Decides one frame from stream `stream`, taken at host time `host_ns`
+    /// and stamped `at`. While the settings file can't be read, every frame
+    /// drops and no refresh is asked for. Otherwise, while the list is empty
+    /// every frame passes, with no snapshot. A drop sets the hold and requests
+    /// a refresh. A frame of a stream no longer in the book is dropped with
+    /// neither. The next accepted frame clears the hold, and its display's
+    /// release carries `at`, so the frame lies inside the span that opens.
+    pub fn check_frame_at(
+        self: &Arc<Self>,
+        stream: StreamId,
+        display_id: u32,
+        host_ns: Option<HostNs>,
+        at: FrameTime,
+    ) -> Verdict {
         {
             let mut inner = self.lock();
             if inner.settings_unreadable && !inner.book.has_stream(stream) {
                 return Verdict::Retired;
             }
-            if let Some(v) = self.unreadable_drop(&mut inner, stream, display_id) {
+            if let Some(v) = self.unreadable_drop(&mut inner, stream, display_id, at) {
                 return v;
             }
             if inner.excluded.is_empty() {
                 if inner.book.has_stream(stream) {
-                    self.note(&mut inner, stream, display_id, &Verdict::Safe);
+                    self.note(&mut inner, stream, display_id, &Verdict::Safe, at);
                 }
                 return Verdict::Safe;
             }
@@ -678,14 +707,14 @@ impl ExclusionState {
                 if !inner.book.has_stream(stream) {
                     return Verdict::Retired;
                 }
-                if let Some(v) = self.unreadable_drop(&mut inner, stream, display_id) {
+                if let Some(v) = self.unreadable_drop(&mut inner, stream, display_id, at) {
                     return v;
                 }
                 let v = Verdict::Drop {
                     kind: HoldKind::CheckSlow,
                     bundle_id: None,
                 };
-                let change = self.note(&mut inner, stream, display_id, &v);
+                let change = self.note(&mut inner, stream, display_id, &v, at);
                 (v, change)
             }
             Some(t) => {
@@ -694,11 +723,11 @@ impl ExclusionState {
                 if !inner.book.has_stream(stream) {
                     return Verdict::Retired;
                 }
-                if let Some(v) = self.unreadable_drop(&mut inner, stream, display_id) {
+                if let Some(v) = self.unreadable_drop(&mut inner, stream, display_id, at) {
                     return v;
                 }
                 let (v, blocker) = judge(t, snapshot.as_deref(), &inner.excluded, &inner.book);
-                let change = self.note(&mut inner, stream, display_id, &v);
+                let change = self.note(&mut inner, stream, display_id, &v, at);
                 if let Some(p) = blocker
                     && !inner.blamed.contains(&p)
                     && inner.blamed.len() < BLAMED_CAP
@@ -746,6 +775,7 @@ impl ExclusionState {
         inner: &mut Inner,
         stream: StreamId,
         display_id: u32,
+        at: FrameTime,
     ) -> Option<Verdict> {
         if !inner.settings_unreadable {
             return None;
@@ -754,7 +784,7 @@ impl ExclusionState {
             kind: HoldKind::SettingsUnreadable,
             bundle_id: None,
         };
-        self.note(inner, stream, display_id, &v);
+        self.note(inner, stream, display_id, &v, at);
         Some(v)
     }
 
@@ -766,13 +796,14 @@ impl ExclusionState {
         stream: StreamId,
         display_id: u32,
         v: &Verdict,
+        at: FrameTime,
     ) -> HoldChange {
         match v {
             Verdict::Safe => {
                 if let Some(run) = inner.book.run_of(stream)
                     && inner.held_displays.remove(&display_id).is_some()
                 {
-                    self.send(run, display_id, false);
+                    self.send(run, display_id, false, at);
                 }
                 if self.clear_hold(inner) {
                     HoldChange::Ended
@@ -936,15 +967,15 @@ impl ExclusionState {
         self
     }
 
-    fn send(&self, run: u64, display_id: u32, started: bool) {
+    fn send(&self, run: u64, display_id: u32, started: bool, at: FrameTime) {
         if let Some(events) = &self.events
             && events
                 .send(HoldEvent {
                     run,
                     display_id,
                     started,
-                    wall_ms: unix_ms(),
-                    uptime: Instant::now(),
+                    wall_ms: at.wall_ms,
+                    uptime: at.uptime,
                 })
                 .is_ok()
         {
@@ -963,7 +994,7 @@ impl ExclusionState {
                 inner.held_displays.entry(display_id)
             {
                 e.insert(since);
-                self.send(run, display_id, true);
+                self.send(run, display_id, true, FrameTime::now());
             }
         }
     }
@@ -3189,5 +3220,40 @@ mod tests {
             }
         );
         assert_eq!(kind(&state), Some(HoldKind::SettingsUnreadable));
+    }
+
+    #[test]
+    fn a_release_carries_the_accepted_frame_time() {
+        let (state, sys, mut rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        got(&mut rx);
+        sys.owners.lock().unwrap().clear();
+        let at = FrameTime {
+            wall_ms: 1_234,
+            uptime: Instant::now(),
+        };
+        state.check_frame_at(a, 1, host_now(), at);
+        let release = rx.try_recv().unwrap();
+        assert!(!release.started);
+        assert_eq!((release.wall_ms, release.uptime), (at.wall_ms, at.uptime));
+    }
+
+    #[test]
+    fn each_hold_event_wakes_the_loop() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        state.check_frame(a, 1, None);
+        let woke = rt.block_on(async {
+            tokio::select! {
+                biased;
+                _ = state.hold_events_ready.notified() => true,
+                _ = std::future::ready(()) => false,
+            }
+        });
+        assert!(woke);
     }
 }

@@ -17,7 +17,7 @@ use objc2::{AnyThread, DefinedClass, Message, define_class};
 use objc2_core_media::{CMClock, CMSampleBuffer, CMSyncConvertTime, CMTimeFlags};
 use objc2_screen_capture_kit::{SCStream, SCStreamOutput, SCStreamOutputType};
 
-use crate::exclusion::{HostNs, StreamId, host_ns};
+use crate::exclusion::{FrameTime, HostNs, StreamId, host_ns};
 use crate::pixel_buffer;
 use crate::{CapturedFrame, SendableSampleBuffer};
 
@@ -32,6 +32,8 @@ pub(crate) struct GateItem<T> {
     pub display_id: u32,
     /// `None` when the frame's time couldn't be put on the host clock.
     pub host_ns: Option<HostNs>,
+    /// When the handler stamped the frame.
+    pub at: FrameTime,
     pub slot: Arc<AtomicUsize>,
 }
 
@@ -76,6 +78,7 @@ pub(crate) fn queue_frame<T>(
     gate: &GateSender<T>,
     frame: T,
     host_ns: Option<HostNs>,
+    at: FrameTime,
     dropped: &AtomicU64,
     drops: &crate::CaptureDropCounters,
 ) -> bool {
@@ -93,6 +96,7 @@ pub(crate) fn queue_frame<T>(
         stream_id: gate.stream_id,
         display_id: gate.display_id,
         host_ns,
+        at,
         slot: Arc::clone(&gate.slot),
     };
     match gate.tx.try_send(item) {
@@ -180,6 +184,10 @@ define_class!(
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as i64;
+            let at = FrameTime {
+                wall_ms: timestamp,
+                uptime: std::time::Instant::now(),
+            };
 
             let frame = CapturedFrame {
                 sample_buffer: SendableSampleBuffer(retained),
@@ -197,6 +205,7 @@ define_class!(
                 &ivars.gate,
                 frame,
                 frame_host_ns(stream, sample_buffer),
+                at,
                 &ivars.frames_dropped,
                 &ivars.drop_counters,
             );
@@ -377,9 +386,30 @@ mod tests {
         let gate = GateSender::new(tx, 7, 3);
         let drops = crate::CaptureDropCounters::default();
         let dropped = AtomicU64::new(0);
-        assert!(queue_frame(&gate, 1u8, Some(42), &dropped, &drops));
-        assert!(queue_frame(&gate, 2u8, None, &dropped, &drops));
-        assert!(!queue_frame(&gate, 3u8, Some(43), &dropped, &drops));
+        assert!(queue_frame(
+            &gate,
+            1u8,
+            Some(42),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
+        assert!(queue_frame(
+            &gate,
+            2u8,
+            None,
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
+        assert!(!queue_frame(
+            &gate,
+            3u8,
+            Some(43),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
         assert_eq!(drops.snapshot().gate_queue_full, 1);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
         assert_eq!(drops.snapshot().full, 0);

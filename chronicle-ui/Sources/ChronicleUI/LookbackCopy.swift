@@ -14,7 +14,7 @@ enum LookbackCopy {
         case "permission": "Screen Recording permission was off"
         case "quit": "Chronicle wasn't running"
         case "display_not_recorded": "This display wasn't being recorded"
-        case "excluded_app": "An excluded app was on screen"
+        case "excluded_app": "Recording paused to keep excluded apps out"
         default: "Nothing was recorded"
         }
     }

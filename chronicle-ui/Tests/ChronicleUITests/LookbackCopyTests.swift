@@ -17,7 +17,7 @@ struct LookbackCopyTests {
     }
 
     @Test func breakTextForExcludedApp() {
-        #expect(LookbackCopy.breakText("excluded_app") == "An excluded app was on screen")
+        #expect(LookbackCopy.breakText("excluded_app") == "Recording paused to keep excluded apps out")
     }
 
     @Test func theTimesFollowTheBreak() throws {

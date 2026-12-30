@@ -147,7 +147,8 @@ impl SpanRecorder {
         if self.live.is_empty() {
             if !self.held.is_empty() {
                 // Every display is held. Keep the last check current, so a
-                // release doesn't read the gap as a clock change.
+                // clock change while every display is held isn't charged to
+                // the span a release opens.
                 self.checked = Some(now);
             }
             return;
@@ -239,8 +240,9 @@ impl SpanRecorder {
     }
 
     /// The hold on `display_id` ended: a new span opens there at `at`, if a
-    /// hold ended its last one. `count` is the display's buffer count now.
-    pub fn released(&mut self, display_id: u32, at: Moment, count: u64) {
+    /// hold ended its last one. `count` is the display's buffer count at
+    /// `now`, when the release is handled, so the display last moved then.
+    pub fn released(&mut self, display_id: u32, at: Moment, now: Moment, count: u64) {
         if !self.held.remove(&display_id) {
             return;
         }
@@ -251,7 +253,7 @@ impl SpanRecorder {
             start: at.wall_ms,
             end: at.wall_ms,
             count,
-            moved: at,
+            moved: now,
         };
         self.send(vec![l.update(l.end, None)]);
         self.live.push(l);
@@ -436,7 +438,7 @@ mod tests {
 
         fn release(&mut self, display: u32) {
             let count = self.counts.iter().find(|(d, _)| *d == display).unwrap().1;
-            self.recorder.released(display, self.now, count);
+            self.recorder.released(display, self.now, self.now, count);
         }
 
         /// Everything sent so far, as (key, display, start, end, reason). Times
@@ -594,6 +596,68 @@ mod tests {
         rig.release(1);
         rig.release(2);
         assert_eq!(rig.take(), []);
+    }
+
+    #[test]
+    fn a_clock_change_while_every_display_is_held_reaches_no_reopened_span() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.hold(1);
+        rig.hold(2);
+        rig.tick(&[]);
+        rig.now.wall_ms += 3_600_000;
+        rig.tick(&[]);
+        rig.take();
+        rig.release(1);
+        rig.tick(&[1]);
+        assert_eq!(rig.take(), [(3, 1, 3_615, 3_615, None)]);
+    }
+
+    #[test]
+    fn a_hold_on_a_display_with_no_span_is_ignored_and_its_release_opens_nothing() {
+        let mut rig = Rig::started(&[1]);
+        rig.take();
+        rig.hold(2);
+        rig.counts.push((2, 0));
+        rig.release(2);
+        assert_eq!(rig.take(), []);
+    }
+
+    #[test]
+    fn a_picture_at_the_release_keeps_a_short_hold_a_break() {
+        use chronicle_storage::screen_timeline::{BreakReason, merge_spans};
+        use chronicle_storage::screen_timeline::{Picture, Rules, Span, breaks, coverage};
+        let mut rig = Rig::started(&[1]);
+        rig.tick(&[1]);
+        rig.hold(1);
+        rig.pass(2);
+        rig.release(1);
+        let mut spans = std::collections::BTreeMap::new();
+        while let Ok(batch) = rig.sent.try_recv() {
+            for u in batch {
+                let (start, end, reason) = (u.start, u.end, u.reason);
+                spans.insert(u.key, Span { start, end, reason });
+            }
+        }
+        let spans: Vec<Span> = spans.into_values().collect();
+        // The release carries the first accepted picture's own stamp.
+        let picture = Picture {
+            id: 1,
+            at: rig.now.wall_ms,
+        };
+        let rules = Rules {
+            spans_since: 0,
+            capture_interval_ms: 2_000,
+        };
+        let own = coverage(&merge_spans(&spans), &[picture], rules, 0);
+        let found = breaks(&own, &merge_spans(&spans), &[], &[], WALL, rig.now.wall_ms);
+        assert_eq!(found.len(), 1, "{own:?}");
+        assert_eq!(
+            (found[0].start, found[0].end),
+            (Some(WALL + 5_000), Some(WALL + 7_000))
+        );
+        let reason = Some(BreakReason::Ended(EndReason::ExcludedApp));
+        assert!(found[0].parts.iter().all(|p| p.reason == reason));
     }
 
     #[test]

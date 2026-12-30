@@ -500,7 +500,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
                 self.spans.held(event.display_id, at);
             } else {
                 let count = counts.get(&event.display_id).copied().unwrap_or(0);
-                self.spans.released(event.display_id, at, count);
+                self.spans
+                    .released(event.display_id, at, Moment::at(Instant::now()), count);
             }
         }
     }
@@ -965,6 +966,9 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
 
     /// One heartbeat. With no runtime there is nothing to stall.
     pub fn check_stall(&mut self, now: Instant) -> StallCheck {
+        // Before `observe`, so a clock change splits a span a queued release
+        // opens.
+        self.on_hold_events();
         self.log_holds();
         let Some(rt) = self.runtime.as_ref() else {
             return StallCheck::Quiet;
