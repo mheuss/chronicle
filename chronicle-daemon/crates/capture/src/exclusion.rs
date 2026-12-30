@@ -313,7 +313,7 @@ impl CheckState {
 }
 
 /// The excluded list, every stream's filter coverage, and the checker that
-/// reads window snapshots. The engine, the gate and the daemon share it.
+/// reads window snapshots. The engine and the daemon share it.
 pub struct ExclusionState {
     inner: Mutex<Inner>,
     sys: Arc<dyn SystemWindows>,
@@ -350,7 +350,7 @@ impl ExclusionState {
 
     /// A snapshot read after host time `t`, or `None` when none arrives within
     /// `CHECK_BUDGET`. Also `None`, without asking the checker, while the list
-    /// is empty: callers forward frames without a check then.
+    /// is empty. No check is needed then.
     pub fn snapshot_after(self: &Arc<Self>, t: HostNs) -> Option<Arc<Snapshot>> {
         if self.lock().excluded.is_empty() {
             return None;
@@ -461,8 +461,8 @@ impl ExclusionState {
     }
 }
 
-/// The checker thread. It holds the state only while it works, and ends once
-/// the state is gone.
+/// The checker thread. It keeps only a `Weak` between loop passes, and ends
+/// within one wait after every other owner drops the state.
 fn run_checker(state: Weak<ExclusionState>) {
     let mut cache = BundleCache::default();
     loop {
