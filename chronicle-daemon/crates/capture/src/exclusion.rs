@@ -836,7 +836,7 @@ impl ExclusionState {
                 if change == HoldChange::Started {
                     self.holding_locked(inner, true);
                 }
-                self.start_held_displays(inner, Some((display_id, at)));
+                self.start_held_displays(inner, at);
                 change
             }
             Verdict::Retired => HoldChange::Same,
@@ -1006,7 +1006,7 @@ impl ExclusionState {
 
     /// While a hold is active, start it on every running display that
     /// hasn't had a start.
-    fn start_held_displays(&self, inner: &mut Inner, own: Option<(u32, FrameTime)>) {
+    fn start_held_displays(&self, inner: &mut Inner, at: FrameTime) {
         let Some(since) = inner.hold.as_ref().map(|h| h.since_ms) else {
             return;
         };
@@ -1015,12 +1015,8 @@ impl ExclusionState {
                 inner.held_displays.entry(display_id)
             {
                 e.insert(since);
-                // The dropped frame's own display ends at its picture's time.
-                // Others end now, after any picture they already sent.
-                let at = match own {
-                    Some((d, at)) if d == display_id => at,
-                    _ => FrameTime::now(),
-                };
+                // The gate judges frames in queue order, so every picture a
+                // display already sent was stamped before a drop's `at`.
                 self.send(run, display_id, true, at);
             }
         }
@@ -1140,7 +1136,7 @@ impl ExclusionState {
                 bundle_id: None,
                 since_ms,
             });
-            self.start_held_displays(&mut inner, None);
+            self.start_held_displays(&mut inner, FrameTime::now());
         } else if inner
             .hold
             .as_ref()
@@ -1458,7 +1454,7 @@ impl<'s> StartRun<'s> {
                 .add_stream(*s, *display_id, self.run, set.clone(), at);
         }
         // A hold that began before these streams started covers them too.
-        self.state.start_held_displays(&mut inner, None);
+        self.state.start_held_displays(&mut inner, FrameTime::now());
         true
     }
 
@@ -3367,7 +3363,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_starts_its_own_display_hold_at_the_frame_time() {
+    fn a_drop_starts_every_display_hold_at_the_frame_time() {
         let (state, _sys, mut rx) = held_with(Duration::from_secs(60));
         let a = stream_on(&state, 1, 3);
         stream_on(&state, 2, 3);
@@ -3380,7 +3376,7 @@ mod tests {
             .map(|e| (e.display_id, e.started, e.wall_ms == at.wall_ms))
             .collect();
         assert!(starts.contains(&(1, true, true)), "{starts:?}");
-        assert!(starts.contains(&(2, true, false)), "{starts:?}");
+        assert!(starts.contains(&(2, true, true)), "{starts:?}");
     }
 
     #[test]
@@ -3390,8 +3386,10 @@ mod tests {
         sys.starts.lock().unwrap().insert(40, [5].into());
         let state = ExclusionState::new(Arc::new(sys));
         assert!(!state.hides_process(10), "an empty list hides nothing");
+        assert!(!state.hides_process(99), "not even a failed lookup");
         state.set_excluded(["com.foo".to_string()]);
-        assert!(state.hides_process(10), "listed");
+        assert!(state.hides_process(10), "listed, read at call time");
+        assert!(state.hides_process(11), "a helper inside a listed app");
         assert!(!state.hides_process(12), "not listed");
         assert!(!state.hides_process(40), "outside any app");
         assert!(state.hides_process(99), "lookup failed");

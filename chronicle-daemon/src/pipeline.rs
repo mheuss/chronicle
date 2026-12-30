@@ -189,17 +189,17 @@ pub(crate) fn screenshot_record(
 }
 
 /// The frontmost app's fields, or none of them when `hides` says its process
-/// is excluded or unknown.
+/// is excluded or unknown, or when there is no pid to judge.
 pub(crate) fn without_excluded(
     meta: chronicle_capture::metadata::AppMetadata,
     hides: impl Fn(i32) -> bool,
 ) -> chronicle_capture::metadata::AppMetadata {
     match meta.pid {
-        Some(pid) if hides(pid) => chronicle_capture::metadata::AppMetadata {
+        Some(pid) if !hides(pid) => meta,
+        _ => chronicle_capture::metadata::AppMetadata {
             pid: meta.pid,
             ..Default::default()
         },
-        _ => meta,
     }
 }
 
@@ -5021,13 +5021,17 @@ done"#,
             std::time::Duration::from_secs(60),
             crate::pipeline::metadata::SystemClock,
         );
-        let _ = provider.frontmost();
         let listed = AtomicBool::new(false);
+        let hides = |pid| pid == 42 && listed.load(Ordering::SeqCst);
+        let before = without_excluded(provider.frontmost(), hides);
+        assert_eq!(before.app_name.as_deref(), Some("Zephyrly"));
+        // The add comes after the lookup. The cached metadata is judged again
+        // at the next store.
         listed.store(true, Ordering::SeqCst);
-        let meta = without_excluded(provider.frontmost(), |pid| {
-            pid == 42 && listed.load(Ordering::SeqCst)
-        });
-        assert!(has_no_app_fields(&meta));
+        assert!(has_no_app_fields(&without_excluded(
+            provider.frontmost(),
+            hides
+        )));
     }
 
     #[test]
@@ -5035,12 +5039,8 @@ done"#,
         let meta = without_excluded(front(Some(42)), |_| false);
         assert_eq!(meta.app_name.as_deref(), Some("Zephyrly"));
         assert_eq!(meta.window_title.as_deref(), Some("draft"));
-        let meta = without_excluded(front(None), |_| true);
-        assert_eq!(
-            meta.app_name.as_deref(),
-            Some("Zephyrly"),
-            "no pid, nothing to judge"
-        );
+        let meta = without_excluded(front(None), |_| false);
+        assert!(has_no_app_fields(&meta), "no pid to judge fails closed");
     }
 
     #[test]
