@@ -18,16 +18,12 @@ const SETTINGS_FILE: &str = "settings";
 const MIC_KEY: &str = "mic_enabled";
 const PAUSED_KEY: &str = "capture_paused";
 const WHISPER_MODEL_KEY: &str = "whisper_model";
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 const EXCLUDED_KEY: &str = "excluded_apps";
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 const SEEDED_KEY: &str = "excluded_apps_seeded";
 
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 pub const MAX_EXCLUDED_APPS: usize = 64;
 
 /// Verified in the CHR-287 spike (design section 4.4).
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 pub const DEFAULT_EXCLUDED_APPS: &[&str] = &[
     "com.apple.Passwords",
     "com.apple.keychainaccess",
@@ -229,7 +225,6 @@ pub fn write_whisper_model(base_dir: &Path, variant: ModelVariant) -> std::io::R
 
 /// A bundle id the excluded list accepts: 1 to 255 ASCII letters, digits,
 /// `.`, `-` or `_`, and never ChronicleUI's own id.
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 pub fn validate_bundle_id(id: &str) -> bool {
     (1..=255).contains(&id.len())
         && id
@@ -239,7 +234,6 @@ pub fn validate_bundle_id(id: &str) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 pub enum ExcludedRead {
     /// No settings file yet.
     FirstRun,
@@ -253,7 +247,6 @@ pub enum ExcludedRead {
 
 /// Read the excluded list. A file that exists but can't be read is an error,
 /// not an empty list.
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 pub fn read_excluded_apps(base_dir: &Path) -> std::io::Result<ExcludedRead> {
     let Some(contents) = read_file(base_dir)? else {
         return Ok(ExcludedRead::FirstRun);
@@ -286,7 +279,6 @@ pub fn read_excluded_apps(base_dir: &Path) -> std::io::Result<ExcludedRead> {
 
 /// Store `ids` sorted, deduplicated and capped at `MAX_EXCLUDED_APPS`, with
 /// the seeded marker set or removed. Returns the stored list.
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 pub fn write_excluded_apps(
     base_dir: &Path,
     ids: &[String],
@@ -300,7 +292,6 @@ pub fn write_excluded_apps(
     Ok(list)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 fn write_list(base_dir: &Path, list: &[String], seeded: bool) -> std::io::Result<()> {
     let mut map = read_for_write(base_dir)?;
     map.insert(EXCLUDED_KEY.into(), list.join(","));
@@ -314,7 +305,6 @@ fn write_list(base_dir: &Path, list: &[String], seeded: bool) -> std::io::Result
 
 /// Add the default ids once per install, then set the marker. Returns the list
 /// after seeding. Writes only when the marker was missing.
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 pub fn seed_excluded_apps(base_dir: &Path) -> std::io::Result<Vec<String>> {
     let (mut list, seeded) = match read_excluded_apps(base_dir)? {
         ExcludedRead::FirstRun => (Vec::new(), false),
@@ -354,7 +344,6 @@ pub fn seed_excluded_apps(base_dir: &Path) -> std::io::Result<Vec<String>> {
     Ok(stored)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 #[expect(
     clippy::disallowed_macros,
     reason = "once per install: it follows the write that sets the seeded marker"

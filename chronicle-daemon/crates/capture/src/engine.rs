@@ -269,7 +269,7 @@ impl<'a> CaptureEngine<'a> {
             &frames_dropped,
         )
         .map_err(|e| CaptureError::ScreenCaptureKit(format!("gate thread failed to start: {e}")))?;
-        let mut run = StartRun::new(&config.exclusion);
+        let mut run = StartRun::new(&config.exclusion, config.run);
         let mut built: Vec<Option<Building>> = Vec::with_capacity(displays.len());
         for step in start_steps(displays.len()) {
             match step {
@@ -1416,7 +1416,7 @@ mod tests {
     fn the_gate_thread_keeps_an_uncovered_excluded_window_out() {
         let state = Arc::new(ExclusionState::new(Arc::new(OneApp)));
         state.set_excluded(["com.example.foo".to_string()]);
-        let mut run = crate::exclusion::StartRun::new(&state);
+        let mut run = crate::exclusion::StartRun::new(&state, 0);
         let live = run.register();
         assert!(run.record(&[(live, 1)], &std::collections::BTreeSet::new()));
         run.finish();
@@ -1498,7 +1498,7 @@ mod tests {
     fn the_gate_thread_forwards_only_safe_frames_to_the_channel() {
         let state = Arc::new(ExclusionState::new(Arc::new(NoWindows)));
         state.set_excluded(["com.example.foo".to_string()]);
-        let mut run = crate::exclusion::StartRun::new(&state);
+        let mut run = crate::exclusion::StartRun::new(&state, 0);
         let live = run.register();
         assert!(run.record(&[(live, 1)], &std::collections::BTreeSet::new()));
         run.finish();
@@ -1853,7 +1853,7 @@ mod tests {
     fn a_failed_update_clears_ui_exclusion_known() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
         engine.ui_exclusion_known.store(true, Ordering::Release);
-        let mut run = crate::exclusion::StartRun::new(&engine.exclusion);
+        let mut run = crate::exclusion::StartRun::new(&engine.exclusion, 0);
         let s = run.register();
         let held = std::collections::BTreeSet::from([pid(20)]);
         assert!(run.record(&[(s, 4)], &held));
@@ -1919,7 +1919,7 @@ mod tests {
     /// A state with one stream per entry, each started with its own set.
     fn book_state(sets: &[&[i32]]) -> (Arc<ExclusionState>, Vec<StreamId>) {
         let state = Arc::new(ExclusionState::new(Arc::new(NoWindows)));
-        let mut run = crate::exclusion::StartRun::new(&state);
+        let mut run = crate::exclusion::StartRun::new(&state, 0);
         let mut ids = Vec::new();
         for (i, one) in sets.iter().enumerate() {
             let s = run.register();

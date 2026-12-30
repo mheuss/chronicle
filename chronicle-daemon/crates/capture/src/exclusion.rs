@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use objc2_core_media::{CMClock, CMTimeFlags};
@@ -99,6 +99,8 @@ pub const SETTLE: HostNs = 100_000_000;
 #[derive(Debug)]
 struct FilterRecord {
     display_id: u32,
+    /// The capture run that started this stream.
+    run: u64,
     generation: u64,
     /// `None` while the stream's filter is unknown, after a failed or
     /// timed-out update.
@@ -123,6 +125,7 @@ impl CoverageBook {
         &mut self,
         s: StreamId,
         display_id: u32,
+        run: u64,
         set: BTreeSet<ProcessId>,
         at: HostNs,
     ) {
@@ -135,6 +138,7 @@ impl CoverageBook {
             s,
             FilterRecord {
                 display_id,
+                run,
                 generation: 0,
                 applied: Some(set.clone()),
                 target: set,
@@ -249,6 +253,18 @@ impl CoverageBook {
     pub(crate) fn has_stream(&self, s: StreamId) -> bool {
         self.streams.contains_key(&s)
     }
+
+    /// Each stream's display and capture run.
+    fn displays(&self) -> Vec<(u32, u64)> {
+        self.streams
+            .values()
+            .map(|r| (r.display_id, r.run))
+            .collect()
+    }
+
+    fn run_of(&self, s: StreamId) -> Option<u64> {
+        self.streams.get(&s).map(|r| r.run)
+    }
 }
 
 /// The host clock now, in nanoseconds, or `None` when the read is invalid.
@@ -284,6 +300,31 @@ struct Inner {
     /// apart. Cleared when the hold clears.
     blamed: HashSet<ProcessId>,
     last_update_error: Option<String>,
+    /// Set while the settings file can't be read. Every image frame drops.
+    settings_unreadable: bool,
+    /// Displays that got a hold-start event and no hold-end yet, with the
+    /// hold's start in Unix ms.
+    held_displays: BTreeMap<u32, i64>,
+    last_refresh_settled: Option<bool>,
+}
+
+/// A display's picture capture paused or resumed for a hold. Each display
+/// gets a start when a hold covers it and an end at its next accepted frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldEvent {
+    pub run: u64,
+    pub display_id: u32,
+    pub started: bool,
+    pub wall_ms: i64,
+    pub uptime: Instant,
+}
+
+/// How a hold changed.
+#[derive(PartialEq, Eq)]
+enum HoldChange {
+    Started,
+    Ended,
+    Same,
 }
 
 /// The most processes `Inner::blamed` keeps. Past it, no process counts as
@@ -299,6 +340,20 @@ pub enum HoldKind {
     CheckSlow,
     LookupFailed,
     SettingsUnreadable,
+}
+
+impl HoldKind {
+    /// The kind's name in logs and on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HoldKind::Launching => "launching",
+            HoldKind::NotListed => "not_listed",
+            HoldKind::FilterFailed => "filter_failed",
+            HoldKind::CheckSlow => "check_slow",
+            HoldKind::LookupFailed => "lookup_failed",
+            HoldKind::SettingsUnreadable => "settings_unreadable",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,6 +409,16 @@ fn judge(
     else {
         return (check_slow, None);
     };
+    judge_owners(frame_at, owners, excluded, book)
+}
+
+/// `judge` for owners already read, with no check of when.
+fn judge_owners(
+    frame_at: HostNs,
+    owners: &[(Option<ProcessId>, BundleOf)],
+    excluded: &BTreeSet<String>,
+    book: &CoverageBook,
+) -> (Verdict, Option<ProcessId>) {
     let streams = book.stream_ids();
     for (id, bundle) in owners {
         let failure = match bundle {
@@ -412,7 +477,7 @@ pub trait FilterUpdater {
 /// three times spike S2's p95 delay of 16.3 ms.
 pub const CHECK_BUDGET: Duration = Duration::from_millis(49);
 
-/// How often the checker reads the windows while `set_holding` is on.
+/// How often the checker reads the windows while a hold is active.
 const RECHECK: Duration = Duration::from_secs(2);
 
 /// The on-screen window owners at one moment, each with its app.
@@ -457,11 +522,11 @@ pub struct ExclusionState {
     wake: Condvar,
     /// Wakes waiting frames when a snapshot is stored.
     fresh: Condvar,
-    checker: Once,
-    /// Set when the checker thread could not be spawned. Frames then get no
-    /// snapshot at once, without waiting out the budget.
-    checker_failed: AtomicBool,
+    /// Whether the checker runs, and when to retry a failed spawn.
+    spawner: Mutex<Spawner>,
+    spawn: SpawnChecker,
     recheck: Duration,
+    events: Option<tokio::sync::mpsc::UnboundedSender<HoldEvent>>,
     /// Set by a request until the refresh takes it, so repeated requests
     /// notify `refresh_wanted` once. A drop by a new process notifies again.
     refresh_requested: AtomicBool,
@@ -482,15 +547,19 @@ impl ExclusionState {
                 hold: None,
                 blamed: HashSet::new(),
                 last_update_error: None,
+                settings_unreadable: false,
+                held_displays: BTreeMap::new(),
+                last_refresh_settled: None,
             }),
             sys,
             next_stream: AtomicU64::new(1),
             check: Mutex::default(),
             wake: Condvar::new(),
             fresh: Condvar::new(),
-            checker: Once::new(),
-            checker_failed: AtomicBool::new(false),
+            spawner: Mutex::new(Spawner::default()),
+            spawn: Box::new(spawn_checker),
             recheck: RECHECK,
+            events: None,
             refresh_requested: AtomicBool::new(false),
             new_blocker: AtomicBool::new(false),
             refresh_wanted: Arc::new(tokio::sync::Notify::new()),
@@ -541,18 +610,33 @@ impl ExclusionState {
     pub fn check_frame(
         self: &Arc<Self>,
         stream: StreamId,
-        _display_id: u32,
+        display_id: u32,
         host_ns: Option<HostNs>,
     ) -> Verdict {
         {
             let mut inner = self.lock();
+            if inner.settings_unreadable {
+                if !inner.book.has_stream(stream) {
+                    return Verdict::Retired;
+                }
+                let v = Verdict::Drop {
+                    kind: HoldKind::SettingsUnreadable,
+                    bundle_id: None,
+                };
+                self.note(&mut inner, stream, display_id, &v);
+                return v;
+            }
             if inner.excluded.is_empty() {
-                inner.hold = None;
+                let change = self.note(&mut inner, stream, display_id, &Verdict::Safe);
+                drop(inner);
+                if change == HoldChange::Ended {
+                    self.stop_holding();
+                }
                 return Verdict::Safe;
             }
         }
         let mut new_process = false;
-        let result = match host_ns {
+        let (result, change) = match host_ns {
             None => {
                 let mut inner = self.lock();
                 if !inner.book.has_stream(stream) {
@@ -562,8 +646,8 @@ impl ExclusionState {
                     kind: HoldKind::CheckSlow,
                     bundle_id: None,
                 };
-                Self::note(&mut inner, &v);
-                v
+                let change = self.note(&mut inner, stream, display_id, &v);
+                (v, change)
             }
             Some(t) => {
                 let snapshot = self.snapshot_after(t);
@@ -572,7 +656,7 @@ impl ExclusionState {
                     return Verdict::Retired;
                 }
                 let (v, blocker) = judge(t, snapshot.as_deref(), &inner.excluded, &inner.book);
-                Self::note(&mut inner, &v);
+                let change = self.note(&mut inner, stream, display_id, &v);
                 if let Some(p) = blocker
                     && !inner.blamed.contains(&p)
                     && inner.blamed.len() < BLAMED_CAP
@@ -580,9 +664,14 @@ impl ExclusionState {
                     inner.blamed.insert(p);
                     new_process = true;
                 }
-                v
+                (v, change)
             }
         };
+        match change {
+            HoldChange::Started => self.set_holding(true),
+            HoldChange::Ended => self.stop_holding(),
+            HoldChange::Same => {}
+        }
         if new_process {
             // Wake the refresh even with a request outstanding, so the new
             // process resets the backoff at once.
@@ -609,20 +698,53 @@ impl ExclusionState {
         }
     }
 
-    fn note(inner: &mut Inner, v: &Verdict) {
+    /// Apply one frame's verdict to the hold and to its display's span
+    /// (design section 3.1). The hold keeps its start while its kind changes.
+    fn note(
+        &self,
+        inner: &mut Inner,
+        stream: StreamId,
+        display_id: u32,
+        v: &Verdict,
+    ) -> HoldChange {
         match v {
             Verdict::Safe => {
-                inner.hold = None;
-                inner.blamed.clear();
+                if inner.held_displays.remove(&display_id).is_some() {
+                    let run = inner.book.run_of(stream).unwrap_or(0);
+                    self.send(run, display_id, false);
+                }
+                if Self::clear_hold(inner) {
+                    HoldChange::Ended
+                } else {
+                    HoldChange::Same
+                }
             }
-            Verdict::Drop { kind, bundle_id } if inner.hold.is_none() => {
-                inner.hold = Some(Hold {
-                    kind: *kind,
-                    bundle_id: bundle_id.clone(),
-                    since_ms: unix_ms(),
-                });
+            Verdict::Drop { kind, bundle_id } => {
+                let change = match inner.hold.as_mut() {
+                    None => {
+                        inner.hold = Some(Hold {
+                            kind: *kind,
+                            bundle_id: bundle_id.clone(),
+                            since_ms: unix_ms(),
+                        });
+                        HoldChange::Started
+                    }
+                    Some(h) => {
+                        let keep = h.kind == HoldKind::SettingsUnreadable
+                            || (*kind == HoldKind::Launching
+                                && matches!(h.kind, HoldKind::NotListed | HoldKind::FilterFailed)
+                                && h.bundle_id == *bundle_id);
+                        if !keep {
+                            h.kind = *kind;
+                            h.bundle_id = bundle_id.clone();
+                        }
+                        HoldChange::Same
+                    }
+                };
+                self.start_held_displays(inner);
+                change
             }
-            _ => {}
+            Verdict::Retired => HoldChange::Same,
         }
     }
 
@@ -696,9 +818,8 @@ impl ExclusionState {
     }
 
     /// While this is on, the checker reads the windows every 2 s even when no
-    /// frame asks. Turning it on starts the checker. The gate's own hold does
-    /// not turn it on.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+    /// frame asks. Turning it on starts the checker. The gate turns it on when
+    /// a hold starts, and off when one clears.
     pub(crate) fn set_holding(self: &Arc<Self>, holding: bool) {
         self.check_lock().holding = holding;
         if holding {
@@ -707,32 +828,188 @@ impl ExclusionState {
         self.wake.notify_one();
     }
 
-    /// Starts the checker once. False when it could not be spawned.
+    /// Starts the checker if it isn't running. A failed spawn is retried after
+    /// a backoff from 1 s, doubling to 30 s. False while it isn't running.
     fn start_checker(self: &Arc<Self>) -> bool {
-        self.checker.call_once(|| {
-            let state = Arc::downgrade(self);
-            if let Err(e) = std::thread::Builder::new()
-                .name("exclusion-checker".into())
-                .spawn(move || run_checker(state))
-            {
-                log::error!("exclusion checker thread failed to start: {e}");
-                self.checker_failed.store(true, Ordering::Release);
+        let mut spawner = self.spawner.lock().unwrap_or_else(|p| p.into_inner());
+        if spawner.started {
+            return true;
+        }
+        let now = Instant::now();
+        if spawner.next_try.is_some_and(|t| now < t) {
+            return false;
+        }
+        match (self.spawn)(Arc::downgrade(self)) {
+            Ok(()) => {
+                spawner.started = true;
+                true
             }
-        });
-        !self.checker_failed.load(Ordering::Acquire)
+            Err(e) => {
+                log::error!("exclusion checker thread failed to start: {e}");
+                spawner.next_try = Some(now + spawner.backoff);
+                spawner.backoff = (spawner.backoff * 2).min(SPAWN_BACKOFF_MAX);
+                false
+            }
+        }
     }
 
     #[cfg(test)]
     fn checker_started(&self) -> bool {
-        self.checker.is_completed()
+        self.spawner.lock().unwrap().started
+    }
+
+    /// Send hold events here.
+    pub fn with_hold_events(
+        mut self,
+        events: tokio::sync::mpsc::UnboundedSender<HoldEvent>,
+    ) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_spawn(mut self, spawn: SpawnChecker) -> Self {
+        self.spawn = spawn;
+        self
+    }
+
+    fn send(&self, run: u64, display_id: u32, started: bool) {
+        if let Some(events) = &self.events {
+            let _ = events.send(HoldEvent {
+                run,
+                display_id,
+                started,
+                wall_ms: unix_ms(),
+                uptime: Instant::now(),
+            });
+        }
+    }
+
+    /// While a hold is active, start it on every running display that
+    /// hasn't had a start.
+    fn start_held_displays(&self, inner: &mut Inner) {
+        let Some(since) = inner.hold.as_ref().map(|h| h.since_ms) else {
+            return;
+        };
+        for (display_id, run) in inner.book.displays() {
+            if let std::collections::btree_map::Entry::Vacant(e) =
+                inner.held_displays.entry(display_id)
+            {
+                e.insert(since);
+                self.send(run, display_id, true);
+            }
+        }
+    }
+
+    /// Clear any hold but `SettingsUnreadable`. Returns whether one cleared.
+    fn clear_hold(inner: &mut Inner) -> bool {
+        if inner
+            .hold
+            .as_ref()
+            .is_some_and(|h| h.kind != HoldKind::SettingsUnreadable)
+        {
+            inner.hold = None;
+            inner.blamed.clear();
+            return true;
+        }
+        false
+    }
+
+    fn stop_holding(&self) {
+        self.check_lock().holding = false;
+    }
+
+    /// After a refresh: a hold for a window it couldn't cover becomes
+    /// `NotListed`, and any hold becomes `FilterFailed` while an update failed
+    /// or is pending (design section 3.1).
+    pub fn after_refresh(&self, settled: bool) {
+        let mut inner = self.lock();
+        inner.last_refresh_settled = Some(settled);
+        if let Some(h) = inner.hold.as_mut()
+            && h.kind != HoldKind::SettingsUnreadable
+        {
+            if !settled {
+                h.kind = HoldKind::FilterFailed;
+            } else if h.kind == HoldKind::Launching {
+                h.kind = HoldKind::NotListed;
+            }
+        }
+    }
+
+    /// Whether the last refresh settled, if one ran.
+    pub fn last_refresh_settled(&self) -> Option<bool> {
+        self.lock().last_refresh_settled
+    }
+
+    /// Hold capture while the settings file can't be read, or end that hold.
+    pub fn set_settings_unreadable(&self, unreadable: bool) {
+        let mut inner = self.lock();
+        inner.settings_unreadable = unreadable;
+        if unreadable {
+            let since_ms = inner.hold.as_ref().map_or_else(unix_ms, |h| h.since_ms);
+            inner.hold = Some(Hold {
+                kind: HoldKind::SettingsUnreadable,
+                bundle_id: None,
+                since_ms,
+            });
+            self.start_held_displays(&mut inner);
+        } else if inner
+            .hold
+            .as_ref()
+            .is_some_and(|h| h.kind == HoldKind::SettingsUnreadable)
+        {
+            inner.hold = None;
+        }
+    }
+
+    /// The stream-failure budget held capture and retired every stream. Clear
+    /// any exclusion hold but `SettingsUnreadable`.
+    pub fn on_budget_hold(&self) {
+        let cleared = Self::clear_hold(&mut self.lock());
+        if cleared {
+            self.stop_holding();
+        }
+    }
+
+    /// The 2 s recheck: with the current windows and coverage, and no frame
+    /// time, clear a hold that nothing on screen still needs.
+    fn recheck(&self, snapshot: &Snapshot) {
+        let Some(owners) = &snapshot.owners else {
+            return;
+        };
+        let cleared = {
+            let mut inner = self.lock();
+            let safe =
+                judge_owners(HostNs::MAX, owners, &inner.excluded, &inner.book).0 == Verdict::Safe;
+            safe && Self::clear_hold(&mut inner)
+        };
+        if cleared {
+            self.stop_holding();
+        }
+    }
+
+    #[cfg(test)]
+    fn held_displays(&self) -> Vec<u32> {
+        self.lock().held_displays.keys().copied().collect()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Replace the list. A hold for an app no longer on it clears.
     pub fn set_excluded(&self, ids: impl IntoIterator<Item = String>) {
-        self.lock().excluded = ids.into_iter().collect();
+        let mut inner = self.lock();
+        inner.excluded = ids.into_iter().collect();
+        let removed = inner
+            .hold
+            .as_ref()
+            .and_then(|h| h.bundle_id.as_ref())
+            .is_some_and(|b| !inner.excluded.contains(b));
+        if removed && Self::clear_hold(&mut inner) {
+            drop(inner);
+            self.stop_holding();
+        }
     }
 
     pub fn excluded(&self) -> Vec<String> {
@@ -772,6 +1049,7 @@ impl ExclusionState {
         for id in ids {
             inner.book.retire(*id);
         }
+        inner.held_displays.clear();
     }
 
     #[cfg(test)]
@@ -789,6 +1067,35 @@ fn unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Starts a checker thread.
+type SpawnChecker = Box<dyn Fn(Weak<ExclusionState>) -> std::io::Result<()> + Send + Sync>;
+
+const SPAWN_BACKOFF_FIRST: Duration = Duration::from_secs(1);
+const SPAWN_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+struct Spawner {
+    started: bool,
+    next_try: Option<Instant>,
+    backoff: Duration,
+}
+
+impl Default for Spawner {
+    fn default() -> Self {
+        Self {
+            started: false,
+            next_try: None,
+            backoff: SPAWN_BACKOFF_FIRST,
+        }
+    }
+}
+
+fn spawn_checker(state: Weak<ExclusionState>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("exclusion-checker".into())
+        .spawn(move || run_checker(state))
+        .map(|_| ())
 }
 
 /// The checker thread. It keeps only a `Weak` between loop passes. Once every
@@ -838,11 +1145,16 @@ fn run_checker(state: Weak<ExclusionState>) {
                 owners
             })
         });
+        let snapshot = Arc::new(Snapshot { read_at, owners });
         let mut check = state.check_lock();
-        check.latest = Some(Arc::new(Snapshot { read_at, owners }));
+        check.latest = Some(Arc::clone(&snapshot));
         check.last_read = Some(Instant::now());
+        let holding = check.holding;
         drop(check);
         state.fresh.notify_all();
+        if holding {
+            state.recheck(&snapshot);
+        }
     }
 }
 
@@ -870,13 +1182,16 @@ pub(crate) fn start_steps(displays: usize) -> Vec<StartStep> {
 /// dropping the run retires all of them, including the one whose start failed.
 pub(crate) struct StartRun<'s> {
     state: &'s ExclusionState,
+    run: u64,
     registered: Vec<StreamId>,
 }
 
 impl<'s> StartRun<'s> {
-    pub(crate) fn new(state: &'s ExclusionState) -> Self {
+    /// The streams of capture run `run`.
+    pub(crate) fn new(state: &'s ExclusionState, run: u64) -> Self {
         Self {
             state,
+            run,
             registered: Vec::new(),
         }
     }
@@ -907,8 +1222,12 @@ impl<'s> StartRun<'s> {
         };
         let mut inner = self.state.lock();
         for (s, display_id) in streams {
-            inner.book.add_stream(*s, *display_id, set.clone(), at);
+            inner
+                .book
+                .add_stream(*s, *display_id, self.run, set.clone(), at);
         }
+        // A hold that began before these streams started covers them too.
+        self.state.start_held_displays(&mut inner);
         true
     }
 
@@ -1172,7 +1491,7 @@ mod tests {
 
     fn started(ids: &[i32]) -> CoverageBook {
         let mut book = CoverageBook::default();
-        book.add_stream(S, 7, set(ids), 1_000);
+        book.add_stream(S, 7, 0, set(ids), 1_000);
         book
     }
 
@@ -1357,8 +1676,8 @@ mod tests {
     #[test]
     fn pending_since_reports_the_oldest_submit() {
         let mut book = CoverageBook::default();
-        book.add_stream(1, 10, set(&[]), 0);
-        book.add_stream(2, 20, set(&[]), 0);
+        book.add_stream(1, 10, 0, set(&[]), 0);
+        book.add_stream(2, 20, 0, set(&[]), 0);
         let early = Instant::now();
         let late = early + std::time::Duration::from_secs(5);
         book.set_target(2, set(&[1]));
@@ -1549,7 +1868,7 @@ mod tests {
     fn every_stream_is_covered_from_one_time() {
         let state = state_with(&["com.foo"]);
         let set = BTreeSet::from([ident(10)]);
-        let mut run = StartRun::new(&state);
+        let mut run = StartRun::new(&state, 0);
         let a = run.register();
         let b = run.register();
         assert!(run.record_at(&[(a, 1), (b, 2)], &set, Some(1_000)));
@@ -1577,7 +1896,7 @@ mod tests {
         let state = ExclusionState::new(Arc::new(sys));
         state.set_excluded(["com.foo".to_string()]);
         let targets = state.target_for(&[20], &[10, 12]);
-        let mut run = StartRun::new(&state);
+        let mut run = StartRun::new(&state, 0);
         let s = run.register();
         assert!(run.record(&[(s, 1)], &targets.set));
         for p in [ident(10), ident(20)] {
@@ -1593,7 +1912,7 @@ mod tests {
     fn a_failed_start_retires_every_registered_stream() {
         let state = state_with(&["com.foo"]);
         let set = BTreeSet::from([ident(10)]);
-        let mut run = StartRun::new(&state);
+        let mut run = StartRun::new(&state, 0);
         let first = run.register();
         let second = run.register();
         assert!(run.record(&[(first, 1), (second, 2)], &set));
@@ -1608,11 +1927,11 @@ mod tests {
     fn a_retry_after_a_failed_start_gates_only_live_streams() {
         let state = state_with(&["com.foo"]);
         let set = BTreeSet::from([ident(10)]);
-        let mut failed = StartRun::new(&state);
+        let mut failed = StartRun::new(&state, 0);
         let dead = failed.register();
         assert!(failed.record(&[(dead, 1)], &set));
         failed.abort();
-        let mut retry = StartRun::new(&state);
+        let mut retry = StartRun::new(&state, 0);
         let live = retry.register();
         assert!(retry.record(&[(live, 1)], &set));
         retry.finish();
@@ -1635,7 +1954,7 @@ mod tests {
     #[test]
     fn a_start_with_no_clock_records_no_coverage() {
         let state = state_with(&["com.foo"]);
-        let run = &mut StartRun::new(&state);
+        let run = &mut StartRun::new(&state, 0);
         let s = run.register();
         assert!(!run.record_at(&[(s, 1)], &BTreeSet::from([ident(10)]), None));
         assert_eq!(state.covered_from(s, ident(10)), None);
@@ -1646,7 +1965,7 @@ mod tests {
     fn dropping_an_unfinished_start_retires_its_streams() {
         let state = state_with(&["com.foo"]);
         {
-            let mut run = StartRun::new(&state);
+            let mut run = StartRun::new(&state, 0);
             let s = run.register();
             assert!(run.record(&[(s, 1)], &BTreeSet::from([ident(10)])));
         }
@@ -1849,7 +2168,7 @@ mod tests {
     /// One stream that covers Foo from `SETTLE` after a completion at 1 s.
     fn book_covering_foo_after_completion() -> CoverageBook {
         let mut book = CoverageBook::default();
-        book.add_stream(1, 1, BTreeSet::new(), 0);
+        book.add_stream(1, 1, 0, BTreeSet::new(), 0);
         book.set_target(1, BTreeSet::from([ident(10)]));
         let (generation, _) = book.submit(1, Instant::now()).unwrap();
         book.complete(1, generation, 1_000_000_000);
@@ -1861,7 +2180,7 @@ mod tests {
     #[test]
     fn a_frame_with_no_excluded_window_is_safe() {
         let mut book = CoverageBook::default();
-        book.add_stream(1, 1, BTreeSet::new(), 0);
+        book.add_stream(1, 1, 0, BTreeSet::new(), 0);
         let s = snap(10 * MS, vec![bar(), (Some(ident(13)), BundleOf::NoApp)]);
         assert_eq!(verdict(5 * MS, Some(&s), &listed(), &book), Verdict::Safe);
     }
@@ -1893,7 +2212,7 @@ mod tests {
     #[test]
     fn a_superseded_completion_never_passes_a_frame() {
         let mut book = CoverageBook::default();
-        book.add_stream(1, 1, BTreeSet::new(), 0);
+        book.add_stream(1, 1, 0, BTreeSet::new(), 0);
         book.set_target(1, BTreeSet::from([ident(10)]));
         let (old, _) = book.submit(1, Instant::now()).unwrap();
         book.fail(1, old);
@@ -1907,7 +2226,7 @@ mod tests {
     #[test]
     fn an_uncovered_excluded_window_drops_the_frame() {
         let mut book = CoverageBook::default();
-        book.add_stream(1, 1, BTreeSet::new(), 0);
+        book.add_stream(1, 1, 0, BTreeSet::new(), 0);
         let s = snap(10 * MS, vec![bar(), foo()]);
         assert_eq!(verdict(5 * MS, Some(&s), &listed(), &book), launching());
     }
@@ -1915,7 +2234,7 @@ mod tests {
     #[test]
     fn a_window_covered_after_the_frame_drops_it() {
         let mut book = CoverageBook::default();
-        book.add_stream(1, 1, BTreeSet::from([ident(10)]), 50 * MS);
+        book.add_stream(1, 1, 0, BTreeSet::from([ident(10)]), 50 * MS);
         let s = snap(60 * MS, vec![foo()]);
         assert_eq!(verdict(40 * MS, Some(&s), &listed(), &book), launching());
         assert_eq!(verdict(50 * MS, Some(&s), &listed(), &book), Verdict::Safe);
@@ -1924,8 +2243,8 @@ mod tests {
     #[test]
     fn a_window_covered_on_one_stream_only_drops_every_display() {
         let mut book = CoverageBook::default();
-        book.add_stream(1, 1, BTreeSet::from([ident(10)]), 0);
-        book.add_stream(2, 2, BTreeSet::new(), 0);
+        book.add_stream(1, 1, 0, BTreeSet::from([ident(10)]), 0);
+        book.add_stream(2, 2, 0, BTreeSet::new(), 0);
         let s = snap(10 * MS, vec![foo()]);
         assert_eq!(verdict(5 * MS, Some(&s), &listed(), &book), launching());
     }
@@ -1933,7 +2252,7 @@ mod tests {
     #[test]
     fn a_lookup_failed_owner_drops_the_frame() {
         let mut book = CoverageBook::default();
-        book.add_stream(1, 1, BTreeSet::new(), 0);
+        book.add_stream(1, 1, 0, BTreeSet::new(), 0);
         let failed = Verdict::Drop {
             kind: HoldKind::LookupFailed,
             bundle_id: None,
@@ -1963,7 +2282,7 @@ mod tests {
     #[test]
     fn a_snapshot_read_before_the_frame_drops_it_as_check_slow() {
         let mut book = CoverageBook::default();
-        book.add_stream(1, 1, BTreeSet::new(), 0);
+        book.add_stream(1, 1, 0, BTreeSet::new(), 0);
         let s = snap(5 * MS, vec![bar()]);
         assert_eq!(verdict(5 * MS, Some(&s), &listed(), &book), check_slow());
     }
@@ -1982,7 +2301,7 @@ mod tests {
     /// any frame the test stamps.
     fn gated(delay_ms: u64) -> (Arc<ExclusionState>, Arc<FakeSys>, StreamId) {
         let (state, sys) = checking(delay_ms);
-        let mut run = StartRun::new(&state);
+        let mut run = StartRun::new(&state, 0);
         let s = run.register();
         assert!(run.record(&[(s, 1)], &BTreeSet::new()));
         run.finish();
@@ -2074,7 +2393,7 @@ mod tests {
     #[test]
     fn a_completion_without_a_clock_read_fails_the_update() {
         let (state, _sys) = checking(0);
-        let mut run = StartRun::new(&state);
+        let mut run = StartRun::new(&state, 0);
         let s = run.register();
         assert!(run.record(&[(s, 1)], &BTreeSet::from([ident(10)])));
         run.finish();
@@ -2089,8 +2408,8 @@ mod tests {
     #[test]
     fn plan_refresh_submits_each_stream_whose_filter_differs() {
         let mut book = CoverageBook::default();
-        book.add_stream(1, 1, BTreeSet::from([ident(10)]), 0);
-        book.add_stream(2, 2, BTreeSet::new(), 0);
+        book.add_stream(1, 1, 0, BTreeSet::from([ident(10)]), 0);
+        book.add_stream(2, 2, 0, BTreeSet::new(), 0);
         let plan = plan_refresh(&mut book, &BTreeSet::from([ident(10)]), Instant::now());
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].0, 2);
@@ -2112,7 +2431,7 @@ mod tests {
     #[test]
     fn a_restart_after_a_stuck_update_recovers_coverage() {
         let (state, _sys) = checking(0);
-        let mut run = StartRun::new(&state);
+        let mut run = StartRun::new(&state, 0);
         let old = run.register();
         assert!(run.record(&[(old, 1)], &BTreeSet::new()));
         run.finish();
@@ -2123,7 +2442,7 @@ mod tests {
         // The stall path stops the engine, which retires its streams, and the
         // restart records the new filter at start.
         state.retire_all(&[old]);
-        let mut run = StartRun::new(&state);
+        let mut run = StartRun::new(&state, 0);
         let new = run.register();
         assert!(run.record(&[(new, 1)], &target));
         run.finish();
@@ -2186,7 +2505,7 @@ mod tests {
     #[test]
     fn a_failed_update_keeps_its_error_for_the_log() {
         let (state, _sys) = checking(0);
-        let mut run = StartRun::new(&state);
+        let mut run = StartRun::new(&state, 0);
         let s = run.register();
         assert!(run.record(&[(s, 1)], &BTreeSet::new()));
         run.finish();
@@ -2202,5 +2521,336 @@ mod tests {
         let state = state_with(&[]);
         assert!(state.target_for(&[99], &[]).ui_unresolved);
         assert!(!state.target_for(&[20], &[]).ui_unresolved);
+    }
+
+    type Events = tokio::sync::mpsc::UnboundedReceiver<HoldEvent>;
+
+    /// A state listing Foo, with Foo (pid 10) on screen, that reports holds
+    /// and rechecks every 20 ms.
+    fn held() -> (Arc<ExclusionState>, Arc<FakeSys>, Events) {
+        let sys = Arc::new(apps_sys());
+        *sys.owners.lock().unwrap() = vec![10];
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = ExclusionState {
+            recheck: Duration::from_millis(20),
+            ..ExclusionState::new(sys.clone()).with_hold_events(tx)
+        };
+        let state = Arc::new(state);
+        state.set_excluded(["com.foo".to_string()]);
+        (state, sys, rx)
+    }
+
+    /// A stream on `display` for capture run `run`, covering nothing.
+    fn stream_on(state: &ExclusionState, display: u32, run: u64) -> StreamId {
+        let mut r = StartRun::new(state, run);
+        let s = r.register();
+        assert!(r.record(&[(s, display)], &BTreeSet::new()));
+        r.finish();
+        s
+    }
+
+    /// (display, started, run) for each event so far.
+    fn got(rx: &mut Events) -> Vec<(u32, bool, u64)> {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            out.extend([(e.display_id, e.started, e.run)]);
+        }
+        out
+    }
+
+    fn kind(state: &ExclusionState) -> Option<HoldKind> {
+        state.hold().map(|h| h.kind)
+    }
+
+    fn wait_for(cond: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cond() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    #[test]
+    fn the_first_dropped_frame_starts_a_hold_on_every_running_display() {
+        let (state, _sys, mut rx) = held();
+        let a = stream_on(&state, 1, 3);
+        stream_on(&state, 2, 3);
+        assert_eq!(state.check_frame(a, 1, host_now()), launching());
+        assert_eq!(got(&mut rx), vec![(1, true, 3), (2, true, 3)]);
+        state.check_frame(a, 1, host_now());
+        assert!(got(&mut rx).is_empty(), "one start per display");
+    }
+
+    #[test]
+    fn a_hold_set_before_streams_start_ends_their_spans_when_they_start() {
+        let (state, _sys, mut rx) = held();
+        state.set_settings_unreadable(true);
+        assert!(got(&mut rx).is_empty());
+        stream_on(&state, 1, 4);
+        assert_eq!(got(&mut rx), vec![(1, true, 4)]);
+    }
+
+    #[test]
+    fn a_hold_that_survives_a_stream_restart_ends_the_new_spans() {
+        let (state, _sys, mut rx) = held();
+        let old = stream_on(&state, 1, 3);
+        state.check_frame(old, 1, host_now());
+        assert_eq!(got(&mut rx), vec![(1, true, 3)]);
+        state.retire_all(&[old]);
+        stream_on(&state, 1, 4);
+        assert_eq!(got(&mut rx), vec![(1, true, 4)]);
+    }
+
+    #[test]
+    fn the_next_accepted_frame_ends_that_display_hold() {
+        let (state, sys, mut rx) = held();
+        let a = stream_on(&state, 1, 3);
+        let b = stream_on(&state, 2, 3);
+        state.check_frame(a, 1, host_now());
+        got(&mut rx);
+        sys.owners.lock().unwrap().clear();
+        assert_eq!(state.check_frame(a, 1, host_now()), Verdict::Safe);
+        assert_eq!(got(&mut rx), vec![(1, false, 3)]);
+        assert_eq!(state.held_displays(), vec![2]);
+        assert_eq!(state.check_frame(b, 2, host_now()), Verdict::Safe);
+        assert_eq!(got(&mut rx), vec![(2, false, 3)]);
+    }
+
+    #[test]
+    fn a_short_hold_sends_both_events() {
+        let (state, sys, mut rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        sys.owners.lock().unwrap().clear();
+        state.check_frame(a, 1, host_now());
+        assert_eq!(got(&mut rx), vec![(1, true, 3), (1, false, 3)]);
+    }
+
+    #[test]
+    fn a_refresh_that_changes_nothing_turns_launching_into_not_listed() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        assert_eq!(kind(&state), Some(HoldKind::Launching));
+        state.after_refresh(true);
+        assert_eq!(kind(&state), Some(HoldKind::NotListed));
+    }
+
+    #[test]
+    fn an_unsettled_stream_turns_the_hold_into_filter_failed() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        state.after_refresh(false);
+        assert_eq!(kind(&state), Some(HoldKind::FilterFailed));
+    }
+
+    #[test]
+    fn the_recheck_clears_a_hold_with_no_frame() {
+        let (state, sys, mut rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        got(&mut rx);
+        sys.owners.lock().unwrap().clear();
+        assert!(wait_for(|| state.hold().is_none()));
+        assert!(got(&mut rx).is_empty(), "the span reopens only at a frame");
+        assert_eq!(state.held_displays(), vec![1]);
+    }
+
+    #[test]
+    fn the_recheck_compares_current_windows_with_current_coverage() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(kind(&state), Some(HoldKind::Launching), "still uncovered");
+        let plan = state.plan_refresh(&BTreeSet::from([ident(10)]), Instant::now());
+        let (stream, generation, _) = plan[0].clone();
+        state.finish_update(stream, generation, None, host_now());
+        assert!(wait_for(|| state.hold().is_none()));
+    }
+
+    #[test]
+    fn removing_the_app_clears_its_hold() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        state.set_excluded(["com.bar".to_string()]);
+        assert_eq!(state.hold(), None);
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_holds_capture() {
+        let (state, _sys, mut rx) = held();
+        stream_on(&state, 1, 3);
+        state.set_settings_unreadable(true);
+        assert_eq!(kind(&state), Some(HoldKind::SettingsUnreadable));
+        assert_eq!(got(&mut rx), vec![(1, true, 3)]);
+    }
+
+    #[test]
+    fn check_frame_drops_while_settings_unreadable() {
+        let (state, sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.set_excluded(Vec::new());
+        state.set_settings_unreadable(true);
+        let unreadable = Verdict::Drop {
+            kind: HoldKind::SettingsUnreadable,
+            bundle_id: None,
+        };
+        assert_eq!(state.check_frame(a, 1, host_now()), unreadable);
+        assert_eq!(state.check_frame(a, 1, None), unreadable);
+        assert_eq!(sys.reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_empty_list_passes_frames_again_once_the_settings_read() {
+        let (state, _sys, mut rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.set_excluded(Vec::new());
+        state.set_settings_unreadable(true);
+        state.check_frame(a, 1, host_now());
+        state.set_settings_unreadable(false);
+        assert_eq!(state.hold(), None);
+        assert_eq!(state.check_frame(a, 1, host_now()), Verdict::Safe);
+        assert_eq!(got(&mut rx), vec![(1, true, 3), (1, false, 3)]);
+    }
+
+    #[test]
+    fn a_check_slow_drop_during_a_launching_hold_changes_its_kind() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        state.check_frame(a, 1, None);
+        assert_eq!(kind(&state), Some(HoldKind::CheckSlow));
+    }
+
+    #[test]
+    fn a_new_blocking_app_replaces_the_hold_bundle_id() {
+        let (state, sys, _rx) = held();
+        state.set_excluded(["com.foo".to_string(), "com.bar".to_string()]);
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        *sys.owners.lock().unwrap() = vec![12];
+        state.check_frame(a, 1, host_now());
+        assert_eq!(state.hold().unwrap().bundle_id.as_deref(), Some("com.bar"));
+    }
+
+    #[test]
+    fn a_launching_drop_keeps_not_listed_and_filter_failed() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        state.after_refresh(true);
+        state.check_frame(a, 1, host_now());
+        assert_eq!(kind(&state), Some(HoldKind::NotListed));
+        state.after_refresh(false);
+        state.check_frame(a, 1, host_now());
+        assert_eq!(kind(&state), Some(HoldKind::FilterFailed));
+    }
+
+    #[test]
+    fn no_drop_replaces_settings_unreadable() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.set_settings_unreadable(true);
+        state.check_frame(a, 1, None);
+        state.after_refresh(false);
+        state.on_budget_hold();
+        assert_eq!(kind(&state), Some(HoldKind::SettingsUnreadable));
+    }
+
+    #[test]
+    fn a_hold_keeps_its_since_ms_when_its_kind_changes() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        let since = state.hold().unwrap().since_ms;
+        std::thread::sleep(Duration::from_millis(5));
+        state.after_refresh(false);
+        state.check_frame(a, 1, None);
+        state.set_settings_unreadable(true);
+        assert_eq!(state.hold().unwrap().since_ms, since);
+    }
+
+    #[test]
+    fn hold_events_carry_the_capture_run() {
+        let (state, _sys, mut rx) = held();
+        let a = stream_on(&state, 5, 9);
+        state.check_frame(a, 5, host_now());
+        let event = rx.try_recv().unwrap();
+        assert_eq!((event.run, event.display_id, event.started), (9, 5, true));
+        assert!(event.wall_ms > 0);
+    }
+
+    #[test]
+    fn hold_snapshot_reports_kind_bundle_and_since() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        let before = unix_ms();
+        state.check_frame(a, 1, host_now());
+        let hold = state.hold().unwrap();
+        assert_eq!(hold.kind, HoldKind::Launching);
+        assert_eq!(hold.bundle_id.as_deref(), Some("com.foo"));
+        assert!(hold.since_ms >= before && hold.since_ms <= unix_ms());
+    }
+
+    #[test]
+    fn retiring_streams_clears_held_displays() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        assert_eq!(state.held_displays(), vec![1]);
+        state.retire_all(&[a]);
+        assert!(state.held_displays().is_empty());
+    }
+
+    #[test]
+    fn a_budget_hold_clears_the_exclusion_hold_but_not_settings_unreadable() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        state.on_budget_hold();
+        assert_eq!(state.hold(), None);
+        state.set_settings_unreadable(true);
+        state.on_budget_hold();
+        assert_eq!(kind(&state), Some(HoldKind::SettingsUnreadable));
+    }
+
+    #[test]
+    fn a_checker_that_failed_to_spawn_is_retried_with_backoff() {
+        let sys = Arc::new(apps_sys());
+        *sys.owners.lock().unwrap() = vec![12];
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&tries);
+        let state = Arc::new(ExclusionState::new(sys).with_spawn(Box::new(move |w| {
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(std::io::Error::other("no threads"))
+            } else {
+                spawn_checker(w)
+            }
+        })));
+        state.set_excluded(["com.foo".to_string()]);
+        let a = stream_on(&state, 1, 3);
+        assert_eq!(state.check_frame(a, 1, host_now()), check_slow());
+        assert_eq!(kind(&state), Some(HoldKind::CheckSlow));
+        let began = Instant::now();
+        assert_eq!(state.check_frame(a, 1, host_now()), check_slow());
+        assert!(
+            began.elapsed() < Duration::from_millis(20),
+            "no wait while down"
+        );
+        assert_eq!(
+            tries.load(Ordering::SeqCst),
+            1,
+            "no retry before the backoff"
+        );
+        std::thread::sleep(SPAWN_BACKOFF_FIRST + Duration::from_millis(50));
+        assert_eq!(state.check_frame(a, 1, host_now()), Verdict::Safe);
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
+        assert_eq!(state.hold(), None);
     }
 }

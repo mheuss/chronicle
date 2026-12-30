@@ -1158,6 +1158,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     .with_span_updates(span_tx)
     .with_lock_reader(Box::new(session_lock::read))
     .with_phase_mirror(Arc::clone(&capture_phase_mirror));
+    // Before the first start, so its filters leave out the listed apps.
+    let mut excluded_loaded = load_excluded_apps(storage.base_dir(), &supervisor.exclusion());
 
     if initial_capture_paused {
         log::info!("Capture is paused (persisted setting); skipping runtime start");
@@ -1353,7 +1355,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // from this loop — `write_mic_setting` here, `write_capture_paused` via
     // `mark_user_paused` in the capture arm and, for a -3817 stop, via
     // `on_stream_failed` in the stop arm, `write_whisper_model` via
-    // `handle_provision_event`, and `write_mic_setting(false)` inside the mic
+    // `handle_provision_event`, `seed_excluded_apps` via `load_excluded_apps`
+    // in the stall arm (and once before this loop starts, while nothing else
+    // writes), and `write_mic_setting(false)` inside the mic
     // gate (`mic_gate::apply_mic_intent`), which this arm, the supervisor's
     // `start()`, and `mic_gate::reapply_mic_gate` all reach. They share one
     // fixed temp path (`settings.tmp`), so one-at-a-time processing is the
@@ -1747,6 +1751,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 #[cfg(debug_assertions)]
                 if fault_hook::take(fault_hook::HANG_ARM) {
                     std::future::pending::<()>().await;
+                }
+                if !excluded_loaded {
+                    excluded_loaded = load_excluded_apps(storage.base_dir(), &exclusion);
+                    if excluded_loaded {
+                        supervisor.on_exclusion_list_change(tokio::time::Instant::now());
+                    }
                 }
                 let now = Instant::now();
                 match supervisor.check_stall(now) {
@@ -2220,6 +2230,54 @@ fn after_drain(loop_exit: Option<u8>, shutdown_failed: bool) -> Result<u8> {
         anyhow::bail!("shutdown completed with task failures (see log)");
     }
     Ok(0)
+}
+
+/// Read failures of the excluded list. Retried on each stall tick.
+static EXCLUDED_LOAD_LOG: limited_log::LimitedLog = limited_log::LimitedLog::new(module_path!());
+
+/// Reads the excluded list and seeds the defaults. On success the gate gets
+/// the list and any settings hold ends. Until both the read and the seed's
+/// write succeed, capture stays held as `settings_unreadable`. Returns
+/// whether they did.
+#[expect(
+    clippy::disallowed_macros,
+    reason = "the count of invalid stored ids, once when the list loads"
+)]
+fn load_excluded_apps(
+    base_dir: &std::path::Path,
+    exclusion: &chronicle_capture::exclusion::ExclusionState,
+) -> bool {
+    let dropped = match settings::read_excluded_apps(base_dir) {
+        Ok(settings::ExcludedRead::Read { dropped, .. }) => dropped,
+        Ok(settings::ExcludedRead::FirstRun) => 0,
+        Err(e) => {
+            exclusion.set_settings_unreadable(true);
+            EXCLUDED_LOAD_LOG.failed(
+                log::Level::Warn,
+                format_args!("excluded app list unreadable, capture held: {}", e.kind()),
+            );
+            return false;
+        }
+    };
+    match settings::seed_excluded_apps(base_dir) {
+        Ok(list) => {
+            if dropped > 0 {
+                log::warn!("excluded app list: ignored {dropped} invalid stored ids");
+            }
+            exclusion.set_excluded(list);
+            exclusion.set_settings_unreadable(false);
+            EXCLUDED_LOAD_LOG.recovered(format_args!("excluded app list read"));
+            true
+        }
+        Err(e) => {
+            exclusion.set_settings_unreadable(true);
+            EXCLUDED_LOAD_LOG.failed(
+                log::Level::Warn,
+                format_args!("excluded app list not saved, capture held: {}", e.kind()),
+            );
+            false
+        }
+    }
 }
 
 /// Sleeps until `at`, or forever when there is none.
@@ -2989,6 +3047,65 @@ mod tests {
         log::Metadata::builder().level(level).target(target).build()
     }
     use super::*;
+
+    fn settings_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn gate() -> chronicle_capture::exclusion::ExclusionState {
+        chronicle_capture::exclusion::ExclusionState::new(Arc::new(
+            chronicle_capture::windows::MacWindows,
+        ))
+    }
+
+    fn held_kind(
+        state: &chronicle_capture::exclusion::ExclusionState,
+    ) -> Option<chronicle_capture::exclusion::HoldKind> {
+        state.hold().map(|h| h.kind)
+    }
+
+    #[test]
+    fn settings_recovery_seeds_sets_the_list_and_clears_the_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings");
+        std::fs::write(&file, "capture_paused=false\n").unwrap();
+        settings_mode(&file, 0o000);
+        let state = gate();
+        assert!(!load_excluded_apps(dir.path(), &state));
+        assert_eq!(
+            held_kind(&state),
+            Some(chronicle_capture::exclusion::HoldKind::SettingsUnreadable)
+        );
+        assert!(state.excluded().is_empty());
+        settings_mode(&file, 0o600);
+        assert!(load_excluded_apps(dir.path(), &state));
+        assert_eq!(held_kind(&state), None);
+        let mut defaults: Vec<String> = settings::DEFAULT_EXCLUDED_APPS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        defaults.sort();
+        assert_eq!(state.excluded(), defaults);
+    }
+
+    #[test]
+    fn a_failed_seed_write_keeps_the_hold_until_read_and_seed_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings"), "capture_paused=false\n").unwrap();
+        settings_mode(dir.path(), 0o500);
+        let state = gate();
+        let loaded = load_excluded_apps(dir.path(), &state);
+        settings_mode(dir.path(), 0o700);
+        assert!(!loaded, "the seed can't write into a read-only folder");
+        assert_eq!(
+            held_kind(&state),
+            Some(chronicle_capture::exclusion::HoldKind::SettingsUnreadable)
+        );
+        assert!(load_excluded_apps(dir.path(), &state));
+        assert_eq!(held_kind(&state), None);
+        assert!(!state.excluded().is_empty());
+    }
 
     #[tokio::test]
     async fn the_loop_takes_the_refresh_request_before_refreshing() {
