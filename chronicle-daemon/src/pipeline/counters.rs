@@ -30,7 +30,7 @@ pub struct PipelineCounters {
     /// apart from a real fault within one lifetime; compare across restarts.
     /// It counts serve events, not distinct rows. See CHR-34.
     pub media_absent: AtomicU64,
-    /// Decode plus whisper time per transcribed segment (CHR-73).
+    /// Decode plus whisper time, summed over transcribed segments (CHR-73).
     pub transcribe_speed: Arc<TranscribeSpeed>,
     pub logs: crate::pipeline::PipelineLogs,
 }
@@ -120,6 +120,7 @@ mod tests {
         assert_eq!(percent_of_audio(36_000, 30_000), Some(120));
         assert_eq!(percent_of_audio(0, 0), None);
         assert_eq!(percent_of_audio(5, 0), None);
+        assert_eq!(percent_of_audio(u64::MAX, 1), Some(u32::MAX));
     }
 
     #[test]
