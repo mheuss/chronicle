@@ -1,7 +1,11 @@
 //! Mapping processes to apps, for app exclusion.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
+
+use objc2_core_media::{CMClock, CMTimeFlags};
 
 /// A process, told apart from a later one that reuses its pid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -39,7 +43,6 @@ pub trait SystemWindows: Send + Sync {
 /// Bundle lookups by process. A failed lookup is not cached, so the next one
 /// asks again.
 #[derive(Default)]
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 pub(crate) struct BundleCache {
     by_process: HashMap<ProcessId, BundleOf>,
 }
@@ -109,7 +112,6 @@ struct FilterRecord {
 /// Per-stream filter records, following design section 2.4. It holds no locks
 /// and makes no system calls.
 #[derive(Debug, Default)]
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 pub(crate) struct CoverageBook {
     streams: BTreeMap<StreamId, FilterRecord>,
 }
@@ -239,12 +241,182 @@ impl CoverageBook {
             }),
         })
     }
+    /// Every stream id the book holds.
+    #[cfg(test)]
+    pub(crate) fn stream_ids(&self) -> Vec<StreamId> {
+        self.streams.keys().copied().collect()
+    }
+}
+
+/// The host clock now, in nanoseconds. Coverage times and frame times both use
+/// it (design section 1.3).
+pub(crate) fn host_now() -> HostNs {
+    // SAFETY: the host time clock is a process-wide singleton.
+    let t = unsafe { CMClock::host_time_clock().time() };
+    if !t.flags.contains(CMTimeFlags::Valid) || t.timescale <= 0 || t.value < 0 {
+        return 0;
+    }
+    (t.value as i128 * 1_000_000_000 / t.timescale as i128) as HostNs
+}
+
+/// What a stream's filter excludes: the indexes of listed apps among those
+/// passed, and the process identities of those apps and of ChronicleUI.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Targets {
+    pub listed: Vec<usize>,
+    pub set: BTreeSet<ProcessId>,
+}
+
+struct Inner {
+    excluded: BTreeSet<String>,
+    book: CoverageBook,
+}
+
+/// The excluded list and every stream's filter coverage, shared by the engine
+/// and the daemon.
+pub struct ExclusionState {
+    inner: Mutex<Inner>,
+    sys: Arc<dyn SystemWindows>,
+    next_stream: AtomicU64,
+}
+
+impl ExclusionState {
+    pub fn new(sys: Arc<dyn SystemWindows>) -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                excluded: BTreeSet::new(),
+                book: CoverageBook::default(),
+            }),
+            sys,
+            next_stream: AtomicU64::new(1),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn set_excluded(&self, ids: impl IntoIterator<Item = String>) {
+        self.lock().excluded = ids.into_iter().collect();
+    }
+
+    pub fn excluded(&self) -> Vec<String> {
+        self.lock().excluded.iter().cloned().collect()
+    }
+
+    /// The target set for running apps with pids `app_pids`, and ChronicleUI's
+    /// pids `ui_pids`. The lookups run before the lock is taken.
+    pub fn target_for(&self, ui_pids: &[i32], app_pids: &[i32]) -> Targets {
+        let excluded = self.lock().excluded.clone();
+        let mut targets = Targets::default();
+        if !excluded.is_empty() {
+            let mut cache = BundleCache::default();
+            for (i, pid) in app_pids.iter().enumerate() {
+                if let (Some(id), BundleOf::App(bundle)) = cache.lookup(&*self.sys, *pid)
+                    && excluded.contains(&bundle)
+                {
+                    targets.listed.push(i);
+                    targets.set.insert(id);
+                }
+            }
+        }
+        for pid in ui_pids {
+            if let Some(id) = self.sys.process_identity(*pid) {
+                targets.set.insert(id);
+            }
+        }
+        targets
+    }
+
+    pub(crate) fn retire_all(&self, ids: &[StreamId]) {
+        let mut inner = self.lock();
+        for id in ids {
+            inner.book.retire(*id);
+        }
+    }
+
+    #[cfg(test)]
+    fn covered_from(&self, s: StreamId, p: ProcessId) -> Option<HostNs> {
+        self.lock().book.covered_from(s, p)
+    }
+
+    #[cfg(test)]
+    fn settled(&self) -> bool {
+        self.lock().book.settled()
+    }
+
+    #[cfg(test)]
+    fn stream_ids(&self) -> Vec<StreamId> {
+        self.lock().book.stream_ids()
+    }
+}
+
+/// One step of starting a stream. Coverage is recorded before capture starts,
+/// so no frame of a new stream comes before its first filter's coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartStep {
+    Register(usize),
+    RecordCoverage(usize),
+    StartCapture(usize),
+}
+
+/// The steps to start `displays` streams, in order.
+pub(crate) fn start_steps(displays: usize) -> Vec<StartStep> {
+    (0..displays)
+        .flat_map(|i| {
+            [
+                StartStep::Register(i),
+                StartStep::RecordCoverage(i),
+                StartStep::StartCapture(i),
+            ]
+        })
+        .collect()
+}
+
+/// The streams one engine start registers. An abort retires all of them,
+/// including the one whose start failed.
+pub(crate) struct StartRun<'s> {
+    state: &'s ExclusionState,
+    registered: Vec<StreamId>,
+}
+
+impl<'s> StartRun<'s> {
+    pub(crate) fn new(state: &'s ExclusionState) -> Self {
+        Self {
+            state,
+            registered: Vec::new(),
+        }
+    }
+
+    /// A new stream id, never used before in this process.
+    pub(crate) fn register(&mut self) -> StreamId {
+        let id = self.state.next_stream.fetch_add(1, Ordering::Relaxed);
+        self.registered.push(id);
+        id
+    }
+
+    /// Record the first filter's coverage. Call it just before starting capture.
+    pub(crate) fn record(&self, s: StreamId, display_id: u32, set: BTreeSet<ProcessId>) {
+        self.state
+            .lock()
+            .book
+            .add_stream(s, display_id, set, host_now());
+    }
+
+    pub(crate) fn abort(self) {
+        self.state.retire_all(&self.registered);
+    }
+
+    pub(crate) fn finish(self) -> Vec<StreamId> {
+        self.registered
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::{HashMap, VecDeque};
+    use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -756,5 +928,121 @@ mod tests {
         let mut book = started(&[1]);
         book.streams.get_mut(&S).unwrap().applied = None;
         assert!(!book.invariant_holds());
+    }
+
+    /// A fake system with three apps: Foo (pid 10), Foo's helper (pid 11) and
+    /// Bar (pid 12), plus ChronicleUI (pid 20).
+    fn apps_sys() -> FakeSys {
+        let sys = FakeSys::default();
+        for (pid, path) in [
+            (10, "/Applications/Foo.app/Contents/MacOS/Foo"),
+            (
+                11,
+                "/Applications/Foo.app/Contents/Frameworks/H.app/Contents/MacOS/H",
+            ),
+            (12, "/Applications/Bar.app/Contents/MacOS/Bar"),
+            (20, "/Applications/Chronicle.app/Contents/MacOS/ChronicleUI"),
+        ] {
+            sys.starts.lock().unwrap().insert(pid, [5].into());
+            sys.paths.lock().unwrap().insert(pid, path.into());
+        }
+        for (app, id) in [
+            ("/Applications/Foo.app", "com.foo"),
+            ("/Applications/Bar.app", "com.bar"),
+            ("/Applications/Chronicle.app", "dev.heuss.chronicle.ui"),
+        ] {
+            sys.bundles
+                .lock()
+                .unwrap()
+                .insert(app.into(), [Some(id.to_string())].into());
+        }
+        sys
+    }
+
+    fn state_with(list: &[&str]) -> ExclusionState {
+        let state = ExclusionState::new(Arc::new(apps_sys()));
+        state.set_excluded(list.iter().map(|s| s.to_string()));
+        state
+    }
+
+    fn ident(n: i32) -> ProcessId {
+        ProcessId {
+            pid: n,
+            started_us: 5,
+        }
+    }
+
+    #[test]
+    fn target_set_holds_listed_apps_and_their_helpers() {
+        let state = state_with(&["com.foo"]);
+        let t = state.target_for(&[], &[10, 11, 12]);
+        assert_eq!(t.listed, vec![0, 1]);
+        assert_eq!(t.set, BTreeSet::from([ident(10), ident(11)]));
+    }
+
+    #[test]
+    fn target_set_holds_chronicle_ui_processes() {
+        let state = state_with(&[]);
+        let t = state.target_for(&[20], &[10, 12, 20]);
+        assert!(t.listed.is_empty());
+        assert_eq!(t.set, BTreeSet::from([ident(20)]));
+    }
+
+    #[test]
+    fn target_set_never_holds_unlisted_apps() {
+        let state = state_with(&["com.bar"]);
+        let t = state.target_for(&[], &[10, 11]);
+        assert!(t.listed.is_empty());
+        assert!(t.set.is_empty());
+    }
+
+    #[test]
+    fn start_steps_record_coverage_before_start_capture() {
+        assert_eq!(
+            start_steps(2),
+            vec![
+                StartStep::Register(0),
+                StartStep::RecordCoverage(0),
+                StartStep::StartCapture(0),
+                StartStep::Register(1),
+                StartStep::RecordCoverage(1),
+                StartStep::StartCapture(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_start_retires_every_registered_stream() {
+        let state = state_with(&["com.foo"]);
+        let set = BTreeSet::from([ident(10)]);
+        let mut run = StartRun::new(&state);
+        let first = run.register();
+        run.record(first, 1, set.clone());
+        let second = run.register();
+        run.record(second, 2, set.clone());
+        assert!(state.covered_from(second, ident(10)).is_some());
+        run.abort();
+        assert_eq!(state.covered_from(first, ident(10)), None);
+        assert_eq!(state.covered_from(second, ident(10)), None);
+        assert!(state.settled());
+    }
+
+    #[test]
+    fn a_retry_after_a_failed_start_gates_only_live_streams() {
+        let state = state_with(&["com.foo"]);
+        let set = BTreeSet::from([ident(10)]);
+        let mut failed = StartRun::new(&state);
+        let dead = failed.register();
+        failed.record(dead, 1, set.clone());
+        failed.abort();
+        let mut retry = StartRun::new(&state);
+        let live = retry.register();
+        retry.record(live, 1, set.clone());
+        let ids = retry.finish();
+        assert_eq!(ids, vec![live]);
+        assert_ne!(dead, live);
+        assert_eq!(state.stream_ids(), vec![live]);
+        state.retire_all(&ids);
+        assert!(state.stream_ids().is_empty());
     }
 }

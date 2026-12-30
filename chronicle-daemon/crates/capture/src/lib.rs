@@ -106,6 +106,9 @@ pub struct CaptureConfig<'a> {
     /// debug if it fails. The daemon sets it for the retries StartRetry makes
     /// after its backoff. Default: false
     pub quiet: bool,
+    /// The excluded list and every stream's filter coverage. `Default` builds
+    /// one with an empty list.
+    pub exclusion: Arc<exclusion::ExclusionState>,
 }
 
 /// Seconds between captured frames. Named so a caller that wants only the
@@ -127,6 +130,9 @@ impl<'a> Default for CaptureConfig<'a> {
             run: 0,
             stop_notices: None,
             quiet: false,
+            exclusion: Arc::new(exclusion::ExclusionState::new(Arc::new(
+                windows::MacWindows,
+            ))),
         }
     }
 }
@@ -140,6 +146,7 @@ impl fmt::Debug for CaptureConfig<'_> {
             .field("drop_counters", &self.drop_counters.snapshot())
             .field("run", &self.run)
             .field("stop_notices", &self.stop_notices.is_some())
+            .field("excluded", &self.exclusion.excluded().len())
             .finish()
     }
 }

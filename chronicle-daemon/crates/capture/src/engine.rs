@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use crate::delegate::StreamDelegate;
 use crate::deps::EngineDeps;
 use crate::error::{CaptureError, Result};
+use crate::exclusion::{ExclusionState, StartRun, StartStep, StreamId, start_steps};
 use crate::handler::CaptureOutputHandler;
 use crate::{CaptureConfig, CaptureStatus, CapturedFrame};
 
@@ -99,6 +100,9 @@ pub struct CaptureEngine<'a> {
     /// until the engine is dropped. Not read in the body — the field's
     /// only job is to keep the borrow alive.
     _audio_token: Option<chronicle_audio::AudioHandlerToken<'a>>,
+    exclusion: Arc<ExclusionState>,
+    /// Every stream this engine registered with `exclusion`, retired at stop.
+    stream_ids: Vec<StreamId>,
 }
 
 /// A start's progress lines. A loud start logs each line at once. A quiet start
@@ -192,7 +196,11 @@ impl<'a> CaptureEngine<'a> {
 
         let (sender, receiver) = mpsc::channel(config.channel_buffer_size);
 
-        let Shareable { displays, ui_apps } = (deps.enumerate_shareable)()?;
+        let Shareable {
+            displays,
+            ui_apps,
+            listed,
+        } = (deps.enumerate_shareable)()?;
         if displays.is_empty() {
             return Err(CaptureError::NoDisplays);
         }
@@ -234,175 +242,101 @@ impl<'a> CaptureEngine<'a> {
             first_display_id
         };
 
+        let ui_pids = sorted_pids(&ui_apps);
+        let app_pids: Vec<i32> = listed.iter().map(|a| unsafe { a.processID() }).collect();
+        let targets = config.exclusion.target_for(&ui_pids, &app_pids);
+        let filter_apps = filter_apps(&ui_apps, &listed, &targets.listed);
+
         let mut delegates: Vec<Retained<StreamDelegate>> = Vec::with_capacity(displays.len());
         let mut streams: Vec<Retained<SCStream>> = Vec::with_capacity(displays.len());
         let mut handlers: Vec<Retained<CaptureOutputHandler>> = Vec::with_capacity(displays.len());
         let mut started_display_ids: Vec<u32> = Vec::with_capacity(displays.len());
         let mut display_buffers: Vec<DisplayBuffers> = Vec::with_capacity(displays.len());
 
-        for display in &displays {
-            let display_id = unsafe { display.displayID() };
-            let width = unsafe { display.width() } as u32;
-            let height = unsafe { display.height() } as u32;
-
-            // TODO: Detect actual retina scale factor per display. External
-            // non-retina monitors (common with Mac mini/Studio/Pro) use 1.0x.
-            // The screencapturekit wrapper used SCShareableContentInfo::for_filter
-            // for this. We need an objc2 equivalent or a CoreGraphics query
-            // (CGDisplayScreenSize + pixel dimensions). For now, default to 2.0
-            // which is correct for built-in Apple Silicon displays.
-            let scale_factor = 2.0;
-            let is_primary = display_id == primary_display_id;
-
-            // Build the content filter and stream configuration.
-            let (filter, stream_config) = autoreleasepool(|_| {
-                let filter = content_filter(display, &ui_apps);
-
-                let sc_config = unsafe { SCStreamConfiguration::new() };
-                unsafe {
-                    sc_config.setWidth(width as usize);
-                    sc_config.setHeight(height as usize);
-                    sc_config.setShowsCursor(true);
-                    sc_config.setMinimumFrameInterval(frame_interval);
-                    // BGRA = 'BGRA' as FourCC
-                    sc_config.setPixelFormat(u32::from_be_bytes(*b"BGRA"));
-                }
-
-                // Configure audio capture on the primary display.
-                if is_primary && let Some(ref audio) = config.audio {
-                    unsafe {
-                        sc_config.setCapturesAudio(true);
-                        sc_config.setSampleRate(audio.sample_rate as isize);
-                        sc_config.setChannelCount(audio.channel_count as isize);
-                        sc_config.setExcludesCurrentProcessAudio(true);
+        let mut run = StartRun::new(&config.exclusion);
+        let mut building: Option<Building> = None;
+        for step in start_steps(displays.len()) {
+            match step {
+                StartStep::Register(i) => {
+                    let stream_id = run.register();
+                    match build_stream(
+                        &config,
+                        &displays[i],
+                        &filter_apps,
+                        &sender,
+                        primary_display_id,
+                        frame_interval,
+                        &frames_captured,
+                        &frames_dropped,
+                        &state_atom,
+                        &mut start_log,
+                    ) {
+                        Ok(b) => building = Some(Building { stream_id, ..b }),
+                        Err(e) => {
+                            run.abort();
+                            return Err(rollback_started(
+                                &streams,
+                                &started_display_ids,
+                                |s: &Retained<SCStream>| (deps.stop_stream)(s),
+                                e,
+                            ));
+                        }
                     }
                 }
-
-                (filter, sc_config)
-            });
-
-            // Create the handler wired to our frame channel.
-            let buffers = Arc::new(AtomicU64::new(0));
-            let handler = CaptureOutputHandler::for_display(
-                &config,
-                sender.clone(),
-                display_id,
-                scale_factor,
-                Arc::clone(&frames_captured),
-                Arc::clone(&frames_dropped),
-                Arc::clone(&buffers),
-            );
-            let delegate = StreamDelegate::for_config(&config, display_id, &state_atom);
-
-            // Create the SCStream.
-            let stream = autoreleasepool(|_| unsafe {
-                SCStream::initWithFilter_configuration_delegate(
-                    SCStream::alloc(),
-                    &filter,
-                    &stream_config,
-                    delegate.as_deref().map(StreamDelegate::as_protocol_object),
-                )
-            });
-
-            // Register the output handler.
-            let queue =
-                DispatchQueue::new(&format!("com.chronicle.capture.display-{display_id}"), None);
-
-            if let Err(e) = autoreleasepool(|_| unsafe {
-                stream
-                    .addStreamOutput_type_sampleHandlerQueue_error(
-                        handler.as_protocol_object(),
-                        SCStreamOutputType::Screen,
-                        Some(&queue),
-                    )
-                    .map_err(|e| {
-                        CaptureError::ScreenCaptureKit(format!(
-                            "failed to add output handler for display {display_id}: {}",
-                            e.localizedDescription()
-                        ))
-                    })
-            }) {
-                return Err(rollback_started(
-                    &streams,
-                    &started_display_ids,
-                    |s: &Retained<SCStream>| (deps.stop_stream)(s),
-                    e,
-                ));
-            }
-
-            // Register audio handler on the primary display's stream.
-            if is_primary && let Some(ref audio) = config.audio {
-                // System audio — hard error. Core functionality.
-                let system_handler = audio.handler_clone();
-                if let Err(e) = autoreleasepool(|_| unsafe {
-                    stream
-                        .addStreamOutput_type_sampleHandlerQueue_error(
-                            &system_handler,
-                            SCStreamOutputType::Audio,
-                            Some(audio.queue()),
-                        )
-                        .map_err(|e| {
-                            CaptureError::ScreenCaptureKit(format!(
-                                "failed to register audio handler on primary display: {}",
-                                e.localizedDescription()
-                            ))
-                        })
-                }) {
-                    return Err(rollback_started(
-                        &streams,
-                        &started_display_ids,
-                        |s: &Retained<SCStream>| (deps.stop_stream)(s),
-                        e,
-                    ));
+                StartStep::RecordCoverage(_) => {
+                    let b = building.as_ref().expect("a stream is registered first");
+                    run.record(b.stream_id, b.display_id, targets.set.clone());
                 }
+                StartStep::StartCapture(_) => {
+                    let b = building.take().expect("a stream is registered first");
+                    let display_id = b.display_id;
+                    if let Err(start_err) = (deps.start_stream)(&b.stream) {
+                        run.abort();
+                        let (reason, unconfirmed) = match start_err {
+                            StartStreamError::Failed(m) => (m, false),
+                            StartStreamError::Unconfirmed(m) => (m, true),
+                        };
+                        let original = CaptureError::ScreenCaptureKit(format!(
+                            "failed to start capture on display {display_id}: {reason}"
+                        ));
+                        let err = rollback_started(
+                            &streams,
+                            &started_display_ids,
+                            |s: &Retained<SCStream>| (deps.stop_stream)(s),
+                            original,
+                        );
+                        return Err(if unconfirmed {
+                            log::error!("start on display {display_id} unconfirmed: {reason}");
+                            mark_unconfirmed(err, display_id, reason)
+                        } else {
+                            err
+                        });
+                    }
 
-                start_log.line(
-                    log::Level::Info,
-                    format!("Registered audio handler on primary display {display_id}"),
-                );
-            }
-
-            // Start capture.
-            if let Err(start_err) = (deps.start_stream)(&stream) {
-                let (reason, unconfirmed) = match start_err {
-                    StartStreamError::Failed(m) => (m, false),
-                    StartStreamError::Unconfirmed(m) => (m, true),
-                };
-                let original = CaptureError::ScreenCaptureKit(format!(
-                    "failed to start capture on display {display_id}: {reason}"
-                ));
-                let err = rollback_started(
-                    &streams,
-                    &started_display_ids,
-                    |s: &Retained<SCStream>| (deps.stop_stream)(s),
-                    original,
-                );
-                return Err(if unconfirmed {
-                    log::error!("start on display {display_id} unconfirmed: {reason}");
-                    mark_unconfirmed(err, display_id, reason)
-                } else {
-                    err
-                });
-            }
-
-            start_log.line(
-                log::Level::Info,
-                format!(
-                    "Started capture on display {display_id} ({width}x{height}, scale {scale_factor}{})",
-                    if is_primary { ", primary" } else { "" }
-                ),
-            );
-            streams.push(stream);
-            started_display_ids.push(display_id);
-            handlers.push(handler);
-            display_buffers.push(DisplayBuffers {
-                display_id,
-                count: buffers,
-            });
-            if let Some(delegate) = delegate {
-                delegates.push(delegate);
+                    start_log.line(
+                        log::Level::Info,
+                        format!(
+                            "Started capture on display {display_id} ({}x{}, scale {}{})",
+                            b.width,
+                            b.height,
+                            b.scale_factor,
+                            if b.is_primary { ", primary" } else { "" }
+                        ),
+                    );
+                    streams.push(b.stream);
+                    started_display_ids.push(display_id);
+                    handlers.push(b.handler);
+                    display_buffers.push(DisplayBuffers {
+                        display_id,
+                        count: b.buffers,
+                    });
+                    if let Some(delegate) = b.delegate {
+                        delegates.push(delegate);
+                    }
+                }
             }
         }
+        let stream_ids = run.finish();
 
         let active_displays_atom = Arc::new(AtomicUsize::new(streams.len()));
         let engine = Self {
@@ -419,6 +353,8 @@ impl<'a> CaptureEngine<'a> {
             deps,
             excluded_pids: Some(sorted_pids(&ui_apps)),
             ui_exclusion_known: Arc::new(AtomicBool::new(!ui_apps.is_empty())),
+            exclusion: Arc::clone(&config.exclusion),
+            stream_ids,
             _audio_token: config.audio,
         };
 
@@ -452,6 +388,8 @@ impl<'a> CaptureEngine<'a> {
         self.handlers.clear();
         self.delegates.clear();
         self.display_ids.clear();
+        self.exclusion
+            .retire_all(&std::mem::take(&mut self.stream_ids));
 
         if errors.is_empty() {
             self.active_displays_atom.store(0, Ordering::Release);
@@ -630,6 +568,8 @@ impl Drop for CaptureEngine<'_> {
         self.handlers.clear();
         self.delegates.clear();
         self.display_ids.clear();
+        self.exclusion
+            .retire_all(&std::mem::take(&mut self.stream_ids));
     }
 }
 
@@ -655,10 +595,172 @@ pub(crate) struct Shareable {
     pub displays: Vec<Retained<SCDisplay>>,
     /// Every running ChronicleUI process.
     pub ui_apps: Vec<Retained<SCRunningApplication>>,
+    /// Every application the lookup listed.
+    pub listed: Vec<Retained<SCRunningApplication>>,
+}
+
+/// The apps every stream's first filter leaves out: each ChronicleUI process,
+/// then each listed app the exclusion list names.
+fn filter_apps<T: Clone>(ui_apps: &[T], listed: &[T], picked: &[usize]) -> Vec<T> {
+    ui_apps
+        .iter()
+        .cloned()
+        .chain(picked.iter().filter_map(|&i| listed.get(i).cloned()))
+        .collect()
+}
+
+/// One display's stream, built and not yet started.
+struct Building {
+    stream_id: StreamId,
+    display_id: u32,
+    width: u32,
+    height: u32,
+    scale_factor: f64,
+    is_primary: bool,
+    stream: Retained<SCStream>,
+    handler: Retained<CaptureOutputHandler>,
+    buffers: Arc<AtomicU64>,
+    delegate: Option<Retained<StreamDelegate>>,
+}
+
+/// Build one display's stream with its filter, configuration, outputs and
+/// delegate. `stream_id` is left at 0 for the caller to set.
+#[allow(clippy::too_many_arguments)]
+fn build_stream(
+    config: &CaptureConfig<'_>,
+    display: &SCDisplay,
+    excluded_apps: &[Retained<SCRunningApplication>],
+    sender: &mpsc::Sender<CapturedFrame>,
+    primary_display_id: u32,
+    frame_interval: CMTime,
+    frames_captured: &Arc<AtomicU64>,
+    frames_dropped: &Arc<AtomicU64>,
+    state_atom: &Arc<AtomicU8>,
+    start_log: &mut StartLog,
+) -> Result<Building> {
+    let display_id = unsafe { display.displayID() };
+    let width = unsafe { display.width() } as u32;
+    let height = unsafe { display.height() } as u32;
+
+    // TODO: Detect actual retina scale factor per display. External
+    // non-retina monitors (common with Mac mini/Studio/Pro) use 1.0x.
+    // The screencapturekit wrapper used SCShareableContentInfo::for_filter
+    // for this. We need an objc2 equivalent or a CoreGraphics query
+    // (CGDisplayScreenSize + pixel dimensions). For now, default to 2.0
+    // which is correct for built-in Apple Silicon displays.
+    let scale_factor = 2.0;
+    let is_primary = display_id == primary_display_id;
+
+    // Build the content filter and stream configuration.
+    let (filter, stream_config) = autoreleasepool(|_| {
+        let filter = content_filter(display, excluded_apps);
+
+        let sc_config = unsafe { SCStreamConfiguration::new() };
+        unsafe {
+            sc_config.setWidth(width as usize);
+            sc_config.setHeight(height as usize);
+            sc_config.setShowsCursor(true);
+            sc_config.setMinimumFrameInterval(frame_interval);
+            // BGRA = 'BGRA' as FourCC
+            sc_config.setPixelFormat(u32::from_be_bytes(*b"BGRA"));
+        }
+
+        // Configure audio capture on the primary display.
+        if is_primary && let Some(ref audio) = config.audio {
+            unsafe {
+                sc_config.setCapturesAudio(true);
+                sc_config.setSampleRate(audio.sample_rate as isize);
+                sc_config.setChannelCount(audio.channel_count as isize);
+                sc_config.setExcludesCurrentProcessAudio(true);
+            }
+        }
+
+        (filter, sc_config)
+    });
+
+    // Create the handler wired to our frame channel.
+    let buffers = Arc::new(AtomicU64::new(0));
+    let handler = CaptureOutputHandler::for_display(
+        config,
+        sender.clone(),
+        display_id,
+        scale_factor,
+        Arc::clone(frames_captured),
+        Arc::clone(frames_dropped),
+        Arc::clone(&buffers),
+    );
+    let delegate = StreamDelegate::for_config(config, display_id, state_atom);
+
+    // Create the SCStream.
+    let stream = autoreleasepool(|_| unsafe {
+        SCStream::initWithFilter_configuration_delegate(
+            SCStream::alloc(),
+            &filter,
+            &stream_config,
+            delegate.as_deref().map(StreamDelegate::as_protocol_object),
+        )
+    });
+
+    // Register the output handler.
+    let queue = DispatchQueue::new(&format!("com.chronicle.capture.display-{display_id}"), None);
+
+    autoreleasepool(|_| unsafe {
+        stream
+            .addStreamOutput_type_sampleHandlerQueue_error(
+                handler.as_protocol_object(),
+                SCStreamOutputType::Screen,
+                Some(&queue),
+            )
+            .map_err(|e| {
+                CaptureError::ScreenCaptureKit(format!(
+                    "failed to add output handler for display {display_id}: {}",
+                    e.localizedDescription()
+                ))
+            })
+    })?;
+
+    // Register audio handler on the primary display's stream.
+    if is_primary && let Some(ref audio) = config.audio {
+        // System audio — hard error. Core functionality.
+        let system_handler = audio.handler_clone();
+        autoreleasepool(|_| unsafe {
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    &system_handler,
+                    SCStreamOutputType::Audio,
+                    Some(audio.queue()),
+                )
+                .map_err(|e| {
+                    CaptureError::ScreenCaptureKit(format!(
+                        "failed to register audio handler on primary display: {}",
+                        e.localizedDescription()
+                    ))
+                })
+        })?;
+
+        start_log.line(
+            log::Level::Info,
+            format!("Registered audio handler on primary display {display_id}"),
+        );
+    }
+
+    Ok(Building {
+        stream_id: 0,
+        display_id,
+        width,
+        height,
+        scale_factor,
+        is_primary,
+        stream,
+        handler,
+        buffers,
+        delegate,
+    })
 }
 
 /// The filter for one display: the windows and audio of every ChronicleUI
-/// process left out, and nothing left out when none is running.
+/// process and every listed app left out, and nothing left out when there are
+/// none.
 fn content_filter(
     display: &SCDisplay,
     ui_apps: &[Retained<SCRunningApplication>],
@@ -761,9 +863,11 @@ fn enumerate_shareable_within(timeout: Duration) -> Result<Shareable> {
                 .into_iter()
                 .map(|i| apps.objectAtIndex(i))
                 .collect();
+            let listed = (0..apps.len()).map(|i| apps.objectAtIndex(i)).collect();
             let _ = tx.send(Ok(Shareable {
                 displays: result,
                 ui_apps,
+                listed,
             }));
         },
     );
@@ -1038,6 +1142,15 @@ mod tests {
     }
 
     #[test]
+    fn content_filter_excludes_ui_and_listed_apps() {
+        let ui = ["ui"];
+        let listed = ["finder", "foo", "ui", "bar"];
+        assert_eq!(filter_apps(&ui, &listed, &[1, 3]), vec!["ui", "foo", "bar"]);
+        assert_eq!(filter_apps(&ui, &listed, &[]), vec!["ui"]);
+        assert_eq!(filter_apps::<&str>(&[], &listed, &[1]), vec!["foo"]);
+    }
+
+    #[test]
     fn ui_app_indices_picks_every_chronicle_ui_bundle_id() {
         let ids = [
             "com.apple.finder",
@@ -1062,6 +1175,7 @@ mod tests {
             Ok(Shareable {
                 displays: Vec::new(),
                 ui_apps: Vec::new(),
+                listed: Vec::new(),
             })
         }
         fn unreachable_start(_: &SCStream) -> std::result::Result<(), StartStreamError> {
@@ -1264,6 +1378,8 @@ mod tests {
             deps: EngineDeps::default(),
             excluded_pids: Some(vec![42]),
             ui_exclusion_known: Arc::new(AtomicBool::new(true)),
+            exclusion: Arc::new(ExclusionState::new(Arc::new(crate::windows::MacWindows))),
+            stream_ids: Vec::new(),
             _audio_token: None,
         }
     }
@@ -1272,6 +1388,7 @@ mod tests {
         Ok(Shareable {
             displays: Vec::new(),
             ui_apps: Vec::new(),
+            listed: Vec::new(),
         })
     }
 

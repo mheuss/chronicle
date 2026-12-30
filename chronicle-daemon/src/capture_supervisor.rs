@@ -334,6 +334,9 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// reset each cycle, making the reporter's deltas lossy and its totals
     /// non-monotonic.
     capture_drops: Arc<chronicle_capture::CaptureDropCounters>,
+    /// The excluded list and filter coverage that every engine this builds
+    /// shares.
+    exclusion: Arc<chronicle_capture::exclusion::ExclusionState>,
     on_stop_poisoned: fn(),
     /// Adds 1 on every start attempt. Every stop notice carries the run it
     /// came from.
@@ -396,6 +399,9 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             mic_state_atom,
             base_dir,
             capture_drops,
+            exclusion: Arc::new(chronicle_capture::exclusion::ExclusionState::new(Arc::new(
+                chronicle_capture::windows::MacWindows,
+            ))),
             on_stop_poisoned: || {},
             run: 0,
             // Closed until `with_stop_notices`, so a notice sent here is dropped.
@@ -539,6 +545,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             run: self.run,
             stop_notices: Some(self.stop_notices.clone()),
             quiet: false,
+            exclusion: Arc::clone(&self.exclusion),
         }
     }
 
@@ -1270,6 +1277,28 @@ mod tests {
         assert_eq!(drops.snapshot().closed, 4);
         assert!(Arc::ptr_eq(&drops, &first.drop_counters));
         assert!(Arc::ptr_eq(&drops, &second.drop_counters));
+    }
+
+    #[tokio::test]
+    async fn every_engine_config_shares_the_supervisor_exclusion_state() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let supervisor = CaptureSupervisor::new(
+            true,
+            storage,
+            metadata,
+            counters,
+            no_ocr(),
+            probe_holder,
+            capture_paused,
+            mic_atom,
+            dir.path().to_path_buf(),
+            Arc::new(chronicle_capture::CaptureDropCounters::default()),
+        );
+        let first = supervisor.capture_config(None);
+        let second = supervisor.capture_config(None);
+        assert!(Arc::ptr_eq(&supervisor.exclusion, &first.exclusion));
+        assert!(Arc::ptr_eq(&supervisor.exclusion, &second.exclusion));
     }
 
     #[tokio::test]
