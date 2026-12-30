@@ -356,6 +356,8 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// Reset on every successful start and cleared when the runtime stops.
     stall: StallWatch,
     spans: SpanRecorder,
+    /// Each display's exclusion hold starts and ends, from `exclusion`.
+    hold_events: mpsc::UnboundedReceiver<chronicle_capture::exclusion::HoldEvent>,
     /// Limits the exclusion refresh's failure line (ADR-029).
     exclusion_log: crate::limited_log::LimitedLog,
     exclusion_schedule: ExclusionSchedule,
@@ -383,6 +385,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     ) -> Self {
         let frame_interval_secs = chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS;
         let (stall_after, heartbeat) = stall_watch::stall_timing(frame_interval_secs);
+        let (hold_tx, hold_events) = mpsc::unbounded_channel();
         Self {
             user_paused,
             system_asleep: false,
@@ -404,9 +407,12 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             mic_state_atom,
             base_dir,
             capture_drops,
-            exclusion: Arc::new(chronicle_capture::exclusion::ExclusionState::new(Arc::new(
-                chronicle_capture::windows::MacWindows,
-            ))),
+            exclusion: Arc::new(
+                chronicle_capture::exclusion::ExclusionState::new(Arc::new(
+                    chronicle_capture::windows::MacWindows,
+                ))
+                .with_hold_events(hold_tx),
+            ),
             on_stop_poisoned: || {},
             run: 0,
             // Closed until `with_stop_notices`, so a notice sent here is dropped.
@@ -418,6 +424,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             stall: StallWatch::new(stall_after),
             // Closed until `with_span_updates`, so an update sent here is dropped.
             spans: SpanRecorder::new(mpsc::unbounded_channel().0, heartbeat),
+            hold_events,
             exclusion_log: crate::limited_log::LimitedLog::new(module_path!()),
             exclusion_schedule: ExclusionSchedule::default(),
             hold_log: crate::limited_log::LimitedLog::new(module_path!()),
@@ -468,10 +475,34 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// Close the open capture spans. Call it before any teardown await, so a
     /// stop that hangs still has its end and reason.
     fn note_stopping(&mut self, reason: EndReason) {
+        self.on_hold_events();
         let probe = self.runtime.as_ref().map(|rt| rt.status_probe());
         let counts = probe.iter().flat_map(stall_watch::buffer_counts);
         self.spans
             .stopped(Moment::at(Instant::now()), reason, counts);
+    }
+
+    /// Apply the queued exclusion hold events to the spans. An event from an
+    /// earlier run is dropped.
+    pub fn on_hold_events(&mut self) {
+        let probe = self.runtime.as_ref().map(|rt| rt.status_probe());
+        let counts: std::collections::HashMap<u32, u64> =
+            probe.iter().flat_map(stall_watch::buffer_counts).collect();
+        while let Ok(event) = self.hold_events.try_recv() {
+            if event.run != self.run {
+                continue;
+            }
+            let at = Moment {
+                wall_ms: event.wall_ms,
+                uptime: event.uptime,
+            };
+            if event.started {
+                self.spans.held(event.display_id, at);
+            } else {
+                let count = counts.get(&event.display_id).copied().unwrap_or(0);
+                self.spans.released(event.display_id, at, count);
+            }
+        }
     }
 
     /// Set the lock reader and take the boot lock state from it. Unavailable
@@ -3901,5 +3932,99 @@ mod tests {
             assert_eq!(rx.try_recv().unwrap()[0].reason, Some(reason));
             assert!(!s.gates().screen_locked, "the stop leaves the gate alone");
         }
+    }
+
+    use chronicle_capture::exclusion::HoldEvent;
+
+    fn hold_event(run: u64, display_id: u32, started: bool) -> HoldEvent {
+        HoldEvent {
+            run,
+            display_id,
+            started,
+            wall_ms: chrono::Utc::now().timestamp_millis(),
+            uptime: Instant::now(),
+        }
+    }
+
+    /// A supervisor with spans open on displays 1 and 2 in run 2, and the
+    /// sending end of its hold events.
+    async fn held_spans<'a>() -> (
+        AudioPipeline,
+        CaptureSupervisor<'a, dyn AppMetadataProvider>,
+        Updates,
+        mpsc::UnboundedSender<HoldEvent>,
+        tempfile::TempDir,
+    ) {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_span_updates(tx);
+        let (events, received) = mpsc::unbounded_channel();
+        s.hold_events = received;
+        s.run = 2;
+        let now = Moment::at(Instant::now());
+        s.spans.started(now, now, [(1, 0), (2, 0)].into_iter());
+        rx.try_recv().unwrap();
+        (audio, s, rx, events, dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_from_an_old_run_is_dropped() {
+        let (_audio, mut s, mut rx, events, _dir) = held_spans().await;
+        events.send(hold_event(2, 1, true)).unwrap();
+        s.on_hold_events();
+        let closed = rx.try_recv().unwrap();
+        assert_eq!(closed[0].reason, Some(EndReason::ExcludedApp));
+        events.send(hold_event(1, 1, false)).unwrap();
+        s.on_hold_events();
+        assert!(rx.try_recv().is_err(), "no span from an old run's release");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queued_hold_events_are_handled_before_a_pause_closes_spans() {
+        let (audio, mut s, mut rx, events, _dir) = held_spans().await;
+        events.send(hold_event(2, 1, true)).unwrap();
+        s.mark_user_paused(true);
+        assert_eq!(s.stop_capture(&audio).await, ReconcileOutcome::Stopped);
+        let mut closed: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .flatten()
+            .collect();
+        closed.sort_by_key(|u| u.display_id);
+        let reasons: Vec<_> = closed.iter().map(|u| (u.display_id, u.reason)).collect();
+        assert_eq!(
+            reasons,
+            [
+                (1, Some(EndReason::ExcludedApp)),
+                (2, Some(EndReason::Paused))
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queued_hold_events_are_handled_before_a_quit_closes_spans() {
+        let (_audio, s, mut rx, events, _dir) = held_spans().await;
+        events.send(hold_event(2, 2, true)).unwrap();
+        assert!(!s.shutdown().await);
+        let mut closed: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .flatten()
+            .collect();
+        closed.sort_by_key(|u| u.display_id);
+        let reasons: Vec<_> = closed.iter().map(|u| (u.display_id, u.reason)).collect();
+        assert_eq!(
+            reasons,
+            [
+                (1, Some(EndReason::Quit)),
+                (2, Some(EndReason::ExcludedApp))
+            ]
+        );
     }
 }

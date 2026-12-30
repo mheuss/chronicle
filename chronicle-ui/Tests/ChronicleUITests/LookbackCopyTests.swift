@@ -16,6 +16,10 @@ struct LookbackCopyTests {
         }
     }
 
+    @Test func breakTextForExcludedApp() {
+        #expect(LookbackCopy.breakText("excluded_app") == "An excluded app was on screen")
+    }
+
     @Test func theTimesFollowTheBreak() throws {
         let zone = try #require(TimeZone(identifier: "UTC"))
         let us = Locale(identifier: "en_US")

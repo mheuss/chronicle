@@ -692,6 +692,8 @@ pub enum BreakReason {
     ClockChanged,
     /// Another display was recorded during the break, and this one was not.
     DisplayNotRecorded,
+    /// An excluded app's window held capture on this display.
+    ExcludedApp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -963,6 +965,14 @@ pub use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn break_reason_excluded_app_serializes_snake_case() {
+        assert_eq!(
+            serde_json::to_value(BreakReason::ExcludedApp).unwrap(),
+            "excluded_app"
+        );
+    }
 
     #[test]
     fn hello_round_trips_through_json() {

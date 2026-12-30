@@ -571,6 +571,8 @@ pub struct ExclusionState {
     new_blocker: AtomicBool,
     /// Wakes whoever runs the exclusion refresh.
     pub refresh_wanted: Arc<tokio::sync::Notify>,
+    /// Notified after each hold event sent.
+    pub hold_events_ready: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     refresh_notified: AtomicU64,
 }
@@ -602,6 +604,7 @@ impl ExclusionState {
             refresh_requested: AtomicBool::new(false),
             new_blocker: AtomicBool::new(false),
             refresh_wanted: Arc::new(tokio::sync::Notify::new()),
+            hold_events_ready: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             refresh_notified: AtomicU64::new(0),
         }
@@ -919,8 +922,7 @@ impl ExclusionState {
     }
 
     /// Send hold events here.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
-    pub(crate) fn with_hold_events(
+    pub fn with_hold_events(
         mut self,
         events: tokio::sync::mpsc::UnboundedSender<HoldEvent>,
     ) -> Self {
@@ -935,14 +937,18 @@ impl ExclusionState {
     }
 
     fn send(&self, run: u64, display_id: u32, started: bool) {
-        if let Some(events) = &self.events {
-            let _ = events.send(HoldEvent {
-                run,
-                display_id,
-                started,
-                wall_ms: unix_ms(),
-                uptime: Instant::now(),
-            });
+        if let Some(events) = &self.events
+            && events
+                .send(HoldEvent {
+                    run,
+                    display_id,
+                    started,
+                    wall_ms: unix_ms(),
+                    uptime: Instant::now(),
+                })
+                .is_ok()
+        {
+            self.hold_events_ready.notify_one();
         }
     }
 

@@ -29,10 +29,12 @@ pub enum EndReason {
     Fault,
     Quit,
     ClockChanged,
+    /// An excluded app's window held capture on this display.
+    ExcludedApp,
 }
 
 impl EndReason {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Paused,
         Self::Asleep,
         Self::Locked,
@@ -40,6 +42,7 @@ impl EndReason {
         Self::Fault,
         Self::Quit,
         Self::ClockChanged,
+        Self::ExcludedApp,
     ];
 
     /// The stored name of the reason.
@@ -52,6 +55,7 @@ impl EndReason {
             Self::Fault => "fault",
             Self::Quit => "quit",
             Self::ClockChanged => "clock_changed",
+            Self::ExcludedApp => "excluded_app",
         }
     }
 
@@ -496,6 +500,15 @@ mod tests {
             assert_eq!(EndReason::from_column(reason.as_str()), Some(reason));
         }
         assert_eq!(EndReason::from_column("other"), None);
+    }
+
+    #[test]
+    fn excluded_app_round_trips_its_stored_name() {
+        assert_eq!(EndReason::ExcludedApp.as_str(), "excluded_app");
+        assert_eq!(
+            EndReason::from_column("excluded_app"),
+            Some(EndReason::ExcludedApp)
+        );
     }
 
     #[test]

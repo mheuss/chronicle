@@ -1846,6 +1846,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let _arm = beacon.enter(LoopArm::ExclusionDue);
                 take_then_refresh(&exclusion, || supervisor.refresh_exclusion()).await;
             }
+            _ = exclusion.hold_events_ready.notified() => {
+                let _arm = beacon.enter(LoopArm::HoldEvents);
+                supervisor.on_hold_events();
+            }
         }
     }
     drop(exit_guard);

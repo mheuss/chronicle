@@ -489,6 +489,7 @@ fn wire_reason(
             EndReason::Fault => W::Fault,
             EndReason::Quit => W::Quit,
             EndReason::ClockChanged => W::ClockChanged,
+            EndReason::ExcludedApp => W::ExcludedApp,
         },
     }
 }
@@ -6603,6 +6604,15 @@ mod tests {
             status_block(&handler),
             None,
             "a pruned reader leaves the block out"
+        );
+    }
+
+    #[test]
+    fn excluded_app_end_reason_maps_to_the_wire() {
+        use chronicle_storage::screen_timeline::{BreakReason, EndReason};
+        assert_eq!(
+            wire_reason(BreakReason::Ended(EndReason::ExcludedApp)),
+            chronicle_ipc::BreakReason::ExcludedApp
         );
     }
 }
