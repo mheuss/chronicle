@@ -958,6 +958,21 @@ impl ExclusionState {
         self.spawner.lock().unwrap().started
     }
 
+    /// Whether a stored screenshot must leave out process `pid`'s app name,
+    /// bundle id and window title: its app is listed, or its lookup failed. An
+    /// empty list hides nothing (design section 5).
+    pub fn hides_process(&self, pid: i32) -> bool {
+        let excluded = self.lock().excluded.clone();
+        if excluded.is_empty() {
+            return false;
+        }
+        match BundleCache::default().lookup(&*self.sys, pid).1 {
+            BundleOf::LookupFailed => true,
+            BundleOf::App(id) => excluded.contains(&id),
+            BundleOf::NoApp => false,
+        }
+    }
+
     /// Send hold events here.
     pub fn with_hold_events(
         mut self,
@@ -3366,5 +3381,19 @@ mod tests {
             .collect();
         assert!(starts.contains(&(1, true, true)), "{starts:?}");
         assert!(starts.contains(&(2, true, false)), "{starts:?}");
+    }
+
+    #[test]
+    fn hides_process_hides_a_listed_app_and_a_failed_lookup_only() {
+        let sys = apps_sys();
+        sys.paths.lock().unwrap().insert(40, "/usr/bin/tool".into());
+        sys.starts.lock().unwrap().insert(40, [5].into());
+        let state = ExclusionState::new(Arc::new(sys));
+        assert!(!state.hides_process(10), "an empty list hides nothing");
+        state.set_excluded(["com.foo".to_string()]);
+        assert!(state.hides_process(10), "listed");
+        assert!(!state.hides_process(12), "not listed");
+        assert!(!state.hides_process(40), "outside any app");
+        assert!(state.hides_process(99), "lookup failed");
     }
 }

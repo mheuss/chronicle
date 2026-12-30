@@ -1971,4 +1971,29 @@ mod tests {
         let found = search_range(&conn, "harbor c", &SearchFilter::All, range, 10, 0).unwrap();
         assert_eq!(hit_keys(&found), [("screen", both)]);
     }
+
+    #[test]
+    fn a_row_with_no_app_fields_matches_no_app_search() {
+        let conn = setup_db();
+        let insert = |timestamp, app: Option<&str>, title: Option<&str>| {
+            let meta = ScreenshotMetadata {
+                timestamp,
+                display_id: "1".into(),
+                app_name: app.map(Into::into),
+                app_bundle_id: app.map(|_| "com.example.zephyrly".into()),
+                window_title: title.map(Into::into),
+                image_path: "/data/screenshots/shot.heif".into(),
+                ocr_text: Some("kettle".into()),
+                phash: None,
+                resolution: None,
+            };
+            screenshots::insert(&conn, &meta).unwrap()
+        };
+        let named = insert(T0, Some("Zephyrly"), Some("draft"));
+        insert(T0 + 10 * MINUTE, None, None);
+        let results = search(&conn, "Zephyrly", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(hit_keys(&results), [("screen", named)]);
+        let results = search(&conn, "draft", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(hit_keys(&results), [("screen", named)]);
+    }
 }

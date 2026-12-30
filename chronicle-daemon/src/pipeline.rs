@@ -75,6 +75,7 @@ pub async fn capture_store_loop<M>(
     ocr: Arc<dyn crate::pipeline::sinks::OcrSink>,
     meta: Arc<M>,
     counters: Arc<crate::pipeline::counters::PipelineCounters>,
+    hides: Arc<dyn Fn(i32) -> bool + Send + Sync>,
 ) where
     M: crate::pipeline::sinks::AppMetadataProvider + ?Sized + 'static,
 {
@@ -87,6 +88,7 @@ pub async fn capture_store_loop<M>(
             ocr.as_ref(),
             meta.as_ref(),
             counters.as_ref(),
+            hides.as_ref(),
         )
         .await;
         if result.is_err() {
@@ -113,6 +115,7 @@ async fn process_frame<M>(
     ocr: &dyn crate::pipeline::sinks::OcrSink,
     meta: &M,
     counters: &crate::pipeline::counters::PipelineCounters,
+    hides: &(dyn Fn(i32) -> bool + Send + Sync),
 ) -> anyhow::Result<()>
 where
     M: crate::pipeline::sinks::AppMetadataProvider + ?Sized,
@@ -148,6 +151,9 @@ where
         return Err(e.into());
     }
 
+    // Judged at store time, so metadata cached before a list change is
+    // judged against the list now.
+    let metadata = without_excluded(metadata, hides);
     let record = ScreenshotMetadata {
         timestamp: frame.timestamp,
         display_id,
@@ -161,6 +167,21 @@ where
     };
 
     insert_and_enqueue(record, image_path, storage.as_ref(), ocr, counters).await
+}
+
+/// The frontmost app's fields, or none of them when `hides` says its process
+/// is excluded or unknown.
+pub(crate) fn without_excluded(
+    meta: chronicle_capture::metadata::AppMetadata,
+    hides: impl Fn(i32) -> bool,
+) -> chronicle_capture::metadata::AppMetadata {
+    match meta.pid {
+        Some(pid) if hides(pid) => chronicle_capture::metadata::AppMetadata {
+            pid: meta.pid,
+            ..Default::default()
+        },
+        _ => meta,
+    }
 }
 
 /// Insert a screenshot record, enqueue an OCR job, and update counters.
@@ -4941,6 +4962,65 @@ done"#,
         assert!(
             abandoned.whisper_model.is_none(),
             "jobs past the stop point stay untranscribed, so backfill still picks them up"
+        );
+    }
+
+    fn front(pid: Option<i32>) -> chronicle_capture::metadata::AppMetadata {
+        chronicle_capture::metadata::AppMetadata {
+            pid,
+            app_name: Some("Zephyrly".into()),
+            app_bundle_id: Some("com.example.zephyrly".into()),
+            window_title: Some("draft".into()),
+        }
+    }
+
+    fn has_no_app_fields(meta: &chronicle_capture::metadata::AppMetadata) -> bool {
+        meta.app_name.is_none() && meta.app_bundle_id.is_none() && meta.window_title.is_none()
+    }
+
+    #[test]
+    fn excluded_frontmost_app_stores_no_app_fields() {
+        let meta = without_excluded(front(Some(42)), |pid| pid == 42);
+        assert!(has_no_app_fields(&meta));
+        assert_eq!(meta.pid, Some(42));
+    }
+
+    #[test]
+    fn lookup_failed_frontmost_app_stores_no_app_fields() {
+        // `hides_process` hides a process whose bundle lookup failed.
+        let meta = without_excluded(front(Some(7)), |_| true);
+        assert!(has_no_app_fields(&meta));
+    }
+
+    #[test]
+    fn metadata_cached_before_an_add_is_cleared_at_store() {
+        use crate::pipeline::metadata::CachingAppMetadataProvider;
+        use crate::pipeline::sinks::AppMetadataProvider;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let provider = CachingAppMetadataProvider::new(
+            || front(Some(42)),
+            std::time::Duration::from_secs(60),
+            crate::pipeline::metadata::SystemClock,
+        );
+        let _ = provider.frontmost();
+        let listed = AtomicBool::new(false);
+        listed.store(true, Ordering::SeqCst);
+        let meta = without_excluded(provider.frontmost(), |pid| {
+            pid == 42 && listed.load(Ordering::SeqCst)
+        });
+        assert!(has_no_app_fields(&meta));
+    }
+
+    #[test]
+    fn an_unlisted_frontmost_app_keeps_its_fields() {
+        let meta = without_excluded(front(Some(42)), |_| false);
+        assert_eq!(meta.app_name.as_deref(), Some("Zephyrly"));
+        assert_eq!(meta.window_title.as_deref(), Some("draft"));
+        let meta = without_excluded(front(None), |_| true);
+        assert_eq!(
+            meta.app_name.as_deref(),
+            Some("Zephyrly"),
+            "no pid, nothing to judge"
         );
     }
 }

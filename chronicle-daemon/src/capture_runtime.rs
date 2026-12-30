@@ -75,10 +75,13 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureRuntime<'a, M> {
         counters: Arc<PipelineCounters>,
         ocr_sink: Arc<dyn OcrSink>,
     ) -> Result<Self> {
+        let exclusion = Arc::clone(&config.exclusion);
+        let hides: Arc<dyn Fn(i32) -> bool + Send + Sync> =
+            Arc::new(move |pid| exclusion.hides_process(pid));
         let (engine, frame_rx) = CaptureEngine::start(config)?;
 
         let store_handle = tokio::spawn(pipeline::capture_store_loop(
-            storage, frame_rx, ocr_sink, meta, counters,
+            storage, frame_rx, ocr_sink, meta, counters, hides,
         ));
 
         Ok(Self {
@@ -396,6 +399,7 @@ mod tests {
             Arc::new(sink),
             Arc::new(NoApp),
             PipelineCounters::new(),
+            Arc::new(|_| false),
         ));
         drop(frame_tx);
         let started = Instant::now();
