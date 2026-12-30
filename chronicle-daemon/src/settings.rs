@@ -2,8 +2,9 @@
 //!
 //! A minimal `key=value` text file at `<base_dir>/settings`. Holds the
 //! microphone preference (`mic_enabled`), the capture pause state
-//! (`capture_paused`), and the selected whisper-model variant
-//! (`whisper_model`). Deliberately not JSON — see the CHR-103 design's
+//! (`capture_paused`), the selected whisper-model variant
+//! (`whisper_model`), and the excluded app list (`excluded_apps`,
+//! `excluded_apps_seeded`). Deliberately not JSON — see the CHR-103 design's
 //! Data Architecture and anti-scope.
 
 use crate::limited_log::LimitedLog;
@@ -17,13 +18,40 @@ const SETTINGS_FILE: &str = "settings";
 const MIC_KEY: &str = "mic_enabled";
 const PAUSED_KEY: &str = "capture_paused";
 const WHISPER_MODEL_KEY: &str = "whisper_model";
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+const EXCLUDED_KEY: &str = "excluded_apps";
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+const SEEDED_KEY: &str = "excluded_apps_seeded";
 
-/// Read all key=value lines into a BTreeMap. A missing file or read failure
-/// returns an empty map; malformed lines (no `=`) are silently dropped.
-fn read_all(base_dir: &Path) -> BTreeMap<String, String> {
-    let Ok(contents) = std::fs::read_to_string(base_dir.join(SETTINGS_FILE)) else {
-        return BTreeMap::new();
-    };
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+pub const MAX_EXCLUDED_APPS: usize = 64;
+
+/// Verified in the CHR-287 spike (design section 4.4).
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+pub const DEFAULT_EXCLUDED_APPS: &[&str] = &[
+    "com.apple.Passwords",
+    "com.apple.keychainaccess",
+    "com.1password.1password",
+    "com.bitwarden.desktop",
+    "me.proton.pass.electron",
+];
+
+/// Read all key=value lines into a BTreeMap. A missing file is an empty map.
+/// Any other read failure is returned. Malformed lines (no `=`) are dropped.
+fn read_all(base_dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
+    Ok(read_file(base_dir)?.map(parse).unwrap_or_default())
+}
+
+/// The settings file's text, or `None` when there is no file.
+fn read_file(base_dir: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(base_dir.join(SETTINGS_FILE)) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse(contents: String) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for line in contents.lines() {
         if let Some((key, value)) = line.split_once('=') {
@@ -31,6 +59,20 @@ fn read_all(base_dir: &Path) -> BTreeMap<String, String> {
         }
     }
     map
+}
+
+/// The map to write over, or the read error when the file exists but can't be
+/// read. Writing then would replace keys this process never saw.
+fn read_for_write(base_dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
+    read_all(base_dir).inspect_err(|e| {
+        WRITE_LOG.failed(
+            log::Level::Warn,
+            format_args!(
+                "not writing settings: the file can't be read: {:?}",
+                e.kind()
+            ),
+        );
+    })
 }
 
 /// Persist the full key=value map atomically. Removes any stale `.tmp` from a
@@ -41,7 +83,7 @@ fn read_all(base_dir: &Path) -> BTreeMap<String, String> {
 /// Failures are logged here and also returned, so each caller picks its own
 /// policy: `write_mic_setting` and `write_capture_paused` ignore the error
 /// (their live state already took effect and stays correct for the session),
-/// while `write_whisper_model` propagates it — a lost model choice is invisible
+/// while `write_whisper_model` and `write_excluded_apps` propagate it — a lost model choice is invisible
 /// until the next restart, so it needs a signal the caller can act on.
 fn write_all(base_dir: &Path, map: &BTreeMap<String, String>) -> std::io::Result<()> {
     write_all_with(base_dir, map, &WRITE_LOG)
@@ -106,6 +148,7 @@ fn write_all_with(
 /// a missing key, or an unrecognized value all return `false` (microphone off).
 pub fn read_mic_setting(base_dir: &Path) -> bool {
     read_all(base_dir)
+        .unwrap_or_default()
         .get(MIC_KEY)
         .map(|v| v == "true")
         .unwrap_or(false)
@@ -113,9 +156,12 @@ pub fn read_mic_setting(base_dir: &Path) -> bool {
 
 /// Persist the microphone setting. Best-effort: a write failure is logged, not
 /// returned — the live toggle has already taken effect. Preserves other keys
-/// in the settings file (e.g. `capture_paused`).
+/// in the settings file (e.g. `capture_paused`). Writes nothing when the file
+/// exists but can't be read.
 pub fn write_mic_setting(base_dir: &Path, on: bool) {
-    let mut map = read_all(base_dir);
+    let Ok(mut map) = read_for_write(base_dir) else {
+        return;
+    };
     map.insert(MIC_KEY.into(), on.to_string());
     let _ = write_all(base_dir, &map);
 }
@@ -124,6 +170,7 @@ pub fn write_mic_setting(base_dir: &Path, on: bool) {
 /// file, a missing key, or an unrecognized value all return `false` (not paused).
 pub fn read_capture_paused(base_dir: &Path) -> bool {
     read_all(base_dir)
+        .unwrap_or_default()
         .get(PAUSED_KEY)
         .map(|v| v == "true")
         .unwrap_or(false)
@@ -131,9 +178,12 @@ pub fn read_capture_paused(base_dir: &Path) -> bool {
 
 /// Persist the capture-paused setting. Best-effort: a write failure is logged,
 /// not returned — the live pause has already taken effect. Preserves other
-/// keys in the settings file (e.g. `mic_enabled`).
+/// keys in the settings file (e.g. `mic_enabled`). Writes nothing when the
+/// file exists but can't be read.
 pub fn write_capture_paused(base_dir: &Path, on: bool) {
-    let mut map = read_all(base_dir);
+    let Ok(mut map) = read_for_write(base_dir) else {
+        return;
+    };
     map.insert(PAUSED_KEY.into(), on.to_string());
     let _ = write_all(base_dir, &map);
 }
@@ -147,6 +197,7 @@ pub fn write_capture_paused(base_dir: &Path, on: bool) {
 /// is safe to interpolate into a model filename without further sanitization.
 pub fn read_whisper_model(base_dir: &Path) -> ModelVariant {
     let raw = read_all(base_dir)
+        .unwrap_or_default()
         .get(WHISPER_MODEL_KEY)
         .cloned()
         .unwrap_or_default();
@@ -170,9 +221,136 @@ pub fn read_whisper_model(base_dir: &Path) -> ModelVariant {
 /// That is a recorded decision, not an oversight (plan Decisions,
 /// 2026-08-08), and this sentence used to claim the user was told.
 pub fn write_whisper_model(base_dir: &Path, variant: ModelVariant) -> std::io::Result<()> {
-    let mut map = read_all(base_dir);
+    let mut map = read_for_write(base_dir)?;
     map.insert(WHISPER_MODEL_KEY.into(), variant.as_str().to_string());
     write_all(base_dir, &map)
+}
+
+/// A bundle id the excluded list accepts: 1 to 255 ASCII letters, digits,
+/// `.`, `-` or `_`, and never ChronicleUI's own id.
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+pub fn validate_bundle_id(id: &str) -> bool {
+    (1..=255).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && id != chronicle_capture::engine::UI_BUNDLE_ID
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+pub enum ExcludedRead {
+    /// No settings file yet.
+    FirstRun,
+    Read {
+        ids: Vec<String>,
+        seeded: bool,
+        /// Stored ids that failed validation and were left out.
+        dropped: usize,
+    },
+}
+
+/// Read the excluded list. A file that exists but can't be read is an error,
+/// not an empty list.
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+pub fn read_excluded_apps(base_dir: &Path) -> std::io::Result<ExcludedRead> {
+    let Some(contents) = read_file(base_dir)? else {
+        return Ok(ExcludedRead::FirstRun);
+    };
+    let map = parse(contents);
+    let mut ids = Vec::new();
+    let mut dropped = 0;
+    for id in map
+        .get(EXCLUDED_KEY)
+        .map(String::as_str)
+        .unwrap_or("")
+        .split(',')
+    {
+        if id.is_empty() {
+            continue;
+        }
+        if validate_bundle_id(id) {
+            ids.push(id.to_string());
+        } else {
+            dropped += 1;
+        }
+    }
+    Ok(ExcludedRead::Read {
+        ids,
+        seeded: map.get(SEEDED_KEY).is_some_and(|v| v == "true"),
+        dropped,
+    })
+}
+
+/// Store `ids` sorted, deduplicated and capped at `MAX_EXCLUDED_APPS`, with
+/// the seeded marker set or removed. Returns the stored list.
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+pub fn write_excluded_apps(
+    base_dir: &Path,
+    ids: &[String],
+    seeded: bool,
+) -> std::io::Result<Vec<String>> {
+    let mut list = ids.to_vec();
+    list.sort();
+    list.dedup();
+    list.truncate(MAX_EXCLUDED_APPS);
+    write_list(base_dir, &list, seeded)?;
+    Ok(list)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+fn write_list(base_dir: &Path, list: &[String], seeded: bool) -> std::io::Result<()> {
+    let mut map = read_for_write(base_dir)?;
+    map.insert(EXCLUDED_KEY.into(), list.join(","));
+    if seeded {
+        map.insert(SEEDED_KEY.into(), "true".into());
+    } else {
+        map.remove(SEEDED_KEY);
+    }
+    write_all(base_dir, &map)
+}
+
+/// Add the default ids once per install, then set the marker. Returns the list
+/// after seeding. Writes only when the marker was missing.
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+pub fn seed_excluded_apps(base_dir: &Path) -> std::io::Result<Vec<String>> {
+    let (mut list, seeded) = match read_excluded_apps(base_dir)? {
+        ExcludedRead::FirstRun => (Vec::new(), false),
+        ExcludedRead::Read { ids, seeded, .. } => (ids, seeded),
+    };
+    if seeded {
+        return Ok(list);
+    }
+    if list.len() > MAX_EXCLUDED_APPS {
+        write_list(base_dir, &list, true)?;
+        log_skipped_defaults(DEFAULT_EXCLUDED_APPS.len());
+        return Ok(list);
+    }
+    let mut skipped = 0;
+    for id in DEFAULT_EXCLUDED_APPS {
+        if list.iter().any(|have| have == id) {
+            continue;
+        }
+        if list.len() < MAX_EXCLUDED_APPS {
+            list.push((*id).to_string());
+        } else {
+            skipped += 1;
+        }
+    }
+    let stored = write_excluded_apps(base_dir, &list, true)?;
+    if skipped > 0 {
+        log_skipped_defaults(skipped);
+    }
+    Ok(stored)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "once per install: it follows the write that sets the seeded marker"
+)]
+fn log_skipped_defaults(count: usize) {
+    log::info!("excluded app list is full; skipped {count} default apps");
 }
 
 #[cfg(test)]
@@ -469,5 +647,270 @@ mod tests {
         write_capture_paused(&missing, true);
         assert!(!read_mic_setting(&missing));
         assert!(!read_capture_paused(&missing));
+    }
+
+    /// Writes `contents` as the settings file, then makes it unreadable.
+    fn unreadable_settings(dir: &Path, contents: &str) -> std::path::PathBuf {
+        let path = dir.join(SETTINGS_FILE);
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        path
+    }
+
+    fn contents_after_restoring(path: &Path) -> String {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn validate_bundle_id_accepts_letters_digits_dot_dash_underscore() {
+        assert!(validate_bundle_id("com.Example-App_2"));
+        assert!(validate_bundle_id("a"));
+        assert!(validate_bundle_id(&"a".repeat(255)));
+    }
+
+    #[test]
+    fn validate_bundle_id_refuses_empty_long_comma_and_chronicle_ui() {
+        assert!(!validate_bundle_id(""));
+        assert!(!validate_bundle_id(&"a".repeat(256)));
+        assert!(!validate_bundle_id("com.a,com.b"));
+        assert!(!validate_bundle_id("com.a b"));
+        assert!(!validate_bundle_id("com.a=b"));
+        assert!(!validate_bundle_id("com.\u{e9}t\u{e9}"));
+        assert!(!validate_bundle_id(chronicle_capture::engine::UI_BUNDLE_ID));
+    }
+
+    #[test]
+    fn read_excluded_apps_missing_file_is_first_run() {
+        let dir = tempdir().unwrap();
+        assert_eq!(
+            read_excluded_apps(dir.path()).unwrap(),
+            ExcludedRead::FirstRun
+        );
+    }
+
+    #[test]
+    fn read_excluded_apps_unreadable_file_is_an_error() {
+        let dir = tempdir().unwrap();
+        let path = unreadable_settings(dir.path(), "excluded_apps=com.a\n");
+        let err = read_excluded_apps(dir.path()).expect_err("an unreadable file is an error");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        contents_after_restoring(&path);
+    }
+
+    #[test]
+    fn read_excluded_apps_drops_invalid_ids() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            "excluded_apps=com.a,bad id,com.b,,dev.heuss.chronicle.ui\nexcluded_apps_seeded=true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_excluded_apps(dir.path()).unwrap(),
+            ExcludedRead::Read {
+                ids: ids(&["com.a", "com.b"]),
+                seeded: true,
+                dropped: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn write_excluded_apps_sorts_dedups_and_keeps_other_keys() {
+        let dir = tempdir().unwrap();
+        write_mic_setting(dir.path(), true);
+        let stored =
+            write_excluded_apps(dir.path(), &ids(&["com.b", "com.a", "com.b"]), true).unwrap();
+        assert_eq!(stored, ids(&["com.a", "com.b"]));
+        assert!(read_mic_setting(dir.path()));
+        assert_eq!(
+            read_excluded_apps(dir.path()).unwrap(),
+            ExcludedRead::Read {
+                ids: ids(&["com.a", "com.b"]),
+                seeded: true,
+                dropped: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn write_excluded_apps_then_read_returns_the_list() {
+        let dir = tempdir().unwrap();
+        write_excluded_apps(dir.path(), &ids(&["com.a"]), false).unwrap();
+        assert_eq!(
+            read_excluded_apps(dir.path()).unwrap(),
+            ExcludedRead::Read {
+                ids: ids(&["com.a"]),
+                seeded: false,
+                dropped: 0,
+            }
+        );
+        write_excluded_apps(dir.path(), &[], true).unwrap();
+        assert_eq!(
+            read_excluded_apps(dir.path()).unwrap(),
+            ExcludedRead::Read {
+                ids: Vec::new(),
+                seeded: true,
+                dropped: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn write_excluded_apps_reports_write_failure() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("no-such-subdir");
+        let err = write_excluded_apps(&missing, &ids(&["com.a"]), true)
+            .expect_err("writing into a missing directory must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn default_excluded_apps_are_the_five_verified_ids() {
+        assert_eq!(
+            DEFAULT_EXCLUDED_APPS,
+            &[
+                "com.apple.Passwords",
+                "com.apple.keychainaccess",
+                "com.1password.1password",
+                "com.bitwarden.desktop",
+                "me.proton.pass.electron",
+            ]
+        );
+        assert!(
+            DEFAULT_EXCLUDED_APPS
+                .iter()
+                .all(|id| validate_bundle_id(id))
+        );
+    }
+
+    fn sorted_defaults() -> Vec<String> {
+        let mut d = ids(DEFAULT_EXCLUDED_APPS);
+        d.sort();
+        d
+    }
+
+    #[test]
+    fn seed_adds_defaults_once_and_sets_the_marker() {
+        let dir = tempdir().unwrap();
+        assert_eq!(seed_excluded_apps(dir.path()).unwrap(), sorted_defaults());
+        let ExcludedRead::Read { seeded, .. } = read_excluded_apps(dir.path()).unwrap() else {
+            panic!("the seed writes the file");
+        };
+        assert!(seeded);
+
+        let fewer = &sorted_defaults()[1..];
+        write_excluded_apps(dir.path(), fewer, true).unwrap();
+        assert_eq!(seed_excluded_apps(dir.path()).unwrap(), fewer.to_vec());
+    }
+
+    #[test]
+    fn seed_keeps_an_emptied_list_empty() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            "excluded_apps=\nexcluded_apps_seeded=true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            seed_excluded_apps(dir.path()).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn seed_merges_defaults_with_existing_ids() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            "excluded_apps=org.user.app,com.bitwarden.desktop\n",
+        )
+        .unwrap();
+        let mut want = sorted_defaults();
+        want.push("org.user.app".into());
+        want.sort();
+        assert_eq!(seed_excluded_apps(dir.path()).unwrap(), want);
+    }
+
+    #[test]
+    fn seed_never_drops_a_user_id_to_fit_the_cap() {
+        let dir = tempdir().unwrap();
+        let user: Vec<String> = (0..MAX_EXCLUDED_APPS - 1)
+            .map(|i| format!("org.user.app{i:02}"))
+            .collect();
+        write_excluded_apps(dir.path(), &user, false).unwrap();
+        let seeded = seed_excluded_apps(dir.path()).unwrap();
+        assert_eq!(seeded.len(), MAX_EXCLUDED_APPS);
+        assert!(user.iter().all(|id| seeded.contains(id)));
+
+        let over: Vec<String> = (0..MAX_EXCLUDED_APPS + 6)
+            .map(|i| format!("org.user.app{i:02}"))
+            .collect();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            format!("excluded_apps={}\n", over.join(",")),
+        )
+        .unwrap();
+        assert_eq!(seed_excluded_apps(dir.path()).unwrap(), over);
+        let ExcludedRead::Read {
+            ids: stored,
+            seeded,
+            ..
+        } = read_excluded_apps(dir.path()).unwrap()
+        else {
+            panic!("the seed writes the file");
+        };
+        assert_eq!(stored, over);
+        assert!(seeded);
+    }
+
+    #[test]
+    fn excluded_apps_list_is_capped_at_64() {
+        let dir = tempdir().unwrap();
+        let many: Vec<String> = (0..70).map(|i| format!("org.user.app{i:02}")).collect();
+        let stored = write_excluded_apps(dir.path(), &many, true).unwrap();
+        assert_eq!(MAX_EXCLUDED_APPS, 64);
+        assert_eq!(stored, many[..64].to_vec());
+    }
+
+    #[test]
+    fn a_mic_write_refuses_to_overwrite_an_unreadable_file() {
+        let dir = tempdir().unwrap();
+        let path = unreadable_settings(dir.path(), "excluded_apps=com.a\n");
+        write_mic_setting(dir.path(), true);
+        assert_eq!(contents_after_restoring(&path), "excluded_apps=com.a\n");
+    }
+
+    #[test]
+    fn a_pause_write_refuses_to_overwrite_an_unreadable_file() {
+        let dir = tempdir().unwrap();
+        let path = unreadable_settings(dir.path(), "excluded_apps=com.a\n");
+        write_capture_paused(dir.path(), true);
+        assert_eq!(contents_after_restoring(&path), "excluded_apps=com.a\n");
+    }
+
+    #[test]
+    fn a_model_write_refuses_to_overwrite_an_unreadable_file() {
+        let dir = tempdir().unwrap();
+        let path = unreadable_settings(dir.path(), "excluded_apps=com.a\n");
+        let err = write_whisper_model(dir.path(), parse_variant("small").unwrap())
+            .expect_err("an unreadable file is not overwritten");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(contents_after_restoring(&path), "excluded_apps=com.a\n");
+    }
+
+    #[test]
+    fn an_excluded_apps_write_refuses_to_overwrite_an_unreadable_file() {
+        let dir = tempdir().unwrap();
+        let path = unreadable_settings(dir.path(), "mic_enabled=true\n");
+        let err = write_excluded_apps(dir.path(), &ids(&["com.b"]), true)
+            .expect_err("an unreadable file is not overwritten");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(contents_after_restoring(&path), "mic_enabled=true\n");
     }
 }
