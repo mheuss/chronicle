@@ -559,7 +559,8 @@ pub enum BackfillState {
     WaitingForLiveOcr,
     /// No transcription model is loaded.
     NoModel,
-    /// A state this build doesn't know (newer daemon).
+    /// A state this build doesn't know (newer daemon), or a reply that left
+    /// the state out.
     #[serde(other)]
     Unknown,
 }
