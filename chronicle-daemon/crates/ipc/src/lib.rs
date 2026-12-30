@@ -547,8 +547,8 @@ pub struct TranscriptionBacklog {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackfillState {
-    /// Between passes. With no backlog it is caught up. With a backlog, the
-    /// next pass starts within 600 s.
+    /// Between passes, or the backfill has stopped. With no backlog it is caught
+    /// up. With a backlog, the next pass starts within 600 s unless it stopped.
     #[default]
     Idle,
     /// A row was sent to the worker. It may still wait behind live jobs.
