@@ -630,6 +630,8 @@ mod tests {
         assert!(!book.settled());
         book.set_target(S, set(&[1]));
         assert!(!book.settled());
+
+        assert!(book.invariant_holds());
     }
 
     #[test]
@@ -644,5 +646,7 @@ mod tests {
         book.set_target(1, set(&[1]));
         book.submit(1, late).unwrap();
         assert_eq!(book.pending_since(), Some((20, early)));
+
+        assert!(book.invariant_holds());
     }
 }
