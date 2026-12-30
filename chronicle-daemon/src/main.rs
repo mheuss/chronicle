@@ -159,6 +159,38 @@ async fn sweep_then_refresh_status(
     }
 }
 
+/// The boot snapshot. The disk use is the total saved by an earlier run, and
+/// the refresher corrects it. With none saved, or a saved 0, this walks the
+/// media folders once. The backlog is left out: capture starts after this, so
+/// the first refresh reads it instead (CHR-73).
+#[expect(clippy::disallowed_macros, reason = "once per start")]
+async fn prime_storage_status(storage: &Storage) -> ipc_handler::StorageStatusSnapshot {
+    let retention_log = crate::limited_log::LimitedLog::new(module_path!());
+    match storage.status().await {
+        Ok(s) => ipc_handler::StorageStatusSnapshot {
+            db_size_bytes: s.db_size_bytes,
+            total_disk_usage_bytes: s.total_disk_usage_bytes,
+            screenshot_count: s.screenshot_count,
+            audio_segment_count: s.audio_segment_count,
+            oldest_entry_ms: s.oldest_entry,
+            retention: retention_for_snapshot(storage, None, &retention_log).await,
+            transcription_backlog: None,
+        },
+        Err(e) => {
+            // `status()` failing says nothing about the retention setting,
+            // so read it anyway rather than publishing a defaulted 30-day
+            // policy the daemon never looked at. The IPC server starts
+            // immediately after, so a Status landing in this window would
+            // otherwise be served that claim for up to one refresh period.
+            log::warn!("initial storage status read failed: {e}");
+            ipc_handler::StorageStatusSnapshot {
+                retention: retention_for_snapshot(storage, None, &retention_log).await,
+                ..Default::default()
+            }
+        }
+    }
+}
+
 /// Correct the disk use if it is stale, then publish a fresh snapshot.
 async fn refresh_storage_status(
     storage: &Storage,
@@ -954,42 +986,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
 
     // Prime the storage status snapshot BEFORE the IPC server starts. The
     // refresher task below ticks every 30 s; without this prime, the first
-    // `Status` request that lands during boot would see Default zeros. The disk
-    // use is the total saved by an earlier run, and the refresher corrects it.
-    // With none saved, or a saved 0, this walks the media folders once.
-    {
-        let retention_log = crate::limited_log::LimitedLog::new(module_path!());
-        let backlog = read_backlog(
-            &storage,
-            &crate::limited_log::LimitedLog::new(module_path!()),
-        )
-        .await;
-        let snapshot = match storage.status().await {
-            Ok(s) => crate::ipc_handler::StorageStatusSnapshot {
-                db_size_bytes: s.db_size_bytes,
-                total_disk_usage_bytes: s.total_disk_usage_bytes,
-                screenshot_count: s.screenshot_count,
-                audio_segment_count: s.audio_segment_count,
-                oldest_entry_ms: s.oldest_entry,
-                retention: retention_for_snapshot(&storage, None, &retention_log).await,
-                transcription_backlog: backlog,
-            },
-            Err(e) => {
-                // `status()` failing says nothing about the retention setting,
-                // so read it anyway rather than publishing a defaulted 30-day
-                // policy the daemon never looked at. The IPC server starts
-                // immediately below, so a Status landing in this window would
-                // otherwise be served that claim for up to one refresh period.
-                log::warn!("initial storage status read failed: {e}");
-                crate::ipc_handler::StorageStatusSnapshot {
-                    retention: retention_for_snapshot(&storage, None, &retention_log).await,
-                    transcription_backlog: backlog,
-                    ..Default::default()
-                }
-            }
-        };
-        storage_status_snapshot.store(Arc::new(snapshot));
-    }
+    // `Status` request that lands during boot would see Default zeros.
+    storage_status_snapshot.store(Arc::new(prime_storage_status(&storage).await));
 
     let cancel = CancellationToken::new();
 
@@ -2651,6 +2649,41 @@ mod tests {
         )
         .unwrap();
         super::refresh_storage_status(&storage, &snapshot, &lock, &logs).await;
+        assert_eq!(
+            snapshot.load().transcription_backlog,
+            Some(chronicle_storage::PendingAudio {
+                segments: 1,
+                audio_ms: 30_000
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn the_boot_prime_leaves_the_backlog_to_the_refresher() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = super::Storage::open(config).await.unwrap();
+        rusqlite::Connection::open(dir.path().join("chronicle.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path)
+                 VALUES (1000, 31000, 'mic', '/a.opus')",
+                [],
+            )
+            .unwrap();
+        let primed = super::prime_storage_status(&storage).await;
+        assert_eq!(primed.audio_segment_count, 1, "the prime read the status");
+        assert_eq!(
+            primed.transcription_backlog, None,
+            "capture start must not wait on it"
+        );
+
+        let snapshot = super::ArcSwap::from_pointee(primed);
+        let lock = tokio::sync::Mutex::new(());
+        super::refresh_storage_status(&storage, &snapshot, &lock, &StatusLogs::default()).await;
         assert_eq!(
             snapshot.load().transcription_backlog,
             Some(chronicle_storage::PendingAudio {
