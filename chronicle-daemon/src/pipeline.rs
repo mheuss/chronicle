@@ -404,6 +404,7 @@ async fn process_job(
     engine: Arc<dyn chronicle_transcription::Transcriber>,
     storage: &Storage,
     logs: &TranscribeLogs,
+    speed: &crate::pipeline::counters::TranscribeSpeed,
     row_id: i64,
     audio_path: PathBuf,
     cancel: Option<&chronicle_ipc::CancellationToken>,
@@ -438,16 +439,24 @@ async fn process_job(
     // `engine.variant()` is usable after the await.
     let engine_for_blocking = Arc::clone(&engine);
     let path = audio_path.clone();
+    let started = std::time::Instant::now();
     let result = tokio::task::spawn_blocking(move || {
         crate::qos::at_utility(|| {
             let pcm = chronicle_transcription::decode_opus_16k_mono(&path)?;
-            engine_for_blocking.transcribe(&pcm)
+            let samples = pcm.len();
+            engine_for_blocking
+                .transcribe(&pcm)
+                .map(|transcript| (transcript, samples))
         })
     })
     .await;
+    let took = started.elapsed();
 
     match result {
-        Ok(Ok(transcript)) => {
+        Ok(Ok((transcript, samples))) => {
+            // 16 samples per ms at 16 kHz mono. Timed before the write
+            // (CHR-73).
+            speed.record(took, u64::try_from(samples / 16).unwrap_or(u64::MAX));
             logs.engine
                 .recovered(format_args!("transcription works again"));
             // Whitespace normalization only, and deliberately only that: trim
@@ -570,6 +579,7 @@ async fn run_backfill(
     handle: &crate::provisioning::EngineHandle,
     storage: &Storage,
     logs: &TranscribeLogs,
+    speed: &crate::pipeline::counters::TranscribeSpeed,
     cancel: &chronicle_ipc::CancellationToken,
     row_id: i64,
     audio_path: PathBuf,
@@ -593,7 +603,16 @@ async fn run_backfill(
         Ok(true) => {
             logs.check
                 .recovered(format_args!("segments can be checked again"));
-            process_job(engine, storage, logs, row_id, audio_path, Some(cancel)).await
+            process_job(
+                engine,
+                storage,
+                logs,
+                speed,
+                row_id,
+                audio_path,
+                Some(cancel),
+            )
+            .await
         }
         Ok(false) => {
             logs.check
@@ -663,11 +682,14 @@ async fn run_backfill(
 /// transcript is produced and stamped by the same engine (CHR-47). A job
 /// that arrives while the handle is empty is skipped as idle — matching the
 /// sink's `Disabled` semantics — not treated as a failure.
+///
+/// Each job that returns a transcript is timed into `speed` (CHR-73).
 pub async fn transcribe_loop(
     engine: Arc<crate::provisioning::EngineHandle>,
     storage: Arc<Storage>,
     mut rx: mpsc::Receiver<crate::pipeline::sinks::TranscriptionJob>,
     mut backfill_rx: mpsc::Receiver<crate::pipeline::sinks::BackfillJob>,
+    speed: Arc<crate::pipeline::counters::TranscribeSpeed>,
     stop_after_current: Arc<std::sync::atomic::AtomicBool>,
 ) {
     use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
@@ -738,7 +760,16 @@ pub async fn transcribe_loop(
                 if matches!(pending, Ok(false)) {
                     log::debug!("segment {} is no longer pending; skipping", job.row_id);
                 } else {
-                    process_job(engine, &storage, &logs, job.row_id, job.audio_path, None).await;
+                    process_job(
+                        engine,
+                        &storage,
+                        &logs,
+                        &speed,
+                        job.row_id,
+                        job.audio_path,
+                        None,
+                    )
+                    .await;
                 }
             }
             Next::Backfill(job) => {
@@ -752,6 +783,7 @@ pub async fn transcribe_loop(
                         &engine,
                         &storage,
                         &logs,
+                        &speed,
                         &job.cancel,
                         job.row_id,
                         job.audio_path,
@@ -2444,6 +2476,11 @@ done"#,
         Arc::new(std::sync::atomic::AtomicBool::new(false))
     }
 
+    /// A speed record a test doesn't read.
+    fn no_speed() -> Arc<crate::pipeline::counters::TranscribeSpeed> {
+        Arc::default()
+    }
+
     /// A backfill receiver whose sender is already gone. A closed backfill
     /// channel only disables its branch, so the loop behaves as before.
     fn no_backfill() -> mpsc::Receiver<crate::pipeline::sinks::BackfillJob> {
@@ -2464,6 +2501,7 @@ done"#,
             storage,
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -2503,6 +2541,7 @@ done"#,
             Arc::clone(&storage),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
         let backfill_handle = tokio::spawn(backfill::backfill_loop(
@@ -2609,6 +2648,7 @@ done"#,
             Arc::clone(&storage),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         ));
         for (row_id, audio_path) in missing {
@@ -2652,6 +2692,7 @@ done"#,
             Arc::clone(&storage),
             rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
         for _ in 0..200 {
@@ -2723,6 +2764,7 @@ done"#,
                 Arc::clone(&engine),
                 &storage,
                 &logs,
+                &no_speed(),
                 row,
                 missing.clone(),
                 None,
@@ -2733,6 +2775,7 @@ done"#,
             Arc::clone(&engine),
             &storage,
             &logs,
+            &no_speed(),
             good_row,
             good_path,
             None,
@@ -2771,9 +2814,18 @@ done"#,
         let engine: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(PanicsWithAPath);
         let logs = TranscribeLogs::default();
         let log = crate::test_log::start();
-        process_job(engine, &storage, &logs, row, path.clone(), None).await;
+        process_job(
+            engine,
+            &storage,
+            &logs,
+            &no_speed(),
+            row,
+            path.clone(),
+            None,
+        )
+        .await;
         let good: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(base_engine("hi"));
-        process_job(good, &storage, &logs, row, path, None).await;
+        process_job(good, &storage, &logs, &no_speed(), row, path, None).await;
         let lines = log.take();
         let errors =
             crate::test_log::matching(&lines, log::Level::Error, "transcription task failed");
@@ -2809,6 +2861,7 @@ done"#,
                 Arc::clone(&engine),
                 &storage,
                 &logs,
+                &no_speed(),
                 row,
                 missing.clone(),
                 None,
@@ -2822,6 +2875,7 @@ done"#,
             Arc::clone(&engine),
             &storage,
             &logs,
+            &no_speed(),
             row,
             missing.clone(),
             None,
@@ -2865,6 +2919,7 @@ done"#,
                 Arc::clone(&engine),
                 &storage,
                 &logs,
+                &no_speed(),
                 row,
                 path.clone(),
                 None,
@@ -2878,6 +2933,7 @@ done"#,
             Arc::clone(&engine),
             &storage,
             &logs,
+            &no_speed(),
             row,
             path.clone(),
             None,
@@ -2913,11 +2969,29 @@ done"#,
         let logs = TranscribeLogs::default();
         let log = crate::test_log::start();
         for _ in 0..200 {
-            run_backfill(&handle, &storage, &logs, &cancel, row, path.clone()).await;
+            run_backfill(
+                &handle,
+                &storage,
+                &logs,
+                &no_speed(),
+                &cancel,
+                row,
+                path.clone(),
+            )
+            .await;
         }
         db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
             .unwrap();
-        run_backfill(&handle, &storage, &logs, &cancel, row, path.clone()).await;
+        run_backfill(
+            &handle,
+            &storage,
+            &logs,
+            &no_speed(),
+            &cancel,
+            row,
+            path.clone(),
+        )
+        .await;
         let lines = log.take();
         let warns = crate::test_log::matching(&lines, log::Level::Warn, "could not check segment");
         assert_eq!(warns.len(), 1, "{lines:#?}");
@@ -2945,7 +3019,16 @@ done"#,
             let logs = TranscribeLogs::default();
             let log = crate::test_log::start();
             for _ in 0..3 {
-                run_backfill(&handle, &storage, &logs, &cancel, row, path.clone()).await;
+                run_backfill(
+                    &handle,
+                    &storage,
+                    &logs,
+                    &no_speed(),
+                    &cancel,
+                    row,
+                    path.clone(),
+                )
+                .await;
             }
             db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
                 .unwrap();
@@ -2957,8 +3040,16 @@ done"#,
             } else {
                 row + 1_000
             };
-            let outcome =
-                run_backfill(&handle, &storage, &logs, &cancel, target, path.clone()).await;
+            let outcome = run_backfill(
+                &handle,
+                &storage,
+                &logs,
+                &no_speed(),
+                &cancel,
+                target,
+                path.clone(),
+            )
+            .await;
             assert!(
                 matches!(outcome, crate::pipeline::sinks::BackfillOutcome::Skipped),
                 "cancelled={cancelled}"
@@ -3190,6 +3281,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         ));
         tokio::task::yield_now().await;
@@ -3264,6 +3356,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         ));
         tokio::task::yield_now().await;
@@ -3317,7 +3410,15 @@ done"#,
         .await
         .unwrap();
         drop(tx);
-        transcribe_loop(handle, storage.clone(), rx, no_backfill(), never_stop()).await;
+        transcribe_loop(
+            handle,
+            storage.clone(),
+            rx,
+            no_backfill(),
+            no_speed(),
+            never_stop(),
+        )
+        .await;
         let seg = storage.get_audio_segment(row_id).await.unwrap();
         assert!(seg.transcript.is_none(), "no engine → skipped, not errored");
     }
@@ -3334,7 +3435,15 @@ done"#,
         .await
         .unwrap();
         drop(tx);
-        transcribe_loop(engine, storage.clone(), rx, no_backfill(), never_stop()).await;
+        transcribe_loop(
+            engine,
+            storage.clone(),
+            rx,
+            no_backfill(),
+            no_speed(),
+            never_stop(),
+        )
+        .await;
 
         let seg = storage.get_audio_segment(row_id).await.unwrap();
         assert_eq!(seg.transcript.as_deref(), Some("the quick brown fox"));
@@ -3354,7 +3463,15 @@ done"#,
         .await
         .unwrap();
         drop(tx);
-        transcribe_loop(engine, storage.clone(), rx, no_backfill(), never_stop()).await;
+        transcribe_loop(
+            engine,
+            storage.clone(),
+            rx,
+            no_backfill(),
+            no_speed(),
+            never_stop(),
+        )
+        .await;
 
         let seg = storage.get_audio_segment(row_id).await.unwrap();
         assert!(
@@ -3388,7 +3505,15 @@ done"#,
         .await
         .unwrap();
         drop(tx);
-        transcribe_loop(engine, storage.clone(), rx, no_backfill(), never_stop()).await;
+        transcribe_loop(
+            engine,
+            storage.clone(),
+            rx,
+            no_backfill(),
+            no_speed(),
+            never_stop(),
+        )
+        .await;
 
         let seg = storage.get_audio_segment(row_id).await.unwrap();
         assert!(seg.transcript.is_none());
@@ -3426,6 +3551,7 @@ done"#,
             Arc::new(SaysItsQos),
             &storage,
             &TranscribeLogs::default(),
+            &no_speed(),
             row_id,
             opus_path,
             None,
@@ -3458,6 +3584,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         )
         .await;
@@ -3480,6 +3607,153 @@ done"#,
         crate::test_log::assert_no_path(&lines);
     }
 
+    /// Make the row pending again, so a second job runs it.
+    fn reset_transcription(storage: &Storage, row_id: i64) {
+        rusqlite::Connection::open(storage.base_dir().join("chronicle.db"))
+            .unwrap()
+            .execute(
+                "UPDATE audio_segments SET transcript = NULL, whisper_model = NULL,
+                 language = NULL, transcribe_attempts = 0 WHERE id = ?1",
+                [row_id],
+            )
+            .unwrap();
+    }
+
+    /// Delete the row, as retention does.
+    fn delete_audio_row(storage: &Storage, row_id: i64) {
+        rusqlite::Connection::open(storage.base_dir().join("chronicle.db"))
+            .unwrap()
+            .execute("DELETE FROM audio_segments WHERE id = ?1", [row_id])
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn transcribe_loop_times_a_transcript_and_an_empty_one() {
+        let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
+        let samples = chronicle_transcription::decode_opus_16k_mono(&opus_path)
+            .unwrap()
+            .len() as u64;
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        for text in ["hello", ""] {
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(crate::pipeline::sinks::TranscriptionJob {
+                row_id,
+                audio_path: opus_path.clone(),
+            })
+            .await
+            .unwrap();
+            drop(tx);
+            transcribe_loop(
+                handle_with(base_engine(text)),
+                Arc::clone(&storage),
+                rx,
+                no_backfill(),
+                Arc::clone(&speed),
+                never_stop(),
+            )
+            .await;
+            reset_transcription(&storage, row_id);
+        }
+        let snap = speed.snapshot();
+        assert_eq!(snap.segments_timed, 2);
+        assert_eq!(snap.audio_ms_total, 2 * (samples / 16));
+        assert!(snap.decode_whisper_ms_max <= snap.decode_whisper_ms_total);
+    }
+
+    #[tokio::test]
+    async fn transcribe_loop_times_a_job_whose_write_fails() {
+        let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let engine = FakeTranscriber {
+            text: "hello".into(),
+            variant: "base".into(),
+            gate: Some(TranscribeGate {
+                entered: std::sync::Mutex::new(Some(entered_tx)),
+                release: std::sync::Mutex::new(Some(release_rx)),
+            }),
+        };
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        let (tx, rx) = mpsc::channel(1);
+        let loop_handle = tokio::spawn(transcribe_loop(
+            handle_with(engine),
+            Arc::clone(&storage),
+            rx,
+            no_backfill(),
+            Arc::clone(&speed),
+            never_stop(),
+        ));
+        tx.send(crate::pipeline::sinks::TranscriptionJob {
+            row_id,
+            audio_path: opus_path,
+        })
+        .await
+        .unwrap();
+        entered.await.unwrap();
+        // Retention deletes the row while whisper runs, so the write fails.
+        delete_audio_row(&storage, row_id);
+        release.send(()).unwrap();
+        drop(tx);
+        loop_handle.await.unwrap();
+        assert_eq!(speed.snapshot().segments_timed, 1);
+    }
+
+    #[tokio::test]
+    async fn transcribe_loop_times_a_backfill_job() {
+        let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        let (live_tx, live_rx) = mpsc::channel(1);
+        let (backfill_tx, backfill_rx) = mpsc::channel(1);
+        let loop_handle = tokio::spawn(transcribe_loop(
+            handle_with(base_engine("hello")),
+            Arc::clone(&storage),
+            live_rx,
+            backfill_rx,
+            Arc::clone(&speed),
+            never_stop(),
+        ));
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        backfill_tx
+            .send(crate::pipeline::sinks::BackfillJob {
+                row_id,
+                audio_path: opus_path,
+                reply: reply_tx,
+                cancel: chronicle_ipc::CancellationToken::new(),
+            })
+            .await
+            .unwrap();
+        reply_rx.await.unwrap();
+        drop(live_tx);
+        loop_handle.await.unwrap();
+        assert_eq!(speed.snapshot().segments_timed, 1);
+    }
+
+    #[tokio::test]
+    async fn transcribe_loop_does_not_time_an_engine_error() {
+        let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
+        let engine = ScriptedTranscriber::new(Script::WhisperErr);
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(crate::pipeline::sinks::TranscriptionJob {
+            row_id,
+            audio_path: opus_path,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        transcribe_loop(
+            handle_with_scripted(&engine),
+            Arc::clone(&storage),
+            rx,
+            no_backfill(),
+            Arc::clone(&speed),
+            never_stop(),
+        )
+        .await;
+        assert_eq!(engine.calls(), 1);
+        assert_eq!(speed.snapshot().segments_timed, 0);
+    }
+
     #[tokio::test]
     async fn transcribe_loop_records_attempt_on_engine_error() {
         let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
@@ -3497,6 +3771,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         )
         .await;
@@ -3528,6 +3803,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         )
         .await;
@@ -3569,6 +3845,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         ));
 
@@ -3610,6 +3887,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         )
         .await;
@@ -3646,6 +3924,7 @@ done"#,
                 storage.clone(),
                 rx,
                 no_backfill(),
+                no_speed(),
                 stop,
             ),
         )
@@ -3780,6 +4059,7 @@ done"#,
             &handle,
             &storage,
             &TranscribeLogs::default(),
+            &no_speed(),
             &fired,
             row_id,
             opus_path,
@@ -3850,6 +4130,7 @@ done"#,
                     &handle,
                     &storage,
                     &TranscribeLogs::default(),
+                    &no_speed(),
                     &cancel,
                     row_id,
                     opus_path,
@@ -3917,6 +4198,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
 
@@ -3969,6 +4251,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
 
@@ -4006,6 +4289,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         )
         .await;
@@ -4052,6 +4336,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             Arc::clone(&stop),
         ));
 
@@ -4114,6 +4399,7 @@ done"#,
                 storage.clone(),
                 live_rx,
                 backfill_rx,
+                no_speed(),
                 stop,
             ),
         )
@@ -4158,6 +4444,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
 
@@ -4200,6 +4487,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
         assert_eq!(reply_rx.await.unwrap(), BackfillOutcome::Skipped);
@@ -4227,6 +4515,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
         assert_eq!(reply_rx.await.unwrap(), BackfillOutcome::Transcribed);
@@ -4303,6 +4592,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
 
@@ -4473,6 +4763,7 @@ done"#,
             Arc::clone(&storage),
             rx,
             no_backfill(),
+            no_speed(),
             Arc::clone(&stop),
         ));
         // The grace expires while the first job is inside whisper, as in `run`.
@@ -4789,6 +5080,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         ));
         // `tokio::spawn` only queues the task, and a `send` into a channel with free
@@ -4861,7 +5153,7 @@ done"#,
         // that regression into a clean failure instead of a wedged test suite.
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            transcribe_loop(engine, storage.clone(), rx, no_backfill(), stop),
+            transcribe_loop(engine, storage.clone(), rx, no_backfill(), no_speed(), stop),
         )
         .await
         .expect("loop ignored stop_after_current");
@@ -4917,7 +5209,7 @@ done"#,
         // the empty path and this times out.
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            transcribe_loop(engine, storage.clone(), rx, no_backfill(), stop),
+            transcribe_loop(engine, storage.clone(), rx, no_backfill(), no_speed(), stop),
         )
         .await
         .expect("empty transcript must not bypass stop_after_current");

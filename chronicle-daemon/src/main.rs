@@ -1280,6 +1280,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::clone(&storage),
         transcription_rx,
         backfill_rx,
+        Arc::clone(&counters.transcribe_speed),
         Arc::clone(&stop_transcription),
     ));
     // Stops on the shared token; see "Graceful Multi-Stage Shutdown" in
