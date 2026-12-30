@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, Weak};
+use std::time::{Duration, Instant};
 
 use objc2_core_media::{CMClock, CMTimeFlags};
 
@@ -48,7 +48,6 @@ pub(crate) struct BundleCache {
     by_process: HashMap<ProcessId, BundleOf>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
 impl BundleCache {
     pub(crate) fn lookup(
         &mut self,
@@ -278,12 +277,54 @@ struct Inner {
     book: CoverageBook,
 }
 
-/// The excluded list and every stream's filter coverage, shared by the engine
-/// and the daemon.
+/// How long a frame waits for its window snapshot: the larger of 20 ms and
+/// three times spike S2's p95 delay of 16.3 ms.
+pub const CHECK_BUDGET: Duration = Duration::from_millis(49);
+
+/// How often the checker reads the windows while a hold is active.
+const RECHECK: Duration = Duration::from_secs(2);
+
+/// The on-screen window owners at one moment, each with its app.
+#[derive(Debug)]
+pub struct Snapshot {
+    /// Host time taken before the read started.
+    pub read_at: HostNs,
+    /// `None` when the window-list read failed.
+    pub owners: Option<Vec<(Option<ProcessId>, BundleOf)>>,
+}
+
+#[derive(Default)]
+struct CheckState {
+    latest: Option<Arc<Snapshot>>,
+    /// The newest frame time waiting for a snapshot.
+    wanted: Option<HostNs>,
+    last_read: Option<Instant>,
+    holding: bool,
+}
+
+impl CheckState {
+    fn read_due(&self, recheck: Duration) -> bool {
+        let newer_wanted = self
+            .wanted
+            .is_some_and(|w| self.latest.as_ref().is_none_or(|s| s.read_at <= w));
+        let recheck_due = self.holding && self.last_read.is_none_or(|at| at.elapsed() >= recheck);
+        newer_wanted || recheck_due
+    }
+}
+
+/// The excluded list, every stream's filter coverage, and the checker that
+/// reads window snapshots. The engine, the gate and the daemon share it.
 pub struct ExclusionState {
     inner: Mutex<Inner>,
     sys: Arc<dyn SystemWindows>,
     next_stream: AtomicU64,
+    check: Mutex<CheckState>,
+    /// Wakes the checker for a new request or a hold.
+    wake: Condvar,
+    /// Wakes waiting frames when a snapshot is stored.
+    fresh: Condvar,
+    checker: Once,
+    recheck: Duration,
 }
 
 impl ExclusionState {
@@ -295,7 +336,69 @@ impl ExclusionState {
             }),
             sys,
             next_stream: AtomicU64::new(1),
+            check: Mutex::default(),
+            wake: Condvar::new(),
+            fresh: Condvar::new(),
+            checker: Once::new(),
+            recheck: RECHECK,
         }
+    }
+
+    fn check_lock(&self) -> MutexGuard<'_, CheckState> {
+        self.check.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A snapshot read after host time `t`, or `None` when none arrives within
+    /// `CHECK_BUDGET`. Also `None`, without asking the checker, while the list
+    /// is empty: callers forward frames without a check then.
+    pub fn snapshot_after(self: &Arc<Self>, t: HostNs) -> Option<Arc<Snapshot>> {
+        if self.lock().excluded.is_empty() {
+            return None;
+        }
+        self.start_checker();
+        let deadline = Instant::now() + CHECK_BUDGET;
+        let mut check = self.check_lock();
+        loop {
+            if let Some(snap) = check.latest.as_ref().filter(|s| s.read_at > t) {
+                return Some(Arc::clone(snap));
+            }
+            check.wanted = Some(check.wanted.map_or(t, |w| w.max(t)));
+            self.wake.notify_one();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            check = self
+                .fresh
+                .wait_timeout(check, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    /// While a hold is active, the checker reads the windows every 2 s even
+    /// when no frame asks.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+    pub(crate) fn set_holding(&self, holding: bool) {
+        self.check_lock().holding = holding;
+        self.wake.notify_one();
+    }
+
+    fn start_checker(self: &Arc<Self>) {
+        self.checker.call_once(|| {
+            let state = Arc::downgrade(self);
+            if let Err(e) = std::thread::Builder::new()
+                .name("exclusion-checker".into())
+                .spawn(move || run_checker(state))
+            {
+                log::error!("exclusion checker thread failed to start: {e}");
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn checker_started(&self) -> bool {
+        self.checker.is_completed()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -355,6 +458,49 @@ impl ExclusionState {
     #[cfg(test)]
     fn stream_ids(&self) -> Vec<StreamId> {
         self.lock().book.stream_ids()
+    }
+}
+
+/// The checker thread. It holds the state only while it works, and ends once
+/// the state is gone.
+fn run_checker(state: Weak<ExclusionState>) {
+    let mut cache = BundleCache::default();
+    loop {
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        {
+            let check = state.check_lock();
+            if !check.read_due(state.recheck) {
+                let wait = if check.holding {
+                    state.recheck
+                } else {
+                    Duration::from_secs(1)
+                };
+                drop(state.wake.wait_timeout(check, wait));
+                continue;
+            }
+        }
+        let Some(read_at) = host_now() else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let owners = state.sys.on_screen_owners().map(|pids| {
+            let mut seen = HashSet::new();
+            let owners: Vec<_> = pids
+                .into_iter()
+                .filter(|pid| seen.insert(*pid))
+                .map(|pid| cache.lookup(&*state.sys, pid))
+                .collect();
+            let live = owners.iter().filter_map(|(id, _)| *id).collect();
+            cache.retain(&live);
+            owners
+        });
+        let mut check = state.check_lock();
+        check.latest = Some(Arc::new(Snapshot { read_at, owners }));
+        check.last_read = Some(Instant::now());
+        drop(check);
+        state.fresh.notify_all();
     }
 }
 
@@ -443,7 +589,8 @@ mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::sync::Arc;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     #[test]
     fn outermost_app_of_a_main_binary() {
@@ -496,11 +643,23 @@ mod tests {
         paths: Mutex<HashMap<i32, String>>,
         bundles: Mutex<HashMap<String, VecDeque<Option<String>>>>,
         path_reads: AtomicUsize,
+        owners: Mutex<Vec<i32>>,
+        read_delay_ms: AtomicU64,
+        reads: AtomicUsize,
+        read_called_at: Mutex<Vec<HostNs>>,
     }
 
     impl SystemWindows for FakeSys {
         fn on_screen_owners(&self) -> Option<Vec<i32>> {
-            Some(Vec::new())
+            self.read_called_at
+                .lock()
+                .unwrap()
+                .push(host_now().unwrap());
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(
+                self.read_delay_ms.load(Ordering::SeqCst),
+            ));
+            Some(self.owners.lock().unwrap().clone())
         }
         fn process_identity(&self, pid: i32) -> Option<ProcessId> {
             let mut starts = self.starts.lock().unwrap();
@@ -1149,5 +1308,102 @@ mod tests {
         let t = state.target_for(&[], &[20]);
         assert!(t.listed.is_empty());
         assert!(t.set.is_empty());
+    }
+
+    fn checking(delay_ms: u64) -> (Arc<ExclusionState>, Arc<FakeSys>) {
+        let sys = Arc::new(apps_sys());
+        sys.read_delay_ms.store(delay_ms, Ordering::SeqCst);
+        *sys.owners.lock().unwrap() = vec![10, 11, 10, 12];
+        let state = Arc::new(ExclusionState::new(sys.clone()));
+        state.set_excluded(["com.foo".to_string()]);
+        (state, sys)
+    }
+
+    #[test]
+    fn a_frame_gets_a_snapshot_read_after_its_time() {
+        let (state, sys) = checking(0);
+        let t = host_now().unwrap();
+        let snap = state.snapshot_after(t).expect("a snapshot in time");
+        assert!(snap.read_at > t);
+        let owners = snap.owners.as_ref().unwrap();
+        assert_eq!(owners.len(), 3, "owner pids are deduped");
+        assert!(owners.contains(&(Some(ident(10)), BundleOf::App("com.foo".into()))));
+        assert!(owners.contains(&(Some(ident(12)), BundleOf::App("com.bar".into()))));
+        assert_eq!(sys.reads.load(Ordering::SeqCst), 1);
+        let later = host_now().unwrap();
+        assert!(state.snapshot_after(later).unwrap().read_at > later);
+        assert_eq!(sys.reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn two_frames_at_once_share_one_read() {
+        let (state, sys) = checking(10);
+        let t = host_now().unwrap();
+        let other = Arc::clone(&state);
+        let h = std::thread::spawn(move || other.snapshot_after(t));
+        let mine = state.snapshot_after(t).unwrap();
+        let theirs = h.join().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&mine, &theirs));
+        assert_eq!(sys.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_slow_read_past_the_budget_gives_no_snapshot() {
+        let (state, _sys) = checking(200);
+        let began = Instant::now();
+        assert!(state.snapshot_after(host_now().unwrap()).is_none());
+        let waited = began.elapsed();
+        assert!(waited >= CHECK_BUDGET, "{waited:?}");
+        assert!(
+            waited < CHECK_BUDGET + Duration::from_millis(100),
+            "{waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_hung_read_does_not_block_later_frames_past_their_budget() {
+        let (state, _sys) = checking(5_000);
+        for _ in 0..3 {
+            let began = Instant::now();
+            assert!(state.snapshot_after(host_now().unwrap()).is_none());
+            assert!(began.elapsed() < CHECK_BUDGET + Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn read_at_is_taken_before_the_read() {
+        let (state, sys) = checking(0);
+        let snap = state.snapshot_after(host_now().unwrap()).unwrap();
+        let called = sys.read_called_at.lock().unwrap()[0];
+        assert!(snap.read_at <= called);
+    }
+
+    #[test]
+    fn an_empty_list_skips_the_checker() {
+        let (state, sys) = checking(0);
+        state.set_excluded(Vec::new());
+        assert!(state.snapshot_after(host_now().unwrap()).is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(sys.reads.load(Ordering::SeqCst), 0);
+        assert!(!state.checker_started());
+    }
+
+    #[test]
+    fn a_hold_rechecks_without_frames() {
+        let (state, sys) = checking(0);
+        let state = Arc::new(ExclusionState {
+            recheck: Duration::from_millis(30),
+            ..Arc::into_inner(state).unwrap()
+        });
+        state.snapshot_after(host_now().unwrap()).unwrap();
+        state.set_holding(true);
+        std::thread::sleep(Duration::from_millis(200));
+        let while_holding = sys.reads.load(Ordering::SeqCst);
+        assert!(while_holding >= 3, "{while_holding}");
+        state.set_holding(false);
+        std::thread::sleep(Duration::from_millis(50));
+        let settled = sys.reads.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(sys.reads.load(Ordering::SeqCst), settled);
     }
 }
