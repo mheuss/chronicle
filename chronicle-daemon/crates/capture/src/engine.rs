@@ -758,9 +758,9 @@ fn build_stream(
     })
 }
 
-/// The filter for one display: the windows and audio of every ChronicleUI
-/// process and every listed app left out, and nothing left out when there are
-/// none.
+/// The filter for one display, leaving out the windows and audio of `apps`,
+/// or nothing when `apps` is empty. A start passes ChronicleUI and the listed
+/// apps. The exclusion refresh passes ChronicleUI only.
 fn content_filter(
     display: &SCDisplay,
     ui_apps: &[Retained<SCRunningApplication>],

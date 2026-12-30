@@ -248,8 +248,8 @@ impl CoverageBook {
     }
 }
 
-/// The host clock now, in nanoseconds. Coverage times and frame times both use
-/// it (design section 1.3).
+/// The host clock now, in nanoseconds. Coverage times use it (design
+/// section 1.3).
 pub(crate) fn host_now() -> HostNs {
     // SAFETY: the host time clock is a process-wide singleton.
     let t = unsafe { CMClock::host_time_clock().time() };
@@ -305,7 +305,7 @@ impl ExclusionState {
     }
 
     /// The target set for running apps with pids `app_pids`, and ChronicleUI's
-    /// pids `ui_pids`. The lookups run before the lock is taken.
+    /// pids `ui_pids`. The lookups run without the lock held.
     pub fn target_for(&self, ui_pids: &[i32], app_pids: &[i32]) -> Targets {
         let excluded = self.lock().excluded.clone();
         let mut targets = Targets::default();
@@ -388,7 +388,7 @@ impl<'s> StartRun<'s> {
         }
     }
 
-    /// A new stream id, never used before in this process.
+    /// A new stream id, never used before by this `ExclusionState`.
     pub(crate) fn register(&mut self) -> StreamId {
         let id = self.state.next_stream.fetch_add(1, Ordering::Relaxed);
         self.registered.push(id);
