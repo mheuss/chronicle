@@ -52,40 +52,11 @@ impl SystemWindows for MacWindows {
     /// other users' processes too. `proc_pidinfo` refuses them with EPERM, and
     /// WindowServer always owns on-screen windows.
     fn process_identity(&self, pid: i32) -> Option<ProcessId> {
-        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
         // `kinfo_proc` starts with `extern_proc`, whose first field is the
         // `p_starttime` timeval (sys/sysctl.h, sys/proc.h). libc has no
         // binding for either struct, so read only that leading timeval.
-        let mut len: libc::size_t = 0;
-        // SAFETY: a null buffer asks only for the length, written to `len`.
-        let sized = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                std::ptr::null_mut(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if sized != 0 || len < std::mem::size_of::<libc::timeval>() {
-            return None;
-        }
-        // u64 words keep the buffer aligned for the timeval read below.
-        let mut buf = vec![0u64; len.div_ceil(8)];
-        // SAFETY: `buf` holds at least `len` writable bytes.
-        let read = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                buf.as_mut_ptr().cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        // A pid with no process reads successfully as zero bytes.
-        if read != 0 || len < std::mem::size_of::<libc::timeval>() {
+        let (buf, len) = read_kinfo_proc(pid)?;
+        if len < std::mem::size_of::<libc::timeval>() {
             return None;
         }
         // SAFETY: the buffer is 8-byte aligned and holds a full timeval.
@@ -119,6 +90,45 @@ impl SystemWindows for MacWindows {
     }
 }
 
+/// The `kinfo_proc` bytes for `pid` and how many were filled, or `None` when
+/// the read fails or there is no such process.
+fn read_kinfo_proc(pid: i32) -> Option<(Vec<u64>, usize)> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut len: libc::size_t = 0;
+    // SAFETY: a null buffer asks only for the length, written to `len`.
+    let sized = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if sized != 0 || len == 0 {
+        return None;
+    }
+    // u64 words keep the buffer aligned for a timeval read.
+    let mut buf = vec![0u64; len.div_ceil(8)];
+    // SAFETY: `buf` holds at least `len` writable bytes.
+    let read = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // A pid with no process reads successfully as zero bytes.
+    if read != 0 || len == 0 {
+        return None;
+    }
+    Some((buf, len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +150,18 @@ mod tests {
             .expect("launchd, owned by root, has an identity");
         assert_eq!(id.pid, 1);
         assert_ne!(id.started_us, 0);
+    }
+
+    /// `sizeof(struct kinfo_proc)` in the macOS SDK for 64-bit targets, checked
+    /// with a `_Static_assert` against sys/sysctl.h.
+    const SDK_KINFO_PROC_SIZE: usize = 648;
+
+    #[test]
+    fn kinfo_proc_reads_the_sdk_size() {
+        for pid in [1, std::process::id() as i32] {
+            let (_, len) = read_kinfo_proc(pid).expect("the process exists");
+            assert_eq!(len, SDK_KINFO_PROC_SIZE, "pid {pid}");
+        }
     }
 
     #[test]

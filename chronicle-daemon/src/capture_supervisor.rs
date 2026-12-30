@@ -1751,6 +1751,45 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_pause_with_an_unreadable_settings_file_still_pauses() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut supervisor = CaptureSupervisor::new(
+            false,
+            storage,
+            metadata,
+            counters,
+            no_ocr(),
+            probe_holder,
+            Arc::clone(&capture_paused),
+            mic_atom,
+            dir.path().to_path_buf(),
+            Arc::new(chronicle_capture::CaptureDropCounters::default()),
+        );
+        let _ = {
+            supervisor.mark_system_asleep(true);
+            supervisor.reconcile(&audio).await
+        };
+        let file = dir.path().join("settings");
+        std::fs::write(&file, "capture_paused=false\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _ = {
+            supervisor.mark_user_paused(true);
+            supervisor.reconcile(&audio).await
+        };
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            capture_paused.load(Ordering::Acquire),
+            "the pause takes effect though it can't be saved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "capture_paused=false\n"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn mark_system_asleep_flips_flag_without_persisting() {
         let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;

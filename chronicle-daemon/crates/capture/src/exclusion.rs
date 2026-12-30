@@ -19,9 +19,11 @@ pub enum BundleOf {
 }
 
 /// The outermost `.app` bundle in an executable path, so a helper app maps to
-/// the app that contains it.
+/// the app that contains it. The match ignores case, as the file system does.
 pub fn outermost_app(path: &str) -> Option<&str> {
-    path.find(".app/").map(|i| &path[..i + 4])
+    path.to_ascii_lowercase()
+        .find(".app/")
+        .map(|i| &path[..i + 4])
 }
 
 /// The system calls app exclusion needs. `windows.rs` binds the real ones.
@@ -103,6 +105,22 @@ mod tests {
                 "/Applications/Foo.app/Contents/Frameworks/Foo Helper.app/Contents/MacOS/Foo Helper"
             ),
             Some("/Applications/Foo.app")
+        );
+    }
+
+    #[test]
+    fn outermost_app_ignores_case() {
+        assert_eq!(
+            outermost_app("/Applications/Foo.APP/Contents/MacOS/Foo"),
+            Some("/Applications/Foo.APP")
+        );
+    }
+
+    #[test]
+    fn outermost_app_takes_the_first_dot_app() {
+        assert_eq!(
+            outermost_app("/Users/me/web.app/build/Foo.app/Contents/MacOS/Foo"),
+            Some("/Users/me/web.app")
         );
     }
 
