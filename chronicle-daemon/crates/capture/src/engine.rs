@@ -450,8 +450,8 @@ impl<'a> CaptureEngine<'a> {
     /// apps running now, through the coverage book (design section 2.4).
     /// Blocks for at most 1 s for the lookup plus `FILTER_UPDATE_WAIT` for the
     /// updates. A stopped engine reports settled, since nothing ran. A failed
-    /// lookup changes nothing and comes back as an error for the caller to
-    /// log.
+    /// lookup changes no filter. It clears `ui_exclusion_known` and comes back
+    /// as an error for the caller to log.
     pub fn refresh_exclusion(&mut self) -> std::result::Result<RefreshResult, String> {
         if self.state() != EngineState::Running {
             return Ok(RefreshResult { settled: true });
@@ -598,7 +598,8 @@ pub struct RefreshResult {
 /// section 2.4, step 7).
 const FILTER_UPDATE_WAIT: Duration = Duration::from_secs(1);
 
-/// Submit an update to every stream whose filter differs from `set`, and wait
+/// Submit an update to every stream whose filter differs from `set` and has
+/// none outstanding, and wait
 /// up to `wait` for them. An update with no answer by then is timed out and
 /// stays pending. A late answer still lands in the book. Returns whether the
 /// book is settled.
@@ -996,7 +997,7 @@ fn build_stream(
 
 /// The filter for one display, leaving out the windows and audio of `apps`,
 /// or nothing when `apps` is empty. A start passes ChronicleUI and the listed
-/// apps. The exclusion refresh passes ChronicleUI only.
+/// apps, and so does the exclusion refresh.
 fn content_filter(
     display: &SCDisplay,
     apps: &[Retained<SCRunningApplication>],

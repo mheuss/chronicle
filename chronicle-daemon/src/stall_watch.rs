@@ -43,8 +43,9 @@ pub enum StallCheck {
     Lost(Stall),
     /// `ended_at` is the tick that last saw the display make progress, up to
     /// one heartbeat after its last buffer, or the run's start if it never
-    /// did. The death budget measures the run up to it, so the stall's quiet
-    /// time doesn't count as healthy.
+    /// did. For a stuck filter update, it is the update's submit time. The
+    /// death budget measures the run up to it, so the stall's quiet time
+    /// doesn't count as healthy.
     Stalled {
         run: u64,
         stall: Stall,

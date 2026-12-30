@@ -278,7 +278,8 @@ struct Inner {
     excluded: BTreeSet<String>,
     book: CoverageBook,
     hold: Option<Hold>,
-    /// The process behind the last drop, to tell a new one apart.
+    /// The process behind the last drop that named one, to tell a new one
+    /// apart.
     last_blocker: Option<ProcessId>,
 }
 
@@ -457,7 +458,7 @@ pub struct ExclusionState {
     /// Set by a dropped frame until the refresh takes it, so repeated drops
     /// notify `refresh_wanted` once.
     refresh_requested: AtomicBool,
-    /// Set when a drop names a process other than the last drop's.
+    /// Set when a drop names a process other than the last drop that named one.
     new_blocker: AtomicBool,
     /// Wakes whoever runs the exclusion refresh.
     pub refresh_wanted: Arc<tokio::sync::Notify>,
@@ -542,6 +543,7 @@ impl ExclusionState {
                 return Verdict::Safe;
             }
         }
+        let mut new_process = false;
         let result = match host_ns {
             None => {
                 let mut inner = self.lock();
@@ -565,24 +567,34 @@ impl ExclusionState {
                 Self::note(&mut inner, &v);
                 if blocker.is_some() && blocker != inner.last_blocker {
                     inner.last_blocker = blocker;
-                    self.new_blocker.store(true, Ordering::Release);
+                    new_process = true;
                 }
                 v
             }
         };
-        if matches!(result, Verdict::Drop { .. }) {
+        if new_process {
+            // Wake the refresh even with a request outstanding, so the new
+            // process resets the backoff at once.
+            self.new_blocker.store(true, Ordering::Release);
+            self.refresh_requested.store(true, Ordering::Release);
+            self.notify_refresh();
+        } else if matches!(result, Verdict::Drop { .. }) {
             self.request_refresh();
         }
         result
+    }
+
+    fn notify_refresh(&self) {
+        #[cfg(test)]
+        self.refresh_notified.fetch_add(1, Ordering::Relaxed);
+        self.refresh_wanted.notify_one();
     }
 
     /// Ask for an exclusion refresh. Requests coalesce until
     /// `take_refresh_request` takes them.
     pub fn request_refresh(&self) {
         if !self.refresh_requested.swap(true, Ordering::AcqRel) {
-            #[cfg(test)]
-            self.refresh_notified.fetch_add(1, Ordering::Relaxed);
-            self.refresh_wanted.notify_one();
+            self.notify_refresh();
         }
     }
 
@@ -610,7 +622,8 @@ impl ExclusionState {
         self.lock().hold.clone()
     }
 
-    /// True once after a drop named a process the previous drop didn't.
+    /// True once after a drop named a process other than the last drop that
+    /// named one.
     pub fn take_new_blocker(&self) -> bool {
         self.new_blocker.swap(false, Ordering::AcqRel)
     }
@@ -2091,5 +2104,18 @@ mod tests {
         assert_eq!(state.pending_since(), None);
         assert!(state.settled());
         assert!(state.covered_from(new, ident(10)).is_some());
+    }
+
+    #[test]
+    fn a_new_process_wakes_the_refresh_with_a_request_outstanding() {
+        let (state, sys, s) = gated(0);
+        state.check_frame(s, 1, host_now());
+        state.check_frame(s, 1, host_now());
+        assert_eq!(state.refresh_notifies(), 1, "the same process coalesces");
+        *sys.owners.lock().unwrap() = vec![11];
+        state.check_frame(s, 1, host_now());
+        assert_eq!(state.refresh_notifies(), 2, "a new process wakes it again");
+        assert!(state.take_new_blocker());
+        assert!(state.take_refresh_request());
     }
 }
