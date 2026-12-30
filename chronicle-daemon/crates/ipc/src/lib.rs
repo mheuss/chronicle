@@ -530,8 +530,9 @@ pub struct TranscriptionStats {
 /// Audio still waiting for a transcript, and what the backfill is doing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptionBacklog {
-    /// Segments the backfill would still take. `None` leaves the key out, so
-    /// it never reads as 0. Refreshed every 30 s.
+    /// Segments the backfill would still take. Refreshed every 30 s. Left
+    /// out after a failed read, and at startup until the first refresh, so it
+    /// never reads as 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segments: Option<u64>,
     /// Their total audio length in ms. Left out with `segments`.
@@ -547,8 +548,9 @@ pub struct TranscriptionBacklog {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackfillState {
-    /// Between passes, or the backfill has stopped. With no backlog it is caught
-    /// up. With a backlog, the next pass starts within 600 s unless it stopped.
+    /// Between passes, not started yet, or stopped. With no backlog it is
+    /// caught up. With a backlog, the next pass starts within 600 s while the
+    /// loop runs.
     #[default]
     Idle,
     /// A row was sent to the worker. It may still wait behind live jobs.
