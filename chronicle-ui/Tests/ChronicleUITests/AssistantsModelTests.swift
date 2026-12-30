@@ -597,6 +597,7 @@ struct AssistantsModelTests {
         expectNeverPrinted("SECRETNAME", in: row)
         expectNeverPrinted("SECRETNAME", in: step)
         expectNeverPrinted("SECRETNAME", in: [step, .remove(3)])
+        #expect(String(describing: step).contains("limits:"))
     }
 
     @Test("Set Up Again cleans up as Remove does")

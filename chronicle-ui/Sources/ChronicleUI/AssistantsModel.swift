@@ -33,7 +33,7 @@ final class AssistantsModel {
         }
     }
 
-    /// Prints `openAdd` without its name.
+    /// Prints `openAdd` without its name. Its Mirror is empty.
     enum SetUpAgainStep: Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
         case remove(Int64)
         case openAdd(name: String, limits: AssistantLimits)
@@ -41,7 +41,7 @@ final class AssistantsModel {
         var description: String {
             switch self {
             case .remove(let id): "remove(\(id))"
-            case .openAdd: "openAdd(…)"
+            case .openAdd(_, let limits): "openAdd(…, limits: \(limits))"
             }
         }
 

@@ -50,6 +50,7 @@ struct AssistantWireTests {
         let status = try decoder().decode(StatusResponse.self, from: Data(json.utf8))
         let reading = AssistantReading(id: 4, name: "Claude", lastReadAtMs: 99, reading: false)
         #expect(status.data.assistantReading == reading)
+        expectNeverPrinted("Claude", in: status)
         let stats = try decoder().decode(TranscriptionStats.self, from: Data("""
         {"state":"ready","variant":"small","loaded_variant":"small","error":null,"download_bytes":null,"download_total_bytes":null,"models":[]}
         """.utf8))
