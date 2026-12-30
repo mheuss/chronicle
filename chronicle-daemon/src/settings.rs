@@ -209,9 +209,9 @@ pub fn read_whisper_model(base_dir: &Path) -> ModelVariant {
 /// last variant that actually reached Ready. Takes `ModelVariant` so an
 /// un-validated string cannot reach the settings file.
 ///
-/// Unlike the sibling writers this one is NOT best-effort: it returns the I/O
-/// error. Their live state is already correct for the session, so a failed
-/// persist costs nothing until restart. A failed model persist is different —
+/// Unlike `write_mic_setting` and `write_capture_paused`, this one is NOT
+/// best-effort: it returns the I/O error. Their live state is already
+/// correct for the session, so a failed persist costs nothing until restart. A failed model persist is different —
 /// the swap succeeded and the UI reports the new variant as active, but the
 /// daemon would silently fall back to the old one on next start, so the
 /// caller has to be able to SEE that rather than have it swallowed here.
@@ -323,7 +323,13 @@ pub fn seed_excluded_apps(base_dir: &Path) -> std::io::Result<Vec<String>> {
     }
     if list.len() > MAX_EXCLUDED_APPS {
         write_list(base_dir, &list, true)?;
-        log_skipped_defaults(DEFAULT_EXCLUDED_APPS.len());
+        let missing = DEFAULT_EXCLUDED_APPS
+            .iter()
+            .filter(|id| !list.iter().any(|have| have == *id))
+            .count();
+        if missing > 0 {
+            log_skipped_defaults(missing);
+        }
         return Ok(list);
     }
     let mut skipped = 0;
