@@ -21,15 +21,41 @@ pub enum BundleOf {
     /// The process runs outside any `.app`, so it is never excluded.
     NoApp,
     LookupFailed,
-    App(String),
+    /// The id of every `.app` bundle on the path, outermost first. The
+    /// outermost one always has an id. An inner one whose id can't be read
+    /// is left out.
+    App(Vec<String>),
+}
+
+impl BundleOf {
+    /// The first id on the list among this process's bundles. A helper
+    /// matches through its outer app, and an app inside another through its
+    /// own id.
+    pub(crate) fn listed_in<'a>(&'a self, excluded: &BTreeSet<String>) -> Option<&'a str> {
+        match self {
+            BundleOf::App(ids) => ids
+                .iter()
+                .find(|id| excluded.contains(*id))
+                .map(String::as_str),
+            _ => None,
+        }
+    }
 }
 
 /// The outermost `.app` bundle in an executable path, so a helper app maps to
 /// the app that contains it. The match ignores case, as the file system does.
 pub fn outermost_app(path: &str) -> Option<&str> {
-    path.to_ascii_lowercase()
-        .find(".app/")
-        .map(|i| &path[..i + 4])
+    app_bundles(path).into_iter().next()
+}
+
+/// Every `.app` bundle in an executable path, outermost first, so a nested app
+/// can match its own id as well as its outer app's.
+pub fn app_bundles(path: &str) -> Vec<&str> {
+    let lower = path.to_ascii_lowercase();
+    lower
+        .match_indices(".app/")
+        .map(|(i, _)| &path[..i + 4])
+        .collect()
 }
 
 /// The system calls app exclusion needs. `windows.rs` binds the real ones.
@@ -62,12 +88,20 @@ impl BundleCache {
         }
         let bundle = match sys.executable_path(pid) {
             None => BundleOf::LookupFailed,
-            Some(path) => match outermost_app(&path) {
-                None => BundleOf::NoApp,
-                Some(app) => sys
-                    .bundle_id(app)
-                    .map_or(BundleOf::LookupFailed, BundleOf::App),
-            },
+            Some(path) => {
+                let apps = app_bundles(&path);
+                match apps.split_first() {
+                    None => BundleOf::NoApp,
+                    Some((outer, inner)) => match sys.bundle_id(outer) {
+                        None => BundleOf::LookupFailed,
+                        Some(id) => BundleOf::App(
+                            std::iter::once(id)
+                                .chain(inner.iter().filter_map(|app| sys.bundle_id(app)))
+                                .collect(),
+                        ),
+                    },
+                }
+            }
         };
         if bundle == BundleOf::LookupFailed {
             return (Some(id), bundle);
@@ -478,9 +512,12 @@ fn judge_owners(
                 kind: HoldKind::LookupFailed,
                 bundle_id: None,
             },
-            BundleOf::App(b) if excluded.contains(b) => Verdict::Drop {
-                kind: HoldKind::Launching,
-                bundle_id: Some(b.clone()),
+            b @ BundleOf::App(_) => match b.listed_in(excluded) {
+                Some(listed) => Verdict::Drop {
+                    kind: HoldKind::Launching,
+                    bundle_id: Some(listed.to_string()),
+                },
+                None => continue,
             },
             _ => continue,
         };
@@ -969,7 +1006,7 @@ impl ExclusionState {
         }
         match BundleCache::default().lookup(&*self.sys, pid).1 {
             BundleOf::LookupFailed => true,
-            BundleOf::App(id) => excluded.contains(&id),
+            b @ BundleOf::App(_) => b.listed_in(&excluded).is_some(),
             BundleOf::NoApp => false,
         }
     }
@@ -1221,9 +1258,10 @@ impl ExclusionState {
         if !excluded.is_empty() {
             let mut cache = BundleCache::default();
             for (i, pid) in app_pids.iter().enumerate() {
-                if let (Some(id), BundleOf::App(bundle)) = cache.lookup(&*self.sys, *pid)
-                    && bundle != crate::engine::UI_BUNDLE_ID
-                    && excluded.contains(&bundle)
+                if let (Some(id), bundle) = cache.lookup(&*self.sys, *pid)
+                    && bundle
+                        .listed_in(&excluded)
+                        .is_some_and(|b| b != crate::engine::UI_BUNDLE_ID)
                 {
                     targets.listed.push(i);
                     targets.set.insert(id);
@@ -1278,7 +1316,7 @@ fn still_uncovered(snapshot: Option<&Snapshot>, app: &str, book: &CoverageBook) 
     };
     let mine: Vec<_> = owners
         .iter()
-        .filter(|(_, b)| matches!(b, BundleOf::App(a) if a == app))
+        .filter(|(_, b)| matches!(b, BundleOf::App(ids) if ids.iter().any(|a| a == app)))
         .cloned()
         .collect();
     let excluded = BTreeSet::from([app.to_string()]);
@@ -1624,7 +1662,7 @@ mod tests {
                 started_us: 200
             })
         );
-        assert_eq!(bundle, BundleOf::App("com.foo".into()));
+        assert_eq!(bundle, BundleOf::App(vec!["com.foo".into()]));
         assert_eq!(sys.path_reads.load(Ordering::SeqCst), 2);
     }
 
@@ -1633,8 +1671,14 @@ mod tests {
         let sys = fake(7, &[100], &[None, Some("com.foo")]);
         let mut cache = BundleCache::default();
         assert_eq!(cache.lookup(&sys, 7).1, BundleOf::LookupFailed);
-        assert_eq!(cache.lookup(&sys, 7).1, BundleOf::App("com.foo".into()));
-        assert_eq!(cache.lookup(&sys, 7).1, BundleOf::App("com.foo".into()));
+        assert_eq!(
+            cache.lookup(&sys, 7).1,
+            BundleOf::App(vec!["com.foo".into()])
+        );
+        assert_eq!(
+            cache.lookup(&sys, 7).1,
+            BundleOf::App(vec!["com.foo".into()])
+        );
         assert_eq!(sys.path_reads.load(Ordering::SeqCst), 2);
     }
 
@@ -1659,7 +1703,7 @@ mod tests {
                     pid: 7,
                     started_us: 200
                 }),
-                BundleOf::App("com.foo".into())
+                BundleOf::App(vec!["com.foo".into()])
             )
         );
     }
@@ -2226,8 +2270,8 @@ mod tests {
         assert!(snap.read_at > t);
         let owners = snap.owners.as_ref().unwrap();
         assert_eq!(owners.len(), 3, "owner pids are deduped");
-        assert!(owners.contains(&(Some(ident(10)), BundleOf::App("com.foo".into()))));
-        assert!(owners.contains(&(Some(ident(12)), BundleOf::App("com.bar".into()))));
+        assert!(owners.contains(&(Some(ident(10)), BundleOf::App(vec!["com.foo".into()]))));
+        assert!(owners.contains(&(Some(ident(12)), BundleOf::App(vec!["com.bar".into()]))));
         assert_eq!(sys.reads.load(Ordering::SeqCst), 1);
         let later = host_now().unwrap();
         assert!(state.snapshot_after(later).unwrap().read_at > later);
@@ -2362,11 +2406,11 @@ mod tests {
     }
 
     fn foo() -> (Option<ProcessId>, BundleOf) {
-        (Some(ident(10)), BundleOf::App("com.foo".into()))
+        (Some(ident(10)), BundleOf::App(vec!["com.foo".into()]))
     }
 
     fn bar() -> (Option<ProcessId>, BundleOf) {
-        (Some(ident(12)), BundleOf::App("com.bar".into()))
+        (Some(ident(12)), BundleOf::App(vec!["com.bar".into()]))
     }
 
     fn snap(read_at: HostNs, owners: Vec<(Option<ProcessId>, BundleOf)>) -> Snapshot {
@@ -3395,5 +3439,81 @@ mod tests {
         assert!(!state.hides_process(12), "not listed");
         assert!(!state.hides_process(40), "outside any app");
         assert!(state.hides_process(99), "lookup failed");
+    }
+
+    #[test]
+    fn app_bundles_lists_every_app_on_the_path_outermost_first() {
+        assert_eq!(
+            app_bundles("/Applications/Foo.app/Contents/Developer/Sim.app/Contents/MacOS/Sim"),
+            vec![
+                "/Applications/Foo.app",
+                "/Applications/Foo.app/Contents/Developer/Sim.app"
+            ]
+        );
+        assert!(app_bundles("/usr/bin/say").is_empty());
+    }
+
+    /// `apps_sys` plus pid 50, an app nested inside Foo with its own id, and
+    /// pid 51, one nested inside Bar.
+    fn nested_sys() -> FakeSys {
+        let sys = apps_sys();
+        for (pid, app, id) in [
+            (
+                50,
+                "/Applications/Foo.app/Contents/Developer/Sim.app",
+                "com.foo.sim",
+            ),
+            (
+                51,
+                "/Applications/Bar.app/Contents/Developer/Kit.app",
+                "com.bar.kit",
+            ),
+        ] {
+            sys.starts.lock().unwrap().insert(pid, [5].into());
+            sys.paths
+                .lock()
+                .unwrap()
+                .insert(pid, format!("{app}/Contents/MacOS/X"));
+            sys.bundles
+                .lock()
+                .unwrap()
+                .insert(app.into(), [Some(id.to_string())].into());
+        }
+        sys
+    }
+
+    #[test]
+    fn a_nested_app_listed_by_its_own_id_is_hidden_and_judged_excluded() {
+        let state = ExclusionState::new(Arc::new(nested_sys()));
+        state.set_excluded(["com.foo.sim".to_string()]);
+        assert!(state.hides_process(50));
+        assert!(!state.hides_process(10), "its outer app isn't listed");
+        let t = state.target_for(&[], &[10, 50]);
+        assert_eq!(t.listed, vec![1]);
+        let excluded = BTreeSet::from(["com.foo.sim".to_string()]);
+        let owner = BundleCache::default().lookup(&nested_sys(), 50);
+        assert_eq!(
+            judge_owners(0, &[owner], &excluded, &CoverageBook::default()).0,
+            Verdict::Drop {
+                kind: HoldKind::Launching,
+                bundle_id: Some("com.foo.sim".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_helper_inside_a_listed_outer_app_is_still_hidden() {
+        let state = ExclusionState::new(Arc::new(nested_sys()));
+        state.set_excluded(["com.foo".to_string()]);
+        assert!(state.hides_process(11));
+        assert!(state.hides_process(50), "a nested app inside a listed one");
+    }
+
+    #[test]
+    fn an_unlisted_nested_app_inside_an_unlisted_outer_app_passes() {
+        let state = ExclusionState::new(Arc::new(nested_sys()));
+        state.set_excluded(["com.foo".to_string()]);
+        assert!(!state.hides_process(51));
+        assert!(state.target_for(&[], &[51]).listed.is_empty());
     }
 }
