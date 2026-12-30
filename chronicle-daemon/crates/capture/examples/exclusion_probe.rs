@@ -1,5 +1,9 @@
 //! Spike probe for excluding apps from capture (CHR-287, Task 0).
 //!
+//! A snapshot from before the daemon's matching was settled. Its `owners`
+//! maps a process to its outermost `.app` only. The daemon now matches any
+//! `.app` on the path (`exclusion::app_bundles`).
+//!
 //! Runs only in the test VM. Each subcommand prints one JSON line per result.
 //!
 //! ```text
