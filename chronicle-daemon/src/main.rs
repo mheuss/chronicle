@@ -959,6 +959,11 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // With none saved, or a saved 0, this walks the media folders once.
     {
         let retention_log = crate::limited_log::LimitedLog::new(module_path!());
+        let backlog = read_backlog(
+            &storage,
+            &crate::limited_log::LimitedLog::new(module_path!()),
+        )
+        .await;
         let snapshot = match storage.status().await {
             Ok(s) => crate::ipc_handler::StorageStatusSnapshot {
                 db_size_bytes: s.db_size_bytes,
@@ -967,7 +972,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 audio_segment_count: s.audio_segment_count,
                 oldest_entry_ms: s.oldest_entry,
                 retention: retention_for_snapshot(&storage, None, &retention_log).await,
-                transcription_backlog: storage.transcription_backlog().await.ok(),
+                transcription_backlog: backlog,
             },
             Err(e) => {
                 // `status()` failing says nothing about the retention setting,
@@ -978,7 +983,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 log::warn!("initial storage status read failed: {e}");
                 crate::ipc_handler::StorageStatusSnapshot {
                     retention: retention_for_snapshot(&storage, None, &retention_log).await,
-                    transcription_backlog: storage.transcription_backlog().await.ok(),
+                    transcription_backlog: backlog,
                     ..Default::default()
                 }
             }
@@ -2626,8 +2631,16 @@ mod tests {
         // Both reads fail here.
         db.execute_batch("ALTER TABLE audio_segments RENAME TO hidden_audio")
             .unwrap();
+        let mut seeded = (**snapshot.load()).clone();
+        seeded.screenshot_count = 7;
+        snapshot.store(Arc::new(seeded));
         super::refresh_storage_status(&storage, &snapshot, &lock, &logs).await;
         assert_eq!(snapshot.load().transcription_backlog, None);
+        assert_eq!(
+            snapshot.load().screenshot_count,
+            7,
+            "the rest stays as it was"
+        );
 
         db.execute_batch("ALTER TABLE hidden_audio RENAME TO audio_segments")
             .unwrap();
