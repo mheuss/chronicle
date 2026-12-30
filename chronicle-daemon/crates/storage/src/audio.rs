@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, Row, params};
 
-use crate::error::Result;
+use crate::error::{Result, StorageError};
 use crate::models::{AudioSegment, AudioSegmentMetadata, PendingAudio, PendingTranscription};
 
 fn row_to_audio_segment(row: &Row<'_>) -> rusqlite::Result<AudioSegment> {
@@ -140,17 +140,19 @@ pub(crate) fn needs_transcription(
 }
 
 /// Count and length of the rows `pending_transcriptions` would return. It
-/// scans the whole table. CHR-73 measured that at 9 ms for 82,000 rows.
+/// scans the whole table. A row that ends before it starts adds 0 ms.
 pub(crate) fn pending_backlog(conn: &Connection, max_attempts: u32) -> Result<PendingAudio> {
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT COUNT(*), COALESCE(SUM(end_timestamp - start_timestamp), 0)
+        "SELECT COUNT(*), COALESCE(SUM(MAX(end_timestamp - start_timestamp, 0)), 0)
          FROM audio_segments WHERE {PENDING}"
     ))?;
     // `PENDING` binds the cap as ?2. This query binds nothing else.
     stmt.raw_bind_parameter(2, max_attempts)?;
     let mut rows = stmt.raw_query();
     let Some(row) = rows.next()? else {
-        return Ok(PendingAudio::default());
+        return Err(StorageError::Other(
+            "the backlog count returned no row".into(),
+        ));
     };
     let segments: i64 = row.get(0)?;
     let audio_ms: i64 = row.get(1)?;
@@ -466,6 +468,25 @@ mod tests {
             pending_backlog(&conn, 4).unwrap().segments,
             3,
             "the cap is the caller's"
+        );
+    }
+
+    #[test]
+    fn a_backwards_row_adds_no_audio_to_the_backlog() {
+        let conn = setup_db();
+        insert_shaped(&conn, "/good.opus", None, None);
+        conn.execute(
+            "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path)
+             VALUES (50000, 10000, 'mic', '/backwards.opus')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            pending_backlog(&conn, 3).unwrap(),
+            PendingAudio {
+                segments: 2,
+                audio_ms: 30_000
+            }
         );
     }
 
