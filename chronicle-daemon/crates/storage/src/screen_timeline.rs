@@ -29,7 +29,8 @@ pub enum EndReason {
     Fault,
     Quit,
     ClockChanged,
-    /// An excluded app's window held capture on this display.
+    /// An exclusion hold paused capture on this display. Any hold kind
+    /// counts, so no excluded app need have been on screen.
     ExcludedApp,
 }
 
