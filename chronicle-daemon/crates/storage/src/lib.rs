@@ -45,6 +45,7 @@ pub use assist_reader::{
 pub use assistants::{
     AssistPruneStats, AssistantRow, CommitOutcome, NewReadLogEntry, ReadLogEntry,
 };
+pub use audio::MAX_TRANSCRIBE_ATTEMPTS;
 pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
 pub use models::{

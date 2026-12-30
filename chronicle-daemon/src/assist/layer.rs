@@ -17,8 +17,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use super::protocol::{LockProbe, warn_limited};
 use super::registry::{DAILY_TOKENS, Entry, Limits, MIN_TOKENS_LEFT, Registry};
 use crate::ipc_handler::CAPTURE_INTERVAL_MS;
-use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
 use crate::session_lock::LockReading;
+use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
 
 pub use chronicle_ipc::assist::REPLY_TOKENS;
 /// How long a read waits for the slot before it gets `busy`.

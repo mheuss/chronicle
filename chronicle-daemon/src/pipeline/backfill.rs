@@ -9,15 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chronicle_ipc::CancellationToken;
-use chronicle_storage::Storage;
+use chronicle_storage::{MAX_TRANSCRIBE_ATTEMPTS, Storage};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::pipeline::sinks::{BackfillJob, BackfillOutcome};
 use crate::provisioning::EngineHandle;
 
-/// Attempts after which an unstamped row is given up on. Live and backfill jobs
-/// both check it before running a row.
-pub const MAX_TRANSCRIBE_ATTEMPTS: u32 = 3;
 /// How often to look for a loaded model while none is loaded.
 pub const IDLE_POLL: Duration = Duration::from_secs(30);
 /// Wait between passes. A pass tries each row at most once, so this also

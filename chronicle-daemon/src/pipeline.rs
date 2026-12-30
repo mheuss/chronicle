@@ -574,8 +574,8 @@ async fn run_backfill(
     row_id: i64,
     audio_path: PathBuf,
 ) -> crate::pipeline::sinks::BackfillOutcome {
-    use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
     use crate::pipeline::sinks::BackfillOutcome;
+    use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
 
     let Some(engine) = handle.get() else {
         return BackfillOutcome::Skipped;
@@ -670,7 +670,7 @@ pub async fn transcribe_loop(
     mut backfill_rx: mpsc::Receiver<crate::pipeline::sinks::BackfillJob>,
     stop_after_current: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
+    use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
     use std::sync::atomic::Ordering;
 
     let logs = TranscribeLogs::default();
@@ -3588,7 +3588,7 @@ done"#,
 
     #[tokio::test]
     async fn transcribe_loop_skips_live_job_for_capped_row() {
-        use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
+        use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
         let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
         for _ in 0..MAX_TRANSCRIBE_ATTEMPTS {
             storage
@@ -3798,8 +3798,8 @@ done"#,
 
     #[tokio::test]
     async fn backfill_job_reports_a_failed_write_on_the_last_attempt() {
-        use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
         use crate::pipeline::sinks::BackfillOutcome;
+        use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
         let (storage, row_id, opus_path, dir) = persist_segment_with_opus().await;
         for _ in 1..MAX_TRANSCRIBE_ATTEMPTS {
             storage
@@ -4411,7 +4411,7 @@ done"#,
         )
         .await;
         let row_id = storage
-            .pending_transcriptions(0, backfill::MAX_TRANSCRIBE_ATTEMPTS, 1)
+            .pending_transcriptions(0, chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS, 1)
             .await
             .unwrap()[0]
             .id;
@@ -4638,7 +4638,8 @@ done"#,
 
     #[tokio::test(start_paused = true)]
     async fn backfill_gives_up_at_the_attempt_cap() {
-        use crate::pipeline::backfill::{MAX_TRANSCRIBE_ATTEMPTS, PASS_INTERVAL};
+        use crate::pipeline::backfill::PASS_INTERVAL;
+        use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
         let (storage, row_id, _opus_path, _dir) = persist_segment_with_opus().await;
         let engine = ScriptedTranscriber::new(Script::WhisperErr);
         let worker = start_worker(handle_with_scripted(&engine), Arc::clone(&storage));
@@ -4651,7 +4652,8 @@ done"#,
 
     #[tokio::test(start_paused = true)]
     async fn backfill_brings_every_pending_row_to_a_final_state() {
-        use crate::pipeline::backfill::{MAX_TRANSCRIBE_ATTEMPTS, PASS_INTERVAL};
+        use crate::pipeline::backfill::PASS_INTERVAL;
+        use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
         let (storage, speech, _opus_path, dir) = persist_segment_with_opus().await;
         let silent_path = dir.path().join("silent.opus");
         write_opus(&silent_path, 0.0);

@@ -83,6 +83,10 @@ pub(crate) fn update_transcript_full(
     Ok(())
 }
 
+/// Attempts after which an unstamped row is given up on. Live and backfill jobs
+/// both check it before running a row.
+pub const MAX_TRANSCRIBE_ATTEMPTS: u32 = 3;
+
 /// A row still owed a transcription attempt: never stamped, no text, and
 /// under the cap. `?2` is the cap in every query that uses it.
 const PENDING: &str = "whisper_model IS NULL AND transcript IS NULL AND transcribe_attempts < ?2";
