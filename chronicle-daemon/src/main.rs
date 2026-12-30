@@ -2604,7 +2604,8 @@ mod tests {
         super::refresh_storage_status(&storage, &snapshot, &lock, &logs).await;
         assert_eq!(snapshot.load().transcription_backlog, Some(zero));
 
-        // status() still succeeds. Only the backlog query reads this column.
+        // status() still succeeds. Of the refresh's queries, only the backlog reads
+        // this column.
         db.execute_batch(
             "ALTER TABLE audio_segments RENAME COLUMN transcribe_attempts TO hidden_attempts",
         )
