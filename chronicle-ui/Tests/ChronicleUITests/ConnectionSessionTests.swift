@@ -406,6 +406,7 @@ struct ConnectionSessionWriteTests {
         let big = String(repeating: "x", count: 4_000_000) + "\n"
         let sendTask = Task { try await session.send(big) }
         #expect(await waitUntil { session.writesInFlightForTesting == 1 })
+        try #require(await waitUntil { session.ioThreadsForTesting.count == 1 })
 
         // Checked synchronously, with no suspension after close(). Darwin's
         // shutdown() aborts the blocked write at once, so the window where a
@@ -415,10 +416,11 @@ struct ConnectionSessionWriteTests {
         session.close()
         #expect(session.state == .closing, "must not finish while a write holds the fd")
         #expect(session.descriptorCloseCountForTesting == 0)
+        #expect(await waitUntil { session.ioThreadsForTesting.allSatisfy(\.isFinished) },
+                "the write's thread outlived close() with the peer still open")
 
-        // close() has already ended the write. A write blocked in write() gets
-        // EPIPE from shutdown alone (measured), and one still queued finds the
-        // session no longer live. This line just returns the peer descriptor.
+        // close() has already ended the write: shutdown alone gives a blocked
+        // write() EPIPE (measured). This line just returns the peer descriptor.
         Darwin.close(pair.serverFD)
         _ = try? await sendTask.value
         await session.waitUntilFinished()
@@ -504,5 +506,31 @@ struct ConnectionSessionWriteTests {
         _ = try? await second.value
         await session.waitUntilFinished()
         #expect(session.descriptorCloseCountForTesting == 1)
+    }
+
+    @Test("reads and writes run on the session's own threads, which end with it")
+    func ioRunsOnOwnThreads() async throws {
+        let pair = try SocketPairHelper.make()
+        setNoSigPipe(pair.clientFD)
+        let session = ConnectionSession(fd: pair.clientFD, maxResponseSize: 64 * 1024)
+        let serverFD = pair.serverFD
+        session.start()
+
+        let server = blockingServer { () -> Bool in
+            guard readLineSync(from: serverFD) != nil else { return false }
+            return writeAll("{\"type\":\"status\"}\n", to: serverFD)
+        }
+        _ = try await session.send("{\"type\":\"status\"}\n")
+        #expect(await server.value)
+        session.close()
+        await session.waitUntilFinished()
+        Darwin.close(serverFD)
+
+        let names = session.ioThreadsForTesting.map { $0.name ?? "" }
+        #expect(names.contains("chronicle.ipc.read"))
+        #expect(names.contains("chronicle.ipc.write"))
+        #expect(names.allSatisfy { $0 == "chronicle.ipc.read" || $0 == "chronicle.ipc.write" },
+                "a blocking call ran on a shared pool thread: \(names)")
+        #expect(await waitUntil { session.ioThreadsForTesting.allSatisfy(\.isFinished) })
     }
 }
