@@ -505,4 +505,30 @@ struct ConnectionSessionWriteTests {
         await session.waitUntilFinished()
         #expect(session.descriptorCloseCountForTesting == 1)
     }
+
+    @Test("reads and writes run on the session's own threads, which end with it")
+    func ioRunsOnOwnThreads() async throws {
+        let pair = try SocketPairHelper.make()
+        setNoSigPipe(pair.clientFD)
+        let session = ConnectionSession(fd: pair.clientFD, maxResponseSize: 64 * 1024)
+        let serverFD = pair.serverFD
+        session.start()
+
+        let server = blockingServer { () -> Bool in
+            guard readLineSync(from: serverFD) != nil else { return false }
+            return writeAll("{\"type\":\"status\"}\n", to: serverFD)
+        }
+        _ = try await session.send("{\"type\":\"status\"}\n")
+        #expect(await server.value)
+        session.close()
+        await session.waitUntilFinished()
+        Darwin.close(serverFD)
+
+        let names = session.ioThreadsForTesting.map { $0.name ?? "" }
+        #expect(names.contains("chronicle.ipc.read"))
+        #expect(names.contains("chronicle.ipc.write"))
+        #expect(names.allSatisfy { $0 == "chronicle.ipc.read" || $0 == "chronicle.ipc.write" },
+                "a blocking call ran on a shared pool thread: \(names)")
+        #expect(await waitUntil { session.ioThreadsForTesting.allSatisfy(\.isFinished) })
+    }
 }

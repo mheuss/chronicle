@@ -48,6 +48,8 @@ final class ConnectionSession {
     var finishedWaiterCountForTesting: Int { finishedWaiters.count }
     var waiterCountForTesting: Int { waiters.count }
     var writesInFlightForTesting: Int { writesInFlight }
+    /// The threads that ran blocking reads and writes, oldest first.
+    var ioThreadsForTesting: [Thread] { io.threads.all }
     #endif
 
     init(fd: Int32, maxResponseSize: Int) {
@@ -290,35 +292,55 @@ final class ConnectionSession {
     private struct IO: Sendable {
         let fd: Int32
         let reader: LineReader
+        #if DEBUG
+        let threads = ThreadLog()
+        #endif
+
+        /// Runs one blocking call on a thread of its own, which ends when the
+        /// call returns. Not `DispatchQueue.global()`: its pool stops growing
+        /// at a limit, and once parked reads fill it, a queued read or write
+        /// waits for a thread that may never come.
+        private func onOwnThread<T: Sendable>(
+            named name: String, _ body: @escaping @Sendable () throws -> T
+        ) async throws -> T {
+            #if DEBUG
+            let threads = self.threads
+            #endif
+            return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
+                let thread = Thread {
+                    #if DEBUG
+                    threads.record(Thread.current)
+                    #endif
+                    cont.resume(with: Result { try body() })
+                }
+                thread.name = name
+                thread.start()
+            }
+        }
 
         func write(_ string: String) async throws {
             let fd = self.fd
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                DispatchQueue.global().async {
-                    let data = Array(string.utf8)
-                    data.withUnsafeBytes { rawBuffer in
-                        var offset = 0
-                        while offset < rawBuffer.count {
-                            let written = Darwin.write(
-                                fd,
-                                rawBuffer.baseAddress! + offset,
-                                rawBuffer.count - offset
-                            )
-                            if written < 0 {
-                                if errno == EINTR { continue }
-                                cont.resume(throwing: IPCError.writeFailed(errno: errno))
-                                return
-                            }
-                            if written == 0 {
-                                // POSIX write should not return 0 on non-zero count for a
-                                // stream socket; treat it as a broken connection rather than
-                                // an infinite loop.
-                                cont.resume(throwing: IPCError.writeFailed(errno: errno))
-                                return
-                            }
-                            offset += written
+            try await onOwnThread(named: "chronicle.ipc.write") {
+                let data = Array(string.utf8)
+                try data.withUnsafeBytes { rawBuffer in
+                    var offset = 0
+                    while offset < rawBuffer.count {
+                        let written = Darwin.write(
+                            fd,
+                            rawBuffer.baseAddress! + offset,
+                            rawBuffer.count - offset
+                        )
+                        if written < 0 {
+                            if errno == EINTR { continue }
+                            throw IPCError.writeFailed(errno: errno)
                         }
-                        cont.resume()
+                        if written == 0 {
+                            // POSIX write should not return 0 on non-zero count for a
+                            // stream socket; treat it as a broken connection rather than
+                            // an infinite loop.
+                            throw IPCError.writeFailed(errno: errno)
+                        }
+                        offset += written
                     }
                 }
             }
@@ -326,13 +348,25 @@ final class ConnectionSession {
 
         func readLine() async throws -> String {
             let reader = self.reader
-            return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
-                DispatchQueue.global().async {
-                    cont.resume(with: Result { try reader.next() })
-                }
-            }
+            return try await onOwnThread(named: "chronicle.ipc.read") { try reader.next() }
         }
     }
+
+    #if DEBUG
+    /// Keeps the last 64, so a debug app reading for hours doesn't grow it
+    /// without end. `@unchecked Sendable`: every access holds `lock`.
+    final class ThreadLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var threads: [Thread] = []
+        func record(_ thread: Thread) {
+            lock.withLock {
+                if threads.count == 64 { threads.removeFirst() }
+                threads.append(thread)
+            }
+        }
+        var all: [Thread] { lock.withLock { threads } }
+    }
+    #endif
 }
 
 /// Splits a socket's bytes into lines. A read for each byte took 115 ms for 512 KB.
