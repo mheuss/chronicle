@@ -255,7 +255,7 @@ impl<'a> CaptureEngine<'a> {
         let mut display_buffers: Vec<DisplayBuffers> = Vec::with_capacity(displays.len());
 
         let mut run = StartRun::new(&config.exclusion);
-        let mut building: Option<Building> = None;
+        let mut built: Vec<Option<Building>> = Vec::with_capacity(displays.len());
         for step in start_steps(displays.len()) {
             match step {
                 StartStep::Register(i) => {
@@ -272,32 +272,28 @@ impl<'a> CaptureEngine<'a> {
                         &state_atom,
                         &mut start_log,
                     ) {
-                        Ok(b) => building = Some(Building { stream_id, ..b }),
+                        Ok(b) => built.push(Some(Building { stream_id, ..b })),
                         Err(e) => {
                             run.abort();
-                            return Err(rollback_started(
-                                &streams,
-                                &started_display_ids,
-                                |s: &Retained<SCStream>| (deps.stop_stream)(s),
-                                e,
-                            ));
+                            return Err(e);
                         }
                     }
                 }
-                StartStep::RecordCoverage(_) => {
-                    let b = building.as_ref().expect("a stream is registered first");
-                    if !run.record(b.stream_id, b.display_id, targets.set.clone()) {
-                        drop(run);
-                        return Err(rollback_started(
-                            &streams,
-                            &started_display_ids,
-                            |s: &Retained<SCStream>| (deps.stop_stream)(s),
-                            CaptureError::ScreenCaptureKit("host clock unreadable".into()),
+                StartStep::RecordCoverage => {
+                    let ids: Vec<(StreamId, u32)> = built
+                        .iter()
+                        .flatten()
+                        .map(|b| (b.stream_id, b.display_id))
+                        .collect();
+                    if !run.record(&ids, &targets.set) {
+                        run.abort();
+                        return Err(CaptureError::ScreenCaptureKit(
+                            "host clock unreadable".into(),
                         ));
                     }
                 }
-                StartStep::StartCapture(_) => {
-                    let b = building.take().expect("a stream is registered first");
+                StartStep::StartCapture(i) => {
+                    let b = built[i].take().expect("every stream is built first");
                     let display_id = b.display_id;
                     if let Err(start_err) = (deps.start_stream)(&b.stream) {
                         run.abort();

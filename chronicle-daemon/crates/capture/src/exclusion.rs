@@ -358,25 +358,23 @@ impl ExclusionState {
     }
 }
 
-/// One step of starting a stream. Coverage is recorded before capture starts,
-/// so no frame of a new stream comes before its first filter's coverage.
+/// One step of an engine start. Every stream is built, with its filter fixed,
+/// before one coverage time is recorded for all of them. Only then does any
+/// capture start, so a frame from one stream is never older than another
+/// stream's coverage (design section 2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartStep {
     Register(usize),
-    RecordCoverage(usize),
+    RecordCoverage,
     StartCapture(usize),
 }
 
 /// The steps to start `displays` streams, in order.
 pub(crate) fn start_steps(displays: usize) -> Vec<StartStep> {
     (0..displays)
-        .flat_map(|i| {
-            [
-                StartStep::Register(i),
-                StartStep::RecordCoverage(i),
-                StartStep::StartCapture(i),
-            ]
-        })
+        .map(StartStep::Register)
+        .chain([StartStep::RecordCoverage])
+        .chain((0..displays).map(StartStep::StartCapture))
         .collect()
 }
 
@@ -402,23 +400,27 @@ impl<'s> StartRun<'s> {
         id
     }
 
-    /// Record the first filter's coverage. Call it just before starting
-    /// capture. Returns false, recording nothing, when the clock read fails.
-    pub(crate) fn record(&self, s: StreamId, display_id: u32, set: BTreeSet<ProcessId>) -> bool {
-        self.record_at(s, display_id, set, host_now())
+    /// Record every stream's first filter, the set it was built from, as
+    /// covered from one clock read. Call it after every stream is built and
+    /// before any capture starts. Returns false, recording nothing, when the
+    /// clock read fails.
+    pub(crate) fn record(&self, streams: &[(StreamId, u32)], set: &BTreeSet<ProcessId>) -> bool {
+        self.record_at(streams, set, host_now())
     }
 
     fn record_at(
         &self,
-        s: StreamId,
-        display_id: u32,
-        set: BTreeSet<ProcessId>,
+        streams: &[(StreamId, u32)],
+        set: &BTreeSet<ProcessId>,
         at: Option<HostNs>,
     ) -> bool {
         let Some(at) = at else {
             return false;
         };
-        self.state.lock().book.add_stream(s, display_id, set, at);
+        let mut inner = self.state.lock();
+        for (s, display_id) in streams {
+            inner.book.add_stream(*s, *display_id, set.clone(), at);
+        }
         true
     }
 
@@ -1025,13 +1027,56 @@ mod tests {
             start_steps(2),
             vec![
                 StartStep::Register(0),
-                StartStep::RecordCoverage(0),
-                StartStep::StartCapture(0),
                 StartStep::Register(1),
-                StartStep::RecordCoverage(1),
+                StartStep::RecordCoverage,
+                StartStep::StartCapture(0),
                 StartStep::StartCapture(1),
             ]
         );
+    }
+
+    #[test]
+    fn every_stream_is_covered_from_one_time() {
+        let state = state_with(&["com.foo"]);
+        let set = BTreeSet::from([ident(10)]);
+        let mut run = StartRun::new(&state);
+        let a = run.register();
+        let b = run.register();
+        assert!(run.record_at(&[(a, 1), (b, 2)], &set, Some(1_000)));
+        // A frame from stream A, stamped after the record and before B's
+        // start is confirmed, is covered on both streams.
+        let frame_on_a = 1_001;
+        for s in [a, b] {
+            assert!(
+                state
+                    .covered_from(s, ident(10))
+                    .is_some_and(|t| t <= frame_on_a)
+            );
+        }
+        run.finish();
+    }
+
+    #[test]
+    fn coverage_at_start_is_exactly_the_built_set() {
+        let sys = apps_sys();
+        sys.starts.lock().unwrap().insert(13, [5].into());
+        sys.paths
+            .lock()
+            .unwrap()
+            .insert(13, "/Applications/Foo.app/Contents/MacOS/Foo2".into());
+        let state = ExclusionState::new(Arc::new(sys));
+        state.set_excluded(["com.foo".to_string()]);
+        let targets = state.target_for(&[20], &[10, 12]);
+        let mut run = StartRun::new(&state);
+        let s = run.register();
+        assert!(run.record(&[(s, 1)], &targets.set));
+        for p in [ident(10), ident(20)] {
+            assert!(state.covered_from(s, p).is_some());
+        }
+        // Foo launched another process after the build: it isn't covered.
+        assert_eq!(state.covered_from(s, ident(13)), None);
+        assert_eq!(state.covered_from(s, ident(12)), None);
+        run.finish();
     }
 
     #[test]
@@ -1040,9 +1085,8 @@ mod tests {
         let set = BTreeSet::from([ident(10)]);
         let mut run = StartRun::new(&state);
         let first = run.register();
-        assert!(run.record(first, 1, set.clone()));
         let second = run.register();
-        assert!(run.record(second, 2, set.clone()));
+        assert!(run.record(&[(first, 1), (second, 2)], &set));
         assert!(state.covered_from(second, ident(10)).is_some());
         run.abort();
         assert_eq!(state.covered_from(first, ident(10)), None);
@@ -1056,11 +1100,11 @@ mod tests {
         let set = BTreeSet::from([ident(10)]);
         let mut failed = StartRun::new(&state);
         let dead = failed.register();
-        assert!(failed.record(dead, 1, set.clone()));
+        assert!(failed.record(&[(dead, 1)], &set));
         failed.abort();
         let mut retry = StartRun::new(&state);
         let live = retry.register();
-        assert!(retry.record(live, 1, set.clone()));
+        assert!(retry.record(&[(live, 1)], &set));
         let ids = retry.finish();
         assert_eq!(ids, vec![live]);
         assert_ne!(dead, live);
@@ -1083,7 +1127,7 @@ mod tests {
         let state = state_with(&["com.foo"]);
         let run = &mut StartRun::new(&state);
         let s = run.register();
-        assert!(!run.record_at(s, 1, BTreeSet::from([ident(10)]), None));
+        assert!(!run.record_at(&[(s, 1)], &BTreeSet::from([ident(10)]), None));
         assert_eq!(state.covered_from(s, ident(10)), None);
         assert!(state.stream_ids().is_empty());
     }
@@ -1094,7 +1138,7 @@ mod tests {
         {
             let mut run = StartRun::new(&state);
             let s = run.register();
-            assert!(run.record(s, 1, BTreeSet::from([ident(10)])));
+            assert!(run.record(&[(s, 1)], &BTreeSet::from([ident(10)])));
         }
         assert!(state.stream_ids().is_empty());
     }
