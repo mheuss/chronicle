@@ -63,11 +63,13 @@ pub(crate) enum LoopArm {
     StallTick,
     LockRecheck,
     HeldResume,
-    UiRefresh,
+    ExclusionRefresh,
+    ExclusionDrop,
+    ExclusionDue,
 }
 
 impl LoopArm {
-    const ALL: [LoopArm; 19] = [
+    const ALL: [LoopArm; 21] = [
         LoopArm::Boot,
         LoopArm::Sigint,
         LoopArm::Sigterm,
@@ -86,7 +88,9 @@ impl LoopArm {
         LoopArm::StallTick,
         LoopArm::LockRecheck,
         LoopArm::HeldResume,
-        LoopArm::UiRefresh,
+        LoopArm::ExclusionRefresh,
+        LoopArm::ExclusionDrop,
+        LoopArm::ExclusionDue,
     ];
 
     fn from_id(id: u8) -> Option<Self> {

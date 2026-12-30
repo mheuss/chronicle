@@ -116,13 +116,6 @@ pub(crate) struct CoverageBook {
     streams: BTreeMap<StreamId, FilterRecord>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the refresh methods have no caller outside tests yet"
-    )
-)]
 impl CoverageBook {
     /// A new stream, started with `set` as its first filter. Its coverage
     /// starts at `at`.
@@ -285,6 +278,8 @@ struct Inner {
     excluded: BTreeSet<String>,
     book: CoverageBook,
     hold: Option<Hold>,
+    /// The process behind the last drop, to tell a new one apart.
+    last_blocker: Option<ProcessId>,
 }
 
 /// Why capture is held.
@@ -323,12 +318,24 @@ pub enum Verdict {
 /// after `frame_at` and every on-screen window owned by a listed app, or by a
 /// process whose lookup failed, is covered on every stream at or before
 /// `frame_at`. An empty book covers nothing.
+#[cfg(test)]
 pub(crate) fn verdict(
     frame_at: HostNs,
     snapshot: Option<&Snapshot>,
     excluded: &BTreeSet<String>,
     book: &CoverageBook,
 ) -> Verdict {
+    judge(frame_at, snapshot, excluded, book).0
+}
+
+/// What the gate does with one frame (see `verdict`), with the process whose
+/// window caused a drop, when known.
+fn judge(
+    frame_at: HostNs,
+    snapshot: Option<&Snapshot>,
+    excluded: &BTreeSet<String>,
+    book: &CoverageBook,
+) -> (Verdict, Option<ProcessId>) {
     let check_slow = Verdict::Drop {
         kind: HoldKind::CheckSlow,
         bundle_id: None,
@@ -337,7 +344,7 @@ pub(crate) fn verdict(
         .filter(|s| s.read_at > frame_at)
         .and_then(|s| s.owners.as_ref())
     else {
-        return check_slow;
+        return (check_slow, None);
     };
     let streams = book.stream_ids();
     for (id, bundle) in owners {
@@ -359,10 +366,38 @@ pub(crate) fn verdict(
                     .all(|s| book.covered_from(*s, p).is_some_and(|t| t <= frame_at))
         });
         if !covered {
-            return failure;
+            return (failure, *id);
         }
     }
-    Verdict::Safe
+    (Verdict::Safe, None)
+}
+
+/// Point every stream in `book` at `set`, and submit an update to each whose
+/// filter differs and has none outstanding (design section 2.4, steps 2-4).
+pub(crate) fn plan_refresh(
+    book: &mut CoverageBook,
+    set: &BTreeSet<ProcessId>,
+    now: Instant,
+) -> Vec<(StreamId, u64, BTreeSet<ProcessId>)> {
+    book.stream_ids()
+        .into_iter()
+        .filter_map(|s| {
+            book.set_target(s, set.clone());
+            book.submit(s, now)
+                .map(|(generation, sent)| (s, generation, sent))
+        })
+        .collect()
+}
+
+/// Changes one running stream's filter to exclude `set`. `done` gets the
+/// update's error, or `None` once it completed.
+pub trait FilterUpdater {
+    fn update(
+        &self,
+        stream: StreamId,
+        set: &BTreeSet<ProcessId>,
+        done: Box<dyn FnOnce(Option<String>) + Send>,
+    );
 }
 
 /// How long a frame waits for its window snapshot: the larger of 20 ms and
@@ -422,6 +457,8 @@ pub struct ExclusionState {
     /// Set by a dropped frame until the refresh takes it, so repeated drops
     /// notify `refresh_wanted` once.
     refresh_requested: AtomicBool,
+    /// Set when a drop names a process other than the last drop's.
+    new_blocker: AtomicBool,
     /// Wakes whoever runs the exclusion refresh.
     pub refresh_wanted: Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -435,6 +472,7 @@ impl ExclusionState {
                 excluded: BTreeSet::new(),
                 book: CoverageBook::default(),
                 hold: None,
+                last_blocker: None,
             }),
             sys,
             next_stream: AtomicU64::new(1),
@@ -445,6 +483,7 @@ impl ExclusionState {
             checker_failed: AtomicBool::new(false),
             recheck: RECHECK,
             refresh_requested: AtomicBool::new(false),
+            new_blocker: AtomicBool::new(false),
             refresh_wanted: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             refresh_notified: AtomicU64::new(0),
@@ -522,19 +561,29 @@ impl ExclusionState {
                 if !inner.book.has_stream(stream) {
                     return Verdict::Retired;
                 }
-                let v = verdict(t, snapshot.as_deref(), &inner.excluded, &inner.book);
+                let (v, blocker) = judge(t, snapshot.as_deref(), &inner.excluded, &inner.book);
                 Self::note(&mut inner, &v);
+                if blocker.is_some() && blocker != inner.last_blocker {
+                    inner.last_blocker = blocker;
+                    self.new_blocker.store(true, Ordering::Release);
+                }
                 v
             }
         };
-        if matches!(result, Verdict::Drop { .. })
-            && !self.refresh_requested.swap(true, Ordering::AcqRel)
-        {
+        if matches!(result, Verdict::Drop { .. }) {
+            self.request_refresh();
+        }
+        result
+    }
+
+    /// Ask for an exclusion refresh. Requests coalesce until
+    /// `take_refresh_request` takes them.
+    pub fn request_refresh(&self) {
+        if !self.refresh_requested.swap(true, Ordering::AcqRel) {
             #[cfg(test)]
             self.refresh_notified.fetch_add(1, Ordering::Relaxed);
             self.refresh_wanted.notify_one();
         }
-        result
     }
 
     fn note(inner: &mut Inner, v: &Verdict) {
@@ -559,6 +608,50 @@ impl ExclusionState {
 
     pub fn hold(&self) -> Option<Hold> {
         self.lock().hold.clone()
+    }
+
+    /// True once after a drop named a process the previous drop didn't.
+    pub fn take_new_blocker(&self) -> bool {
+        self.new_blocker.swap(false, Ordering::AcqRel)
+    }
+
+    /// Point every stream at `set` and return the updates to send.
+    pub(crate) fn plan_refresh(
+        &self,
+        set: &BTreeSet<ProcessId>,
+        now: Instant,
+    ) -> Vec<(StreamId, u64, BTreeSet<ProcessId>)> {
+        plan_refresh(&mut self.lock().book, set, now)
+    }
+
+    /// Record how an update ended. It completes only with no error and a
+    /// clock read. Anything else fails it.
+    pub(crate) fn finish_update(
+        &self,
+        s: StreamId,
+        generation: u64,
+        error: Option<String>,
+        at: Option<HostNs>,
+    ) {
+        let mut inner = self.lock();
+        match (error, at) {
+            (None, Some(at)) => inner.book.complete(s, generation, at),
+            _ => inner.book.fail(s, generation),
+        }
+    }
+
+    pub(crate) fn time_out(&self, s: StreamId, generation: u64) {
+        self.lock().book.time_out(s, generation);
+    }
+
+    /// True when no update is pending and every filter is its target.
+    pub fn settled(&self) -> bool {
+        self.lock().book.settled()
+    }
+
+    /// The display and submit time of the oldest pending update.
+    pub fn pending_since(&self) -> Option<(u32, Instant)> {
+        self.lock().book.pending_since()
     }
 
     #[cfg(test)]
@@ -643,13 +736,8 @@ impl ExclusionState {
     }
 
     #[cfg(test)]
-    fn covered_from(&self, s: StreamId, p: ProcessId) -> Option<HostNs> {
+    pub(crate) fn covered_from(&self, s: StreamId, p: ProcessId) -> Option<HostNs> {
         self.lock().book.covered_from(s, p)
-    }
-
-    #[cfg(test)]
-    fn settled(&self) -> bool {
-        self.lock().book.settled()
     }
 
     #[cfg(test)]
@@ -1942,5 +2030,66 @@ mod tests {
         assert_eq!(state.check_frame(s, 1, None), Verdict::Retired);
         assert!(state.hold().is_none());
         assert_eq!(state.refresh_notifies(), 0);
+    }
+
+    #[test]
+    fn a_completion_without_a_clock_read_fails_the_update() {
+        let (state, _sys) = checking(0);
+        let mut run = StartRun::new(&state);
+        let s = run.register();
+        assert!(run.record(&[(s, 1)], &BTreeSet::from([ident(10)])));
+        run.finish();
+        let plan = state.plan_refresh(&BTreeSet::from([ident(10), ident(12)]), Instant::now());
+        let (stream, generation, _) = plan[0].clone();
+        state.finish_update(stream, generation, None, None);
+        assert_eq!(state.covered_from(s, ident(10)), None);
+        assert!(!state.settled());
+        assert_eq!(state.pending_since(), None);
+    }
+
+    #[test]
+    fn plan_refresh_submits_each_stream_whose_filter_differs() {
+        let mut book = CoverageBook::default();
+        book.add_stream(1, 1, BTreeSet::from([ident(10)]), 0);
+        book.add_stream(2, 2, BTreeSet::new(), 0);
+        let plan = plan_refresh(&mut book, &BTreeSet::from([ident(10)]), Instant::now());
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].0, 2);
+        assert!(book.invariant_holds());
+    }
+
+    #[test]
+    fn a_drop_by_a_new_process_is_reported_once() {
+        let (state, sys, s) = gated(0);
+        state.check_frame(s, 1, host_now());
+        assert!(state.take_new_blocker());
+        state.check_frame(s, 1, host_now());
+        assert!(!state.take_new_blocker());
+        *sys.owners.lock().unwrap() = vec![11];
+        state.check_frame(s, 1, host_now());
+        assert!(state.take_new_blocker());
+    }
+
+    #[test]
+    fn a_restart_after_a_stuck_update_recovers_coverage() {
+        let (state, _sys) = checking(0);
+        let mut run = StartRun::new(&state);
+        let old = run.register();
+        assert!(run.record(&[(old, 1)], &BTreeSet::new()));
+        run.finish();
+        let target = BTreeSet::from([ident(10)]);
+        let long_ago = Instant::now() - Duration::from_secs(31);
+        assert_eq!(state.plan_refresh(&target, long_ago).len(), 1);
+        assert!(state.pending_since().is_some());
+        // The stall path stops the engine, which retires its streams, and the
+        // restart records the new filter at start.
+        state.retire_all(&[old]);
+        let mut run = StartRun::new(&state);
+        let new = run.register();
+        assert!(run.record(&[(new, 1)], &target));
+        run.finish();
+        assert_eq!(state.pending_since(), None);
+        assert!(state.settled());
+        assert!(state.covered_from(new, ident(10)).is_some());
     }
 }

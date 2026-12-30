@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chronicle_audio::{AudioPipeline, CHANNEL_COUNT, SAMPLE_RATE};
+use chronicle_capture::engine::RefreshResult;
 use chronicle_capture::{CaptureConfig, CaptureError, EngineStatusProbe, StopCause, StreamStopped};
 use chronicle_storage::Storage;
 use chronicle_storage::screen_timeline::EndReason;
@@ -357,6 +358,7 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     spans: SpanRecorder,
     /// Limits the exclusion refresh's failure line (ADR-029).
     exclusion_log: crate::limited_log::LimitedLog,
+    exclusion_schedule: ExclusionSchedule,
 }
 
 impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
@@ -414,6 +416,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             // Closed until `with_span_updates`, so an update sent here is dropped.
             spans: SpanRecorder::new(mpsc::unbounded_channel().0, heartbeat),
             exclusion_log: crate::limited_log::LimitedLog::new(module_path!()),
+            exclusion_schedule: ExclusionSchedule::default(),
         }
     }
 
@@ -604,27 +607,58 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         runtime
     }
 
-    /// Refreshes the running engine's ChronicleUI exclusion. Returns at once
-    /// when no capture runtime exists.
-    pub async fn refresh_ui_exclusion(&mut self) {
+    /// The exclusion state every engine this builds shares.
+    pub fn exclusion(&self) -> Arc<chronicle_capture::exclusion::ExclusionState> {
+        Arc::clone(&self.exclusion)
+    }
+
+    /// When the next exclusion refresh is due, if one is.
+    pub fn next_exclusion_refresh(&self) -> Option<tokio::time::Instant> {
+        self.exclusion_schedule.next()
+    }
+
+    /// A dropped frame asked for a refresh. It gets the earliest one the
+    /// backoff allows, or one at once when a new process caused the drop.
+    pub fn on_exclusion_drop(&mut self, now: tokio::time::Instant) {
+        if self.exclusion.take_new_blocker() {
+            self.exclusion_schedule.on_new_blocker(now);
+        }
+        self.exclusion_schedule.on_drop(now);
+    }
+
+    /// A UI trigger (connect, search, play) wants a refresh at once.
+    pub fn on_exclusion_ui_trigger(&mut self, now: tokio::time::Instant) {
+        self.exclusion_schedule.on_ui_trigger(now);
+    }
+
+    /// Refreshes the running engine's exclusion filters, then schedules a
+    /// retry unless they settled. Returns at once when no capture runtime
+    /// exists.
+    pub async fn refresh_exclusion(&mut self, now: tokio::time::Instant) {
         let result = match self.runtime.as_mut() {
-            Some(runtime) => runtime.refresh_ui_exclusion(),
-            None => return,
+            Some(runtime) => runtime.refresh_exclusion(),
+            None => {
+                self.exclusion_schedule.after_refresh(true, now);
+                return;
+            }
         };
+        self.exclusion_schedule.after_result(&result, now);
         self.note_exclusion_refresh(result);
     }
 
-    /// Logs one exclusion refresh through its limiter. A refresh that didn't
-    /// run is not a recovery.
-    fn note_exclusion_refresh(&self, result: std::result::Result<bool, String>) {
+    /// Logs one exclusion refresh through its limiter.
+    fn note_exclusion_refresh(&self, result: std::result::Result<RefreshResult, String>) {
         match result {
-            Ok(false) => {}
-            Ok(true) => self
+            Ok(RefreshResult { settled: true }) => self
                 .exclusion_log
-                .recovered(format_args!("ChronicleUI exclusion refresh works again")),
+                .recovered(format_args!("exclusion refresh works again")),
+            Ok(RefreshResult { settled: false }) => self.exclusion_log.failed(
+                log::Level::Warn,
+                format_args!("exclusion refresh left a capture filter unsettled"),
+            ),
             Err(why) => self.exclusion_log.failed(
                 log::Level::Warn,
-                format_args!("ChronicleUI exclusion refresh failed: {why}"),
+                format_args!("exclusion refresh failed: {why}"),
             ),
         }
     }
@@ -828,7 +862,16 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         let probe = rt.status_probe();
         self.spans
             .observe(Moment::at(now), stall_watch::buffer_counts(&probe));
-        stall_watch::decide_stall(&probe, &mut self.stall, self.run, now)
+        match stall_watch::decide_stall(&probe, &mut self.stall, self.run, now) {
+            StallCheck::Quiet => decide_stuck(
+                &probe,
+                &mut self.stall,
+                self.run,
+                self.exclusion.pending_since(),
+                now,
+            ),
+            check => check,
+        }
     }
 
     /// Book one stream failure. A user stop is a pause. Any other stop
@@ -953,9 +996,249 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     }
 }
 
+/// How long a filter update may stay pending before its stream is treated as
+/// stalled and restarted (design section 2.5).
+pub(crate) const STUCK_UPDATE_LIMIT: Duration = Duration::from_secs(30);
+
+/// A stream whose filter update has been pending for `STUCK_UPDATE_LIMIT`
+/// takes the stall path, with the update's submit time as the run's end.
+pub(crate) fn decide_stuck(
+    probe: &EngineStatusProbe,
+    watch: &mut StallWatch,
+    run: u64,
+    pending: Option<(u32, Instant)>,
+    now: Instant,
+) -> StallCheck {
+    let Some((display_id, since)) = pending else {
+        return StallCheck::Quiet;
+    };
+    let quiet_for = now.saturating_duration_since(since);
+    if quiet_for < STUCK_UPDATE_LIMIT {
+        return StallCheck::Quiet;
+    }
+    watch.clear();
+    let stall = stall_watch::Stall {
+        display_id,
+        quiet_for,
+    };
+    if probe.fail_if_running() {
+        StallCheck::Stalled {
+            run,
+            stall,
+            ended_at: since,
+        }
+    } else {
+        StallCheck::Lost(stall)
+    }
+}
+
+const EXCLUSION_BACKOFF_FIRST: Duration = Duration::from_secs(2);
+const EXCLUSION_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// When the next exclusion refresh runs. Every trigger goes through it.
+#[derive(Debug)]
+pub(crate) struct ExclusionSchedule {
+    backoff: Duration,
+    next: Option<tokio::time::Instant>,
+    /// The earliest a dropped frame may bring the next refresh, after an
+    /// unsettled one.
+    not_before: Option<tokio::time::Instant>,
+}
+
+impl Default for ExclusionSchedule {
+    fn default() -> Self {
+        Self {
+            backoff: EXCLUSION_BACKOFF_FIRST,
+            next: None,
+            not_before: None,
+        }
+    }
+}
+
+impl ExclusionSchedule {
+    pub(crate) fn next(&self) -> Option<tokio::time::Instant> {
+        self.next
+    }
+
+    /// A settled refresh clears the schedule. Any other retries after the
+    /// backoff, which then doubles up to 30 s.
+    pub(crate) fn after_refresh(&mut self, settled: bool, now: tokio::time::Instant) {
+        if settled {
+            *self = Self::default();
+        } else {
+            let at = now + self.backoff;
+            self.next = Some(at);
+            self.not_before = Some(at);
+            self.backoff = (self.backoff * 2).min(EXCLUSION_BACKOFF_MAX);
+        }
+    }
+
+    /// A lookup error counts as unsettled.
+    pub(crate) fn after_result(
+        &mut self,
+        result: &std::result::Result<RefreshResult, String>,
+        now: tokio::time::Instant,
+    ) {
+        self.after_refresh(matches!(result, Ok(r) if r.settled), now);
+    }
+
+    /// A dropped frame never brings a refresh before the backoff allows.
+    pub(crate) fn on_drop(&mut self, now: tokio::time::Instant) {
+        let earliest = self.not_before.map_or(now, |t| t.max(now));
+        self.next = Some(self.next.map_or(earliest, |n| n.min(earliest)));
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+    pub(crate) fn on_list_change(&mut self, now: tokio::time::Instant) {
+        *self = Self::default();
+        self.next = Some(now);
+    }
+
+    pub(crate) fn on_new_blocker(&mut self, now: tokio::time::Instant) {
+        *self = Self::default();
+        self.next = Some(now);
+    }
+
+    pub(crate) fn on_ui_trigger(&mut self, now: tokio::time::Instant) {
+        self.next = Some(now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod exclusion_schedule {
+        use super::super::*;
+        use tokio::time::Instant as TInstant;
+
+        fn gap(s: &ExclusionSchedule, now: TInstant) -> Duration {
+            s.next().unwrap() - now
+        }
+
+        #[test]
+        fn retry_backoff_doubles_to_thirty_seconds() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            let mut gaps = Vec::new();
+            for _ in 0..6 {
+                s.after_refresh(false, now);
+                gaps.extend([gap(&s, now).as_secs()]);
+            }
+            assert_eq!(gaps, vec![2, 4, 8, 16, 30, 30]);
+            s.after_refresh(true, now);
+            assert_eq!(s.next(), None);
+        }
+
+        #[test]
+        fn a_list_change_resets_the_backoff() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            for _ in 0..3 {
+                s.after_refresh(false, now);
+            }
+            s.on_list_change(now);
+            assert_eq!(s.next(), Some(now));
+            s.after_refresh(false, now);
+            assert_eq!(gap(&s, now), Duration::from_secs(2));
+        }
+
+        #[test]
+        fn a_new_excluded_process_resets_the_backoff() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            for _ in 0..3 {
+                s.after_refresh(false, now);
+            }
+            s.on_new_blocker(now);
+            assert_eq!(s.next(), Some(now));
+            s.after_refresh(false, now);
+            assert_eq!(gap(&s, now), Duration::from_secs(2));
+        }
+
+        #[test]
+        fn a_removal_that_failed_is_retried() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            s.on_list_change(now);
+            s.after_refresh(false, now);
+            assert_eq!(s.next(), Some(now + Duration::from_secs(2)));
+        }
+
+        #[test]
+        fn repeated_drops_wait_for_the_backoff_deadline() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            s.after_refresh(false, now);
+            let due = s.next().unwrap();
+            for ms in [10, 500, 1_900] {
+                s.on_drop(now + Duration::from_millis(ms));
+                assert_eq!(s.next(), Some(due));
+            }
+            s.after_refresh(true, now);
+            s.on_drop(now);
+            assert_eq!(s.next(), Some(now));
+        }
+
+        #[test]
+        fn a_lookup_error_schedules_a_retry_with_no_frames() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            s.after_result(&Err("lookup failed".to_string()), now);
+            assert_eq!(s.next(), Some(now + Duration::from_secs(2)));
+        }
+
+        #[test]
+        fn a_ui_trigger_refreshes_at_once_during_a_backoff() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            s.after_refresh(false, now);
+            s.after_refresh(false, now);
+            let later = now + Duration::from_millis(100);
+            s.on_ui_trigger(later);
+            assert_eq!(s.next(), Some(later));
+        }
+
+        #[test]
+        fn an_update_pending_thirty_seconds_restarts_the_stream() {
+            use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
+            let probe = chronicle_capture::EngineStatusProbe {
+                frames_captured: Arc::new(AtomicU64::new(0)),
+                frames_dropped: Arc::new(AtomicU64::new(0)),
+                state: Arc::new(AtomicU8::new(chronicle_capture::EngineState::Running as u8)),
+                active_displays: Arc::new(AtomicUsize::new(1)),
+                display_buffers: Arc::from(Vec::<chronicle_capture::DisplayBuffers>::new()),
+                ui_exclusion_known: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            let now = Instant::now();
+            let mut watch = StallWatch::new(Duration::from_secs(10));
+            let since = now - Duration::from_secs(29);
+            assert_eq!(
+                decide_stuck(&probe, &mut watch, 3, Some((7, since)), now),
+                StallCheck::Quiet
+            );
+            let since = now - STUCK_UPDATE_LIMIT;
+            assert_eq!(
+                decide_stuck(&probe, &mut watch, 3, Some((7, since)), now),
+                StallCheck::Stalled {
+                    run: 3,
+                    stall: crate::stall_watch::Stall {
+                        display_id: 7,
+                        quiet_for: STUCK_UPDATE_LIMIT,
+                    },
+                    ended_at: since,
+                }
+            );
+            assert_eq!(
+                probe.snapshot().state,
+                chronicle_capture::EngineState::Failed
+            );
+            assert_eq!(
+                decide_stuck(&probe, &mut watch, 3, None, now),
+                StallCheck::Quiet
+            );
+        }
+    }
     use std::sync::atomic::{AtomicBool, AtomicU8};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -988,27 +1271,27 @@ mod tests {
         for _ in 0..200 {
             supervisor.note_exclusion_refresh(Err("display 2 not listed".into()));
         }
-        supervisor.note_exclusion_refresh(Ok(false));
+        supervisor.note_exclusion_refresh(Ok(RefreshResult { settled: false }));
         let skipped = log.take();
         assert!(
             crate::test_log::matching(&skipped, log::Level::Info, "works again").is_empty(),
             "{skipped:#?}"
         );
-        supervisor.note_exclusion_refresh(Ok(true));
+        supervisor.note_exclusion_refresh(Ok(RefreshResult { settled: true }));
         let mut lines = skipped;
         lines.extend(log.take());
         let warns = crate::test_log::matching(&lines, log::Level::Warn, "exclusion refresh failed");
         assert_eq!(warns.len(), 1, "{lines:#?}");
         assert_eq!(
             warns[0].text,
-            "ChronicleUI exclusion refresh failed: display 2 not listed"
+            "exclusion refresh failed: display 2 not listed"
         );
         let infos =
             crate::test_log::matching(&lines, log::Level::Info, "exclusion refresh works again");
         assert_eq!(infos.len(), 1, "{lines:#?}");
         assert_eq!(
             infos[0].text,
-            "ChronicleUI exclusion refresh works again after 200 failures"
+            "exclusion refresh works again after 201 failures"
         );
         crate::test_log::assert_no_path(&lines);
     }

@@ -446,23 +446,15 @@ impl<'a> CaptureEngine<'a> {
         }
     }
 
-    /// Points every running stream's filter at the ChronicleUI processes
-    /// running now. Skips the update when they are the ones already excluded.
-    /// Blocks for at most 1 s for the lookup plus 1 s per stream. While the
-    /// excluded list is not empty, it changes no filter: it marks the UI
-    /// exclusion unknown and returns an error. Otherwise it returns `Ok(false)`
-    /// when the engine isn't running, so nothing ran, and `Ok(true)` when the
-    /// lookup ran and every filter is current. Any other failure comes back as
-    /// the first error, for the caller to log.
-    pub fn refresh_ui_exclusion(&mut self) -> std::result::Result<bool, String> {
-        if !self.exclusion.excluded().is_empty() {
-            self.ui_exclusion_known.store(false, Ordering::Release);
-            return Err(
-                "the excluded list is not empty, and this refresh covers ChronicleUI only".into(),
-            );
-        }
+    /// Points every stream's filter at the ChronicleUI processes and listed
+    /// apps running now, through the coverage book (design section 2.4).
+    /// Blocks for at most 1 s for the lookup plus `FILTER_UPDATE_WAIT` for the
+    /// updates. A stopped engine reports settled, since nothing ran. A failed
+    /// lookup changes nothing and comes back as an error for the caller to
+    /// log.
+    pub fn refresh_exclusion(&mut self) -> std::result::Result<RefreshResult, String> {
         if self.state() != EngineState::Running {
-            return Ok(false);
+            return Ok(RefreshResult { settled: true });
         }
         let shareable = match (self.deps.refresh_shareable)() {
             Ok(shareable) => shareable,
@@ -473,43 +465,30 @@ impl<'a> CaptureEngine<'a> {
             }
         };
         let pids = sorted_pids(&shareable.ui_apps);
-        if self.excluded_pids.as_ref() == Some(&pids) {
-            self.ui_exclusion_known
-                .store(!pids.is_empty(), Ordering::Release);
-            return Ok(true);
-        }
-        let mut failure = None;
-        for ((_, stream), display_id) in self.streams.iter().zip(&self.display_ids) {
-            let Some(display) = shareable
-                .displays
-                .iter()
-                .find(|d| unsafe { d.displayID() } == *display_id)
-            else {
-                failure.get_or_insert_with(|| format!("display {display_id} not listed"));
-                continue;
-            };
-            let filter = content_filter(display, &shareable.ui_apps);
-            if let Err(e) = update_filter(stream, &filter) {
-                failure.get_or_insert_with(|| format!("display {display_id}: {e}"));
-            }
-        }
-        match failure {
-            None => {
+        let app_pids: Vec<i32> = shareable
+            .listed
+            .iter()
+            .map(|a| unsafe { a.processID() })
+            .collect();
+        let targets = self.exclusion.target_for(&pids, &app_pids);
+        let apps = filter_apps(&shareable.ui_apps, &shareable.listed, &targets.listed);
+        let updater = SckUpdater::new(&self.streams, &self.display_ids, &shareable.displays, &apps);
+        let settled = run_refresh(&self.exclusion, &targets.set, &updater, FILTER_UPDATE_WAIT);
+        if settled {
+            if self.excluded_pids.as_ref() != Some(&pids) {
                 log::info!(
                     "Capture filter excludes ChronicleUI: {}",
                     !shareable.ui_apps.is_empty()
                 );
-                self.ui_exclusion_known
-                    .store(!pids.is_empty(), Ordering::Release);
-                self.excluded_pids = Some(pids);
-                Ok(true)
             }
-            Some(why) => {
-                self.ui_exclusion_known.store(false, Ordering::Release);
-                self.excluded_pids = None;
-                Err(why)
-            }
+            self.ui_exclusion_known
+                .store(!pids.is_empty(), Ordering::Release);
+            self.excluded_pids = Some(pids);
+        } else {
+            self.ui_exclusion_known.store(false, Ordering::Release);
+            self.excluded_pids = None;
         }
+        Ok(RefreshResult { settled })
     }
 
     /// Return the current post-construction state.
@@ -607,6 +586,110 @@ impl Drop for CaptureEngine<'_> {
 // ---------------------------------------------------------------------------
 // SCK helpers
 // ---------------------------------------------------------------------------
+
+/// What one exclusion refresh left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshResult {
+    /// No update is pending and every stream's filter is its target.
+    pub settled: bool,
+}
+
+/// How long a refresh waits for its updates before timing them out (design
+/// section 2.4, step 7).
+const FILTER_UPDATE_WAIT: Duration = Duration::from_secs(1);
+
+/// Submit an update to every stream whose filter differs from `set`, and wait
+/// up to `wait` for them. An update with no answer by then is timed out and
+/// stays pending. A late answer still lands in the book. Returns whether the
+/// book is settled.
+pub(crate) fn run_refresh(
+    state: &Arc<ExclusionState>,
+    set: &std::collections::BTreeSet<crate::exclusion::ProcessId>,
+    updater: &dyn crate::exclusion::FilterUpdater,
+    wait: Duration,
+) -> bool {
+    let plan = state.plan_refresh(set, std::time::Instant::now());
+    let (tx, rx) = std::sync::mpsc::channel::<StreamId>();
+    for (stream, generation, sent) in &plan {
+        let (stream, generation) = (*stream, *generation);
+        let answered = Arc::clone(state);
+        let tx = tx.clone();
+        updater.update(
+            stream,
+            sent,
+            Box::new(move |error| {
+                answered.finish_update(stream, generation, error, crate::exclusion::host_now());
+                let _ = tx.send(stream);
+            }),
+        );
+    }
+    drop(tx);
+    let deadline = std::time::Instant::now() + wait;
+    let mut open: Vec<(StreamId, u64)> = plan.iter().map(|(s, g, _)| (*s, *g)).collect();
+    while !open.is_empty() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(stream) => open.retain(|(s, _)| *s != stream),
+            Err(_) => break,
+        }
+    }
+    for (stream, generation) in open {
+        state.time_out(stream, generation);
+    }
+    state.settled()
+}
+
+/// Sends each stream's filter update to SCK, built from one refresh's lookup.
+struct SckUpdater {
+    filters: Vec<(StreamId, Retained<SCStream>, Retained<SCContentFilter>)>,
+}
+
+impl SckUpdater {
+    fn new(
+        streams: &[(StreamId, Retained<SCStream>)],
+        display_ids: &[u32],
+        displays: &[Retained<SCDisplay>],
+        apps: &[Retained<SCRunningApplication>],
+    ) -> Self {
+        let filters = streams
+            .iter()
+            .zip(display_ids)
+            .filter_map(|((id, stream), display_id)| {
+                let display = displays
+                    .iter()
+                    .find(|d| unsafe { d.displayID() } == *display_id)?;
+                Some((*id, stream.clone(), content_filter(display, apps)))
+            })
+            .collect();
+        Self { filters }
+    }
+}
+
+impl crate::exclusion::FilterUpdater for SckUpdater {
+    fn update(
+        &self,
+        stream: StreamId,
+        _set: &std::collections::BTreeSet<crate::exclusion::ProcessId>,
+        done: Box<dyn FnOnce(Option<String>) + Send>,
+    ) {
+        let Some((_, sc_stream, filter)) = self.filters.iter().find(|(id, _, _)| *id == stream)
+        else {
+            done(Some("no stream or display for this update".into()));
+            return;
+        };
+        let done = std::sync::Mutex::new(Some(done));
+        let block = RcBlock::new(move |error: *mut NSError| {
+            let message =
+                (!error.is_null()).then(|| unsafe { (*error).localizedDescription() }.to_string());
+            if let Some(done) = done.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                done(message);
+            }
+        });
+        unsafe {
+            sc_stream.updateContentFilter_completionHandler(filter, Some(&block));
+        }
+    }
+}
 
 /// How often an idle gate thread checks for stop. Stop waits at most this long
 /// plus one frame check.
@@ -946,30 +1029,6 @@ fn sorted_pids(apps: &[Retained<SCRunningApplication>]) -> Vec<i32> {
     let mut pids: Vec<i32> = apps.iter().map(|a| unsafe { a.processID() }).collect();
     pids.sort_unstable();
     pids
-}
-
-/// Swaps `stream`'s filter, waiting up to 1 s for SCK to confirm.
-fn update_filter(stream: &SCStream, filter: &SCContentFilter) -> std::result::Result<(), String> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
-    let block = RcBlock::new(move |error: *mut NSError| {
-        if error.is_null() {
-            let _ = tx.send(None);
-        } else {
-            let desc = unsafe { (*error).localizedDescription() };
-            let _ = tx.send(Some(desc.to_string()));
-        }
-    });
-    unsafe {
-        stream.updateContentFilter_completionHandler(filter, Some(&block));
-    }
-    match rx.recv_timeout(Duration::from_secs(1)) {
-        Ok(None) => Ok(()),
-        Ok(Some(err)) => Err(err),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("filter update timed out".into()),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("filter update completion handler channel closed".into())
-        }
-    }
 }
 
 /// Enumerate connected displays and find ChronicleUI via SCShareableContent.
@@ -1468,16 +1527,6 @@ mod tests {
     }
 
     #[test]
-    fn ui_refresh_refuses_a_non_empty_list() {
-        let mut engine = test_engine_with_state(EngineState::Running);
-        engine
-            .exclusion
-            .set_excluded(["com.example.foo".to_string()]);
-        assert!(engine.refresh_ui_exclusion().is_err());
-        assert!(!engine.ui_exclusion_known.load(Ordering::Acquire));
-    }
-
-    #[test]
     fn content_filter_excludes_ui_and_listed_apps() {
         let ui = ["ui"];
         let listed = ["finder", "foo", "ui", "bar"];
@@ -1745,17 +1794,19 @@ mod tests {
         engine
     }
 
+    const SETTLED: RefreshResult = RefreshResult { settled: true };
+
     #[test]
-    fn refresh_ui_exclusion_on_a_stopped_engine_does_nothing() {
+    fn refresh_exclusion_on_a_stopped_engine_does_nothing() {
         let mut engine = engine_with_refresh_lookup(EngineState::Idle, lookup_must_not_run);
-        assert_eq!(engine.refresh_ui_exclusion(), Ok(false));
+        assert_eq!(engine.refresh_exclusion(), Ok(SETTLED));
         assert_eq!(engine.excluded_pids, Some(vec![42]));
     }
 
     #[test]
-    fn refresh_ui_exclusion_records_the_processes_it_now_excludes() {
+    fn refresh_exclusion_records_the_processes_it_now_excludes() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
-        assert_eq!(engine.refresh_ui_exclusion(), Ok(true));
+        assert_eq!(engine.refresh_exclusion(), Ok(SETTLED));
         assert_eq!(engine.excluded_pids, Some(Vec::new()));
         assert!(!engine.status_probe().ui_exclusion_known());
     }
@@ -1764,7 +1815,7 @@ mod tests {
     fn a_failed_refresh_lookup_keeps_the_processes_but_not_the_known_flag() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, lookup_fails);
         assert_eq!(
-            engine.refresh_ui_exclusion(),
+            engine.refresh_exclusion(),
             Err("lookup failed: screen capture kit error: lookup failed".to_string())
         );
         assert_eq!(engine.excluded_pids, Some(vec![42]));
@@ -1775,9 +1826,169 @@ mod tests {
     fn an_unchanged_refresh_sets_the_known_flag_from_the_processes() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
         engine.excluded_pids = Some(Vec::new());
-        assert_eq!(engine.refresh_ui_exclusion(), Ok(true));
+        let result = engine.refresh_exclusion().unwrap();
+        assert_eq!(result.settled, engine.exclusion.settled());
         assert_eq!(engine.excluded_pids, Some(Vec::new()));
         assert!(!engine.status_probe().ui_exclusion_known());
+    }
+
+    #[test]
+    fn refresh_keeps_ui_exclusion_known_semantics() {
+        let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
+        engine.excluded_pids = None;
+        assert_eq!(engine.refresh_exclusion(), Ok(SETTLED));
+        assert_eq!(engine.excluded_pids, Some(Vec::new()));
+        assert!(!engine.status_probe().ui_exclusion_known());
+    }
+
+    #[test]
+    fn a_failed_update_clears_ui_exclusion_known() {
+        let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
+        engine.ui_exclusion_known.store(true, Ordering::Release);
+        let mut run = crate::exclusion::StartRun::new(&engine.exclusion);
+        let s = run.register();
+        let held = std::collections::BTreeSet::from([pid(20)]);
+        assert!(run.record(&[(s, 4)], &held));
+        run.finish();
+        // The book's stream has no SCStream in this engine, so its update fails.
+        assert_eq!(
+            engine.refresh_exclusion(),
+            Ok(RefreshResult { settled: false })
+        );
+        assert!(!engine.status_probe().ui_exclusion_known());
+        assert_eq!(engine.excluded_pids, None);
+    }
+
+    fn pid(n: i32) -> crate::exclusion::ProcessId {
+        crate::exclusion::ProcessId {
+            pid: n,
+            started_us: 1,
+        }
+    }
+
+    type Done = Box<dyn FnOnce(Option<String>) + Send>;
+    type PidSet = std::collections::BTreeSet<crate::exclusion::ProcessId>;
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Complete,
+        Fail,
+        Hang,
+    }
+
+    /// Records each update, and answers it as `reply` says.
+    struct FakeUpdater {
+        reply: Reply,
+        calls: std::sync::Mutex<Vec<(StreamId, PidSet)>>,
+        hung: std::sync::Mutex<Vec<Done>>,
+    }
+
+    impl FakeUpdater {
+        fn new(reply: Reply) -> Self {
+            Self {
+                reply,
+                calls: std::sync::Mutex::new(Vec::new()),
+                hung: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn streams(&self) -> Vec<StreamId> {
+            self.calls.lock().unwrap().iter().map(|(s, _)| *s).collect()
+        }
+    }
+
+    impl crate::exclusion::FilterUpdater for FakeUpdater {
+        fn update(&self, stream: StreamId, set: &PidSet, done: Done) {
+            self.calls.lock().unwrap().extend([(stream, set.clone())]);
+            match self.reply {
+                Reply::Complete => done(None),
+                Reply::Fail => done(Some("refused".into())),
+                Reply::Hang => self.hung.lock().unwrap().extend([done]),
+            }
+        }
+    }
+
+    /// A state with one stream per entry, each started with its own set.
+    fn book_state(sets: &[&[i32]]) -> (Arc<ExclusionState>, Vec<StreamId>) {
+        let state = Arc::new(ExclusionState::new(Arc::new(NoWindows)));
+        let mut run = crate::exclusion::StartRun::new(&state);
+        let mut ids = Vec::new();
+        for (i, one) in sets.iter().enumerate() {
+            let s = run.register();
+            assert!(run.record(&[(s, i as u32 + 1)], &set(one)));
+            ids.extend([s]);
+        }
+        run.finish();
+        (state, ids)
+    }
+
+    fn set(ids: &[i32]) -> PidSet {
+        ids.iter().map(|&n| pid(n)).collect()
+    }
+
+    const WAIT: Duration = Duration::from_millis(30);
+
+    #[test]
+    fn refresh_submits_only_changed_streams() {
+        let (state, ids) = book_state(&[&[10], &[]]);
+        let fake = FakeUpdater::new(Reply::Complete);
+        assert!(run_refresh(&state, &set(&[10]), &fake, WAIT));
+        assert_eq!(fake.streams(), vec![ids[1]]);
+    }
+
+    #[test]
+    fn refresh_skips_a_stream_with_a_pending_update() {
+        let (state, _ids) = book_state(&[&[]]);
+        let hang = FakeUpdater::new(Reply::Hang);
+        assert!(!run_refresh(&state, &set(&[10]), &hang, WAIT));
+        let fake = FakeUpdater::new(Reply::Complete);
+        assert!(!run_refresh(&state, &set(&[10, 12]), &fake, WAIT));
+        assert!(fake.streams().is_empty());
+        assert!(state.pending_since().is_some());
+    }
+
+    #[test]
+    fn a_failed_update_clears_coverage() {
+        let (state, ids) = book_state(&[&[10]]);
+        let fake = FakeUpdater::new(Reply::Fail);
+        assert!(!run_refresh(&state, &set(&[10, 12]), &fake, WAIT));
+        assert_eq!(state.covered_from(ids[0], pid(10)), None);
+        assert_eq!(state.pending_since(), None);
+    }
+
+    #[test]
+    fn a_timed_out_update_stays_pending() {
+        let (state, ids) = book_state(&[&[10]]);
+        let hang = FakeUpdater::new(Reply::Hang);
+        let began = std::time::Instant::now();
+        assert!(!run_refresh(&state, &set(&[10, 12]), &hang, WAIT));
+        assert!(began.elapsed() >= WAIT);
+        assert_eq!(state.covered_from(ids[0], pid(10)), None);
+        assert!(state.pending_since().is_some());
+        // A late completion still lands.
+        let done = hang.hung.lock().unwrap().pop().unwrap();
+        done(None);
+        assert!(state.covered_from(ids[0], pid(12)).is_some());
+        assert!(state.settled());
+    }
+
+    #[test]
+    fn refresh_updates_when_only_the_ui_pids_change() {
+        let (state, ids) = book_state(&[&[20]]);
+        let fake = FakeUpdater::new(Reply::Complete);
+        assert!(run_refresh(&state, &set(&[21]), &fake, WAIT));
+        assert_eq!(
+            fake.calls.lock().unwrap().clone(),
+            vec![(ids[0], set(&[21]))]
+        );
+    }
+
+    #[test]
+    fn refresh_skips_when_ui_pids_unchanged() {
+        let (state, _ids) = book_state(&[&[20]]);
+        let fake = FakeUpdater::new(Reply::Complete);
+        assert!(run_refresh(&state, &set(&[20]), &fake, WAIT));
+        assert!(fake.streams().is_empty());
     }
 
     #[test]

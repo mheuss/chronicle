@@ -30,13 +30,13 @@ const CLOCK_MS: std::ops::Range<i64> = 0..253_402_300_800_000;
 /// Counts exclusion refreshes asked for and finished. The main loop runs
 /// them; a playback prepare or an opening player waits for the ones asked for
 /// before it.
-pub(crate) struct UiRefresh {
+pub(crate) struct ExclusionRefresh {
     requested: AtomicU64,
     completed: tokio::sync::watch::Sender<u64>,
     wake: tokio::sync::Notify,
 }
 
-impl UiRefresh {
+impl ExclusionRefresh {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             requested: AtomicU64::new(0),
@@ -77,7 +77,7 @@ impl UiRefresh {
 }
 
 /// Runs one refresh and marks every request made before it as done.
-pub(crate) async fn run_ui_refresh<F, Fut>(ui: &UiRefresh, refresh: F)
+pub(crate) async fn run_exclusion_refresh<F, Fut>(ui: &ExclusionRefresh, refresh: F)
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
@@ -381,7 +381,7 @@ pub struct DaemonHandler {
     /// Exclusion refreshes, requested on every accepted IPC connection, and by
     /// a search, screen timeline request or playback prepare while ChronicleUI
     /// is not known to be excluded.
-    ui_refresh: Arc<UiRefresh>,
+    exclusion_refresh: Arc<ExclusionRefresh>,
     request_logs: RequestLogs,
     /// Held while the retention setting changes and `storage_status` follows.
     retention_lock: Arc<tokio::sync::Mutex<()>>,
@@ -589,9 +589,9 @@ impl DaemonHandler {
             .as_ref()
             .is_some_and(|probe| !probe.ui_exclusion_known());
         if look_again {
-            self.ui_refresh.request()
+            self.exclusion_refresh.request()
         } else {
-            self.ui_refresh.target()
+            self.exclusion_refresh.target()
         }
     }
 
@@ -605,10 +605,13 @@ impl DaemonHandler {
         let waited = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(tokio::time::timeout(
                 UI_REFRESH_WAIT,
-                self.ui_refresh.wait_for(target),
+                self.exclusion_refresh.wait_for(target),
             ))
         });
-        log::debug!("ui refresh wait {} ms", started.elapsed().as_millis());
+        log::debug!(
+            "exclusion refresh wait {} ms",
+            started.elapsed().as_millis()
+        );
         let limit = &self.request_logs.exclusion_wait;
         if waited.is_err() {
             limit.failed(
@@ -1247,7 +1250,7 @@ impl DaemonHandler {
             transcription_status,
             model_tx,
             model_reply_timeout: Duration::from_secs(20),
-            ui_refresh: UiRefresh::new(),
+            exclusion_refresh: ExclusionRefresh::new(),
             request_logs: RequestLogs::default(),
             retention_lock: Arc::new(tokio::sync::Mutex::new(())),
             assistants: None,
@@ -1262,8 +1265,11 @@ impl DaemonHandler {
 
     /// Share the main loop's exclusion refresh counter instead of the
     /// handler's own.
-    pub(crate) fn with_ui_refresh(mut self, ui_refresh: Arc<UiRefresh>) -> Self {
-        self.ui_refresh = ui_refresh;
+    pub(crate) fn with_exclusion_refresh(
+        mut self,
+        exclusion_refresh: Arc<ExclusionRefresh>,
+    ) -> Self {
+        self.exclusion_refresh = exclusion_refresh;
         self
     }
 
@@ -1339,7 +1345,7 @@ pub(crate) fn wire_permission(
 
 impl RequestHandler for DaemonHandler {
     fn on_connect(&self) {
-        self.ui_refresh.request();
+        self.exclusion_refresh.request();
     }
 
     fn handle(&self, req: Request) -> Response {
@@ -2475,11 +2481,11 @@ mod tests {
             handler_with_full_channels_and_capture_ready(capacity, mic_ready, true).await;
         // Stands in for the main loop with no running stream: every requested
         // exclusion refresh finishes at once.
-        let ui = Arc::clone(&handler.ui_refresh);
+        let ui = Arc::clone(&handler.exclusion_refresh);
         tokio::spawn(async move {
             loop {
                 ui.requested().await;
-                run_ui_refresh(&ui, || async {}).await;
+                run_exclusion_refresh(&ui, || async {}).await;
             }
         });
         (
@@ -3290,8 +3296,8 @@ mod tests {
         let (handler, _id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
         prepare_range(&handler, start);
         handler.on_connect();
-        let target = handler.ui_refresh.target();
-        let ui = Arc::clone(&handler.ui_refresh);
+        let target = handler.exclusion_refresh.target();
+        let ui = Arc::clone(&handler.exclusion_refresh);
         let started = Instant::now();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3453,19 +3459,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_connect_requests_a_ui_refresh() {
+    async fn on_connect_requests_an_exclusion_refresh() {
         let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _model_rx, _dir) =
             handler_with_full_channels_and_capture_ready(8, true, true).await;
         handler.on_connect();
-        assert_eq!(handler.ui_refresh.target(), 1);
+        assert_eq!(handler.exclusion_refresh.target(), 1);
     }
 
     #[tokio::test]
-    async fn run_ui_refresh_completes_everything_requested_before_it_ran() {
-        let ui = UiRefresh::new();
+    async fn run_exclusion_refresh_completes_everything_requested_before_it_ran() {
+        let ui = ExclusionRefresh::new();
         ui.request();
         ui.request();
-        run_ui_refresh(&ui, || async {}).await;
+        run_exclusion_refresh(&ui, || async {}).await;
         assert_eq!(*ui.completed.borrow(), 2);
     }
 
@@ -3485,8 +3491,8 @@ mod tests {
         let (handler, id, start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
         prepare(&handler, id, start);
         handler.on_connect();
-        let target = handler.ui_refresh.target();
-        let ui = Arc::clone(&handler.ui_refresh);
+        let target = handler.exclusion_refresh.target();
+        let ui = Arc::clone(&handler.exclusion_refresh);
         let started = Instant::now();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3539,7 +3545,7 @@ mod tests {
         let started = Instant::now();
         let resp = prepare(&handler, id, start);
         assert!(started.elapsed() >= UI_REFRESH_WAIT);
-        assert_eq!(handler.ui_refresh.target(), 1);
+        assert_eq!(handler.exclusion_refresh.target(), 1);
         assert!(prepared_playback(resp).is_some());
     }
 
@@ -3554,7 +3560,7 @@ mod tests {
         *handler.capture_probe.lock().unwrap() = Some(probe.clone());
         probe.ui_exclusion_known.store(false, Ordering::SeqCst);
         prepare(&handler, id, start);
-        assert_eq!(handler.ui_refresh.target(), 1);
+        assert_eq!(handler.exclusion_refresh.target(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3567,7 +3573,7 @@ mod tests {
         let started = Instant::now();
         let resp = prepare(&handler, id, start);
         assert!(started.elapsed() < Duration::from_millis(100));
-        assert_eq!(handler.ui_refresh.target(), 0);
+        assert_eq!(handler.exclusion_refresh.target(), 0);
         assert!(prepared_playback(resp).is_some());
     }
 
@@ -3823,8 +3829,8 @@ mod tests {
         }
         *handler.capture_probe.lock().unwrap() = None;
         handler
-            .ui_refresh
-            .complete_through(handler.ui_refresh.target());
+            .exclusion_refresh
+            .complete_through(handler.exclusion_refresh.target());
         handler.wait_for_ui_exclusion();
         let lines = log.take();
         one_line(
@@ -4306,7 +4312,7 @@ mod tests {
         let timed = |request: Request| {
             let started = Instant::now();
             assert_ne!(handler.handle(request), screen_failed());
-            (started.elapsed(), handler.ui_refresh.target())
+            (started.elapsed(), handler.exclusion_refresh.target())
         };
         let (t, end) = (PICTURE_AT, PICTURE_AT + 1);
         let (took, asked) = timed(frames_request(t, end, 0));
@@ -4341,11 +4347,11 @@ mod tests {
         let (handler, _id, _start, _dir) = handler_with_a_row_and_no_refresh_runner().await;
         *handler.capture_probe.lock().unwrap() = Some(probe_in(EngineState::Running));
         search_for(&handler, "  ");
-        assert_eq!(handler.ui_refresh.target(), 0);
+        assert_eq!(handler.exclusion_refresh.target(), 0);
         let started = Instant::now();
         search_for(&handler, "kettle");
         assert!(started.elapsed() < UI_REFRESH_WAIT);
-        assert_eq!(handler.ui_refresh.target(), 1);
+        assert_eq!(handler.exclusion_refresh.target(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4355,7 +4361,7 @@ mod tests {
         probe.ui_exclusion_known.store(true, Ordering::SeqCst);
         *handler.capture_probe.lock().unwrap() = Some(probe);
         search_for(&handler, "kettle");
-        assert_eq!(handler.ui_refresh.target(), 0);
+        assert_eq!(handler.exclusion_refresh.target(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

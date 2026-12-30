@@ -1057,7 +1057,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let capture_probe_holder: Arc<std::sync::Mutex<Option<chronicle_capture::EngineStatusProbe>>> =
         Arc::new(std::sync::Mutex::new(None));
     let capture_ready = Arc::new(AtomicBool::new(false));
-    let ui_refresh = ipc_handler::UiRefresh::new();
+    let exclusion_refresh = ipc_handler::ExclusionRefresh::new();
     let handler = ipc_handler::DaemonHandler::new(
         Arc::clone(&counters),
         Arc::clone(&capture_probe_holder),
@@ -1074,7 +1074,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     )
     .with_permissions(Arc::clone(&permissions_snapshot))
     .with_capture_phase(Arc::clone(&capture_phase_mirror))
-    .with_ui_refresh(Arc::clone(&ui_refresh))
+    .with_exclusion_refresh(Arc::clone(&exclusion_refresh))
     .with_retention_lock(Arc::clone(&retention_lock))
     .with_assistants(
         Arc::clone(&assist_registry),
@@ -1416,6 +1416,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let mut loop_exit: Option<u8> = None;
     let mut provision_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut stall_tick = stall_watch::stall_heartbeat(supervisor.stall_heartbeat_period());
+    let exclusion = supervisor.exclusion();
     let mut lock_recheck = lock_recheck_interval();
     let mut held = permission_gate::HeldSlot::default();
     let exit_guard = beacon.exit_guard();
@@ -1817,10 +1818,23 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let _arm = beacon.enter(LoopArm::HeldResume);
                 held.on_deadline();
             }
-            _ = ui_refresh.requested() => {
-                let _arm = beacon.enter(LoopArm::UiRefresh);
-                ipc_handler::run_ui_refresh(&ui_refresh, || supervisor.refresh_ui_exclusion())
-                    .await;
+            _ = exclusion_refresh.requested() => {
+                let _arm = beacon.enter(LoopArm::ExclusionRefresh);
+                let now = tokio::time::Instant::now();
+                supervisor.on_exclusion_ui_trigger(now);
+                ipc_handler::run_exclusion_refresh(&exclusion_refresh, || {
+                    take_then_refresh(&exclusion, || supervisor.refresh_exclusion(now))
+                })
+                .await;
+            }
+            _ = exclusion.refresh_wanted.notified() => {
+                let _arm = beacon.enter(LoopArm::ExclusionDrop);
+                supervisor.on_exclusion_drop(tokio::time::Instant::now());
+            }
+            _ = due_at(supervisor.next_exclusion_refresh()) => {
+                let _arm = beacon.enter(LoopArm::ExclusionDue);
+                let now = tokio::time::Instant::now();
+                take_then_refresh(&exclusion, || supervisor.refresh_exclusion(now)).await;
             }
         }
     }
@@ -2207,6 +2221,27 @@ fn after_drain(loop_exit: Option<u8>, shutdown_failed: bool) -> Result<u8> {
         anyhow::bail!("shutdown completed with task failures (see log)");
     }
     Ok(0)
+}
+
+/// Sleeps until `at`, or forever when there is none.
+async fn due_at(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Takes the gate's refresh request before refreshing, so a frame dropped
+/// during the refresh asks again.
+async fn take_then_refresh<F, Fut>(
+    exclusion: &chronicle_capture::exclusion::ExclusionState,
+    refresh: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    exclusion.take_refresh_request();
+    refresh().await;
 }
 
 #[cfg(test)]
@@ -2955,6 +2990,29 @@ mod tests {
         log::Metadata::builder().level(level).target(target).build()
     }
     use super::*;
+
+    #[tokio::test]
+    async fn the_loop_takes_the_refresh_request_before_refreshing() {
+        let state = chronicle_capture::exclusion::ExclusionState::new(Arc::new(
+            chronicle_capture::windows::MacWindows,
+        ));
+        state.request_refresh();
+        let seen_inside = std::cell::Cell::new(None);
+        take_then_refresh(&state, || async {
+            seen_inside.set(Some(state.take_refresh_request()));
+            state.request_refresh();
+        })
+        .await;
+        assert_eq!(
+            seen_inside.get(),
+            Some(false),
+            "taken before the refresh ran"
+        );
+        assert!(
+            state.take_refresh_request(),
+            "a drop during the refresh still asks again"
+        );
+    }
 
     #[tokio::test]
     async fn ready_event_persists_variant() {
