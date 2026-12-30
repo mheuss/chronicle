@@ -314,6 +314,8 @@ final class ConnectionSession {
                     cont.resume(with: Result { try body() })
                 }
                 thread.name = name
+                // The main actor waits on every reply.
+                thread.qualityOfService = .userInitiated
                 thread.start()
             }
         }

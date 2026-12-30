@@ -406,6 +406,7 @@ struct ConnectionSessionWriteTests {
         let big = String(repeating: "x", count: 4_000_000) + "\n"
         let sendTask = Task { try await session.send(big) }
         #expect(await waitUntil { session.writesInFlightForTesting == 1 })
+        try #require(await waitUntil { session.ioThreadsForTesting.count == 1 })
 
         // Checked synchronously, with no suspension after close(). Darwin's
         // shutdown() aborts the blocked write at once, so the window where a
@@ -424,6 +425,8 @@ struct ConnectionSessionWriteTests {
         await session.waitUntilFinished()
         #expect(session.state == .finished)
         #expect(session.descriptorCloseCountForTesting == 1)
+        #expect(await waitUntil { session.ioThreadsForTesting.allSatisfy(\.isFinished) },
+                "the blocked write's thread outlived close()")
     }
 
     @Test("close fails a waiting caller rather than stranding it")
