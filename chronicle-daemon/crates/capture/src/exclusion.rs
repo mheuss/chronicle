@@ -2,7 +2,7 @@
 //! stream's filter coverage.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, Weak};
 use std::time::{Duration, Instant};
 
@@ -324,6 +324,9 @@ pub struct ExclusionState {
     /// Wakes waiting frames when a snapshot is stored.
     fresh: Condvar,
     checker: Once,
+    /// Set when the checker thread could not be spawned. Frames then get no
+    /// snapshot at once, without waiting out the budget.
+    checker_failed: AtomicBool,
     recheck: Duration,
 }
 
@@ -340,6 +343,7 @@ impl ExclusionState {
             wake: Condvar::new(),
             fresh: Condvar::new(),
             checker: Once::new(),
+            checker_failed: AtomicBool::new(false),
             recheck: RECHECK,
         }
     }
@@ -355,7 +359,9 @@ impl ExclusionState {
         if self.lock().excluded.is_empty() {
             return None;
         }
-        self.start_checker();
+        if !self.start_checker() {
+            return None;
+        }
         let deadline = Instant::now() + CHECK_BUDGET;
         let mut check = self.check_lock();
         loop {
@@ -377,14 +383,18 @@ impl ExclusionState {
     }
 
     /// While a hold is active, the checker reads the windows every 2 s even
-    /// when no frame asks.
+    /// when no frame asks. Setting a hold starts the checker.
     #[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
-    pub(crate) fn set_holding(&self, holding: bool) {
+    pub(crate) fn set_holding(self: &Arc<Self>, holding: bool) {
         self.check_lock().holding = holding;
+        if holding {
+            self.start_checker();
+        }
         self.wake.notify_one();
     }
 
-    fn start_checker(self: &Arc<Self>) {
+    /// Starts the checker once. False when it could not be spawned.
+    fn start_checker(self: &Arc<Self>) -> bool {
         self.checker.call_once(|| {
             let state = Arc::downgrade(self);
             if let Err(e) = std::thread::Builder::new()
@@ -392,8 +402,10 @@ impl ExclusionState {
                 .spawn(move || run_checker(state))
             {
                 log::error!("exclusion checker thread failed to start: {e}");
+                self.checker_failed.store(true, Ordering::Release);
             }
         });
+        !self.checker_failed.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -461,8 +473,8 @@ impl ExclusionState {
     }
 }
 
-/// The checker thread. It keeps only a `Weak` between loop passes, and ends
-/// within one wait after every other owner drops the state.
+/// The checker thread. It keeps only a `Weak` between loop passes. Once every
+/// other owner drops the state, it ends after its current wait or read.
 fn run_checker(state: Weak<ExclusionState>) {
     let mut cache = BundleCache::default();
     loop {
@@ -470,31 +482,39 @@ fn run_checker(state: Weak<ExclusionState>) {
             return;
         };
         {
-            let check = state.check_lock();
+            let mut check = state.check_lock();
             if !check.read_due(state.recheck) {
-                let wait = if check.holding {
-                    state.recheck
-                } else {
-                    Duration::from_secs(1)
+                let wait = match (check.holding, check.last_read) {
+                    (true, Some(at)) => state
+                        .recheck
+                        .saturating_sub(at.elapsed())
+                        .max(Duration::from_millis(1)),
+                    (true, None) => Duration::from_millis(1),
+                    (false, _) => Duration::from_secs(1),
                 };
                 drop(state.wake.wait_timeout(check, wait));
                 continue;
             }
+            // A frame still waiting asks again when it wakes, so a frame time
+            // the clock hasn't reached costs reads only until its budget ends.
+            check.wanted = None;
         }
         let Some(read_at) = host_now() else {
             std::thread::sleep(Duration::from_millis(10));
             continue;
         };
-        let owners = state.sys.on_screen_owners().map(|pids| {
-            let mut seen = HashSet::new();
-            let owners: Vec<_> = pids
-                .into_iter()
-                .filter(|pid| seen.insert(*pid))
-                .map(|pid| cache.lookup(&*state.sys, pid))
-                .collect();
-            let live = owners.iter().filter_map(|(id, _)| *id).collect();
-            cache.retain(&live);
-            owners
+        let owners = objc2::rc::autoreleasepool(|_| {
+            state.sys.on_screen_owners().map(|pids| {
+                let mut seen = HashSet::new();
+                let owners: Vec<_> = pids
+                    .into_iter()
+                    .filter(|pid| seen.insert(*pid))
+                    .map(|pid| cache.lookup(&*state.sys, pid))
+                    .collect();
+                let live = owners.iter().filter_map(|(id, _)| *id).collect();
+                cache.retain(&live);
+                owners
+            })
         });
         let mut check = state.check_lock();
         check.latest = Some(Arc::new(Snapshot { read_at, owners }));
@@ -645,6 +665,7 @@ mod tests {
         path_reads: AtomicUsize,
         owners: Mutex<Vec<i32>>,
         read_delay_ms: AtomicU64,
+        owners_fail: std::sync::atomic::AtomicBool,
         reads: AtomicUsize,
         read_called_at: Mutex<Vec<HostNs>>,
     }
@@ -659,6 +680,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(
                 self.read_delay_ms.load(Ordering::SeqCst),
             ));
+            if self.owners_fail.load(Ordering::SeqCst) {
+                return None;
+            }
             Some(self.owners.lock().unwrap().clone())
         }
         fn process_identity(&self, pid: i32) -> Option<ProcessId> {
@@ -1372,7 +1396,7 @@ mod tests {
 
     #[test]
     fn read_at_is_taken_before_the_read() {
-        let (state, sys) = checking(0);
+        let (state, sys) = checking(5);
         let snap = state.snapshot_after(host_now().unwrap()).unwrap();
         let called = sys.read_called_at.lock().unwrap()[0];
         assert!(snap.read_at <= called);
@@ -1401,9 +1425,55 @@ mod tests {
         let while_holding = sys.reads.load(Ordering::SeqCst);
         assert!(while_holding >= 3, "{while_holding}");
         state.set_holding(false);
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(100));
         let settled = sys.reads.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(sys.reads.load(Ordering::SeqCst), settled);
+    }
+
+    #[test]
+    fn a_failed_read_gives_a_snapshot_with_no_owners() {
+        let (state, sys) = checking(0);
+        sys.owners_fail.store(true, Ordering::SeqCst);
+        let snap = state.snapshot_after(host_now().unwrap()).unwrap();
+        assert!(snap.owners.is_none());
+        sys.owners_fail.store(false, Ordering::SeqCst);
+        *sys.owners.lock().unwrap() = Vec::new();
+        let snap = state.snapshot_after(host_now().unwrap()).unwrap();
+        assert_eq!(snap.owners, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_frame_time_ahead_of_the_clock_stops_reads_after_its_budget() {
+        let (state, sys) = checking(1);
+        let ahead = host_now().unwrap() + 60_000_000_000;
+        assert!(state.snapshot_after(ahead).is_none());
+        std::thread::sleep(Duration::from_millis(30));
+        let after = sys.reads.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(sys.reads.load(Ordering::SeqCst), after);
+    }
+
+    #[test]
+    fn a_hold_before_any_frame_starts_the_checker() {
+        let (state, sys) = checking(0);
+        state.set_holding(true);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while sys.reads.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sys.reads.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn the_checker_ends_once_the_state_is_dropped() {
+        let (state, sys) = checking(0);
+        state.snapshot_after(host_now().unwrap()).unwrap();
+        drop(state);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Arc::strong_count(&sys) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(Arc::strong_count(&sys), 1);
     }
 }
