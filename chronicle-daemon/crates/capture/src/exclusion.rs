@@ -1,7 +1,7 @@
 //! App exclusion: mapping processes to apps, the excluded list, each stream's
 //! filter coverage, and the checker thread that reads window snapshots.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -311,6 +311,33 @@ struct Inner {
     /// hold-end.
     held_displays: BTreeMap<u32, i64>,
     last_refresh_settled: Option<bool>,
+    /// Hold starts and ends not yet logged, oldest first.
+    hold_log: VecDeque<HoldLogEntry>,
+}
+
+/// The most hold changes kept for the log. Past it the oldest is dropped.
+const HOLD_LOG_CAP: usize = 32;
+
+/// One hold start or end, for the daemon's log. It names no app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldLogEntry {
+    pub started: bool,
+    pub kind: HoldKind,
+    /// How long the hold lasted. Zero for a start.
+    pub held_ms: i64,
+}
+
+impl Inner {
+    fn log_hold(&mut self, started: bool, kind: HoldKind, held_ms: i64) {
+        if self.hold_log.len() == HOLD_LOG_CAP {
+            self.hold_log.pop_front();
+        }
+        self.hold_log.push_back(HoldLogEntry {
+            started,
+            kind,
+            held_ms,
+        });
+    }
 }
 
 /// A display's picture capture paused or resumed for a hold. Each display
@@ -557,6 +584,7 @@ impl ExclusionState {
                 settings_unreadable: false,
                 held_displays: BTreeMap::new(),
                 last_refresh_settled: None,
+                hold_log: VecDeque::new(),
             }),
             sys,
             next_stream: AtomicU64::new(1),
@@ -627,12 +655,9 @@ impl ExclusionState {
                 if !inner.book.has_stream(stream) {
                     return Verdict::Retired;
                 }
-                let v = Verdict::Drop {
-                    kind: HoldKind::SettingsUnreadable,
-                    bundle_id: None,
-                };
-                self.note(&mut inner, stream, display_id, &v);
-                return v;
+                return self
+                    .unreadable_drop(&mut inner, stream, display_id)
+                    .unwrap_or(Verdict::Retired);
             }
             if inner.excluded.is_empty() {
                 if inner.book.has_stream(stream) {
@@ -648,6 +673,9 @@ impl ExclusionState {
                 if !inner.book.has_stream(stream) {
                     return Verdict::Retired;
                 }
+                if let Some(v) = self.unreadable_drop(&mut inner, stream, display_id) {
+                    return v;
+                }
                 let v = Verdict::Drop {
                     kind: HoldKind::CheckSlow,
                     bundle_id: None,
@@ -660,6 +688,9 @@ impl ExclusionState {
                 let mut inner = self.lock();
                 if !inner.book.has_stream(stream) {
                     return Verdict::Retired;
+                }
+                if let Some(v) = self.unreadable_drop(&mut inner, stream, display_id) {
+                    return v;
                 }
                 let (v, blocker) = judge(t, snapshot.as_deref(), &inner.excluded, &inner.book);
                 let change = self.note(&mut inner, stream, display_id, &v);
@@ -704,6 +735,26 @@ impl ExclusionState {
 
     /// Apply one frame's verdict to the hold and to its display's span
     /// (design section 3.1). The hold keeps its start while its kind changes.
+    /// A `SettingsUnreadable` drop while the flag is set. `check_frame` asks
+    /// again under its second lock, since the flag can change while it waits
+    /// for a snapshot.
+    fn unreadable_drop(
+        &self,
+        inner: &mut Inner,
+        stream: StreamId,
+        display_id: u32,
+    ) -> Option<Verdict> {
+        if !inner.settings_unreadable {
+            return None;
+        }
+        let v = Verdict::Drop {
+            kind: HoldKind::SettingsUnreadable,
+            bundle_id: None,
+        };
+        self.note(inner, stream, display_id, &v);
+        Some(v)
+    }
+
     fn note(
         &self,
         inner: &mut Inner,
@@ -732,6 +783,7 @@ impl ExclusionState {
                             bundle_id: bundle_id.clone(),
                             since_ms: unix_ms(),
                         });
+                        inner.log_hold(true, *kind, 0);
                         HoldChange::Started
                     }
                     Some(h) => {
@@ -818,10 +870,9 @@ impl ExclusionState {
         self.refresh_notified.load(Ordering::Relaxed)
     }
 
-    /// While this is on, the checker reads the windows every 2 s even when no
-    /// frame asks. Turning it on starts the checker. The gate turns it on when
-    /// a frame starts a hold. Clearing that hold turns it off. A
-    /// `SettingsUnreadable` hold doesn't turn it on, since no recheck clears it.
+    /// Test helper: turn the checker's 2 s rechecks on or off, and start the
+    /// checker, as `note` does through `holding_locked` when a frame starts a
+    /// hold.
     #[cfg(test)]
     pub(crate) fn set_holding(self: &Arc<Self>, holding: bool) {
         self.check_lock().holding = holding;
@@ -916,12 +967,19 @@ impl ExclusionState {
             .as_ref()
             .is_some_and(|h| h.kind != HoldKind::SettingsUnreadable)
         {
-            inner.hold = None;
+            if let Some(h) = inner.hold.take() {
+                inner.log_hold(false, h.kind, unix_ms().saturating_sub(h.since_ms));
+            }
             inner.blamed.clear();
             self.holding_locked(inner, false);
             return true;
         }
         false
+    }
+
+    /// Hold starts and ends since the last call, oldest first.
+    pub fn take_hold_log(&self) -> Vec<HoldLogEntry> {
+        self.lock().hold_log.drain(..).collect()
     }
 
     /// Set the checker's recheck flag with `inner` held, so the flag always
@@ -933,24 +991,39 @@ impl ExclusionState {
     }
 
     /// After a refresh whose lookup succeeded, a hold for an app's window
-    /// becomes `NotListed` once the refresh settles, or `FilterFailed` while an
-    /// update failed or is pending (design section 3.1). Holds that name no app
-    /// keep their kind. The next accepted frame or recheck clears a hold the
-    /// refresh fixed.
+    /// becomes `FilterFailed` while an update failed or is pending, or
+    /// `NotListed` once the refresh settles if the latest snapshot still shows
+    /// that app uncovered (design section 3.1). Holds that name no app keep
+    /// their kind. The next accepted frame or recheck clears a hold the refresh
+    /// fixed.
     pub fn after_refresh(&self, settled: bool) {
+        let latest = self.check_lock().latest.clone();
         let mut inner = self.lock();
         inner.last_refresh_settled = Some(settled);
-        if let Some(h) = inner.hold.as_mut()
-            && matches!(
-                h.kind,
-                HoldKind::Launching | HoldKind::NotListed | HoldKind::FilterFailed
-            )
-        {
-            h.kind = if settled {
-                HoldKind::NotListed
-            } else {
-                HoldKind::FilterFailed
-            };
+        let Some(app) = inner
+            .hold
+            .as_ref()
+            .filter(|h| {
+                matches!(
+                    h.kind,
+                    HoldKind::Launching | HoldKind::NotListed | HoldKind::FilterFailed
+                )
+            })
+            .and_then(|h| h.bundle_id.clone())
+        else {
+            return;
+        };
+        let kind = if !settled {
+            HoldKind::FilterFailed
+        } else if still_uncovered(latest.as_deref(), &app, &inner.book) {
+            HoldKind::NotListed
+        } else {
+            // The refresh covered the app. The next frame or recheck clears
+            // the hold.
+            return;
+        };
+        if let Some(h) = inner.hold.as_mut() {
+            h.kind = kind;
         }
     }
 
@@ -967,6 +1040,9 @@ impl ExclusionState {
             // No recheck clears this hold, so a frame hold it replaces stops
             // the rechecks.
             self.holding_locked(&inner, false);
+            if inner.hold.is_none() {
+                inner.log_hold(true, HoldKind::SettingsUnreadable, 0);
+            }
             let since_ms = inner.hold.as_ref().map_or_else(unix_ms, |h| h.since_ms);
             inner.hold = Some(Hold {
                 kind: HoldKind::SettingsUnreadable,
@@ -979,7 +1055,9 @@ impl ExclusionState {
             .as_ref()
             .is_some_and(|h| h.kind == HoldKind::SettingsUnreadable)
         {
-            inner.hold = None;
+            if let Some(h) = inner.hold.take() {
+                inner.log_hold(false, h.kind, unix_ms().saturating_sub(h.since_ms));
+            }
             inner.blamed.clear();
         }
     }
@@ -1101,6 +1179,21 @@ fn unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Whether `snapshot` shows a window of `app` that `book` doesn't cover on
+/// every stream. No snapshot counts as uncovered.
+fn still_uncovered(snapshot: Option<&Snapshot>, app: &str, book: &CoverageBook) -> bool {
+    let Some(owners) = snapshot.and_then(|s| s.owners.as_ref()) else {
+        return true;
+    };
+    let mine: Vec<_> = owners
+        .iter()
+        .filter(|(_, b)| matches!(b, BundleOf::App(a) if a == app))
+        .cloned()
+        .collect();
+    let excluded = BTreeSet::from([app.to_string()]);
+    judge_owners(HostNs::MAX, &mine, &excluded, book).0 != Verdict::Safe
 }
 
 /// Follow a hold to a new cause (design section 3.1). A `Launching` cause
@@ -3019,5 +3112,54 @@ mod tests {
         assert_eq!(state.check_frame(a, 1, host_now()), Verdict::Safe);
         assert!(got(&mut rx).is_empty());
         assert_eq!(kind(&state), Some(HoldKind::CheckSlow));
+    }
+
+    #[test]
+    fn a_refresh_that_covered_the_app_keeps_launching() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        let (stream, generation, _) =
+            state.plan_refresh(&BTreeSet::from([ident(10)]), Instant::now())[0].clone();
+        state.finish_update(stream, generation, None, host_now());
+        state.after_refresh(true);
+        assert_ne!(kind(&state), Some(HoldKind::NotListed));
+    }
+
+    #[test]
+    fn each_hold_start_and_end_is_logged_with_its_kind_and_time() {
+        let (state, sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        std::thread::sleep(Duration::from_millis(20));
+        sys.owners.lock().unwrap().clear();
+        state.check_frame(a, 1, host_now());
+        let log = state.take_hold_log();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].started && log[0].kind == HoldKind::Launching);
+        assert!(!log[1].started && log[1].held_ms >= 20);
+        assert!(state.take_hold_log().is_empty());
+    }
+
+    #[test]
+    fn settings_going_unreadable_mid_check_still_holds_as_settings() {
+        let (state, sys, _rx) = held();
+        sys.read_delay_ms.store(30, Ordering::SeqCst);
+        let a = stream_on(&state, 1, 3);
+        let other = Arc::clone(&state);
+        let flip = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            other.set_settings_unreadable(true);
+        });
+        let v = state.check_frame(a, 1, host_now());
+        flip.join().unwrap();
+        assert_eq!(
+            v,
+            Verdict::Drop {
+                kind: HoldKind::SettingsUnreadable,
+                bundle_id: None,
+            }
+        );
+        assert_eq!(kind(&state), Some(HoldKind::SettingsUnreadable));
     }
 }

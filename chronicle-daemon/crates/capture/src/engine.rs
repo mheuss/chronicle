@@ -449,12 +449,12 @@ impl<'a> CaptureEngine<'a> {
     /// Points every stream's filter at the ChronicleUI processes and listed
     /// apps running now, through the coverage book (design section 2.4).
     /// Blocks for at most 1 s for the lookup plus `FILTER_UPDATE_WAIT` for the
-    /// updates. A stopped engine reports settled, since nothing ran. A failed
+    /// updates. A stopped engine returns `None`, since nothing ran. A failed
     /// lookup changes no filter. It clears `ui_exclusion_known` and comes back
     /// as an error for the caller to log.
-    pub fn refresh_exclusion(&mut self) -> std::result::Result<RefreshResult, String> {
+    pub fn refresh_exclusion(&mut self) -> std::result::Result<Option<RefreshResult>, String> {
         if self.state() != EngineState::Running {
-            return Ok(RefreshResult { settled: true });
+            return Ok(None);
         }
         let shareable = match (self.deps.refresh_shareable)() {
             Ok(shareable) => shareable,
@@ -495,7 +495,7 @@ impl<'a> CaptureEngine<'a> {
             self.ui_exclusion_known.store(false, Ordering::Release);
             self.excluded_pids = None;
         }
-        Ok(RefreshResult { settled })
+        Ok(Some(RefreshResult { settled }))
     }
 
     /// Return the current post-construction state.
@@ -1807,14 +1807,14 @@ mod tests {
     #[test]
     fn refresh_exclusion_on_a_stopped_engine_does_nothing() {
         let mut engine = engine_with_refresh_lookup(EngineState::Idle, lookup_must_not_run);
-        assert_eq!(engine.refresh_exclusion(), Ok(SETTLED));
+        assert_eq!(engine.refresh_exclusion(), Ok(None));
         assert_eq!(engine.excluded_pids, Some(vec![42]));
     }
 
     #[test]
     fn refresh_exclusion_records_the_processes_it_now_excludes() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
-        assert_eq!(engine.refresh_exclusion(), Ok(SETTLED));
+        assert_eq!(engine.refresh_exclusion(), Ok(Some(SETTLED)));
         assert_eq!(engine.excluded_pids, Some(Vec::new()));
         assert!(!engine.status_probe().ui_exclusion_known());
     }
@@ -1834,7 +1834,7 @@ mod tests {
     fn an_unchanged_refresh_sets_the_known_flag_from_the_processes() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
         engine.excluded_pids = Some(Vec::new());
-        let result = engine.refresh_exclusion().unwrap();
+        let result = engine.refresh_exclusion().unwrap().unwrap();
         assert_eq!(result.settled, engine.exclusion.settled());
         assert_eq!(engine.excluded_pids, Some(Vec::new()));
         assert!(!engine.status_probe().ui_exclusion_known());
@@ -1844,7 +1844,7 @@ mod tests {
     fn refresh_keeps_ui_exclusion_known_semantics() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
         engine.excluded_pids = None;
-        assert_eq!(engine.refresh_exclusion(), Ok(SETTLED));
+        assert_eq!(engine.refresh_exclusion(), Ok(Some(SETTLED)));
         assert_eq!(engine.excluded_pids, Some(Vec::new()));
         assert!(!engine.status_probe().ui_exclusion_known());
     }
@@ -1861,7 +1861,7 @@ mod tests {
         // The book's stream has no SCStream in this engine, so its update fails.
         assert_eq!(
             engine.refresh_exclusion(),
-            Ok(RefreshResult { settled: false })
+            Ok(Some(RefreshResult { settled: false }))
         );
         assert!(!engine.status_probe().ui_exclusion_known());
         assert_eq!(engine.excluded_pids, None);

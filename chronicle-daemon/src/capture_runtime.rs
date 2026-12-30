@@ -100,13 +100,13 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureRuntime<'a, M> {
     }
 
     /// Points every stream's filter at the ChronicleUI processes and listed
-    /// apps running now. With no engine there is nothing to change.
+    /// apps running now. `None` when no refresh ran.
     pub fn refresh_exclusion(
         &mut self,
-    ) -> std::result::Result<chronicle_capture::engine::RefreshResult, String> {
+    ) -> std::result::Result<Option<chronicle_capture::engine::RefreshResult>, String> {
         match self.engine.as_mut() {
             Some(engine) => engine.refresh_exclusion(),
-            None => Ok(chronicle_capture::engine::RefreshResult { settled: true }),
+            None => Ok(None),
         }
     }
 

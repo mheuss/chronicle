@@ -359,8 +359,6 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// Limits the exclusion refresh's failure line (ADR-029).
     exclusion_log: crate::limited_log::LimitedLog,
     exclusion_schedule: ExclusionSchedule,
-    /// The exclusion hold last seen, to log its start and end.
-    hold_seen: Option<chronicle_capture::exclusion::Hold>,
     hold_log: crate::limited_log::LimitedLog,
 }
 
@@ -420,7 +418,6 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             spans: SpanRecorder::new(mpsc::unbounded_channel().0, heartbeat),
             exclusion_log: crate::limited_log::LimitedLog::new(module_path!()),
             exclusion_schedule: ExclusionSchedule::default(),
-            hold_seen: None,
             hold_log: crate::limited_log::LimitedLog::new(module_path!()),
         }
     }
@@ -625,6 +622,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// A dropped frame asked for a refresh. It gets the earliest one the
     /// backoff allows, or one at once when a new process caused the drop.
     pub fn on_exclusion_drop(&mut self, now: tokio::time::Instant) {
+        self.log_holds();
         if self.exclusion.take_new_blocker() {
             self.exclusion_schedule.on_new_blocker(now);
         }
@@ -654,9 +652,18 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// Schedule the next refresh, update the hold's kind, and log.
     fn apply_refresh_result(
         &mut self,
-        result: std::result::Result<RefreshResult, String>,
+        result: std::result::Result<Option<RefreshResult>, String>,
         now: tokio::time::Instant,
     ) {
+        // A refresh that never ran, with no running engine, says nothing.
+        let result = match result {
+            Ok(None) => {
+                self.exclusion_schedule = ExclusionSchedule::default();
+                return;
+            }
+            Ok(Some(r)) => Ok(r),
+            Err(e) => Err(e),
+        };
         self.exclusion_schedule.after_result(&result, now);
         if let Ok(r) = &result {
             self.exclusion.after_refresh(r.settled);
@@ -669,21 +676,26 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self.exclusion_schedule.on_list_change(now);
     }
 
-    /// Log an exclusion hold's start and end, with its kind and duration only.
-    fn note_hold(&mut self, hold: Option<chronicle_capture::exclusion::Hold>, now_ms: i64) {
-        match (&self.hold_seen, &hold) {
-            (None, Some(h)) => self.hold_log.failed(
-                log::Level::Info,
-                format_args!("capture held for app exclusion: kind={}", h.kind.as_str()),
-            ),
-            (Some(h), None) => self.hold_log.recovered(format_args!(
-                "capture hold for app exclusion ended: kind={} held_ms={}",
-                h.kind.as_str(),
-                now_ms.saturating_sub(h.since_ms)
-            )),
-            _ => {}
+    /// Log each exclusion hold's start and end, with its kind and duration
+    /// only.
+    fn log_holds(&self) {
+        for entry in self.exclusion.take_hold_log() {
+            if entry.started {
+                self.hold_log.failed(
+                    log::Level::Info,
+                    format_args!(
+                        "capture held for app exclusion: kind={}",
+                        entry.kind.as_str()
+                    ),
+                );
+            } else {
+                self.hold_log.recovered(format_args!(
+                    "capture hold for app exclusion ended: kind={} held_ms={}",
+                    entry.kind.as_str(),
+                    entry.held_ms
+                ));
+            }
         }
-        self.hold_seen = hold;
     }
 
     /// Logs one exclusion refresh through its limiter.
@@ -909,7 +921,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
 
     /// One heartbeat. With no runtime there is nothing to stall.
     pub fn check_stall(&mut self, now: Instant) -> StallCheck {
-        self.note_hold(self.exclusion.hold(), unix_ms());
+        self.log_holds();
         let Some(rt) = self.runtime.as_ref() else {
             return StallCheck::Quiet;
         };
@@ -1048,12 +1060,6 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             ReconcileOutcome::Stopped
         }
     }
-}
-
-fn unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// How long a filter update may stay pending before its stream is treated as
@@ -3201,9 +3207,12 @@ mod tests {
             mic_atom,
         );
         let now = tokio::time::Instant::now();
-        supervisor.apply_refresh_result(Ok(RefreshResult { settled: false }), now);
+        supervisor.apply_refresh_result(Ok(Some(RefreshResult { settled: false })), now);
         assert_eq!(supervisor.exclusion.last_refresh_settled(), Some(false));
-        supervisor.apply_refresh_result(Ok(RefreshResult { settled: true }), now);
+        supervisor.apply_refresh_result(Ok(Some(RefreshResult { settled: true })), now);
+        assert_eq!(supervisor.exclusion.last_refresh_settled(), Some(true));
+        // A refresh that never ran changes nothing.
+        supervisor.apply_refresh_result(Ok(None), now);
         assert_eq!(supervisor.exclusion.last_refresh_settled(), Some(true));
     }
 
@@ -3211,7 +3220,7 @@ mod tests {
     async fn hold_log_line_has_kind_and_duration_only() {
         let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;
-        let mut supervisor = clear_supervisor(
+        let supervisor = clear_supervisor(
             &dir,
             capture_paused,
             storage,
@@ -3221,14 +3230,9 @@ mod tests {
             mic_atom,
         );
         let log = crate::test_log::start();
-        let hold = chronicle_capture::exclusion::Hold {
-            kind: chronicle_capture::exclusion::HoldKind::NotListed,
-            bundle_id: Some("com.example.secretapp".into()),
-            since_ms: 1_000,
-        };
-        supervisor.note_hold(Some(hold.clone()), 1_000);
-        supervisor.note_hold(Some(hold), 2_000);
-        supervisor.note_hold(None, 4_500);
+        supervisor.exclusion.set_settings_unreadable(true);
+        supervisor.exclusion.set_settings_unreadable(false);
+        supervisor.log_holds();
         let lines = log.take();
         let held: Vec<_> = lines
             .iter()
@@ -3237,15 +3241,15 @@ mod tests {
         assert_eq!(held.len(), 2, "{lines:#?}");
         assert_eq!(
             held[0].text,
-            "capture held for app exclusion: kind=not_listed"
+            "capture held for app exclusion: kind=settings_unreadable"
         );
         assert!(
-            held[1]
-                .text
-                .starts_with("capture hold for app exclusion ended: kind=not_listed held_ms=3500"),
+            held[1].text.starts_with(
+                "capture hold for app exclusion ended: kind=settings_unreadable held_ms="
+            ),
             "{lines:#?}"
         );
-        assert!(lines.iter().all(|l| !l.text.contains("secretapp")));
+        assert!(lines.iter().all(|l| !l.text.contains("com.")));
     }
 
     #[tokio::test(flavor = "multi_thread")]
