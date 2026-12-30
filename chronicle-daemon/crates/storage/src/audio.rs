@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, Row, params};
 
 use crate::error::Result;
-use crate::models::{AudioSegment, AudioSegmentMetadata, PendingTranscription};
+use crate::models::{AudioSegment, AudioSegmentMetadata, PendingAudio, PendingTranscription};
 
 fn row_to_audio_segment(row: &Row<'_>) -> rusqlite::Result<AudioSegment> {
     Ok(AudioSegment {
@@ -137,6 +137,27 @@ pub(crate) fn needs_transcription(
         params![id, max_attempts, audio_path.to_string_lossy()],
         |row| row.get(0),
     )?)
+}
+
+/// Count and length of the rows `pending_transcriptions` would return. It
+/// scans the whole table. CHR-73 measured that at 9 ms for 82,000 rows.
+pub(crate) fn pending_backlog(conn: &Connection, max_attempts: u32) -> Result<PendingAudio> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT COUNT(*), COALESCE(SUM(end_timestamp - start_timestamp), 0)
+         FROM audio_segments WHERE {PENDING}"
+    ))?;
+    // `PENDING` binds the cap as ?2. This query binds nothing else.
+    stmt.raw_bind_parameter(2, max_attempts)?;
+    let mut rows = stmt.raw_query();
+    let Some(row) = rows.next()? else {
+        return Ok(PendingAudio::default());
+    };
+    let segments: i64 = row.get(0)?;
+    let audio_ms: i64 = row.get(1)?;
+    Ok(PendingAudio {
+        segments: u64::try_from(segments).unwrap_or(0),
+        audio_ms: u64::try_from(audio_ms).unwrap_or(0),
+    })
 }
 
 #[cfg(test)]
@@ -410,6 +431,54 @@ mod tests {
         assert!(row.transcript.is_none() && row.whisper_model.is_none());
         assert_eq!(attempts(&conn, id), 0, "the new recording is untouched");
         assert!(needs_transcription(&conn, id, Path::new("/new.opus"), 3).unwrap());
+    }
+
+    #[test]
+    fn pending_backlog_counts_only_pending_rows() {
+        let conn = setup_db();
+        assert_eq!(
+            pending_backlog(&conn, 3).unwrap(),
+            PendingAudio {
+                segments: 0,
+                audio_ms: 0
+            },
+            "an empty table sums to 0, not NULL"
+        );
+        insert_shaped(&conn, "/first.opus", None, None);
+        insert_shaped(&conn, "/silent.opus", None, Some("base"));
+        insert_shaped(&conn, "/speech.opus", Some("hello"), Some("base"));
+        insert_shaped(&conn, "/text.opus", Some("hello"), None);
+        let capped = insert_shaped(&conn, "/capped.opus", None, None);
+        for _ in 0..3 {
+            record_transcription_attempt(&conn, capped, Path::new("/capped.opus")).unwrap();
+        }
+        insert_shaped(&conn, "/last.opus", None, None);
+
+        // sample_meta's segments run 30_000 ms each.
+        assert_eq!(
+            pending_backlog(&conn, 3).unwrap(),
+            PendingAudio {
+                segments: 2,
+                audio_ms: 60_000
+            }
+        );
+        assert_eq!(
+            pending_backlog(&conn, 4).unwrap().segments,
+            3,
+            "the cap is the caller's"
+        );
+    }
+
+    #[test]
+    fn the_plan_of_the_backlog_query() {
+        let mut conn = setup_db();
+        let seen = schema::trace(&mut conn);
+        pending_backlog(&conn, 3).unwrap();
+        let ran = seen.lock().unwrap().clone();
+        // CHR-73 measured this full scan at 9 ms for 82,000 rows and 190 ms for
+        // 2,100,000. A changed plan voids those numbers: measure again before
+        // changing this list.
+        assert_eq!(schema::plans(&conn, &ran), ["SCAN audio_segments"]);
     }
 
     #[test]

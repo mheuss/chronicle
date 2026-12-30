@@ -135,6 +135,16 @@ pub struct PendingTranscription {
     pub audio_path: PathBuf,
 }
 
+/// The audio still owed a transcription attempt, by the rule
+/// `pending_transcriptions` uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingAudio {
+    /// Rows still pending.
+    pub segments: u64,
+    /// Their total length in ms: the sum of `end_timestamp - start_timestamp`.
+    pub audio_ms: u64,
+}
+
 /// A screenshot row that still needs OCR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingOcr {
