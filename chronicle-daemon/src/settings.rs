@@ -83,8 +83,8 @@ fn read_for_write(base_dir: &Path) -> std::io::Result<BTreeMap<String, String>> 
 /// Failures are logged here and also returned, so each caller picks its own
 /// policy: `write_mic_setting` and `write_capture_paused` ignore the error
 /// (their live state already took effect and stays correct for the session),
-/// while `write_whisper_model` and `write_excluded_apps` propagate it — a lost model choice is invisible
-/// until the next restart, so it needs a signal the caller can act on.
+/// while `write_whisper_model` and `write_excluded_apps` propagate it, since
+/// their callers have to report a choice that didn't persist.
 fn write_all(base_dir: &Path, map: &BTreeMap<String, String>) -> std::io::Result<()> {
     write_all_with(base_dir, map, &WRITE_LOG)
 }
@@ -211,10 +211,11 @@ pub fn read_whisper_model(base_dir: &Path) -> ModelVariant {
 ///
 /// Unlike `write_mic_setting` and `write_capture_paused`, this one is NOT
 /// best-effort: it returns the I/O error. Their live state is already
-/// correct for the session, so a failed persist costs nothing until restart. A failed model persist is different —
-/// the swap succeeded and the UI reports the new variant as active, but the
-/// daemon would silently fall back to the old one on next start, so the
-/// caller has to be able to SEE that rather than have it swallowed here.
+/// correct for the session, so a failed persist costs nothing until restart.
+/// A failed model persist is different — the swap succeeded and the UI
+/// reports the new variant as active, but the daemon would silently fall back
+/// to the old one on next start, so the caller has to be able to SEE that
+/// rather than have it swallowed here.
 ///
 /// What the caller then does with it is log it — `handle_provision_event`
 /// writes an error line and nothing reaches the status cell or the banner.
@@ -266,6 +267,7 @@ pub fn read_excluded_apps(base_dir: &Path) -> std::io::Result<ExcludedRead> {
         .unwrap_or("")
         .split(',')
     {
+        let id = id.trim();
         if id.is_empty() {
             continue;
         }
@@ -318,6 +320,8 @@ pub fn seed_excluded_apps(base_dir: &Path) -> std::io::Result<Vec<String>> {
         ExcludedRead::FirstRun => (Vec::new(), false),
         ExcludedRead::Read { ids, seeded, .. } => (ids, seeded),
     };
+    list.sort();
+    list.dedup();
     if seeded {
         return Ok(list);
     }
@@ -873,6 +877,44 @@ mod tests {
         };
         assert_eq!(stored, over);
         assert!(seeded);
+    }
+
+    #[test]
+    fn seed_with_a_full_list_adds_no_defaults_and_sets_the_marker() {
+        let dir = tempdir().unwrap();
+        let full: Vec<String> = (0..MAX_EXCLUDED_APPS)
+            .map(|i| format!("org.user.app{i:02}"))
+            .collect();
+        write_excluded_apps(dir.path(), &full, false).unwrap();
+        assert_eq!(seed_excluded_apps(dir.path()).unwrap(), full);
+        let ExcludedRead::Read { seeded, .. } = read_excluded_apps(dir.path()).unwrap() else {
+            panic!("the file exists");
+        };
+        assert!(seeded);
+    }
+
+    #[test]
+    fn a_seeded_list_is_not_written_again() {
+        let dir = tempdir().unwrap();
+        seed_excluded_apps(dir.path()).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let again = seed_excluded_apps(dir.path());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(again.unwrap(), sorted_defaults());
+    }
+
+    #[test]
+    fn seed_sorts_and_dedups_a_hand_edited_list() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            "excluded_apps=org.b, org.a,org.b\n",
+        )
+        .unwrap();
+        let mut want = sorted_defaults();
+        want.extend(ids(&["org.a", "org.b"]));
+        want.sort();
+        assert_eq!(seed_excluded_apps(dir.path()).unwrap(), want);
     }
 
     #[test]

@@ -433,9 +433,10 @@ fn handle_provision_event(base_dir: &std::path::Path, evt: provisioning::Provisi
                 Ok(()) => {
                     log::info!("whisper model '{variant}' provisioned; setting persisted")
                 }
-                // The io::Error from open/rename carries no path, so name the
-                // directory — otherwise an operator gets "No space left on
-                // device" twice with nothing saying which file.
+                // The io::Error from the read, open or rename carries no
+                // path, so name the directory — otherwise an operator gets
+                // "No space left on device" twice with nothing saying which
+                // file.
                 Err(e) => log::error!(
                     "whisper model '{variant}' is serving, but persisting the setting \
                      under {} failed: {e} — the daemon will fall back to the previous \
