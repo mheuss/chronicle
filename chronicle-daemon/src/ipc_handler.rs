@@ -154,7 +154,7 @@ pub struct StorageStatusSnapshot {
     pub oldest_entry_ms: Option<i64>,
     pub retention: Option<chronicle_ipc::Retention>,
     /// The transcription backlog, read on its own every refresh (CHR-73).
-    /// `None` when the last read failed.
+    /// `None` when the last read failed, or before the first refresh.
     pub transcription_backlog: Option<chronicle_storage::PendingAudio>,
 }
 

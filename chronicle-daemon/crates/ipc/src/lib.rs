@@ -531,7 +531,7 @@ pub struct TranscriptionStats {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptionBacklog {
     /// Segments the backfill would still take. `None` leaves the key out, so
-    /// it never reads as 0. Up to 30 s old.
+    /// it never reads as 0. Refreshed every 30 s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segments: Option<u64>,
     /// Their total audio length in ms. Left out with `segments`.
