@@ -890,10 +890,17 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             return ReconcileOutcome::NoChange;
         }
         self.record_failure(cause, ended_at);
-        if self.runtime.is_none() {
-            return ReconcileOutcome::NoChange;
+        let outcome = if self.runtime.is_none() {
+            ReconcileOutcome::NoChange
+        } else {
+            self.stop_capture(audio).await
+        };
+        if self.hold {
+            // After the stop retired every stream, so no frame can start a
+            // new exclusion hold behind the budget hold.
+            self.exclusion.on_budget_hold();
         }
-        self.stop_capture(audio).await
+        outcome
     }
 
     pub fn stall_heartbeat_period(&self) -> Duration {
@@ -938,8 +945,6 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             }
             DeathVerdict::Hold => {
                 self.hold = true;
-                // The stop that follows retires every stream.
-                self.exclusion.on_budget_hold();
                 log::warn!(
                     "capture held after {} stream failures with no healthy run; \
                      pause and resume to try again",
