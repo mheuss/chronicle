@@ -1,5 +1,5 @@
-//! App exclusion: mapping processes to apps, the excluded list, and each
-//! stream's filter coverage.
+//! App exclusion: mapping processes to apps, the excluded list, each stream's
+//! filter coverage, and the checker thread that reads window snapshots.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -320,6 +320,9 @@ impl CheckState {
 
 /// The excluded list, every stream's filter coverage, and the checker that
 /// reads window snapshots. The engine and the daemon share it.
+///
+/// Its two locks, `inner` and `check`, are never held together. Call
+/// `snapshot_after` with neither held.
 pub struct ExclusionState {
     inner: Mutex<Inner>,
     sys: Arc<dyn SystemWindows>,
@@ -374,12 +377,12 @@ impl ExclusionState {
             if let Some(snap) = check.latest.as_ref().filter(|s| s.read_at > t) {
                 return Some(Arc::clone(snap));
             }
-            check.wanted = Some(check.wanted.map_or(t, |w| w.max(t)));
-            self.wake.notify_one();
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return None;
             }
+            check.wanted = Some(check.wanted.map_or(t, |w| w.max(t)));
+            self.wake.notify_one();
             check = self
                 .fresh
                 .wait_timeout(check, left)
@@ -483,12 +486,13 @@ impl ExclusionState {
 /// other owner drops the state, it ends after its current wait or read.
 fn run_checker(state: Weak<ExclusionState>) {
     let mut cache = BundleCache::default();
+    let mut clock_retry = Duration::from_millis(10);
     loop {
         let Some(state) = state.upgrade() else {
             return;
         };
         {
-            let mut check = state.check_lock();
+            let check = state.check_lock();
             if !check.read_due(state.recheck) {
                 let wait = match (check.holding, check.last_read) {
                     (true, Some(at)) => state
@@ -501,14 +505,16 @@ fn run_checker(state: Weak<ExclusionState>) {
                 drop(state.wake.wait_timeout(check, wait));
                 continue;
             }
-            // A frame still waiting asks again when it wakes, so a frame time
-            // the clock hasn't reached costs at most one read past its budget.
-            check.wanted = None;
         }
         let Some(read_at) = host_now() else {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(clock_retry);
+            clock_retry = (clock_retry * 2).min(Duration::from_secs(1));
             continue;
         };
+        clock_retry = Duration::from_millis(10);
+        // A frame still waiting asks again when it wakes, so a frame time the
+        // clock hasn't reached costs reads only until its budget ends.
+        state.check_lock().wanted = None;
         let owners = objc2::rc::autoreleasepool(|_| {
             state.sys.on_screen_owners().map(|pids| {
                 let mut seen = HashSet::new();
@@ -1481,5 +1487,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(Arc::strong_count(&sys), 1);
+    }
+
+    #[test]
+    fn a_timed_out_frame_asks_for_no_more_reads() {
+        let (state, sys) = checking(150);
+        let ahead = host_now().unwrap() + 60_000_000_000;
+        assert!(state.snapshot_after(ahead).is_none());
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(sys.reads.load(Ordering::SeqCst), 1);
     }
 }

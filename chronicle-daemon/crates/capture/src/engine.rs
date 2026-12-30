@@ -71,7 +71,8 @@ impl EngineState {
 /// receiver. Use [`stop`](CaptureEngine::stop) to tear down all streams and
 /// [`status`](CaptureEngine::status) to read health counters.
 pub struct CaptureEngine<'a> {
-    streams: Vec<Retained<SCStream>>,
+    /// Each started stream with the id it is registered under in `exclusion`.
+    streams: Vec<(StreamId, Retained<SCStream>)>,
     handlers: Vec<Retained<CaptureOutputHandler>>,
     /// One per stream when `CaptureConfig::stop_notices` is set, otherwise
     /// empty. The SDK header doesn't say whether SCStream retains its
@@ -100,10 +101,8 @@ pub struct CaptureEngine<'a> {
     /// until the engine is dropped. Not read in the body — the field's
     /// only job is to keep the borrow alive.
     _audio_token: Option<chronicle_audio::AudioHandlerToken<'a>>,
+    /// Every stream in `streams` is retired from it at stop and on drop.
     exclusion: Arc<ExclusionState>,
-    /// Every stream this engine registered with `exclusion`, retired at stop
-    /// and on drop.
-    stream_ids: Vec<StreamId>,
 }
 
 /// A start's progress lines. A loud start logs each line at once. A quiet start
@@ -249,7 +248,7 @@ impl<'a> CaptureEngine<'a> {
         let filter_apps = filter_apps(&ui_apps, &listed, &targets.listed);
 
         let mut delegates: Vec<Retained<StreamDelegate>> = Vec::with_capacity(displays.len());
-        let mut streams: Vec<Retained<SCStream>> = Vec::with_capacity(displays.len());
+        let mut streams: Vec<(StreamId, Retained<SCStream>)> = Vec::with_capacity(displays.len());
         let mut handlers: Vec<Retained<CaptureOutputHandler>> = Vec::with_capacity(displays.len());
         let mut started_display_ids: Vec<u32> = Vec::with_capacity(displays.len());
         let mut display_buffers: Vec<DisplayBuffers> = Vec::with_capacity(displays.len());
@@ -261,6 +260,7 @@ impl<'a> CaptureEngine<'a> {
                 StartStep::Register(i) => {
                     let stream_id = run.register();
                     match build_stream(
+                        stream_id,
                         &config,
                         &displays[i],
                         &filter_apps,
@@ -272,7 +272,7 @@ impl<'a> CaptureEngine<'a> {
                         &state_atom,
                         &mut start_log,
                     ) {
-                        Ok(b) => built.push(Some(Building { stream_id, ..b })),
+                        Ok(b) => built.push(Some(b)),
                         Err(e) => {
                             run.abort();
                             return Err(e);
@@ -307,7 +307,7 @@ impl<'a> CaptureEngine<'a> {
                         let err = rollback_started(
                             &streams,
                             &started_display_ids,
-                            |s: &Retained<SCStream>| (deps.stop_stream)(s),
+                            |(_, s): &(StreamId, Retained<SCStream>)| (deps.stop_stream)(s),
                             original,
                         );
                         return Err(if unconfirmed {
@@ -328,7 +328,7 @@ impl<'a> CaptureEngine<'a> {
                             if b.is_primary { ", primary" } else { "" }
                         ),
                     );
-                    streams.push(b.stream);
+                    streams.push((b.stream_id, b.stream));
                     started_display_ids.push(display_id);
                     handlers.push(b.handler);
                     display_buffers.push(DisplayBuffers {
@@ -341,7 +341,7 @@ impl<'a> CaptureEngine<'a> {
                 }
             }
         }
-        let stream_ids = run.finish();
+        run.finish();
 
         let active_displays_atom = Arc::new(AtomicUsize::new(streams.len()));
         let engine = Self {
@@ -359,7 +359,6 @@ impl<'a> CaptureEngine<'a> {
             excluded_pids: Some(sorted_pids(&ui_apps)),
             ui_exclusion_known: Arc::new(AtomicBool::new(!ui_apps.is_empty())),
             exclusion: Arc::clone(&config.exclusion),
-            stream_ids,
             _audio_token: config.audio,
         };
 
@@ -383,18 +382,16 @@ impl<'a> CaptureEngine<'a> {
         self.set_state(EngineState::Stopping);
 
         let mut errors: Vec<(u32, String)> = Vec::new();
-        for (stream, display_id) in self.streams.iter().zip(self.display_ids.iter()) {
+        for ((_, stream), display_id) in self.streams.iter().zip(self.display_ids.iter()) {
             if let Err(e) = (self.deps.stop_stream)(stream) {
                 log::error!("stop_stream failed for display {display_id}: {e}");
                 errors.push((*display_id, e));
             }
         }
-        self.streams.clear();
+        self.retire_streams();
         self.handlers.clear();
         self.delegates.clear();
         self.display_ids.clear();
-        self.exclusion
-            .retire_all(&std::mem::take(&mut self.stream_ids));
 
         if errors.is_empty() {
             self.active_displays_atom.store(0, Ordering::Release);
@@ -411,6 +408,12 @@ impl<'a> CaptureEngine<'a> {
                 original: Box::new(CaptureError::ScreenCaptureKit("engine stop failed".into())),
             })
         }
+    }
+
+    /// Clear `streams` and retire every one of them from `exclusion`.
+    fn retire_streams(&mut self) {
+        let ids: Vec<StreamId> = self.streams.drain(..).map(|(id, _)| id).collect();
+        self.exclusion.retire_all(&ids);
     }
 
     fn set_state(&mut self, next: EngineState) {
@@ -433,10 +436,11 @@ impl<'a> CaptureEngine<'a> {
     /// `Ok(true)` when the lookup ran and every filter is current. Otherwise
     /// returns the first failure, for the caller to log.
     pub fn refresh_ui_exclusion(&mut self) -> std::result::Result<bool, String> {
-        debug_assert!(
-            self.exclusion.excluded().is_empty(),
-            "this refresh rebuilds filters from ChronicleUI alone"
-        );
+        if !self.exclusion.excluded().is_empty() {
+            return Err(
+                "the excluded list is not empty, and this refresh covers ChronicleUI only".into(),
+            );
+        }
         if self.state() != EngineState::Running {
             return Ok(false);
         }
@@ -455,7 +459,7 @@ impl<'a> CaptureEngine<'a> {
             return Ok(true);
         }
         let mut failure = None;
-        for (stream, display_id) in self.streams.iter().zip(&self.display_ids) {
+        for ((_, stream), display_id) in self.streams.iter().zip(&self.display_ids) {
             let Some(display) = shareable
                 .displays
                 .iter()
@@ -568,17 +572,15 @@ impl EngineStatusProbe {
 
 impl Drop for CaptureEngine<'_> {
     fn drop(&mut self) {
-        for stream in &self.streams {
+        for (_, stream) in &self.streams {
             if let Err(e) = (self.deps.stop_stream)(stream) {
                 log::warn!("Failed to stop stream on drop: {e}");
             }
         }
-        self.streams.clear();
+        self.retire_streams();
         self.handlers.clear();
         self.delegates.clear();
         self.display_ids.clear();
-        self.exclusion
-            .retire_all(&std::mem::take(&mut self.stream_ids));
     }
 }
 
@@ -633,9 +635,10 @@ struct Building {
 }
 
 /// Build one display's stream with its filter, configuration, outputs and
-/// delegate. `stream_id` is left at 0 for the caller to set.
+/// delegate.
 #[allow(clippy::too_many_arguments)]
 fn build_stream(
+    stream_id: StreamId,
     config: &CaptureConfig<'_>,
     display: &SCDisplay,
     excluded_apps: &[Retained<SCRunningApplication>],
@@ -754,7 +757,7 @@ fn build_stream(
     }
 
     Ok(Building {
-        stream_id: 0,
+        stream_id,
         display_id,
         width,
         height,
@@ -1151,6 +1154,15 @@ mod tests {
     }
 
     #[test]
+    fn ui_refresh_refuses_a_non_empty_list() {
+        let mut engine = test_engine_with_state(EngineState::Running);
+        engine
+            .exclusion
+            .set_excluded(["com.example.foo".to_string()]);
+        assert!(engine.refresh_ui_exclusion().is_err());
+    }
+
+    #[test]
     fn content_filter_excludes_ui_and_listed_apps() {
         let ui = ["ui"];
         let listed = ["finder", "foo", "ui", "bar"];
@@ -1388,7 +1400,6 @@ mod tests {
             excluded_pids: Some(vec![42]),
             ui_exclusion_known: Arc::new(AtomicBool::new(true)),
             exclusion: Arc::new(ExclusionState::new(Arc::new(crate::windows::MacWindows))),
-            stream_ids: Vec::new(),
             _audio_token: None,
         }
     }
