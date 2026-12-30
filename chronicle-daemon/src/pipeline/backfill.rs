@@ -166,7 +166,8 @@ pub async fn backfill_loop(
     }
 }
 
-/// One walk over the pending rows in id order. Each row is sent at most once.
+/// One walk over the pending rows in id order. A row is sent again only after
+/// a `NotNow` reply.
 async fn run_pass(
     storage: &Storage,
     tx: &mpsc::Sender<BackfillJob>,
