@@ -116,7 +116,13 @@ pub(crate) struct CoverageBook {
     streams: BTreeMap<StreamId, FilterRecord>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the refresh methods have no caller outside tests yet"
+    )
+)]
 impl CoverageBook {
     /// A new stream, started with `set` as its first filter. Its coverage
     /// starts at `at`.
@@ -496,7 +502,7 @@ fn run_checker(state: Weak<ExclusionState>) {
                 continue;
             }
             // A frame still waiting asks again when it wakes, so a frame time
-            // the clock hasn't reached costs reads only until its budget ends.
+            // the clock hasn't reached costs at most one read past its budget.
             check.wanted = None;
         }
         let Some(read_at) = host_now() else {
