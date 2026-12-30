@@ -32,7 +32,7 @@ const BATCH: u32 = 32;
 /// power, the backfill runs even while the screen is locked or capture is
 /// paused.
 pub struct BackfillGate {
-    on_external_power: Box<dyn Fn() -> bool + Send + Sync>,
+    on_external_power: Arc<dyn Fn() -> bool + Send + Sync>,
     live: Arc<LiveOcr>,
 }
 
@@ -42,14 +42,21 @@ impl BackfillGate {
         live: Arc<LiveOcr>,
     ) -> Self {
         Self {
-            on_external_power: Box::new(on_external_power),
+            on_external_power: Arc::new(on_external_power),
             live,
         }
     }
 
+    /// The same rule as a check the worker can run without waiting.
+    fn ready(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let power = Arc::clone(&self.on_external_power);
+        let live = Arc::clone(&self.live);
+        Arc::new(move || power() && live.is_idle())
+    }
+
     /// Returns `true` once the Mac is on external power and live OCR is idle,
-    /// or `false` when `cancel` fires first. A row sent after it returns runs
-    /// even if the power drops meanwhile.
+    /// or `false` when `cancel` fires first. The worker checks `ready` again
+    /// before it starts the row it sends.
     async fn wait(&self, status: &BackfillStatus, cancel: &CancellationToken) -> bool {
         loop {
             if !(self.on_external_power)() {
@@ -192,32 +199,39 @@ async fn run_pass(
             break PassEnd::Done;
         }
         for row in rows {
-            if !gate.wait(status, cancel).await {
-                break 'pass PassEnd::Stopped;
-            }
-            status.set(BackfillState::Working);
             cursor = row.id;
-            let (reply_tx, reply_rx) = oneshot::channel();
-            let job = BackfillJob {
-                row_id: row.id,
-                audio_path: row.audio_path,
-                reply: reply_tx,
-                cancel: cancel.clone(),
+            // A NotNow reply sends the same row back through the gate.
+            let outcome = loop {
+                if !gate.wait(status, cancel).await {
+                    break 'pass PassEnd::Stopped;
+                }
+                status.set(BackfillState::Working);
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let job = BackfillJob {
+                    row_id: row.id,
+                    audio_path: row.audio_path.clone(),
+                    reply: reply_tx,
+                    cancel: cancel.clone(),
+                    ready: gate.ready(),
+                };
+                let delivered = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => false,
+                    result = tx.send(job) => result.is_ok(),
+                };
+                if !delivered {
+                    break 'pass PassEnd::Stopped;
+                }
+                let outcome = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    reply = reply_rx => reply.ok(),
+                };
+                if !matches!(outcome, Some(BackfillOutcome::NotNow)) {
+                    break outcome;
+                }
             };
-            let delivered = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => false,
-                result = tx.send(job) => result.is_ok(),
-            };
-            if !delivered {
-                break 'pass PassEnd::Stopped;
-            }
             sent += 1;
-            let outcome = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                reply = reply_rx => reply.ok(),
-            };
             match outcome {
                 None => break 'pass PassEnd::Stopped,
                 Some(BackfillOutcome::EngineFailed) => {

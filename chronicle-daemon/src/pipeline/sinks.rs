@@ -125,6 +125,9 @@ pub struct BackfillJob {
     pub reply: tokio::sync::oneshot::Sender<BackfillOutcome>,
     /// The backfill task's token. The worker starts no job after it fires.
     pub cancel: chronicle_ipc::CancellationToken,
+    /// Whether the backfill may start now (CHR-73). A job can wait behind live
+    /// work after the gate passed, so the worker asks again before it starts.
+    pub ready: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Result of attempting to enqueue a transcription job.
@@ -149,6 +152,10 @@ pub enum BackfillOutcome {
     /// or could not be checked, or the job's token fired first. The row may
     /// already hold this job's attempt.
     Skipped,
+    /// `ready` said no when the worker reached the job. Nothing ran, no
+    /// attempt was counted, and the backfill sends the row again once its gate
+    /// opens.
+    NotNow,
 }
 
 /// `tokio::mpsc`-backed `TranscriptionSink`, gated on the engine handle:
