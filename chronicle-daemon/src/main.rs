@@ -433,7 +433,7 @@ fn handle_provision_event(base_dir: &std::path::Path, evt: provisioning::Provisi
                 Ok(()) => {
                     log::info!("whisper model '{variant}' provisioned; setting persisted")
                 }
-                // The io::Error from the read, open or rename carries no
+                // The io::Error from the settings read or write carries no
                 // path, so name the directory — otherwise an operator gets
                 // "No space left on device" twice with nothing saying which
                 // file.

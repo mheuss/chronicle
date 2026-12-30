@@ -918,6 +918,50 @@ mod tests {
     }
 
     #[test]
+    fn seed_counts_room_after_dropping_duplicates() {
+        let dir = tempdir().unwrap();
+        let mut stored: Vec<String> = (0..MAX_EXCLUDED_APPS - 1)
+            .map(|i| format!("org.user.app{i:02}"))
+            .collect();
+        stored.push("org.user.app00".into());
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            format!("excluded_apps={}\n", stored.join(",")),
+        )
+        .unwrap();
+        let seeded = seed_excluded_apps(dir.path()).unwrap();
+        assert_eq!(seeded.len(), MAX_EXCLUDED_APPS);
+        assert!(seeded.contains(&DEFAULT_EXCLUDED_APPS[0].to_string()));
+    }
+
+    #[test]
+    fn seed_returns_a_sorted_list_from_every_path() {
+        let dir = tempdir().unwrap();
+        let mut over: Vec<String> = (0..MAX_EXCLUDED_APPS + 2)
+            .map(|i| format!("org.user.app{i:02}"))
+            .collect();
+        over.reverse();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            format!("excluded_apps={}\n", over.join(",")),
+        )
+        .unwrap();
+        let mut want = over.clone();
+        want.sort();
+        assert_eq!(seed_excluded_apps(dir.path()).unwrap(), want);
+
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            "excluded_apps=org.b,org.a\nexcluded_apps_seeded=true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            seed_excluded_apps(dir.path()).unwrap(),
+            ids(&["org.a", "org.b"])
+        );
+    }
+
+    #[test]
     fn excluded_apps_list_is_capped_at_64() {
         let dir = tempdir().unwrap();
         let many: Vec<String> = (0..70).map(|i| format!("org.user.app{i:02}")).collect();
