@@ -518,6 +518,68 @@ pub struct TranscriptionStats {
     /// means the total is unknown (indeterminate progress bar).
     pub download_total_bytes: Option<u64>,
     pub models: Vec<ModelEntry>,
+    /// Additive (CHR-73). Left out of the JSON when `None`, and decoded to
+    /// `None` from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog: Option<TranscriptionBacklog>,
+    /// Additive (CHR-73).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<TranscriptionSpeed>,
+}
+
+/// Audio still waiting for a transcript, and what the backfill is doing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptionBacklog {
+    /// Segments the backfill would still take. `None` leaves the key out, so
+    /// it never reads as 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<u64>,
+    /// Their total audio length in ms. Left out with `segments`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_ms: Option<u64>,
+    pub backfill: BackfillState,
+}
+
+/// The backfill loop's current phase. It names where the loop is, not a live
+/// reading of power or of live OCR.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillState {
+    /// Between passes. With no backlog it is caught up. With a backlog, the
+    /// next pass starts within 600 s.
+    #[default]
+    Idle,
+    /// A row was sent to the worker. It may still wait behind live jobs.
+    Working,
+    /// Waiting for external power before the next row.
+    WaitingForPower,
+    /// Waiting for live OCR to go idle before the next row.
+    WaitingForLiveOcr,
+    /// No transcription model is loaded.
+    NoModel,
+    /// A state this build doesn't know (newer daemon).
+    #[serde(other)]
+    Unknown,
+}
+
+/// Opus decode plus whisper time per segment, since the daemon started.
+/// The time is wall clock at utility QoS. It includes time spent waiting
+/// for a CPU.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptionSpeed {
+    /// Jobs that returned a transcript, empty ones included.
+    pub segments_timed: u64,
+    pub decode_whisper_ms_total: u64,
+    pub decode_whisper_ms_max: u64,
+    /// Audio length of those jobs, in ms.
+    pub audio_ms_total: u64,
+    /// `decode_whisper_ms_total` as a percentage of `audio_ms_total`, rounded
+    /// up. Mic and system audio share one worker. With both recording, live
+    /// work keeps up only under 50. With one source it must be under 100. This
+    /// is a lifetime average and can hide a recent slowdown. Left out while
+    /// `audio_ms_total` is 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent_of_audio: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2036,6 +2098,8 @@ mod tests {
                 downloaded: true,
                 size_bytes: 148_000_000,
             }],
+            backlog: None,
+            speed: None,
         };
         let json = serde_json::to_string(&stats).unwrap();
         for key in [
@@ -2078,10 +2142,97 @@ mod tests {
                 downloaded: true,
                 size_bytes: 148_000_000,
             }],
+            backlog: None,
+            speed: None,
         };
         let json = serde_json::to_string(&stats).unwrap();
         let parsed: TranscriptionStats = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, stats);
+    }
+
+    #[test]
+    fn transcription_backlog_and_speed_wire_keys_are_pinned() {
+        let stats = TranscriptionStats {
+            backlog: Some(TranscriptionBacklog {
+                segments: Some(12),
+                audio_ms: Some(360_000),
+                backfill: BackfillState::WaitingForPower,
+            }),
+            speed: Some(TranscriptionSpeed {
+                segments_timed: 4,
+                decode_whisper_ms_total: 6_000,
+                decode_whisper_ms_max: 2_000,
+                audio_ms_total: 120_000,
+                percent_of_audio: Some(5),
+            }),
+            ..TranscriptionStats::default()
+        };
+        let value = serde_json::to_value(&stats).unwrap();
+        assert_eq!(value["backlog"]["segments"], 12);
+        assert_eq!(value["backlog"]["audio_ms"], 360_000);
+        assert_eq!(value["backlog"]["backfill"], "waiting_for_power");
+        assert_eq!(value["speed"]["segments_timed"], 4);
+        assert_eq!(value["speed"]["decode_whisper_ms_total"], 6_000);
+        assert_eq!(value["speed"]["decode_whisper_ms_max"], 2_000);
+        assert_eq!(value["speed"]["audio_ms_total"], 120_000);
+        assert_eq!(value["speed"]["percent_of_audio"], 5);
+        for (state, wire) in [
+            (BackfillState::Idle, "idle"),
+            (BackfillState::Working, "working"),
+            (BackfillState::WaitingForPower, "waiting_for_power"),
+            (BackfillState::WaitingForLiveOcr, "waiting_for_live_ocr"),
+            (BackfillState::NoModel, "no_model"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn absent_backlog_and_speed_values_leave_their_keys_out() {
+        let defaulted = serde_json::to_value(TranscriptionStats::default()).unwrap();
+        assert!(defaulted.get("backlog").is_none(), "{defaulted}");
+        assert!(defaulted.get("speed").is_none(), "{defaulted}");
+
+        let stats = TranscriptionStats {
+            backlog: Some(TranscriptionBacklog {
+                segments: None,
+                audio_ms: None,
+                backfill: BackfillState::Idle,
+            }),
+            speed: Some(TranscriptionSpeed {
+                percent_of_audio: None,
+                ..TranscriptionSpeed::default()
+            }),
+            ..TranscriptionStats::default()
+        };
+        let value = serde_json::to_value(&stats).unwrap();
+        assert!(value["backlog"].get("segments").is_none(), "{value}");
+        assert!(value["backlog"].get("audio_ms").is_none(), "{value}");
+        assert!(value["speed"].get("percent_of_audio").is_none(), "{value}");
+
+        let zero = TranscriptionBacklog {
+            segments: Some(0),
+            audio_ms: Some(0),
+            backfill: BackfillState::Idle,
+        };
+        let value = serde_json::to_value(&zero).unwrap();
+        assert_eq!(value["segments"], 0, "an empty backlog is 0, not absent");
+        assert_eq!(value["audio_ms"], 0);
+    }
+
+    #[test]
+    fn transcription_stats_from_an_older_daemon_still_decode() {
+        let json = r#"{"state":"ready","variant":"base","loaded_variant":"base",
+            "error":null,"download_bytes":null,"download_total_bytes":null,"models":[]}"#;
+        let stats: TranscriptionStats = serde_json::from_str(json).unwrap();
+        assert_eq!(stats.backlog, None);
+        assert_eq!(stats.speed, None);
+    }
+
+    #[test]
+    fn an_unknown_backfill_state_decodes_to_unknown() {
+        let state: BackfillState = serde_json::from_str(r#""paused_for_lunch""#).unwrap();
+        assert_eq!(state, BackfillState::Unknown);
     }
 
     #[test]
