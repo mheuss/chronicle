@@ -1127,6 +1127,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     )
     .with_permissions(Arc::clone(&permissions_snapshot))
     .with_capture_phase(Arc::clone(&capture_phase_mirror))
+    .with_backfill_status(Arc::clone(&backfill_status))
     .with_ui_refresh(Arc::clone(&ui_refresh))
     .with_retention_lock(Arc::clone(&retention_lock))
     .with_assistants(

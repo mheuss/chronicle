@@ -519,10 +519,10 @@ pub struct TranscriptionStats {
     pub download_total_bytes: Option<u64>,
     pub models: Vec<ModelEntry>,
     /// Additive (CHR-73). Left out of the JSON when `None`, and decoded to
-    /// `None` from an older daemon.
+    /// `None` from an older daemon. Filled only in a `Status` reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlog: Option<TranscriptionBacklog>,
-    /// Additive (CHR-73).
+    /// Additive (CHR-73). Filled only in a `Status` reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<TranscriptionSpeed>,
 }
@@ -531,7 +531,7 @@ pub struct TranscriptionStats {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptionBacklog {
     /// Segments the backfill would still take. `None` leaves the key out, so
-    /// it never reads as 0.
+    /// it never reads as 0. Up to 30 s old.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segments: Option<u64>,
     /// Their total audio length in ms. Left out with `segments`.

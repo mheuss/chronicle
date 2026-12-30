@@ -90,7 +90,6 @@ impl BackfillGate {
 pub struct BackfillStatus(AtomicU8);
 
 impl BackfillStatus {
-    #[cfg_attr(not(test), expect(dead_code, reason = "no production reader yet"))]
     pub fn get(&self) -> BackfillState {
         match self.0.load(Ordering::Relaxed) {
             1 => BackfillState::Working,

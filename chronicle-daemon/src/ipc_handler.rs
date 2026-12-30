@@ -365,6 +365,8 @@ pub struct DaemonHandler {
     /// The permission reads `Status` reports (design §3 Step 3).
     permissions: Arc<ArcSwap<chronicle_ipc::PermissionsStats>>,
     capture_phase: Arc<AtomicU8>,
+    /// The backfill loop's phase, for `Status` (CHR-73).
+    backfill_status: Arc<crate::pipeline::backfill::BackfillStatus>,
     /// Gate that opens once the main loop starts draining `capture_tx` — and
     /// `model_tx`, which deliberately shares this flag rather than carrying a
     /// third always-equal one. The event loop opens every gate at the same
@@ -1245,6 +1247,7 @@ impl DaemonHandler {
                 chronicle_ipc::PermissionsStats::default(),
             )),
             capture_phase: Arc::new(AtomicU8::new(CapturePhase::Unset as u8)),
+            backfill_status: Arc::default(),
             capture_ready,
             capture_reply_timeout: Duration::from_secs(20),
             transcription_status,
@@ -1282,6 +1285,16 @@ impl DaemonHandler {
 
     pub fn with_capture_phase(mut self, phase: Arc<AtomicU8>) -> Self {
         self.capture_phase = phase;
+        self
+    }
+
+    /// Read the backfill's phase from the loop's shared status instead of the
+    /// handler's own.
+    pub fn with_backfill_status(
+        mut self,
+        status: Arc<crate::pipeline::backfill::BackfillStatus>,
+    ) -> Self {
+        self.backfill_status = status;
         self
     }
 
@@ -1399,7 +1412,15 @@ impl RequestHandler for DaemonHandler {
                             media_served: c.media_served,
                             media_absent: c.media_absent,
                         },
-                        transcription: self.transcription_status.stats(self.storage.base_dir()),
+                        transcription: chronicle_ipc::TranscriptionStats {
+                            backlog: Some(chronicle_ipc::TranscriptionBacklog {
+                                segments: storage.transcription_backlog.map(|b| b.segments),
+                                audio_ms: storage.transcription_backlog.map(|b| b.audio_ms),
+                                backfill: self.backfill_status.get(),
+                            }),
+                            speed: Some(self.counters.transcribe_speed.snapshot()),
+                            ..self.transcription_status.stats(self.storage.base_dir())
+                        },
                         permissions: (**self.permissions.load()).clone(),
                         assistant_reading: self.assistant_reading(),
                     },
@@ -4791,6 +4812,71 @@ mod tests {
         let forever = Some(chronicle_ipc::Retention::Disabled);
         assert_eq!(set_retention(&handler, 0, false), (true, forever, None));
         assert_eq!(status_retention(&handler), forever);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn status_reports_the_backlog_and_speed() {
+        let (handler, _mic, _atom, _cap, _paused, ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let backfill = Arc::new(crate::pipeline::backfill::BackfillStatus::default());
+        let handler = handler.with_backfill_status(Arc::clone(&backfill));
+        backfill.set(chronicle_ipc::BackfillState::WaitingForPower);
+        ss.store(Arc::new(StorageStatusSnapshot {
+            transcription_backlog: Some(chronicle_storage::PendingAudio {
+                segments: 2,
+                audio_ms: 60_000,
+            }),
+            ..StorageStatusSnapshot::default()
+        }));
+        handler
+            .counters
+            .transcribe_speed
+            .record(std::time::Duration::from_millis(1_500), 30_000);
+
+        let Response::Status { data, .. } = handler.handle(Request::Status) else {
+            panic!("expected Status");
+        };
+        assert_eq!(
+            data.transcription.backlog,
+            Some(chronicle_ipc::TranscriptionBacklog {
+                segments: Some(2),
+                audio_ms: Some(60_000),
+                backfill: chronicle_ipc::BackfillState::WaitingForPower,
+            })
+        );
+        let speed = data
+            .transcription
+            .speed
+            .expect("speed is always filled in Status");
+        assert_eq!(speed.segments_timed, 1);
+        assert_eq!(speed.percent_of_audio, Some(5));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn status_leaves_the_counts_out_after_a_failed_backlog_read() {
+        let (handler, _mic, _atom, _cap, _paused, ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        ss.store(Arc::new(StorageStatusSnapshot::default()));
+        let Response::Status { data, .. } = handler.handle(Request::Status) else {
+            panic!("expected Status");
+        };
+        let backlog = data
+            .transcription
+            .backlog
+            .expect("backlog is always filled in Status");
+        assert_eq!((backlog.segments, backlog.audio_ms), (None, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_whisper_model_leaves_backlog_and_speed_out() {
+        let (handler, _mic, _atom, _cap, _paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let Response::SetWhisperModel { status, .. } = handler.handle(Request::SetWhisperModel {
+            variant: "not-a-model".into(),
+        }) else {
+            panic!("expected SetWhisperModel");
+        };
+        assert_eq!((status.backlog, status.speed), (None, None));
     }
 
     #[tokio::test(flavor = "multi_thread")]
