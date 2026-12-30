@@ -513,7 +513,8 @@ fn run_checker(state: Weak<ExclusionState>) {
         };
         clock_retry = Duration::from_millis(10);
         // A frame still waiting asks again when it wakes, so a frame time the
-        // clock hasn't reached costs reads only until its budget ends.
+        // clock hasn't reached costs reads until its budget ends, plus at most
+        // one more.
         state.check_lock().wanted = None;
         let owners = objc2::rc::autoreleasepool(|_| {
             state.sys.on_screen_owners().map(|pids| {

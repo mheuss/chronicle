@@ -431,12 +431,15 @@ impl<'a> CaptureEngine<'a> {
 
     /// Points every running stream's filter at the ChronicleUI processes
     /// running now. Skips the update when they are the ones already excluded.
-    /// Blocks for at most 1 s for the lookup plus 1 s per stream. Returns
-    /// `Ok(false)` when the engine isn't running, so nothing ran. Returns
-    /// `Ok(true)` when the lookup ran and every filter is current. Otherwise
-    /// returns the first failure, for the caller to log.
+    /// Blocks for at most 1 s for the lookup plus 1 s per stream. While the
+    /// excluded list is not empty, it changes no filter: it marks the UI
+    /// exclusion unknown and returns an error. Otherwise it returns `Ok(false)`
+    /// when the engine isn't running, so nothing ran, and `Ok(true)` when the
+    /// lookup ran and every filter is current. Any other failure comes back as
+    /// the first error, for the caller to log.
     pub fn refresh_ui_exclusion(&mut self) -> std::result::Result<bool, String> {
         if !self.exclusion.excluded().is_empty() {
+            self.ui_exclusion_known.store(false, Ordering::Release);
             return Err(
                 "the excluded list is not empty, and this refresh covers ChronicleUI only".into(),
             );
@@ -1160,6 +1163,7 @@ mod tests {
             .exclusion
             .set_excluded(["com.example.foo".to_string()]);
         assert!(engine.refresh_ui_exclusion().is_err());
+        assert!(!engine.ui_exclusion_known.load(Ordering::Acquire));
     }
 
     #[test]
