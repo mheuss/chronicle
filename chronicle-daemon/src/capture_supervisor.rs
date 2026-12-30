@@ -634,14 +634,16 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// Refreshes the running engine's exclusion filters, then schedules a
     /// retry unless they settled. Returns at once when no capture runtime
     /// exists.
-    pub async fn refresh_exclusion(&mut self, now: tokio::time::Instant) {
+    pub async fn refresh_exclusion(&mut self) {
         let result = match self.runtime.as_mut() {
             Some(runtime) => runtime.refresh_exclusion(),
             None => {
-                self.exclusion_schedule.after_refresh(true, now);
+                self.exclusion_schedule = ExclusionSchedule::default();
                 return;
             }
         };
+        // Read after the refresh, which can block for 2 s.
+        let now = tokio::time::Instant::now();
         self.exclusion_schedule.after_result(&result, now);
         self.note_exclusion_refresh(result);
     }
@@ -652,10 +654,16 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             Ok(RefreshResult { settled: true }) => self
                 .exclusion_log
                 .recovered(format_args!("exclusion refresh works again")),
-            Ok(RefreshResult { settled: false }) => self.exclusion_log.failed(
-                log::Level::Warn,
-                format_args!("exclusion refresh left a capture filter unsettled"),
-            ),
+            Ok(RefreshResult { settled: false }) => {
+                let why = self
+                    .exclusion
+                    .take_update_error()
+                    .unwrap_or_else(|| "no answer in time".into());
+                self.exclusion_log.failed(
+                    log::Level::Warn,
+                    format_args!("exclusion refresh left a capture filter unsettled: {why}"),
+                )
+            }
             Err(why) => self.exclusion_log.failed(
                 log::Level::Warn,
                 format_args!("exclusion refresh failed: {why}"),
@@ -1060,17 +1068,15 @@ impl ExclusionSchedule {
         self.next
     }
 
-    /// A settled refresh clears the schedule. Any other retries after the
-    /// backoff, which then doubles up to 30 s.
+    /// Every refresh keeps a drop from bringing the next one before the
+    /// backoff, which then doubles up to 30 s. So a hold that a refresh can't
+    /// fix refreshes at most every 30 s (design section 2.6). An unsettled
+    /// refresh also schedules a retry at that time.
     pub(crate) fn after_refresh(&mut self, settled: bool, now: tokio::time::Instant) {
-        if settled {
-            *self = Self::default();
-        } else {
-            let at = now + self.backoff;
-            self.next = Some(at);
-            self.not_before = Some(at);
-            self.backoff = (self.backoff * 2).min(EXCLUSION_BACKOFF_MAX);
-        }
+        let at = now + self.backoff;
+        self.not_before = Some(at);
+        self.next = (!settled).then_some(at);
+        self.backoff = (self.backoff * 2).min(EXCLUSION_BACKOFF_MAX);
     }
 
     /// A lookup error counts as unsettled.
@@ -1082,8 +1088,15 @@ impl ExclusionSchedule {
         self.after_refresh(matches!(result, Ok(r) if r.settled), now);
     }
 
-    /// A dropped frame never brings a refresh before the backoff allows.
+    /// A dropped frame never brings a refresh before the backoff allows. After
+    /// 30 s with no refresh due, the backoff starts over.
     pub(crate) fn on_drop(&mut self, now: tokio::time::Instant) {
+        if self
+            .not_before
+            .is_some_and(|t| now >= t + EXCLUSION_BACKOFF_MAX)
+        {
+            *self = Self::default();
+        }
         let earliest = self.not_before.map_or(now, |t| t.max(now));
         self.next = Some(self.next.map_or(earliest, |n| n.min(earliest)));
     }
@@ -1100,6 +1113,7 @@ impl ExclusionSchedule {
     }
 
     pub(crate) fn on_ui_trigger(&mut self, now: tokio::time::Instant) {
+        *self = Self::default();
         self.next = Some(now);
     }
 }
@@ -1175,9 +1189,66 @@ mod tests {
                 s.on_drop(now + Duration::from_millis(ms));
                 assert_eq!(s.next(), Some(due));
             }
-            s.after_refresh(true, now);
-            s.on_drop(now);
-            assert_eq!(s.next(), Some(now));
+        }
+
+        /// Each drop asks for a refresh, and each refresh settles without
+        /// clearing the hold.
+        #[test]
+        fn a_hold_a_refresh_cannot_fix_refreshes_at_2_4_8_16_30_30() {
+            let mut s = ExclusionSchedule::default();
+            let mut t = TInstant::now();
+            s.on_drop(t);
+            assert_eq!(s.next(), Some(t), "the first refresh is at once");
+            let mut gaps = Vec::new();
+            for _ in 0..6 {
+                s.after_refresh(true, t);
+                s.on_drop(t + Duration::from_millis(100));
+                let due = s.next().unwrap();
+                gaps.extend([(due - t).as_secs()]);
+                t = due;
+            }
+            assert_eq!(gaps, vec![2, 4, 8, 16, 30, 30]);
+        }
+
+        #[test]
+        fn a_list_change_new_blocker_or_ui_trigger_refreshes_at_once() {
+            type Reset = fn(&mut ExclusionSchedule, TInstant);
+            let resets: [(&str, Reset); 3] = [
+                ("list change", ExclusionSchedule::on_list_change),
+                ("new blocker", ExclusionSchedule::on_new_blocker),
+                ("ui trigger", ExclusionSchedule::on_ui_trigger),
+            ];
+            for (name, reset) in resets {
+                let mut s = ExclusionSchedule::default();
+                let now = TInstant::now();
+                for _ in 0..4 {
+                    s.after_refresh(true, now);
+                }
+                reset(&mut s, now);
+                assert_eq!(s.next(), Some(now), "{name}");
+                s.after_refresh(true, now);
+                s.on_drop(now);
+                assert_eq!(
+                    gap(&s, now),
+                    Duration::from_secs(2),
+                    "{name} resets the backoff"
+                );
+            }
+        }
+
+        #[test]
+        fn thirty_quiet_seconds_reset_the_backoff() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            for _ in 0..4 {
+                s.after_refresh(true, now);
+            }
+            let quiet = s.not_before.unwrap() + Duration::from_secs(30);
+            s.on_drop(quiet);
+            assert_eq!(s.next(), Some(quiet));
+            s.after_refresh(true, quiet);
+            s.on_drop(quiet);
+            assert_eq!(gap(&s, quiet), Duration::from_secs(2));
         }
 
         #[test]
@@ -3062,6 +3133,58 @@ mod tests {
                 supervisor.apply_sr_read(false);
                 t = now + Duration::from_secs(1);
             }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stuck_updates_restart_until_the_budget_holds() {
+        // Hops 1-4 of the stuck-update restart: decide_stuck marks the engine
+        // Failed, and the failure it reports restarts capture through the
+        // death budget, until the budget holds. The stop, the new start and
+        // its coverage need ScreenCaptureKit (plan Task 15, Step 5c).
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        let mut watch = StallWatch::new(Duration::from_secs(10));
+        let mut t = Instant::now();
+        for death in 1..=DeathBudget::MAX_DEATHS {
+            let probe = EngineStatusProbe {
+                frames_captured: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                frames_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                state: Arc::new(AtomicU8::new(chronicle_capture::EngineState::Running as u8)),
+                active_displays: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                display_buffers: Arc::from(Vec::<chronicle_capture::DisplayBuffers>::new()),
+                ui_exclusion_known: Arc::new(AtomicBool::new(false)),
+            };
+            supervisor.note_started(t);
+            let submitted = t + Duration::from_millis(500);
+            let now = submitted + STUCK_UPDATE_LIMIT;
+            let StallCheck::Stalled { ended_at, .. } =
+                decide_stuck(&probe, &mut watch, death.into(), Some((1, submitted)), now)
+            else {
+                panic!("death {death}: an update pending 30 s stalls");
+            };
+            assert_eq!(
+                probe.snapshot().state,
+                chronicle_capture::EngineState::Failed
+            );
+            supervisor.record_failure(StopCause::Stalled, ended_at);
+            let last = death == DeathBudget::MAX_DEATHS;
+            assert_eq!(supervisor.gates().hold, last, "death {death}");
+            assert_eq!(
+                supervisor.sr_stale, !last,
+                "death {death} restarts after a fresh read"
+            );
+            supervisor.apply_sr_read(false);
+            t = now + Duration::from_secs(1);
         }
     }
 

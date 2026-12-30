@@ -272,16 +272,23 @@ pub(crate) fn host_ns(valid: bool, value: i64, timescale: i32) -> Option<HostNs>
 pub struct Targets {
     pub listed: Vec<usize>,
     pub set: BTreeSet<ProcessId>,
+    /// A ChronicleUI pid whose identity couldn't be read, so it isn't in `set`.
+    pub ui_unresolved: bool,
 }
 
 struct Inner {
     excluded: BTreeSet<String>,
     book: CoverageBook,
     hold: Option<Hold>,
-    /// The process behind the last drop that named one, to tell a new one
-    /// apart.
-    last_blocker: Option<ProcessId>,
+    /// The processes drops have named since the hold began, to tell a new one
+    /// apart. Cleared when the hold clears.
+    blamed: HashSet<ProcessId>,
+    last_update_error: Option<String>,
 }
+
+/// The most processes `Inner::blamed` keeps. Past it, no process counts as
+/// new, which means fewer refreshes. The hold still drops frames.
+const BLAMED_CAP: usize = 64;
 
 /// Why capture is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,10 +462,10 @@ pub struct ExclusionState {
     /// snapshot at once, without waiting out the budget.
     checker_failed: AtomicBool,
     recheck: Duration,
-    /// Set by a dropped frame until the refresh takes it, so repeated drops
-    /// notify `refresh_wanted` once.
+    /// Set by a request until the refresh takes it, so repeated requests
+    /// notify `refresh_wanted` once. A drop by a new process notifies again.
     refresh_requested: AtomicBool,
-    /// Set when a drop names a process other than the last drop that named one.
+    /// Set when a drop names a process no drop has named since the hold began.
     new_blocker: AtomicBool,
     /// Wakes whoever runs the exclusion refresh.
     pub refresh_wanted: Arc<tokio::sync::Notify>,
@@ -473,7 +480,8 @@ impl ExclusionState {
                 excluded: BTreeSet::new(),
                 book: CoverageBook::default(),
                 hold: None,
-                last_blocker: None,
+                blamed: HashSet::new(),
+                last_update_error: None,
             }),
             sys,
             next_stream: AtomicU64::new(1),
@@ -565,8 +573,11 @@ impl ExclusionState {
                 }
                 let (v, blocker) = judge(t, snapshot.as_deref(), &inner.excluded, &inner.book);
                 Self::note(&mut inner, &v);
-                if blocker.is_some() && blocker != inner.last_blocker {
-                    inner.last_blocker = blocker;
+                if let Some(p) = blocker
+                    && !inner.blamed.contains(&p)
+                    && inner.blamed.len() < BLAMED_CAP
+                {
+                    inner.blamed.insert(p);
                     new_process = true;
                 }
                 v
@@ -600,7 +611,10 @@ impl ExclusionState {
 
     fn note(inner: &mut Inner, v: &Verdict) {
         match v {
-            Verdict::Safe => inner.hold = None,
+            Verdict::Safe => {
+                inner.hold = None;
+                inner.blamed.clear();
+            }
             Verdict::Drop { kind, bundle_id } if inner.hold.is_none() => {
                 inner.hold = Some(Hold {
                     kind: *kind,
@@ -612,8 +626,8 @@ impl ExclusionState {
         }
     }
 
-    /// True once after a drop asked for a refresh. Clears the request, so the
-    /// next drop notifies again.
+    /// True once after a request. Clears it, so the next request notifies
+    /// again.
     pub fn take_refresh_request(&self) -> bool {
         self.refresh_requested.swap(false, Ordering::AcqRel)
     }
@@ -622,8 +636,8 @@ impl ExclusionState {
         self.lock().hold.clone()
     }
 
-    /// True once after a drop named a process other than the last drop that
-    /// named one.
+    /// True once after a drop named a process no drop had named since the hold
+    /// began.
     pub fn take_new_blocker(&self) -> bool {
         self.new_blocker.swap(false, Ordering::AcqRel)
     }
@@ -649,8 +663,17 @@ impl ExclusionState {
         let mut inner = self.lock();
         match (error, at) {
             (None, Some(at)) => inner.book.complete(s, generation, at),
-            _ => inner.book.fail(s, generation),
+            (error, _) => {
+                inner.book.fail(s, generation);
+                inner.last_update_error =
+                    Some(error.unwrap_or_else(|| "no clock read at completion".into()));
+            }
         }
+    }
+
+    /// The last failed update's error, if any since the last call.
+    pub fn take_update_error(&self) -> Option<String> {
+        self.lock().last_update_error.take()
     }
 
     pub(crate) fn time_out(&self, s: StreamId, generation: u64) {
@@ -734,8 +757,11 @@ impl ExclusionState {
             }
         }
         for pid in ui_pids {
-            if let Some(id) = self.sys.process_identity(*pid) {
-                targets.set.insert(id);
+            match self.sys.process_identity(*pid) {
+                Some(id) => {
+                    targets.set.insert(id);
+                }
+                None => targets.ui_unresolved = true,
             }
         }
         targets
@@ -2117,5 +2143,64 @@ mod tests {
         assert_eq!(state.refresh_notifies(), 2, "a new process wakes it again");
         assert!(state.take_new_blocker());
         assert!(state.take_refresh_request());
+    }
+
+    fn blamed(state: &Arc<ExclusionState>, owners: &[i32], s: StreamId, sys: &FakeSys) -> bool {
+        *sys.owners.lock().unwrap() = owners.to_vec();
+        state.check_frame(s, 1, host_now());
+        state.take_new_blocker()
+    }
+
+    #[test]
+    fn blame_alternating_between_known_processes_is_not_new() {
+        let (state, sys, s) = gated(0);
+        state.set_excluded(["com.foo".to_string(), "com.bar".to_string()]);
+        assert!(blamed(&state, &[10], s, &sys), "A");
+        assert!(blamed(&state, &[12], s, &sys), "B");
+        assert!(!blamed(&state, &[10], s, &sys), "A again");
+        assert!(!blamed(&state, &[12], s, &sys), "B again");
+        assert!(blamed(&state, &[11], s, &sys), "C");
+    }
+
+    #[test]
+    fn a_full_blamed_set_counts_no_process_as_new() {
+        let (state, sys, s) = gated(0);
+        state.lock().blamed = (1_000..1_000 + BLAMED_CAP as i32).map(ident).collect();
+        assert!(!blamed(&state, &[10], s, &sys));
+        assert_eq!(
+            state.check_frame(s, 1, host_now()),
+            launching(),
+            "the hold still drops"
+        );
+    }
+
+    #[test]
+    fn an_accepted_frame_forgets_the_blamed_processes() {
+        let (state, sys, s) = gated(0);
+        assert!(blamed(&state, &[10], s, &sys));
+        *sys.owners.lock().unwrap() = Vec::new();
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        assert!(blamed(&state, &[10], s, &sys));
+    }
+
+    #[test]
+    fn a_failed_update_keeps_its_error_for_the_log() {
+        let (state, _sys) = checking(0);
+        let mut run = StartRun::new(&state);
+        let s = run.register();
+        assert!(run.record(&[(s, 1)], &BTreeSet::new()));
+        run.finish();
+        let (stream, generation, _) =
+            state.plan_refresh(&BTreeSet::from([ident(10)]), Instant::now())[0].clone();
+        state.finish_update(stream, generation, Some("refused".into()), host_now());
+        assert_eq!(state.take_update_error().as_deref(), Some("refused"));
+        assert_eq!(state.take_update_error(), None);
+    }
+
+    #[test]
+    fn an_unresolved_chronicle_ui_pid_is_reported() {
+        let state = state_with(&[]);
+        assert!(state.target_for(&[99], &[]).ui_unresolved);
+        assert!(!state.target_for(&[20], &[]).ui_unresolved);
     }
 }

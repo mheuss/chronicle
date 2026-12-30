@@ -472,7 +472,12 @@ impl<'a> CaptureEngine<'a> {
             .collect();
         let targets = self.exclusion.target_for(&pids, &app_pids);
         let apps = filter_apps(&shareable.ui_apps, &shareable.listed, &targets.listed);
-        let updater = SckUpdater::new(&self.streams, &self.display_ids, &shareable.displays, &apps);
+        let updater = SckUpdater {
+            streams: &self.streams,
+            display_ids: &self.display_ids,
+            displays: &shareable.displays,
+            apps: &apps,
+        };
         let settled = run_refresh(&self.exclusion, &targets.set, &updater, FILTER_UPDATE_WAIT);
         if settled {
             if self.excluded_pids.as_ref() != Some(&pids) {
@@ -481,8 +486,10 @@ impl<'a> CaptureEngine<'a> {
                     !shareable.ui_apps.is_empty()
                 );
             }
-            self.ui_exclusion_known
-                .store(!pids.is_empty(), Ordering::Release);
+            self.ui_exclusion_known.store(
+                !pids.is_empty() && !targets.ui_unresolved,
+                Ordering::Release,
+            );
             self.excluded_pids = Some(pids);
         } else {
             self.ui_exclusion_known.store(false, Ordering::Release);
@@ -640,41 +647,41 @@ pub(crate) fn run_refresh(
     state.settled()
 }
 
-/// Sends each stream's filter update to SCK, built from one refresh's lookup.
-struct SckUpdater {
-    filters: Vec<(StreamId, Retained<SCStream>, Retained<SCContentFilter>)>,
+/// Sends a stream's filter update to SCK, built from one refresh's lookup when
+/// the update is sent.
+struct SckUpdater<'r> {
+    streams: &'r [(StreamId, Retained<SCStream>)],
+    display_ids: &'r [u32],
+    displays: &'r [Retained<SCDisplay>],
+    apps: &'r [Retained<SCRunningApplication>],
 }
 
-impl SckUpdater {
-    fn new(
-        streams: &[(StreamId, Retained<SCStream>)],
-        display_ids: &[u32],
-        displays: &[Retained<SCDisplay>],
-        apps: &[Retained<SCRunningApplication>],
-    ) -> Self {
-        let filters = streams
+impl SckUpdater<'_> {
+    fn stream_and_filter(
+        &self,
+        stream: StreamId,
+    ) -> Option<(&Retained<SCStream>, Retained<SCContentFilter>)> {
+        let ((_, sc_stream), display_id) = self
+            .streams
             .iter()
-            .zip(display_ids)
-            .filter_map(|((id, stream), display_id)| {
-                let display = displays
-                    .iter()
-                    .find(|d| unsafe { d.displayID() } == *display_id)?;
-                Some((*id, stream.clone(), content_filter(display, apps)))
-            })
-            .collect();
-        Self { filters }
+            .zip(self.display_ids)
+            .find(|((id, _), _)| *id == stream)?;
+        let display = self
+            .displays
+            .iter()
+            .find(|d| unsafe { d.displayID() } == *display_id)?;
+        Some((sc_stream, content_filter(display, self.apps)))
     }
 }
 
-impl crate::exclusion::FilterUpdater for SckUpdater {
+impl crate::exclusion::FilterUpdater for SckUpdater<'_> {
     fn update(
         &self,
         stream: StreamId,
         _set: &std::collections::BTreeSet<crate::exclusion::ProcessId>,
         done: Box<dyn FnOnce(Option<String>) + Send>,
     ) {
-        let Some((_, sc_stream, filter)) = self.filters.iter().find(|(id, _, _)| *id == stream)
-        else {
+        let Some((sc_stream, filter)) = self.stream_and_filter(stream) else {
             done(Some("no stream or display for this update".into()));
             return;
         };
@@ -687,7 +694,7 @@ impl crate::exclusion::FilterUpdater for SckUpdater {
             }
         });
         unsafe {
-            sc_stream.updateContentFilter_completionHandler(filter, Some(&block));
+            sc_stream.updateContentFilter_completionHandler(&filter, Some(&block));
         }
     }
 }

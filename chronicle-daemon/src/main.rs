@@ -1823,7 +1823,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let now = tokio::time::Instant::now();
                 supervisor.on_exclusion_ui_trigger(now);
                 ipc_handler::run_exclusion_refresh(&exclusion_refresh, || {
-                    take_then_refresh(&exclusion, || supervisor.refresh_exclusion(now))
+                    take_then_refresh(&exclusion, || supervisor.refresh_exclusion())
                 })
                 .await;
             }
@@ -1833,8 +1833,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
             }
             _ = due_at(supervisor.next_exclusion_refresh()) => {
                 let _arm = beacon.enter(LoopArm::ExclusionDue);
-                let now = tokio::time::Instant::now();
-                take_then_refresh(&exclusion, || supervisor.refresh_exclusion(now)).await;
+                take_then_refresh(&exclusion, || supervisor.refresh_exclusion()).await;
             }
         }
     }
