@@ -63,6 +63,11 @@ impl BundleCache {
                     .map_or(BundleOf::LookupFailed, BundleOf::App),
             },
         };
+        // A pid reused between the two reads would pin this process's bundle
+        // to the old identity.
+        if sys.process_identity(pid) != Some(id) {
+            return (Some(id), BundleOf::LookupFailed);
+        }
         if bundle != BundleOf::LookupFailed {
             self.by_process.insert(id, bundle.clone());
         }
@@ -196,6 +201,60 @@ mod tests {
         assert_eq!(cache.lookup(&sys, 7).1, BundleOf::LookupFailed);
         assert_eq!(cache.lookup(&sys, 7).1, BundleOf::App("com.foo".into()));
         assert_eq!(cache.lookup(&sys, 7).1, BundleOf::App("com.foo".into()));
+        assert_eq!(sys.path_reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_pid_reused_during_a_lookup_is_lookup_failed() {
+        let sys = fake(7, &[100, 200], &[Some("com.foo")]);
+        let mut cache = BundleCache::default();
+        assert_eq!(
+            cache.lookup(&sys, 7),
+            (
+                Some(ProcessId {
+                    pid: 7,
+                    started_us: 100
+                }),
+                BundleOf::LookupFailed
+            )
+        );
+        assert_eq!(
+            cache.lookup(&sys, 7),
+            (
+                Some(ProcessId {
+                    pid: 7,
+                    started_us: 200
+                }),
+                BundleOf::App("com.foo".into())
+            )
+        );
+    }
+
+    #[test]
+    fn bundle_cache_keeps_a_no_app_answer() {
+        let sys = fake(7, &[100], &[]);
+        sys.paths.lock().unwrap().insert(7, "/usr/bin/say".into());
+        let mut cache = BundleCache::default();
+        assert_eq!(cache.lookup(&sys, 7).1, BundleOf::NoApp);
+        assert_eq!(cache.lookup(&sys, 7).1, BundleOf::NoApp);
+        assert_eq!(sys.path_reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_process_with_no_identity_is_lookup_failed() {
+        let sys = FakeSys::default();
+        let mut cache = BundleCache::default();
+        assert_eq!(cache.lookup(&sys, 7), (None, BundleOf::LookupFailed));
+        assert_eq!(sys.path_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_failed_path_read_is_not_cached() {
+        let sys = fake(7, &[100], &[Some("com.foo")]);
+        sys.paths.lock().unwrap().remove(&7);
+        let mut cache = BundleCache::default();
+        assert_eq!(cache.lookup(&sys, 7).1, BundleOf::LookupFailed);
+        assert_eq!(cache.lookup(&sys, 7).1, BundleOf::LookupFailed);
         assert_eq!(sys.path_reads.load(Ordering::SeqCst), 2);
     }
 

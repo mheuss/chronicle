@@ -48,27 +48,53 @@ impl SystemWindows for MacWindows {
         Some(pids)
     }
 
+    /// Reads the start time through `sysctl` `KERN_PROC_PID`, which answers for
+    /// other users' processes too. `proc_pidinfo` refuses them with EPERM, and
+    /// WindowServer always owns on-screen windows.
     fn process_identity(&self, pid: i32) -> Option<ProcessId> {
-        // SAFETY: proc_bsdinfo is plain data, so all zeros is a valid value.
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        // SAFETY: the buffer is `size` bytes of writable memory.
-        let written = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        // `kinfo_proc` starts with `extern_proc`, whose first field is the
+        // `p_starttime` timeval (sys/sysctl.h, sys/proc.h). libc has no
+        // binding for either struct, so read only that leading timeval.
+        let mut len: libc::size_t = 0;
+        // SAFETY: a null buffer asks only for the length, written to `len`.
+        let sized = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
                 0,
-                (&mut info as *mut libc::proc_bsdinfo).cast(),
-                size,
             )
         };
-        if written != size {
+        if sized != 0 || len < std::mem::size_of::<libc::timeval>() {
             return None;
         }
-        Some(ProcessId {
-            pid,
-            started_us: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
-        })
+        // u64 words keep the buffer aligned for the timeval read below.
+        let mut buf = vec![0u64; len.div_ceil(8)];
+        // SAFETY: `buf` holds at least `len` writable bytes.
+        let read = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        // A pid with no process reads successfully as zero bytes.
+        if read != 0 || len < std::mem::size_of::<libc::timeval>() {
+            return None;
+        }
+        // SAFETY: the buffer is 8-byte aligned and holds a full timeval.
+        let start: libc::timeval = unsafe { std::ptr::read(buf.as_ptr().cast()) };
+        let started_us = u64::try_from(start.tv_sec)
+            .ok()?
+            .checked_mul(1_000_000)?
+            .checked_add(u64::try_from(start.tv_usec).ok()?)?;
+        Some(ProcessId { pid, started_us })
     }
 
     fn executable_path(&self, pid: i32) -> Option<String> {
@@ -105,5 +131,41 @@ mod tests {
             .expect("this process has an identity");
         assert_eq!(id.pid, std::process::id() as i32);
         assert_ne!(id.started_us, 0);
+    }
+
+    #[test]
+    fn another_users_process_has_an_identity() {
+        let id = MacWindows
+            .process_identity(1)
+            .expect("launchd, owned by root, has an identity");
+        assert_eq!(id.pid, 1);
+        assert_ne!(id.started_us, 0);
+    }
+
+    #[test]
+    fn a_missing_process_has_no_identity() {
+        assert_eq!(MacWindows.process_identity(i32::MAX), None);
+    }
+
+    #[test]
+    fn this_process_path_is_outside_any_app() {
+        let path = MacWindows
+            .executable_path(std::process::id() as i32)
+            .expect("this process has a path");
+        assert!(path.starts_with('/'), "{path}");
+        assert_eq!(crate::exclusion::outermost_app(&path), None, "{path}");
+    }
+
+    #[test]
+    fn bundle_id_reads_a_system_app() {
+        assert_eq!(
+            MacWindows.bundle_id("/System/Applications/Calculator.app"),
+            Some("com.apple.calculator".to_string())
+        );
+    }
+
+    #[test]
+    fn bundle_id_of_a_missing_app_is_none() {
+        assert_eq!(MacWindows.bundle_id("/no/such/Thing.app"), None);
     }
 }
