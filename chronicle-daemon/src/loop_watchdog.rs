@@ -67,10 +67,11 @@ pub(crate) enum LoopArm {
     ExclusionDrop,
     ExclusionDue,
     HoldEvents,
+    ExclusionCommand,
 }
 
 impl LoopArm {
-    const ALL: [LoopArm; 22] = [
+    const ALL: [LoopArm; 23] = [
         LoopArm::Boot,
         LoopArm::Sigint,
         LoopArm::Sigterm,
@@ -93,6 +94,7 @@ impl LoopArm {
         LoopArm::ExclusionDrop,
         LoopArm::ExclusionDue,
         LoopArm::HoldEvents,
+        LoopArm::ExclusionCommand,
     ];
 
     fn from_id(id: u8) -> Option<Self> {

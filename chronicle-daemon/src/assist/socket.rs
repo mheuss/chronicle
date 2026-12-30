@@ -407,6 +407,7 @@ mod tests {
                         transcription: Default::default(),
                         permissions: Default::default(),
                         assistant_reading: None,
+                        exclusion_hold: None,
                     },
                 }
             }
@@ -614,6 +615,7 @@ mod tests {
                         transcription: Default::default(),
                         permissions: Default::default(),
                         assistant_reading: None,
+                        exclusion_hold: None,
                     },
                 }
             }

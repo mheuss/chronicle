@@ -1264,6 +1264,11 @@ impl ExclusionState {
         }
     }
 
+    /// Whether the settings file is flagged unreadable.
+    pub fn settings_unreadable(&self) -> bool {
+        self.lock().settings_unreadable
+    }
+
     pub fn excluded(&self) -> Vec<String> {
         self.lock().excluded.iter().cloned().collect()
     }

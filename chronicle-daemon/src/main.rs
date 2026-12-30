@@ -1111,6 +1111,17 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::new(std::sync::Mutex::new(None));
     let capture_ready = Arc::new(AtomicBool::new(false));
     let exclusion_refresh = ipc_handler::ExclusionRefresh::new();
+    // Shared by the IPC handler, which reads the list and the hold, and the
+    // capture supervisor, which owns it.
+    let (hold_tx, hold_rx) = tokio::sync::mpsc::unbounded_channel();
+    let exclusion_state = Arc::new(
+        chronicle_capture::exclusion::ExclusionState::new(Arc::new(
+            chronicle_capture::windows::MacWindows,
+        ))
+        .with_hold_events(hold_tx),
+    );
+    let (exclusion_tx, mut exclusion_rx) =
+        tokio::sync::mpsc::channel::<ipc_handler::ExclusionCommand>(8);
     let backfill_status = Arc::new(pipeline::backfill::BackfillStatus::default());
     let handler = ipc_handler::DaemonHandler::new(
         Arc::clone(&counters),
@@ -1130,6 +1141,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     .with_capture_phase(Arc::clone(&capture_phase_mirror))
     .with_backfill_status(Arc::clone(&backfill_status))
     .with_exclusion_refresh(Arc::clone(&exclusion_refresh))
+    .with_exclusion(Arc::clone(&exclusion_state), exclusion_tx)
     .with_retention_lock(Arc::clone(&retention_lock))
     .with_assistants(
         Arc::clone(&assist_registry),
@@ -1212,6 +1224,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     .with_stop_notices(stop_tx)
     .with_span_updates(span_tx)
     .with_lock_reader(Box::new(session_lock::read))
+    .with_exclusion(Arc::clone(&exclusion_state), hold_rx)
     .with_phase_mirror(Arc::clone(&capture_phase_mirror));
     // Before the first start, so its filters leave out the listed apps.
     let mut excluded_loaded = load_excluded_apps(storage.base_dir(), &supervisor.exclusion());
@@ -1904,6 +1917,18 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let _arm = beacon.enter(LoopArm::ExclusionDue);
                 take_then_refresh(&exclusion, || supervisor.refresh_exclusion()).await;
             }
+            Some(cmd) = exclusion_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::ExclusionCommand);
+                // The handler gave up waiting, and has already answered with
+                // the old list.
+                if !cmd.still_waiting.load(Ordering::Acquire) {
+                    continue;
+                }
+                let reply = apply_exclusion_command(storage.base_dir(), &exclusion, &cmd.ids, || {
+                    supervisor.on_exclusion_list_change(tokio::time::Instant::now())
+                });
+                let _ = cmd.reply.send(reply);
+            }
             _ = exclusion.hold_events_ready.notified() => {
                 let _arm = beacon.enter(LoopArm::HoldEvents);
                 supervisor.on_hold_events();
@@ -2340,6 +2365,35 @@ fn load_excluded_apps(
                 format_args!("excluded app list not saved, capture held: {}", e.kind()),
             );
             false
+        }
+    }
+}
+
+/// Write a new excluded list, swap it in, then call `on_change` to refresh
+/// the filters. Returns whether it was stored and the list in effect. While
+/// the settings file is flagged unreadable, nothing is written.
+#[expect(
+    clippy::disallowed_macros,
+    reason = "at most one line per user list change"
+)]
+fn apply_exclusion_command(
+    base_dir: &std::path::Path,
+    exclusion: &chronicle_capture::exclusion::ExclusionState,
+    ids: &[String],
+    on_change: impl FnOnce(),
+) -> (bool, Vec<String>) {
+    if exclusion.settings_unreadable() {
+        return (false, exclusion.excluded());
+    }
+    match settings::write_excluded_apps(base_dir, ids, true) {
+        Ok(list) => {
+            exclusion.set_excluded(list.clone());
+            on_change();
+            (true, list)
+        }
+        Err(e) => {
+            log::warn!("excluded app list not saved: {}", e.kind());
+            (false, exclusion.excluded())
         }
     }
 }
@@ -3925,5 +3979,44 @@ mod tests {
         assert!(!stop(), "must not stop before cancellation");
         cancel.cancel();
         assert!(stop(), "must stop once cancelled");
+    }
+
+    #[test]
+    fn exclusion_command_writes_then_swaps_then_requests_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = gate();
+        let refreshed = std::cell::Cell::new(false);
+        let ids = vec!["com.example.b".to_string(), "com.example.a".to_string()];
+        let (ok, list) = apply_exclusion_command(dir.path(), &state, &ids, || {
+            assert_eq!(state.excluded(), ["com.example.a", "com.example.b"]);
+            refreshed.set(true);
+        });
+        assert!(ok && refreshed.get());
+        assert_eq!(list, ["com.example.a", "com.example.b"]);
+        match settings::read_excluded_apps(dir.path()).unwrap() {
+            settings::ExcludedRead::Read { ids, seeded, .. } => {
+                assert_eq!(ids, list);
+                assert!(seeded);
+            }
+            settings::ExcludedRead::FirstRun => panic!("nothing was written"),
+        }
+    }
+
+    #[test]
+    fn set_excluded_apps_is_refused_while_settings_are_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = gate();
+        state.set_excluded(["com.example.a".to_string()]);
+        state.set_settings_unreadable(true);
+        let (ok, list) =
+            apply_exclusion_command(dir.path(), &state, &["com.example.b".into()], || {
+                panic!("no refresh")
+            });
+        assert!(!ok);
+        assert_eq!(list, ["com.example.a"]);
+        assert!(matches!(
+            settings::read_excluded_apps(dir.path()).unwrap(),
+            settings::ExcludedRead::FirstRun
+        ));
     }
 }

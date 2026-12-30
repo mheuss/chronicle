@@ -458,6 +458,18 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self
     }
 
+    /// Use `exclusion`, shared with the IPC handler, in place of the
+    /// supervisor's own, with `hold_events` from its hold-event sender.
+    pub fn with_exclusion(
+        mut self,
+        exclusion: Arc<chronicle_capture::exclusion::ExclusionState>,
+        hold_events: mpsc::UnboundedReceiver<chronicle_capture::exclusion::HoldEvent>,
+    ) -> Self {
+        self.exclusion = exclusion;
+        self.hold_events = hold_events;
+        self
+    }
+
     pub fn with_span_updates(mut self, tx: mpsc::UnboundedSender<Vec<SpanUpdate>>) -> Self {
         let heartbeat = stall_watch::stall_timing(self.frame_interval_secs).1;
         self.spans = SpanRecorder::new(tx, heartbeat);

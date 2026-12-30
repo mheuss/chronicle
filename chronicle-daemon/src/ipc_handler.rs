@@ -141,6 +141,16 @@ pub(crate) struct ModelCommand {
     pub still_waiting: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// In-process control message: a new excluded list, already validated, plus
+/// its reply channel. The reply is whether the list was stored, and the list
+/// in effect after the decision.
+pub(crate) struct ExclusionCommand {
+    pub ids: Vec<String>,
+    pub reply: std::sync::mpsc::SyncSender<(bool, Vec<String>)>,
+    /// Cleared by the handler when it stops waiting, as for `ModelCommand`.
+    pub still_waiting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Cached storage status snapshot. Written every 30s by the storage
 /// refresher task in `run()`, and by `change_retention` when the period
 /// changes. Read by `RequestHandler::handle` on every
@@ -387,6 +397,11 @@ pub struct DaemonHandler {
     /// a search, screen timeline request or playback prepare while ChronicleUI
     /// is not known to be excluded.
     exclusion_refresh: Arc<ExclusionRefresh>,
+    /// The capture exclusion state, read for the list and the hold.
+    exclusion: Arc<chronicle_capture::exclusion::ExclusionState>,
+    /// The event loop's channel for list changes. `None` until
+    /// `with_exclusion` runs, and every change is refused.
+    exclusion_tx: Option<mpsc::Sender<ExclusionCommand>>,
     request_logs: RequestLogs,
     /// Held while the retention setting changes and `storage_status` follows.
     retention_lock: Arc<tokio::sync::Mutex<()>>,
@@ -812,6 +827,79 @@ impl DaemonHandler {
         Response::SetWhisperModel {
             ok,
             status: stats(),
+        }
+    }
+
+    /// The exclusion hold for Status. Left out while the stream-failure budget
+    /// holds capture, since that hold is the one in effect.
+    fn exclusion_hold(&self, phase: CapturePhase) -> Option<chronicle_ipc::ExclusionHold> {
+        use chronicle_capture::exclusion::HoldKind as K;
+        use chronicle_ipc::ExclusionHoldKind as W;
+        if phase == CapturePhase::Held {
+            return None;
+        }
+        let hold = self.exclusion.hold()?;
+        Some(chronicle_ipc::ExclusionHold {
+            kind: match hold.kind {
+                K::Launching => W::Launching,
+                K::NotListed => W::NotListed,
+                K::FilterFailed => W::FilterFailed,
+                K::CheckSlow => W::CheckSlow,
+                K::LookupFailed => W::LookupFailed,
+                K::SettingsUnreadable => W::SettingsUnreadable,
+            },
+            bundle_id: hold.bundle_id,
+            since_ms: hold.since_ms,
+        })
+    }
+
+    /// Validate the whole list, then hand it to the event loop, which writes
+    /// it, swaps it in and refreshes the filters. Any invalid id, ChronicleUI's
+    /// id, or more than `MAX_EXCLUDED_APPS` ids refuses the request before
+    /// anything is sent.
+    fn set_excluded_apps(&self, bundle_ids: Vec<String>) -> Response {
+        let refuse = |message: &str| Response::Error {
+            ok: false,
+            code: ErrorCode::InvalidRequest,
+            message: message.to_string(),
+        };
+        if bundle_ids.len() > crate::settings::MAX_EXCLUDED_APPS {
+            return refuse("too many excluded apps");
+        }
+        if !bundle_ids
+            .iter()
+            .all(|id| crate::settings::validate_bundle_id(id))
+        {
+            return refuse("an excluded app id is not valid");
+        }
+        let current = || Response::SetExcludedApps {
+            ok: false,
+            bundle_ids: self.exclusion.excluded(),
+        };
+        let Some(tx) = self.exclusion_tx.as_ref() else {
+            return current();
+        };
+        if !self.capture_ready.load(Ordering::Acquire) {
+            return current();
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let still_waiting = Arc::new(AtomicBool::new(true));
+        if tx
+            .try_send(ExclusionCommand {
+                ids: bundle_ids,
+                reply: reply_tx,
+                still_waiting: Arc::clone(&still_waiting),
+            })
+            .is_err()
+        {
+            return current();
+        }
+        match tokio::task::block_in_place(|| reply_rx.recv_timeout(self.model_reply_timeout)) {
+            Ok((ok, bundle_ids)) => Response::SetExcludedApps { ok, bundle_ids },
+            Err(_) => {
+                still_waiting.store(false, Ordering::Release);
+                current()
+            }
         }
     }
 
@@ -1258,6 +1346,10 @@ impl DaemonHandler {
             model_tx,
             model_reply_timeout: Duration::from_secs(20),
             exclusion_refresh: ExclusionRefresh::new(),
+            exclusion: Arc::new(chronicle_capture::exclusion::ExclusionState::new(Arc::new(
+                chronicle_capture::windows::MacWindows,
+            ))),
+            exclusion_tx: None,
             request_logs: RequestLogs::default(),
             retention_lock: Arc::new(tokio::sync::Mutex::new(())),
             assistants: None,
@@ -1277,6 +1369,18 @@ impl DaemonHandler {
         exclusion_refresh: Arc<ExclusionRefresh>,
     ) -> Self {
         self.exclusion_refresh = exclusion_refresh;
+        self
+    }
+
+    /// Share capture's exclusion state, and send list changes to the event
+    /// loop on `tx`.
+    pub(crate) fn with_exclusion(
+        mut self,
+        exclusion: Arc<chronicle_capture::exclusion::ExclusionState>,
+        tx: mpsc::Sender<ExclusionCommand>,
+    ) -> Self {
+        self.exclusion = exclusion;
+        self.exclusion_tx = Some(tx);
         self
     }
 
@@ -1430,6 +1534,7 @@ impl RequestHandler for DaemonHandler {
                         },
                         permissions: (**self.permissions.load()).clone(),
                         assistant_reading: self.assistant_reading(),
+                        exclusion_hold: self.exclusion_hold(phase),
                     },
                 }
             }
@@ -1779,6 +1884,11 @@ impl RequestHandler for DaemonHandler {
                 }
             }
             Request::SetWhisperModel { variant } => self.set_whisper_model(&variant),
+            Request::GetExcludedApps => Response::GetExcludedApps {
+                ok: true,
+                bundle_ids: self.exclusion.excluded(),
+            },
+            Request::SetExcludedApps { bundle_ids } => self.set_excluded_apps(bundle_ids),
             Request::SetRetention { days, confirmed } => {
                 block_on(self.change_retention(days, confirmed))
             }
@@ -6721,5 +6831,144 @@ mod tests {
             wire_reason(BreakReason::Ended(EndReason::ExcludedApp)),
             chronicle_ipc::BreakReason::ExcludedApp
         );
+    }
+
+    fn exclusion_with(ids: &[&str]) -> Arc<chronicle_capture::exclusion::ExclusionState> {
+        let state = chronicle_capture::exclusion::ExclusionState::new(Arc::new(
+            chronicle_capture::windows::MacWindows,
+        ));
+        state.set_excluded(ids.iter().map(|s| s.to_string()));
+        Arc::new(state)
+    }
+
+    /// A handler wired to `state`, with the loop's end of the list channel.
+    async fn excluding_handler(
+        state: Arc<chronicle_capture::exclusion::ExclusionState>,
+    ) -> (
+        DaemonHandler,
+        tokio::sync::mpsc::Receiver<ExclusionCommand>,
+        tempfile::TempDir,
+    ) {
+        let (handler, _model_rx, _tcell, dir) = handler_with_model_channel(8, true).await;
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        (handler.with_exclusion(state, tx), rx, dir)
+    }
+
+    fn set(ids: &[&str]) -> Request {
+        Request::SetExcludedApps {
+            bundle_ids: ids.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_excluded_apps_returns_the_in_memory_list() {
+        let (handler, _rx, _dir) =
+            excluding_handler(exclusion_with(&["com.example.b", "com.example.a"])).await;
+        assert_eq!(
+            handler.handle(Request::GetExcludedApps),
+            Response::GetExcludedApps {
+                ok: true,
+                bundle_ids: vec!["com.example.a".into(), "com.example.b".into()],
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_excluded_apps_with_one_bad_id_changes_nothing() {
+        let (handler, mut rx, _dir) = excluding_handler(exclusion_with(&["com.example.a"])).await;
+        let resp = handler.handle(set(&["com.example.b", "not a bundle id"]));
+        assert!(matches!(
+            resp,
+            Response::Error {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        assert!(rx.try_recv().is_err(), "nothing reached the loop");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_excluded_apps_refuses_chronicle_ui() {
+        let (handler, mut rx, _dir) = excluding_handler(exclusion_with(&[])).await;
+        let resp = handler.handle(set(&[chronicle_capture::engine::UI_BUNDLE_ID]));
+        assert!(matches!(resp, Response::Error { .. }));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_excluded_apps_over_64_is_refused() {
+        let (handler, mut rx, _dir) = excluding_handler(exclusion_with(&[])).await;
+        let ids: Vec<String> = (0..65).map(|i| format!("com.example.app{i}")).collect();
+        let resp = handler.handle(Request::SetExcludedApps { bundle_ids: ids });
+        assert!(matches!(resp, Response::Error { .. }));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Answers the next list change with `reply`, as the event loop would.
+    fn answer(mut rx: tokio::sync::mpsc::Receiver<ExclusionCommand>, reply: (bool, Vec<String>)) {
+        std::thread::spawn(move || {
+            let cmd = rx.blocking_recv().unwrap();
+            cmd.reply.send(reply).unwrap();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_excluded_apps_write_failure_keeps_the_old_list() {
+        let (handler, rx, _dir) = excluding_handler(exclusion_with(&["com.example.a"])).await;
+        answer(rx, (false, vec!["com.example.a".into()]));
+        assert_eq!(
+            handler.handle(set(&["com.example.b"])),
+            Response::SetExcludedApps {
+                ok: false,
+                bundle_ids: vec!["com.example.a".into()],
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_excluded_apps_replies_with_the_stored_list() {
+        let (handler, rx, _dir) = excluding_handler(exclusion_with(&[])).await;
+        answer(
+            rx,
+            (true, vec!["com.example.a".into(), "com.example.b".into()]),
+        );
+        assert_eq!(
+            handler.handle(set(&["com.example.b", "com.example.a", "com.example.a"])),
+            Response::SetExcludedApps {
+                ok: true,
+                bundle_ids: vec!["com.example.a".into(), "com.example.b".into()],
+            }
+        );
+    }
+
+    fn status_hold(resp: Response) -> Option<chronicle_ipc::ExclusionHold> {
+        match resp {
+            Response::Status { data, .. } => data.exclusion_hold,
+            other => panic!("expected Status, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn status_reports_the_current_hold() {
+        let state = exclusion_with(&["com.example.a"]);
+        let (handler, _rx, _dir) = excluding_handler(Arc::clone(&state)).await;
+        assert_eq!(status_hold(handler.handle(Request::Status)), None);
+        state.set_settings_unreadable(true);
+        let hold = status_hold(handler.handle(Request::Status)).unwrap();
+        assert_eq!(
+            hold.kind,
+            chronicle_ipc::ExclusionHoldKind::SettingsUnreadable
+        );
+        assert_eq!(hold.bundle_id, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn status_omits_settings_unreadable_while_the_budget_holds_capture() {
+        let state = exclusion_with(&["com.example.a"]);
+        state.set_settings_unreadable(true);
+        let (handler, _rx, _dir) = excluding_handler(state).await;
+        let phase = Arc::new(AtomicU8::new(CapturePhase::Held as u8));
+        let handler = handler.with_capture_phase(phase);
+        assert_eq!(status_hold(handler.handle(Request::Status)), None);
     }
 }
