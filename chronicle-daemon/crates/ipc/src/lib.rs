@@ -537,7 +537,8 @@ pub struct TranscriptionBacklog {
     /// Their total audio length in ms. Left out with `segments`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_ms: Option<u64>,
-    #[serde(default)]
+    /// A reply without this key decodes as `Unknown`, since its state isn't known.
+    #[serde(default = "BackfillState::unknown")]
     pub backfill: BackfillState,
 }
 
@@ -561,6 +562,12 @@ pub enum BackfillState {
     /// A state this build doesn't know (newer daemon).
     #[serde(other)]
     Unknown,
+}
+
+impl BackfillState {
+    fn unknown() -> Self {
+        Self::Unknown
+    }
 }
 
 /// Opus decode plus whisper time per segment, since the daemon started.
@@ -2233,10 +2240,10 @@ mod tests {
     }
 
     #[test]
-    fn a_backlog_without_a_backfill_state_decodes_as_idle() {
+    fn a_backlog_without_a_backfill_state_decodes_as_unknown() {
         let backlog: TranscriptionBacklog =
             serde_json::from_str(r#"{"segments":3,"audio_ms":90000}"#).unwrap();
-        assert_eq!(backlog.backfill, BackfillState::Idle);
+        assert_eq!(backlog.backfill, BackfillState::Unknown);
     }
 
     #[test]
