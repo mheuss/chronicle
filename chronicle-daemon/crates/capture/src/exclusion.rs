@@ -964,6 +964,9 @@ impl ExclusionState {
         let mut inner = self.lock();
         inner.settings_unreadable = unreadable;
         if unreadable {
+            // No recheck clears this hold, so a frame hold it replaces stops
+            // the rechecks.
+            self.holding_locked(&inner, false);
             let since_ms = inner.hold.as_ref().map_or_else(unix_ms, |h| h.since_ms);
             inner.hold = Some(Hold {
                 kind: HoldKind::SettingsUnreadable,
@@ -2921,7 +2924,7 @@ mod tests {
     }
 
     #[test]
-    fn while_unreadable_check_frame_returns_before_note_sees_the_frame() {
+    fn while_unreadable_no_other_cause_replaces_the_hold() {
         let (state, sys, _rx) = held();
         let a = stream_on(&state, 1, 3);
         state.set_settings_unreadable(true);
@@ -2983,6 +2986,10 @@ mod tests {
         assert!(state.check_lock().holding);
         state.on_budget_hold();
         assert!(!state.check_lock().holding);
+        state.check_frame(a, 1, host_now());
+        assert!(state.check_lock().holding);
+        state.set_settings_unreadable(true);
+        assert!(!state.check_lock().holding, "no recheck clears this hold");
     }
 
     #[test]

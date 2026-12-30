@@ -1100,8 +1100,8 @@ const EXCLUSION_BACKOFF_MAX: Duration = Duration::from_secs(30);
 pub(crate) struct ExclusionSchedule {
     backoff: Duration,
     next: Option<tokio::time::Instant>,
-    /// The earliest a dropped frame may bring the next refresh, after an
-    /// unsettled one.
+    /// The earliest a dropped frame may bring the next refresh, after any
+    /// refresh.
     not_before: Option<tokio::time::Instant>,
 }
 
