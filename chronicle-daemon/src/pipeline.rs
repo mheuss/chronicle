@@ -2587,6 +2587,7 @@ done"#,
             storage,
             backfill_tx,
             open_gate(),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         Worker {
@@ -5077,6 +5078,7 @@ done"#,
             Arc::clone(&storage),
             tx,
             open_gate(),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         tokio::time::sleep(in_time).await;
@@ -5103,6 +5105,7 @@ done"#,
             Arc::clone(&storage),
             tx,
             open_gate(),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         tokio::time::sleep(in_time).await;
@@ -5120,6 +5123,7 @@ done"#,
             Arc::clone(&storage),
             tx,
             open_gate(),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         let job = rx.recv().await.expect("a pending row is sent");
@@ -5145,6 +5149,7 @@ done"#,
             Arc::clone(&storage),
             tx,
             gate_with_power(&power, &idle_live_ocr()),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         let waited = tokio::time::timeout(backfill::PASS_INTERVAL, rx.recv()).await;
@@ -5181,6 +5186,7 @@ done"#,
             Arc::clone(&storage),
             tx,
             gate_with_power(&power, &live),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         let waited = tokio::time::timeout(backfill::PASS_INTERVAL, rx.recv()).await;
@@ -5208,6 +5214,7 @@ done"#,
             Arc::clone(&storage),
             tx,
             gate_with_power(&power, &live),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         wait_for_ocr_waiter(&live).await;
@@ -5242,6 +5249,7 @@ done"#,
             Arc::clone(&storage),
             tx,
             gate_with_power(&power, &live),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         wait_for_ocr_waiter(&live).await;
@@ -5264,6 +5272,7 @@ done"#,
             Arc::clone(&storage),
             tx,
             gate_with_power(&power, &idle_live_ocr()),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         let job = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
@@ -5279,6 +5288,86 @@ done"#,
             .unwrap();
         let waited = tokio::time::timeout(backfill::PASS_INTERVAL, rx.recv()).await;
         assert!(waited.is_err(), "row {second} is not sent on battery");
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    /// Poll `status` until it reads `want`, under paused time. Fails after
+    /// 1,000 polls instead of hanging.
+    async fn wait_for_phase(status: &backfill::BackfillStatus, want: chronicle_ipc::BackfillState) {
+        for _ in 0..1_000 {
+            if status.get() == want {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("phase stayed {:?}, wanted {want:?}", status.get());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_status_follows_the_loop() {
+        use chronicle_ipc::BackfillState;
+        let (storage, _row, _opus_path, _dir) = persist_segment_with_opus().await;
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let live = Arc::new(crate::pipeline::sinks::LiveOcr::new());
+        let status = Arc::new(backfill::BackfillStatus::default());
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &live),
+            Arc::clone(&status),
+            cancel.clone(),
+        ));
+        wait_for_phase(&status, BackfillState::WaitingForPower).await;
+        power.store(true, std::sync::atomic::Ordering::Relaxed);
+        wait_for_phase(&status, BackfillState::WaitingForLiveOcr).await;
+        live.finish();
+        let job = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the row is sent once the gate opens")
+            .unwrap();
+        assert_eq!(status.get(), BackfillState::Working);
+
+        // A switch to battery during the reply wait leaves the phase as it is.
+        power.store(false, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(backfill::POWER_RECHECK * 2).await;
+        assert_eq!(status.get(), BackfillState::Working);
+
+        power.store(true, std::sync::atomic::Ordering::Relaxed);
+        job.reply
+            .send(crate::pipeline::sinks::BackfillOutcome::Transcribed)
+            .unwrap();
+        wait_for_phase(&status, BackfillState::Idle).await;
+        // A switch during the wait between passes leaves `Idle` until the next
+        // pass reaches the gate, up to PASS_INTERVAL later.
+        power.store(false, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(backfill::POWER_RECHECK).await;
+        assert_eq!(status.get(), BackfillState::Idle);
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_status_reads_no_model_before_power() {
+        let (storage, _row, _opus_path, _dir) = persist_segment_with_opus().await;
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let status = Arc::new(backfill::BackfillStatus::default());
+        let (tx, _rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            Arc::new(crate::provisioning::EngineHandle::new()),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &idle_live_ocr()),
+            Arc::clone(&status),
+            cancel.clone(),
+        ));
+        wait_for_phase(&status, chronicle_ipc::BackfillState::NoModel).await;
+        tokio::time::sleep(backfill::IDLE_POLL * 2).await;
+        assert_eq!(status.get(), chronicle_ipc::BackfillState::NoModel);
         cancel.cancel();
         task.await.unwrap();
     }

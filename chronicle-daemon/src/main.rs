@@ -1057,6 +1057,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::new(std::sync::Mutex::new(None));
     let capture_ready = Arc::new(AtomicBool::new(false));
     let ui_refresh = ipc_handler::UiRefresh::new();
+    let backfill_status = Arc::new(pipeline::backfill::BackfillStatus::default());
     let handler = ipc_handler::DaemonHandler::new(
         Arc::clone(&counters),
         Arc::clone(&capture_probe_holder),
@@ -1290,6 +1291,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         Arc::clone(&storage),
         backfill_tx,
         pipeline::backfill::BackfillGate::new(power::on_external_power, Arc::clone(&live_ocr)),
+        Arc::clone(&backfill_status),
         cancel.clone(),
     ));
     let ocr_backfill =
