@@ -89,7 +89,6 @@ impl BackfillGate {
 #[derive(Default)]
 pub struct BackfillStatus(AtomicU8);
 
-/// Each phase's stored byte is its index here.
 const PHASES: [BackfillState; 5] = [
     BackfillState::Idle,
     BackfillState::Working,

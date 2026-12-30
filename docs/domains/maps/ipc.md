@@ -91,6 +91,8 @@
 ## Depended On By
 
 - pipeline — `chronicle-daemon/src/main.rs` — `IpcServer`
+- pipeline — the backfill phase and the speed record use the wire types — `chronicle-daemon/src/pipeline/backfill.rs` — `BackfillState`
+- pipeline — `chronicle-daemon/src/pipeline/counters.rs` — `TranscriptionSpeed`
 - capture — `chronicle-daemon/src/mic_gate.rs` — `map_outcome`
 - capture — `chronicle-daemon/src/permission_gate.rs` — `MicState`
 - capture — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:960`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`
