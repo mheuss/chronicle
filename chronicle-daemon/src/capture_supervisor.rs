@@ -360,6 +360,7 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     exclusion_log: crate::limited_log::LimitedLog,
     exclusion_schedule: ExclusionSchedule,
     hold_log: crate::limited_log::LimitedLog,
+    hold_end_log: crate::limited_log::LimitedLog,
 }
 
 impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
@@ -419,6 +420,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             exclusion_log: crate::limited_log::LimitedLog::new(module_path!()),
             exclusion_schedule: ExclusionSchedule::default(),
             hold_log: crate::limited_log::LimitedLog::new(module_path!()),
+            hold_end_log: crate::limited_log::LimitedLog::new(module_path!()),
         }
     }
 
@@ -676,10 +678,16 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self.exclusion_schedule.on_list_change(now);
     }
 
-    /// Log each exclusion hold's start and end, with its kind and duration
-    /// only.
+    /// Log each queued exclusion hold start and end, with its kind and
+    /// duration only. Starts and ends each have a limiter: past one line a
+    /// minute, the rest go out at debug. A full queue's losses get a line.
     fn log_holds(&self) {
-        for entry in self.exclusion.take_hold_log() {
+        let (entries, dropped) = self.exclusion.take_hold_log();
+        if dropped > 0 {
+            self.hold_log
+                .failed(log::Level::Info, format_args!("hold log dropped {dropped}"));
+        }
+        for entry in entries {
             if entry.started {
                 self.hold_log.failed(
                     log::Level::Info,
@@ -689,11 +697,14 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
                     ),
                 );
             } else {
-                self.hold_log.recovered(format_args!(
-                    "capture hold for app exclusion ended: kind={} held_ms={}",
-                    entry.kind.as_str(),
-                    entry.held_ms
-                ));
+                self.hold_end_log.failed(
+                    log::Level::Info,
+                    format_args!(
+                        "capture hold for app exclusion ended: kind={} held_ms={}",
+                        entry.kind.as_str(),
+                        entry.held_ms
+                    ),
+                );
             }
         }
     }

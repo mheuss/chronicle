@@ -313,6 +313,8 @@ struct Inner {
     last_refresh_settled: Option<bool>,
     /// Hold starts and ends not yet logged, oldest first.
     hold_log: VecDeque<HoldLogEntry>,
+    /// Entries dropped from a full `hold_log` since it was last taken.
+    hold_log_dropped: u64,
 }
 
 /// The most hold changes kept for the log. Past it the oldest is dropped.
@@ -331,6 +333,7 @@ impl Inner {
     fn log_hold(&mut self, started: bool, kind: HoldKind, held_ms: i64) {
         if self.hold_log.len() == HOLD_LOG_CAP {
             self.hold_log.pop_front();
+            self.hold_log_dropped += 1;
         }
         self.hold_log.push_back(HoldLogEntry {
             started,
@@ -585,6 +588,7 @@ impl ExclusionState {
                 held_displays: BTreeMap::new(),
                 last_refresh_settled: None,
                 hold_log: VecDeque::new(),
+                hold_log_dropped: 0,
             }),
             sys,
             next_stream: AtomicU64::new(1),
@@ -733,8 +737,6 @@ impl ExclusionState {
         }
     }
 
-    /// Apply one frame's verdict to the hold and to its display's span
-    /// (design section 3.1). The hold keeps its start while its kind changes.
     /// A `SettingsUnreadable` drop while the flag is set. `check_frame` asks
     /// again under its second lock, since the flag can change while it waits
     /// for a snapshot.
@@ -755,6 +757,8 @@ impl ExclusionState {
         Some(v)
     }
 
+    /// Apply one frame's verdict to the hold and to its display's span
+    /// (design section 3.1). The hold keeps its start while its kind changes.
     fn note(
         &self,
         inner: &mut Inner,
@@ -870,9 +874,9 @@ impl ExclusionState {
         self.refresh_notified.load(Ordering::Relaxed)
     }
 
-    /// Test helper: turn the checker's 2 s rechecks on or off, and start the
-    /// checker, as `note` does through `holding_locked` when a frame starts a
-    /// hold.
+    /// Test helper: turn the checker's 2 s rechecks on or off. Turning them on
+    /// also starts the checker. In production `note` sets the flag through
+    /// `holding_locked`, and `check_frame` starts the checker.
     #[cfg(test)]
     pub(crate) fn set_holding(self: &Arc<Self>, holding: bool) {
         self.check_lock().holding = holding;
@@ -977,9 +981,12 @@ impl ExclusionState {
         false
     }
 
-    /// Hold starts and ends since the last call, oldest first.
-    pub fn take_hold_log(&self) -> Vec<HoldLogEntry> {
-        self.lock().hold_log.drain(..).collect()
+    /// Hold starts and ends since the last call, oldest first, and how many
+    /// older ones a full queue dropped.
+    pub fn take_hold_log(&self) -> (Vec<HoldLogEntry>, u64) {
+        let mut inner = self.lock();
+        let dropped = std::mem::take(&mut inner.hold_log_dropped);
+        (inner.hold_log.drain(..).collect(), dropped)
     }
 
     /// Set the checker's recheck flag with `inner` held, so the flag always
@@ -992,8 +999,9 @@ impl ExclusionState {
 
     /// After a refresh whose lookup succeeded, a hold for an app's window
     /// becomes `FilterFailed` while an update failed or is pending, or
-    /// `NotListed` once the refresh settles if the latest snapshot still shows
-    /// that app uncovered (design section 3.1). Holds that name no app keep
+    /// `NotListed` once the refresh settles, unless the latest snapshot shows
+    /// that app covered or gone. A missing snapshot or a failed read counts as
+    /// uncovered (design section 3.1). Holds that name no app keep
     /// their kind. The next accepted frame or recheck clears a hold the refresh
     /// fixed.
     pub fn after_refresh(&self, settled: bool) {
@@ -3134,11 +3142,25 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         sys.owners.lock().unwrap().clear();
         state.check_frame(a, 1, host_now());
-        let log = state.take_hold_log();
+        let (log, dropped) = state.take_hold_log();
+        assert_eq!(dropped, 0);
         assert_eq!(log.len(), 2);
         assert!(log[0].started && log[0].kind == HoldKind::Launching);
         assert!(!log[1].started && log[1].held_ms >= 20);
-        assert!(state.take_hold_log().is_empty());
+        assert!(state.take_hold_log().0.is_empty());
+    }
+
+    #[test]
+    fn a_full_hold_log_counts_what_it_dropped() {
+        let (state, _sys, _rx) = held();
+        for _ in 0..(HOLD_LOG_CAP + 3) {
+            state.set_settings_unreadable(true);
+            state.set_settings_unreadable(false);
+        }
+        let (log, dropped) = state.take_hold_log();
+        assert_eq!(log.len(), HOLD_LOG_CAP);
+        assert_eq!(dropped, (2 * (HOLD_LOG_CAP + 3) - HOLD_LOG_CAP) as u64);
+        assert_eq!(state.take_hold_log().1, 0);
     }
 
     #[test]
