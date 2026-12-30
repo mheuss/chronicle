@@ -102,6 +102,7 @@ async fn retention_for_snapshot(
 struct StatusLogs {
     refresh: crate::limited_log::LimitedLog,
     retention: crate::limited_log::LimitedLog,
+    backlog: crate::limited_log::LimitedLog,
 }
 
 impl Default for StatusLogs {
@@ -109,6 +110,7 @@ impl Default for StatusLogs {
         Self {
             refresh: crate::limited_log::LimitedLog::new(module_path!()),
             retention: crate::limited_log::LimitedLog::new(module_path!()),
+            backlog: crate::limited_log::LimitedLog::new(module_path!()),
         }
     }
 }
@@ -165,17 +167,61 @@ async fn refresh_storage_status(
     logs: &StatusLogs,
 ) {
     storage.refresh_media_total().await;
+    let backlog = read_backlog(storage, &logs.backlog).await;
     match storage.status().await {
         Ok(s) => {
             logs.refresh
                 .recovered(format_args!("storage status refreshes again"));
-            publish_storage_status(storage, snapshot, retention_lock, s, &logs.retention).await
+            publish_storage_status(
+                storage,
+                snapshot,
+                retention_lock,
+                s,
+                backlog,
+                &logs.retention,
+            )
+            .await
         }
-        Err(e) => logs.refresh.failed(
-            log::Level::Warn,
-            format_args!("storage status refresh failed: {}", e.for_log()),
-        ),
+        Err(e) => {
+            logs.refresh.failed(
+                log::Level::Warn,
+                format_args!("storage status refresh failed: {}", e.for_log()),
+            );
+            publish_backlog(snapshot, retention_lock, backlog).await
+        }
     }
+}
+
+/// The transcription backlog, or `None` when the read failed.
+async fn read_backlog(
+    storage: &Storage,
+    log: &crate::limited_log::LimitedLog,
+) -> Option<chronicle_storage::PendingAudio> {
+    match storage.transcription_backlog().await {
+        Ok(backlog) => {
+            log.recovered(format_args!("the transcription backlog reads again"));
+            Some(backlog)
+        }
+        Err(e) => {
+            log.failed(
+                log::Level::Warn,
+                format_args!("transcription backlog read failed: {}", e.for_log()),
+            );
+            None
+        }
+    }
+}
+
+/// Store `backlog` and leave every other field as it is.
+async fn publish_backlog(
+    snapshot: &ArcSwap<ipc_handler::StorageStatusSnapshot>,
+    retention_lock: &tokio::sync::Mutex<()>,
+    backlog: Option<chronicle_storage::PendingAudio>,
+) {
+    let _held = retention_lock.lock().await;
+    let mut next = (**snapshot.load()).clone();
+    next.transcription_backlog = backlog;
+    snapshot.store(Arc::new(next));
 }
 
 /// Publish a refreshed storage snapshot.
@@ -188,6 +234,7 @@ async fn publish_storage_status(
     snapshot: &ArcSwap<ipc_handler::StorageStatusSnapshot>,
     retention_lock: &tokio::sync::Mutex<()>,
     s: chronicle_storage::StorageStatus,
+    backlog: Option<chronicle_storage::PendingAudio>,
     retention_log: &crate::limited_log::LimitedLog,
 ) {
     let _held = retention_lock.lock().await;
@@ -203,6 +250,7 @@ async fn publish_storage_status(
         audio_segment_count: s.audio_segment_count,
         oldest_entry_ms: s.oldest_entry,
         retention,
+        transcription_backlog: backlog,
     }));
 }
 
@@ -919,6 +967,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 audio_segment_count: s.audio_segment_count,
                 oldest_entry_ms: s.oldest_entry,
                 retention: retention_for_snapshot(&storage, None, &retention_log).await,
+                transcription_backlog: storage.transcription_backlog().await.ok(),
             },
             Err(e) => {
                 // `status()` failing says nothing about the retention setting,
@@ -929,6 +978,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 log::warn!("initial storage status read failed: {e}");
                 crate::ipc_handler::StorageStatusSnapshot {
                     retention: retention_for_snapshot(&storage, None, &retention_log).await,
+                    transcription_backlog: storage.transcription_backlog().await.ok(),
                     ..Default::default()
                 }
             }
@@ -2537,6 +2587,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_backlog_is_absent_after_a_failed_read_and_returns_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = super::Storage::open(config).await.unwrap();
+        let snapshot =
+            super::ArcSwap::from_pointee(super::ipc_handler::StorageStatusSnapshot::default());
+        let lock = tokio::sync::Mutex::new(());
+        let logs = StatusLogs::default();
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        let zero = chronicle_storage::PendingAudio::default();
+
+        super::refresh_storage_status(&storage, &snapshot, &lock, &logs).await;
+        assert_eq!(snapshot.load().transcription_backlog, Some(zero));
+
+        // status() still succeeds. Only the backlog query reads this column.
+        db.execute_batch(
+            "ALTER TABLE audio_segments RENAME COLUMN transcribe_attempts TO hidden_attempts",
+        )
+        .unwrap();
+        super::refresh_storage_status(&storage, &snapshot, &lock, &logs).await;
+        assert_eq!(
+            snapshot.load().transcription_backlog,
+            None,
+            "not the last value"
+        );
+        db.execute_batch(
+            "ALTER TABLE audio_segments RENAME COLUMN hidden_attempts TO transcribe_attempts",
+        )
+        .unwrap();
+
+        super::refresh_storage_status(&storage, &snapshot, &lock, &logs).await;
+        assert_eq!(snapshot.load().transcription_backlog, Some(zero));
+        // Both reads fail here.
+        db.execute_batch("ALTER TABLE audio_segments RENAME TO hidden_audio")
+            .unwrap();
+        super::refresh_storage_status(&storage, &snapshot, &lock, &logs).await;
+        assert_eq!(snapshot.load().transcription_backlog, None);
+
+        db.execute_batch("ALTER TABLE hidden_audio RENAME TO audio_segments")
+            .unwrap();
+        db.execute(
+            "INSERT INTO audio_segments (start_timestamp, end_timestamp, source, audio_path)
+             VALUES (1000, 31000, 'mic', '/a.opus')",
+            [],
+        )
+        .unwrap();
+        super::refresh_storage_status(&storage, &snapshot, &lock, &logs).await;
+        assert_eq!(
+            snapshot.load().transcription_backlog,
+            Some(chronicle_storage::PendingAudio {
+                segments: 1,
+                audio_ms: 30_000
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn the_backlog_updates_when_only_the_status_read_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = chronicle_storage::StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = super::Storage::open(config).await.unwrap();
+        let snapshot = super::ArcSwap::from_pointee(super::ipc_handler::StorageStatusSnapshot {
+            screenshot_count: 7,
+            ..Default::default()
+        });
+        let lock = tokio::sync::Mutex::new(());
+        let db = rusqlite::Connection::open(dir.path().join("chronicle.db")).unwrap();
+        db.execute_batch("ALTER TABLE screenshots RENAME TO hidden_shots")
+            .unwrap();
+        super::refresh_storage_status(&storage, &snapshot, &lock, &StatusLogs::default()).await;
+        let now = snapshot.load();
+        assert_eq!(
+            now.transcription_backlog,
+            Some(chronicle_storage::PendingAudio::default())
+        );
+        assert_eq!(
+            now.screenshot_count, 7,
+            "a failed status leaves the rest as it was"
+        );
+    }
+
+    #[tokio::test]
     async fn a_status_refresh_corrects_the_disk_use_after_a_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let config = chronicle_storage::StorageConfig {
@@ -2595,6 +2733,7 @@ mod tests {
                     &snapshot,
                     &lock,
                     status,
+                    None,
                     &crate::limited_log::LimitedLog::new(module_path!()),
                 )
                 .await
@@ -2647,6 +2786,7 @@ mod tests {
                     &snapshot,
                     &lock,
                     status,
+                    None,
                     &crate::limited_log::LimitedLog::new(module_path!()),
                 )
                 .await

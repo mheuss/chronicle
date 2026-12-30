@@ -153,6 +153,9 @@ pub struct StorageStatusSnapshot {
     pub audio_segment_count: u64,
     pub oldest_entry_ms: Option<i64>,
     pub retention: Option<chronicle_ipc::Retention>,
+    /// The transcription backlog, read on its own every refresh (CHR-73).
+    /// `None` when the last read failed.
+    pub transcription_backlog: Option<chronicle_storage::PendingAudio>,
 }
 
 /// Limiters for the requests a player sends many of (ADR-029). An invalid
@@ -4791,6 +4794,23 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn publishing_a_retention_change_keeps_the_backlog() {
+        let (handler, _mic, _atom, _cap, _paused, ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let backlog = Some(chronicle_storage::PendingAudio {
+            segments: 3,
+            audio_ms: 90_000,
+        });
+        ss.store(Arc::new(StorageStatusSnapshot {
+            transcription_backlog: backlog,
+            retention: Some(chronicle_ipc::Retention::Days { value: 30 }),
+            ..StorageStatusSnapshot::default()
+        }));
+        set_retention(&handler, 90, false);
+        assert_eq!(ss.load().transcription_backlog, backlog);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn set_retention_asks_before_a_shorter_period() {
         let (handler, _mic, _atom, _cap, _paused, ss, _tcell, _dir) =
             handler_with_full_channels(8, true).await;
@@ -4943,6 +4963,7 @@ mod tests {
             audio_segment_count: 5,
             oldest_entry_ms: Some(1_700_000_000_000),
             retention: Some(chronicle_ipc::Retention::Days { value: 14 }),
+            transcription_backlog: None,
         }));
         capture_paused.store(true, std::sync::atomic::Ordering::Release);
         handler.capture_phase.store(
