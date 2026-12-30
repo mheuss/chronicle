@@ -265,6 +265,10 @@ impl CoverageBook {
     fn run_of(&self, s: StreamId) -> Option<u64> {
         self.streams.get(&s).map(|r| r.run)
     }
+
+    fn display_of(&self, s: StreamId) -> Option<u32> {
+        self.streams.get(&s).map(|r| r.display_id)
+    }
 }
 
 /// The host clock now, in nanoseconds, or `None` when the read is invalid.
@@ -303,7 +307,8 @@ struct Inner {
     /// Set while the settings file can't be read. Every image frame drops.
     settings_unreadable: bool,
     /// Displays that got a hold-start event and no hold-end yet, with the
-    /// hold's start in Unix ms.
+    /// hold's start in Unix ms. Retiring a display's stream removes it with no
+    /// hold-end.
     held_displays: BTreeMap<u32, i64>,
     last_refresh_settled: Option<bool>,
 }
@@ -477,7 +482,8 @@ pub trait FilterUpdater {
 /// three times spike S2's p95 delay of 16.3 ms.
 pub const CHECK_BUDGET: Duration = Duration::from_millis(49);
 
-/// How often the checker reads the windows while a hold is active.
+/// How often the checker reads the windows while a hold a frame started is
+/// active.
 const RECHECK: Duration = Duration::from_secs(2);
 
 /// The on-screen window owners at one moment, each with its app.
@@ -511,8 +517,9 @@ impl CheckState {
 /// The excluded list, every stream's filter coverage, and the checker that
 /// reads window snapshots. The engine, the gate and the daemon share it.
 ///
-/// Its two locks, `inner` and `check`, are never held together. Call
-/// `snapshot_after` with neither held.
+/// Its locks `inner` and `check` are never held together. Call
+/// `snapshot_after` with neither held. The `spawner` lock is taken only to
+/// start the checker, with `inner` not held.
 pub struct ExclusionState {
     inner: Mutex<Inner>,
     sys: Arc<dyn SystemWindows>,
@@ -574,7 +581,7 @@ impl ExclusionState {
 
     /// A snapshot read after host time `t`, or `None` when none arrives within
     /// `CHECK_BUDGET`. Also `None`, without asking the checker, while the list
-    /// is empty: the gate forwards frames without a check then.
+    /// is empty: the gate needs no snapshot then.
     pub fn snapshot_after(self: &Arc<Self>, t: HostNs) -> Option<Arc<Snapshot>> {
         if self.lock().excluded.is_empty() {
             return None;
@@ -603,10 +610,11 @@ impl ExclusionState {
     }
 
     /// Decides one frame from stream `stream`, taken at host time `host_ns`.
-    /// While the list is empty every frame passes, with no snapshot. A drop
-    /// sets the hold and requests a refresh. A frame of a stream no longer in
-    /// the book is dropped with neither. The next accepted frame clears the
-    /// hold.
+    /// While the settings file can't be read, every frame drops and no refresh
+    /// is asked for. Otherwise, while the list is empty every frame passes,
+    /// with no snapshot. A drop sets the hold and requests a refresh. A frame
+    /// of a stream no longer in the book is dropped with neither. The next
+    /// accepted frame clears the hold.
     pub fn check_frame(
         self: &Arc<Self>,
         stream: StreamId,
@@ -819,7 +827,8 @@ impl ExclusionState {
 
     /// While this is on, the checker reads the windows every 2 s even when no
     /// frame asks. Turning it on starts the checker. The gate turns it on when
-    /// a hold starts, and off when one clears.
+    /// a frame starts a hold. Clearing that hold turns it off. A
+    /// `SettingsUnreadable` hold doesn't turn it on, since no recheck clears it.
     pub(crate) fn set_holding(self: &Arc<Self>, holding: bool) {
         self.check_lock().holding = holding;
         if holding {
@@ -919,9 +928,11 @@ impl ExclusionState {
         self.check_lock().holding = false;
     }
 
-    /// After a refresh: a hold for a window it couldn't cover becomes
-    /// `NotListed`, and any hold becomes `FilterFailed` while an update failed
-    /// or is pending (design section 3.1).
+    /// After a refresh whose lookup succeeded: a `Launching` hold becomes
+    /// `NotListed` once the refresh settles, and any hold but
+    /// `SettingsUnreadable` becomes `FilterFailed` while an update failed or is
+    /// pending (design section 3.1). The next accepted frame or recheck clears
+    /// a hold the refresh fixed.
     pub fn after_refresh(&self, settled: bool) {
         let mut inner = self.lock();
         inner.last_refresh_settled = Some(settled);
@@ -962,8 +973,8 @@ impl ExclusionState {
         }
     }
 
-    /// The stream-failure budget held capture and retired every stream. Clear
-    /// any exclusion hold but `SettingsUnreadable`.
+    /// The stream-failure budget held capture. The stop that follows retires
+    /// every stream. Clear any exclusion hold but `SettingsUnreadable`.
     pub fn on_budget_hold(&self) {
         let cleared = Self::clear_hold(&mut self.lock());
         if cleared {
@@ -1044,12 +1055,16 @@ impl ExclusionState {
         targets
     }
 
+    /// Retire streams. Their displays leave `held_displays`, since a stopped
+    /// stream's span already ended.
     pub(crate) fn retire_all(&self, ids: &[StreamId]) {
         let mut inner = self.lock();
         for id in ids {
+            if let Some(display_id) = inner.book.display_of(*id) {
+                inner.held_displays.remove(&display_id);
+            }
             inner.book.retire(*id);
         }
-        inner.held_displays.clear();
     }
 
     #[cfg(test)]
@@ -2852,5 +2867,27 @@ mod tests {
         assert_eq!(state.check_frame(a, 1, host_now()), Verdict::Safe);
         assert_eq!(tries.load(Ordering::SeqCst), 2);
         assert_eq!(state.hold(), None);
+    }
+
+    #[test]
+    fn a_display_covered_at_start_gets_its_hold_end() {
+        let (state, _sys, mut rx) = held();
+        state.set_excluded(Vec::new());
+        state.set_settings_unreadable(true);
+        let a = stream_on(&state, 1, 4);
+        assert_eq!(got(&mut rx), vec![(1, true, 4)]);
+        state.set_settings_unreadable(false);
+        assert_eq!(state.check_frame(a, 1, host_now()), Verdict::Safe);
+        assert_eq!(got(&mut rx), vec![(1, false, 4)]);
+    }
+
+    #[test]
+    fn retiring_one_stream_keeps_the_other_display_held() {
+        let (state, _sys, _rx) = held();
+        let a = stream_on(&state, 1, 3);
+        stream_on(&state, 2, 3);
+        state.check_frame(a, 1, host_now());
+        state.retire_all(&[a]);
+        assert_eq!(state.held_displays(), vec![2]);
     }
 }

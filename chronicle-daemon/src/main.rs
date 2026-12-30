@@ -409,8 +409,8 @@ async fn join_span_writer(mut handle: tokio::task::JoinHandle<()>, grace: Durati
 ///
 /// **Called from the event loop, and once more from the shutdown drain after
 /// that loop has exited** — never concurrently, which is the correctness
-/// requirement here rather than a style choice. All four settings writers
-/// share one fixed temp path (`settings.tmp`) — see the single-writer note at
+/// requirement here rather than a style choice. Every settings writer shares
+/// one fixed temp path (`settings.tmp`) — see the single-writer note at
 /// the mic arm below — so strict serialization is the only thing making that
 /// safe. Two truly concurrent callers would surface a lost race as
 /// `AlreadyExists`, and worse, the loser's cleanup can delete the winner's
@@ -1365,12 +1365,13 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // `AlreadyExists`, and the loser's cleanup can delete the winner's temp
     // file and break its rename.
     //
-    // Two calls run outside this loop, and neither can overlap it. The boot
-    // `supervisor.reconcile` above runs before the loop starts. Its `start()`
-    // can reach the gate. `handle_provision_event` in the shutdown drain below
-    // runs after the loop has exited. `handle_provision_event`'s doc points
-    // here for this reasoning, so it must keep naming all four writers. This
-    // note must keep naming both exceptions.
+    // Three calls run outside this loop, and none can overlap it. The boot
+    // `load_excluded_apps` and `supervisor.reconcile` above run before the
+    // loop starts. The reconcile's `start()` can reach the gate.
+    // `handle_provision_event` in the shutdown drain below runs after the loop
+    // has exited. `handle_provision_event`'s doc points here for this
+    // reasoning, so this note must keep naming every writer and all three
+    // exceptions.
     //
     // The two permission arms (`screen_rx`, `mic_rx_perm`) follow the same
     // rule. They are the only callers of `set_sr_denied` and the only
@@ -2232,7 +2233,8 @@ fn after_drain(loop_exit: Option<u8>, shutdown_failed: bool) -> Result<u8> {
     Ok(0)
 }
 
-/// Read failures of the excluded list. Retried on each stall tick.
+/// Failures to read the excluded list or save its seeded defaults. Retried on
+/// each stall tick.
 static EXCLUDED_LOAD_LOG: limited_log::LimitedLog = limited_log::LimitedLog::new(module_path!());
 
 /// Reads the excluded list and seeds the defaults. On success the gate gets
