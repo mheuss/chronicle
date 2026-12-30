@@ -1,6 +1,6 @@
 //! Atomic counters for the screenshot and audio pipelines.
 //!
-//! Values are exported via the Status IPC. All fields use `AtomicU64` and
+//! Values are exported via the Status IPC. Counter fields use `AtomicU64` and
 //! `Ordering::Relaxed` — these counters are eventually-consistent
 //! observability, never used for synchronization.
 
