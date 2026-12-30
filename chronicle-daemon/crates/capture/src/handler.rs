@@ -37,7 +37,12 @@ pub(crate) struct GateItem<T> {
 
 impl<T> GateItem<T> {
     pub(crate) fn release(&self) {
-        self.slot.fetch_sub(1, Ordering::AcqRel);
+        Self::release_slot(&self.slot);
+    }
+
+    /// Free one of a stream's slots, once its frame is forwarded or dropped.
+    pub(crate) fn release_slot(slot: &AtomicUsize) {
+        slot.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

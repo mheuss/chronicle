@@ -434,7 +434,8 @@ pub struct CaptureStats {
     /// A client shows any value it doesn't know as not capturing.
     pub state: String,
     pub active_displays: usize,
-    /// Total frames delivered by SCK (from CaptureEngine::status()).
+    /// Frames that passed the exclusion gate and reached the frame channel.
+    /// It stays flat while an exclusion hold drops every frame.
     pub frames_captured: u64,
     /// Frames dropped at the capture boundary.
     pub frames_dropped: u64,

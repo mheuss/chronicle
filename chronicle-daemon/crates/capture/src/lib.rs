@@ -25,7 +25,7 @@ pub(crate) mod deps;
 /// Capture engine managing per-display SCStreams.
 pub mod engine;
 
-/// Frame handler bridging SCK callbacks to an mpsc channel.
+/// Frame handler bridging SCK callbacks to the exclusion gate.
 pub(crate) mod handler;
 
 /// Stream delegate that reports SCK stopping a stream.
@@ -175,9 +175,11 @@ pub struct CapturedFrame {
 pub struct CaptureStatus {
     /// Number of displays currently being captured.
     pub active_displays: usize,
-    /// Total frames sent to the channel.
+    /// Total frames that passed the exclusion gate and were sent to the
+    /// channel.
     pub total_frames_captured: u64,
-    /// Total frames dropped due to channel backpressure.
+    /// Total frames dropped because the gate queue or the channel was full or
+    /// closed. Exclusion drops are not counted here.
     pub total_frames_dropped: u64,
 }
 

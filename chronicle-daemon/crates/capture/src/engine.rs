@@ -261,13 +261,12 @@ impl<'a> CaptureEngine<'a> {
 
         let (gate_tx, gate_rx) =
             std::sync::mpsc::sync_channel(GATE_SLOTS_PER_STREAM * displays.len());
-        let gate = GateThread::spawn(
+        let gate = GateThread::for_engine(
+            &config,
             gate_rx,
-            Arc::clone(&config.exclusion),
             sender.clone(),
-            Arc::clone(&frames_captured),
-            Arc::clone(&frames_dropped),
-            Arc::clone(&config.drop_counters),
+            &frames_captured,
+            &frames_dropped,
         )
         .map_err(|e| CaptureError::ScreenCaptureKit(format!("gate thread failed to start: {e}")))?;
         let mut run = StartRun::new(&config.exclusion);
@@ -609,14 +608,48 @@ impl Drop for CaptureEngine<'_> {
 // SCK helpers
 // ---------------------------------------------------------------------------
 
+/// How often an idle gate thread checks for stop. Stop waits at most this long
+/// plus one frame check.
+const GATE_STOP_POLL: Duration = Duration::from_millis(250);
+
 /// The thread between the capture handlers and the frame channel. It checks
 /// each frame and forwards only safe ones (design section 1.1).
 pub(crate) struct GateThread {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    /// The counters the thread writes, kept so a test can check they are the
+    /// engine's and the config's.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read only by a test"))]
+    counters: Option<GateCounters>,
+}
+
+#[derive(Clone)]
+struct GateCounters {
+    captured: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
+    drops: Arc<crate::CaptureDropCounters>,
 }
 
 impl GateThread {
+    /// The gate for one engine start: the engine's per-engine counters and the
+    /// config's exclusion state and process-lifetime drop counters.
+    pub(crate) fn for_engine<T: Send + 'static>(
+        config: &CaptureConfig<'_>,
+        rx: Receiver<GateItem<T>>,
+        out: mpsc::Sender<T>,
+        captured: &Arc<AtomicU64>,
+        dropped: &Arc<AtomicU64>,
+    ) -> std::io::Result<Self> {
+        Self::spawn(
+            rx,
+            Arc::clone(&config.exclusion),
+            out,
+            Arc::clone(captured),
+            Arc::clone(dropped),
+            Arc::clone(&config.drop_counters),
+        )
+    }
+
     pub(crate) fn spawn<T: Send + 'static>(
         rx: Receiver<GateItem<T>>,
         state: Arc<ExclusionState>,
@@ -627,12 +660,20 @@ impl GateThread {
     ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
+        let counters = GateCounters {
+            captured,
+            dropped,
+            drops,
+        };
+        let c = counters.clone();
         let handle = std::thread::Builder::new()
             .name("capture-gate".into())
             .spawn(move || {
                 while !stopping.load(Ordering::Acquire) {
-                    match rx.recv_timeout(Duration::from_millis(50)) {
-                        Ok(item) => pass_gate(item, &state, &out, &captured, &dropped, &drops),
+                    match rx.recv_timeout(GATE_STOP_POLL) {
+                        Ok(item) => {
+                            pass_gate(item, &state, &out, &c.captured, &c.dropped, &c.drops)
+                        }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
@@ -641,6 +682,7 @@ impl GateThread {
         Ok(Self {
             stop,
             handle: Some(handle),
+            counters: Some(counters),
         })
     }
 
@@ -649,6 +691,7 @@ impl GateThread {
         Self {
             stop: Arc::new(AtomicBool::new(true)),
             handle: None,
+            counters: None,
         }
     }
 
@@ -685,7 +728,7 @@ pub(crate) fn pass_gate<T>(
         drops.excluded.fetch_add(1, Ordering::Relaxed);
         drop(frame);
     }
-    slot.fetch_sub(1, Ordering::AcqRel);
+    GateItem::<()>::release_slot(&slot);
 }
 
 /// Bundle id of the menu bar app, whose audio and windows capture leaves out.
@@ -1268,6 +1311,76 @@ mod tests {
         fn bundle_id(&self, _app_path: &str) -> Option<String> {
             None
         }
+    }
+
+    #[test]
+    fn the_gate_counts_into_the_engine_and_config_counters() {
+        let config = crate::CaptureConfig::default();
+        let (_tx, rx) = std::sync::mpsc::sync_channel::<GateItem<u8>>(1);
+        let (out, _out_rx) = mpsc::channel(1);
+        let captured = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let gate = GateThread::for_engine(&config, rx, out, &captured, &dropped).unwrap();
+        let c = gate.counters.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&c.captured, &captured));
+        assert!(Arc::ptr_eq(&c.dropped, &dropped));
+        assert!(Arc::ptr_eq(&c.drops, &config.drop_counters));
+    }
+
+    /// One window on screen, owned by pid 10 in Foo.app.
+    struct OneApp;
+
+    impl crate::exclusion::SystemWindows for OneApp {
+        fn on_screen_owners(&self) -> Option<Vec<i32>> {
+            Some(vec![10])
+        }
+        fn process_identity(&self, pid: i32) -> Option<crate::exclusion::ProcessId> {
+            Some(crate::exclusion::ProcessId { pid, started_us: 1 })
+        }
+        fn executable_path(&self, _pid: i32) -> Option<String> {
+            Some("/Applications/Foo.app/Contents/MacOS/Foo".into())
+        }
+        fn bundle_id(&self, _app_path: &str) -> Option<String> {
+            Some("com.example.foo".into())
+        }
+    }
+
+    #[test]
+    fn the_gate_thread_keeps_an_uncovered_excluded_window_out() {
+        let state = Arc::new(ExclusionState::new(Arc::new(OneApp)));
+        state.set_excluded(["com.example.foo".to_string()]);
+        let mut run = crate::exclusion::StartRun::new(&state);
+        let live = run.register();
+        assert!(run.record(&[(live, 1)], &std::collections::BTreeSet::new()));
+        run.finish();
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let a = GateSender::new(tx, live, 1);
+        let (out, mut out_rx) = mpsc::channel(4);
+        let drops = Arc::new(crate::CaptureDropCounters::default());
+        let gate = GateThread::spawn(
+            rx,
+            Arc::clone(&state),
+            out,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&drops),
+        )
+        .unwrap();
+        queue_frame(
+            &a,
+            1u8,
+            crate::exclusion::host_now(),
+            &AtomicU64::new(0),
+            &drops,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while a.queued() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(gate);
+        assert!(out_rx.try_recv().is_err());
+        assert_eq!(drops.snapshot().excluded, 1);
+        assert!(state.hold().is_some());
     }
 
     #[test]

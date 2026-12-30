@@ -115,8 +115,8 @@ impl ReporterState {
 
 /// Flatten the two crates' snapshots into one reading.
 ///
-/// The only place two field vocabularies meet: audio's `mic_*`/`system_*` and
-/// capture's `full`/`closed`/`excluded`/`gate_queue_full`. Lives here rather than inline in `run` so
+/// The only place two field vocabularies meet: audio's `mic_*`/`system_*`
+/// and capture's `full`/`closed`/`excluded`/`gate_queue_full`. Lives here rather than inline in `run` so
 /// it can be tested — a swapped pair here mislabels counters in every log line
 /// for the life of the process, and nothing downstream would notice.
 pub(crate) fn totals_from(

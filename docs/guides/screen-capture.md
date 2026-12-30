@@ -104,7 +104,8 @@ The frame channel is bounded. The default buffer size is 32 frames (set in
 
 You can check drop rates at any time with `engine.status()`, which returns a
 `CaptureStatus` snapshot containing `total_frames_captured` and
-`total_frames_dropped`.
+`total_frames_dropped`. Frames the exclusion gate drops are not in either.
+The drop reporter logs them as `frames_excluded`.
 
 This design keeps the SCK callback thread non-blocking. If you see high drop
 rates, increase `channel_buffer_size` or make the consumer faster.
