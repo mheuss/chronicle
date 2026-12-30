@@ -416,6 +416,8 @@ struct ConnectionSessionWriteTests {
         session.close()
         #expect(session.state == .closing, "must not finish while a write holds the fd")
         #expect(session.descriptorCloseCountForTesting == 0)
+        #expect(await waitUntil { session.ioThreadsForTesting.allSatisfy(\.isFinished) },
+                "the write's thread outlived close() with the peer still open")
 
         // close() has already ended the write. A write blocked in write() gets
         // EPIPE from shutdown alone (measured), and one still queued finds the
@@ -425,8 +427,6 @@ struct ConnectionSessionWriteTests {
         await session.waitUntilFinished()
         #expect(session.state == .finished)
         #expect(session.descriptorCloseCountForTesting == 1)
-        #expect(await waitUntil { session.ioThreadsForTesting.allSatisfy(\.isFinished) },
-                "the blocked write's thread outlived close()")
     }
 
     @Test("close fails a waiting caller rather than stranding it")
