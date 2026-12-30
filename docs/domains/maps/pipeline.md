@@ -71,6 +71,8 @@
 - permissions — `chronicle-daemon/src/main.rs` — `preflight`
 - background-work — `chronicle-daemon/src/main.rs` — `run_cleanup_loop`
 - IPC — `chronicle-daemon/src/main.rs` — `IpcServer`
+- IPC — the backfill phase and the speed record use the wire types — `chronicle-daemon/src/pipeline/backfill.rs` — `BackfillState`
+- IPC — `chronicle-daemon/src/pipeline/counters.rs` — `TranscriptionSpeed`
 
 ## Depended On By
 

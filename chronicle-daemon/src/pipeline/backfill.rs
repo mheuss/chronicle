@@ -89,26 +89,28 @@ impl BackfillGate {
 #[derive(Default)]
 pub struct BackfillStatus(AtomicU8);
 
+/// Each phase's stored byte is its index here.
+const PHASES: [BackfillState; 5] = [
+    BackfillState::Idle,
+    BackfillState::Working,
+    BackfillState::WaitingForPower,
+    BackfillState::WaitingForLiveOcr,
+    BackfillState::NoModel,
+];
+
 impl BackfillStatus {
     pub fn get(&self) -> BackfillState {
-        match self.0.load(Ordering::Relaxed) {
-            1 => BackfillState::Working,
-            2 => BackfillState::WaitingForPower,
-            3 => BackfillState::WaitingForLiveOcr,
-            4 => BackfillState::NoModel,
-            _ => BackfillState::Idle,
-        }
+        PHASES
+            .get(usize::from(self.0.load(Ordering::Relaxed)))
+            .copied()
+            .unwrap_or(BackfillState::Idle)
     }
 
+    /// `Unknown` is not a phase the loop enters, so it stores as `Idle`.
     pub(crate) fn set(&self, state: BackfillState) {
-        let raw = match state {
-            BackfillState::Working => 1,
-            BackfillState::WaitingForPower => 2,
-            BackfillState::WaitingForLiveOcr => 3,
-            BackfillState::NoModel => 4,
-            BackfillState::Idle | BackfillState::Unknown => 0,
-        };
-        self.0.store(raw, Ordering::Relaxed);
+        let raw = PHASES.iter().position(|p| *p == state).unwrap_or(0);
+        self.0
+            .store(u8::try_from(raw).unwrap_or(0), Ordering::Relaxed);
     }
 }
 

@@ -2477,6 +2477,13 @@ done"#,
     }
 
     /// A speed record a test doesn't read.
+    /// Await `f`, failing after 10 s instead of hanging the suite.
+    async fn bounded<F: std::future::Future>(f: F) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(10), f)
+            .await
+            .expect("timed out after 10 s")
+    }
+
     fn no_speed() -> Arc<crate::pipeline::counters::TranscribeSpeed> {
         Arc::default()
     }
@@ -3682,14 +3689,14 @@ done"#,
             .await
             .unwrap();
             drop(tx);
-            transcribe_loop(
+            bounded(transcribe_loop(
                 handle_with(base_engine(text)),
                 Arc::clone(&storage),
                 rx,
                 no_backfill(),
                 Arc::clone(&speed),
                 never_stop(),
-            )
+            ))
             .await;
             reset_transcription(&storage, row_id);
         }
@@ -3775,9 +3782,9 @@ done"#,
             })
             .await
             .unwrap();
-        reply_rx.await.unwrap();
+        bounded(reply_rx).await.unwrap();
         drop(live_tx);
-        loop_handle.await.unwrap();
+        bounded(loop_handle).await.unwrap();
         assert_eq!(speed.snapshot().segments_timed, 1);
     }
 
@@ -3795,14 +3802,14 @@ done"#,
         .await
         .unwrap();
         drop(tx);
-        transcribe_loop(
+        bounded(transcribe_loop(
             handle_with(base_engine("x")),
             Arc::clone(&storage),
             rx,
             no_backfill(),
             Arc::clone(&speed),
             never_stop(),
-        )
+        ))
         .await;
         assert_eq!(
             attempts(&storage, row_id).await,
@@ -3825,14 +3832,14 @@ done"#,
         .await
         .unwrap();
         drop(tx);
-        transcribe_loop(
+        bounded(transcribe_loop(
             handle_with_scripted(&engine),
             Arc::clone(&storage),
             rx,
             no_backfill(),
             Arc::clone(&speed),
             never_stop(),
-        )
+        ))
         .await;
         assert_eq!(engine.calls(), 1);
         assert_eq!(speed.snapshot().segments_timed, 0);
@@ -5366,6 +5373,24 @@ done"#,
             .await
             .expect("cancel ends the backfill loop")
             .unwrap();
+    }
+
+    #[test]
+    fn backfill_status_round_trips_every_phase() {
+        use chronicle_ipc::BackfillState;
+        let status = backfill::BackfillStatus::default();
+        for phase in [
+            BackfillState::Idle,
+            BackfillState::Working,
+            BackfillState::WaitingForPower,
+            BackfillState::WaitingForLiveOcr,
+            BackfillState::NoModel,
+        ] {
+            status.set(phase);
+            assert_eq!(status.get(), phase);
+        }
+        status.set(BackfillState::Unknown);
+        assert_eq!(status.get(), BackfillState::Idle);
     }
 
     #[tokio::test(start_paused = true)]
