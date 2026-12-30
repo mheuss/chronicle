@@ -344,7 +344,8 @@ impl Inner {
 }
 
 /// A display's picture capture paused or resumed for a hold. Each display
-/// gets a start when a hold covers it and an end at its next accepted frame.
+/// gets a start when a hold covers it. Once no hold is left, the next accepted
+/// frame on any display ends every held display, at that frame's time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HoldEvent {
     pub run: u64,
@@ -676,8 +677,9 @@ impl ExclusionState {
     /// drops and no refresh is asked for. Otherwise, while the list is empty
     /// every frame passes, with no snapshot. A drop sets the hold and requests
     /// a refresh. A frame of a stream no longer in the book is dropped with
-    /// neither. The next accepted frame clears the hold, and its display's
-    /// release carries `at`, so the frame lies inside the span that opens.
+    /// neither. The next accepted frame clears the hold, and every held
+    /// display's release carries `at`, so the frame lies inside the span that
+    /// opens. A drop's own display starts its hold at `at` too.
     pub fn check_frame_at(
         self: &Arc<Self>,
         stream: StreamId,
@@ -834,7 +836,7 @@ impl ExclusionState {
                 if change == HoldChange::Started {
                     self.holding_locked(inner, true);
                 }
-                self.start_held_displays(inner);
+                self.start_held_displays(inner, Some((display_id, at)));
                 change
             }
             Verdict::Retired => HoldChange::Same,
@@ -989,7 +991,7 @@ impl ExclusionState {
 
     /// While a hold is active, start it on every running display that
     /// hasn't had a start.
-    fn start_held_displays(&self, inner: &mut Inner) {
+    fn start_held_displays(&self, inner: &mut Inner, own: Option<(u32, FrameTime)>) {
         let Some(since) = inner.hold.as_ref().map(|h| h.since_ms) else {
             return;
         };
@@ -998,7 +1000,13 @@ impl ExclusionState {
                 inner.held_displays.entry(display_id)
             {
                 e.insert(since);
-                self.send(run, display_id, true, FrameTime::now());
+                // The dropped frame's own display ends at its picture's time.
+                // Others end now, after any picture they already sent.
+                let at = match own {
+                    Some((d, at)) if d == display_id => at,
+                    _ => FrameTime::now(),
+                };
+                self.send(run, display_id, true, at);
             }
         }
     }
@@ -1010,12 +1018,18 @@ impl ExclusionState {
     /// its screen changed. The recheck releases nothing, since its time is
     /// later than a waiting frame's picture.
     fn release_held(&self, inner: &mut Inner, at: FrameTime) {
+        if inner.held_displays.is_empty() {
+            return;
+        }
         for (display_id, run) in inner.book.displays() {
             if inner.held_displays.remove(&display_id).is_some() {
                 self.send(run, display_id, false, at);
             }
         }
-        inner.held_displays.clear();
+        debug_assert!(
+            inner.held_displays.is_empty(),
+            "a held display not in the book"
+        );
     }
 
     /// Clear any hold but `SettingsUnreadable`. Returns whether one cleared.
@@ -1111,7 +1125,7 @@ impl ExclusionState {
                 bundle_id: None,
                 since_ms,
             });
-            self.start_held_displays(&mut inner);
+            self.start_held_displays(&mut inner, None);
         } else if inner
             .hold
             .as_ref()
@@ -1429,7 +1443,7 @@ impl<'s> StartRun<'s> {
                 .add_stream(*s, *display_id, self.run, set.clone(), at);
         }
         // A hold that began before these streams started covers them too.
-        self.state.start_held_displays(&mut inner);
+        self.state.start_held_displays(&mut inner, None);
         true
     }
 
@@ -3332,7 +3346,25 @@ mod tests {
         // hold stays and neither display is released.
         let v = state.check_frame(a, 1, host_now());
         assert_ne!(v, Verdict::Safe);
-        assert!(got(&mut rx).iter().all(|(_, started, _)| *started));
+        assert!(got(&mut rx).is_empty());
         assert!(state.hold().is_some());
+        assert_eq!(state.held_displays(), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_drop_starts_its_own_display_hold_at_the_frame_time() {
+        let (state, _sys, mut rx) = held_with(Duration::from_secs(60));
+        let a = stream_on(&state, 1, 3);
+        stream_on(&state, 2, 3);
+        let at = FrameTime {
+            wall_ms: 2_468,
+            uptime: Instant::now(),
+        };
+        state.check_frame_at(a, 1, host_now(), at);
+        let starts: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| (e.display_id, e.started, e.wall_ms == at.wall_ms))
+            .collect();
+        assert!(starts.contains(&(1, true, true)), "{starts:?}");
+        assert!(starts.contains(&(2, true, false)), "{starts:?}");
     }
 }

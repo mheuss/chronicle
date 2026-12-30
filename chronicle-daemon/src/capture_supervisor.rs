@@ -4031,4 +4031,13 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stall_check_handles_queued_hold_events_first() {
+        let (_audio, mut s, mut rx, events, _dir) = held_spans().await;
+        events.send(hold_event(2, 1, true)).unwrap();
+        s.check_stall(Instant::now());
+        let closed = rx.try_recv().unwrap();
+        assert_eq!(closed[0].reason, Some(EndReason::ExcludedApp));
+    }
 }
