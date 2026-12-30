@@ -223,8 +223,9 @@ fn bundle_of(pid: i32) -> (Option<String>, BundleOf) {
     }
 }
 
-/// One window snapshot: the owner read plus a cached bundle mapping, as the
-/// checker thread would do it. Returns the time taken and the failed lookups.
+/// One window snapshot: the owner read plus a bundle mapping cached by pid.
+/// It leaves out the per-owner start-time read the checker also makes.
+/// Returns the time taken and the failed lookups.
 fn snapshot(cache: &mut HashMap<i32, BundleOf>) -> Option<(f64, usize)> {
     let t0 = Instant::now();
     let (pids, _) = read_owners(false)?;
