@@ -152,6 +152,7 @@ pub async fn backfill_loop(
             _ = tokio::time::sleep(wait) => {}
         }
     }
+    status.set(BackfillState::Idle);
     #[expect(clippy::disallowed_macros, reason = "once per loop end")]
     {
         log::info!("Backfill loop exiting");

@@ -5358,11 +5358,37 @@ done"#,
         power.store(false, std::sync::atomic::Ordering::Relaxed);
         tokio::time::sleep(backfill::POWER_RECHECK).await;
         assert_eq!(status.get(), BackfillState::Idle);
+        // The row is still pending, since the reply was faked, so the next pass
+        // reaches the gate.
+        tokio::time::sleep(backfill::PASS_INTERVAL).await;
+        wait_for_phase(&status, BackfillState::WaitingForPower).await;
         cancel.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(1), task)
             .await
             .expect("cancel ends the backfill loop")
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_status_reads_idle_after_the_loop_stops() {
+        let (storage, _row, _opus_path, _dir) = persist_segment_with_opus().await;
+        let status = Arc::new(backfill::BackfillStatus::default());
+        // No transcribe_loop takes the job, so the send fails and the pass stops.
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            open_gate(),
+            Arc::clone(&status),
+            chronicle_ipc::CancellationToken::new(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("the loop ends when its send fails")
+            .unwrap();
+        assert_eq!(status.get(), chronicle_ipc::BackfillState::Idle);
     }
 
     #[tokio::test(start_paused = true)]
