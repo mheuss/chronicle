@@ -1375,6 +1375,10 @@ mod tests {
         fn executable_path(&self, _pid: i32) -> Option<String> {
             None
         }
+        fn is_bundle(&self, dir: &str) -> bool {
+            dir.ends_with(".app")
+        }
+
         fn bundle_id(&self, _app_path: &str) -> Option<String> {
             None
         }
@@ -1407,6 +1411,10 @@ mod tests {
         fn executable_path(&self, _pid: i32) -> Option<String> {
             Some("/Applications/Foo.app/Contents/MacOS/Foo".into())
         }
+        fn is_bundle(&self, dir: &str) -> bool {
+            dir.ends_with(".app")
+        }
+
         fn bundle_id(&self, _app_path: &str) -> Option<String> {
             Some("com.example.foo".into())
         }

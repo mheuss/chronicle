@@ -88,6 +88,17 @@ impl SystemWindows for MacWindows {
             .clone();
         value.downcast::<CFString>().map(|s| s.to_string())
     }
+
+    fn is_bundle(&self, dir: &str) -> bool {
+        let dir = std::path::Path::new(dir);
+        if dir.join("Contents/Info.plist").is_file() {
+            return true;
+        }
+        let named_app = dir
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+        named_app && (dir.join("Info.plist").is_file() || dir.join("WrappedBundle").exists())
+    }
 }
 
 /// The `kinfo_proc` bytes for `pid` and how many were filled, or `None` when
@@ -175,7 +186,10 @@ mod tests {
             .executable_path(std::process::id() as i32)
             .expect("this process has a path");
         assert!(path.starts_with('/'), "{path}");
-        assert!(crate::exclusion::app_bundles(&path).is_empty(), "{path}");
+        assert!(
+            crate::exclusion::bundle_dirs(&path, |d| MacWindows.is_bundle(d)).is_empty(),
+            "{path}"
+        );
     }
 
     #[test]
@@ -189,5 +203,26 @@ mod tests {
     #[test]
     fn bundle_id_of_a_missing_app_is_none() {
         assert_eq!(MacWindows.bundle_id("/no/such/Thing.app"), None);
+    }
+
+    #[test]
+    fn is_bundle_needs_an_info_plist() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| root.path().join(name);
+        let mk = |p: std::path::PathBuf| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        };
+        mk(dir("Game.AppBundle/Contents/Info.plist"));
+        mk(dir("Phone.APP/Info.plist"));
+        mk(dir("Wrapped.app/WrappedBundle"));
+        std::fs::create_dir_all(dir("plain.app")).unwrap();
+        std::fs::create_dir_all(dir("x.application")).unwrap();
+        let is = |name: &str| MacWindows.is_bundle(dir(name).to_str().unwrap());
+        assert!(is("Game.AppBundle"));
+        assert!(is("Phone.APP"));
+        assert!(is("Wrapped.app"));
+        assert!(!is("plain.app"));
+        assert!(!is("x.application"));
     }
 }

@@ -21,7 +21,7 @@ pub enum BundleOf {
     /// The process runs outside any `.app`, so it is never excluded.
     NoApp,
     LookupFailed,
-    /// The id of every `.app` bundle on the path, outermost first. The
+    /// The id of every bundle on the path, outermost first. The
     /// outermost one always has an id. An inner one whose id can't be read
     /// is left out.
     App(Vec<String>),
@@ -51,14 +51,13 @@ impl BundleOf {
     }
 }
 
-/// Every `.app` bundle in an executable path, outermost first, so a helper
-/// matches its outer app's id and a nested app its own. The match ignores
-/// case, as the file system does.
-pub fn app_bundles(path: &str) -> Vec<&str> {
-    let lower = path.to_ascii_lowercase();
-    lower
-        .match_indices(".app/")
-        .map(|(i, _)| &path[..i + 4])
+/// Every bundle directory in an executable path, outermost first, as
+/// `is_bundle` judges each. A helper matches its outer app's id and a nested
+/// app its own.
+pub fn bundle_dirs(path: &str, is_bundle: impl Fn(&str) -> bool) -> Vec<&str> {
+    path.match_indices('/')
+        .map(|(i, _)| &path[..i])
+        .filter(|dir| !dir.is_empty() && is_bundle(dir))
         .collect()
 }
 
@@ -69,6 +68,9 @@ pub trait SystemWindows: Send + Sync {
     fn process_identity(&self, pid: i32) -> Option<ProcessId>;
     fn executable_path(&self, pid: i32) -> Option<String>;
     fn bundle_id(&self, app_path: &str) -> Option<String>;
+    /// Whether `dir` is a bundle: it holds `Contents/Info.plist`, or it is
+    /// named `.app` and holds `Info.plist` or `WrappedBundle`.
+    fn is_bundle(&self, dir: &str) -> bool;
 }
 
 /// Bundle lookups by process. A failed lookup is not cached, so the next one
@@ -94,7 +96,7 @@ impl BundleCache {
         let bundle = match sys.executable_path(pid) {
             None => BundleOf::LookupFailed,
             Some(path) => {
-                let apps = app_bundles(&path);
+                let apps = bundle_dirs(&path, |dir| sys.is_bundle(dir));
                 match apps.split_first() {
                     None => BundleOf::NoApp,
                     Some((outer, inner)) => match sys.bundle_id(outer) {
@@ -1535,10 +1537,14 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
+    fn dot_app(dir: &str) -> bool {
+        dir.to_ascii_lowercase().ends_with(".app")
+    }
+
     #[test]
-    fn app_bundles_of_a_main_binary() {
+    fn bundle_dirs_of_a_main_binary() {
         assert_eq!(
-            app_bundles("/Applications/Foo.app/Contents/MacOS/Foo"),
+            bundle_dirs("/Applications/Foo.app/Contents/MacOS/Foo", dot_app),
             vec!["/Applications/Foo.app"]
         );
     }
@@ -1546,42 +1552,47 @@ mod tests {
     #[test]
     fn a_helper_lists_its_outer_app_first() {
         assert_eq!(
-            app_bundles(
-                "/Applications/Foo.app/Contents/Frameworks/Foo Helper.app/Contents/MacOS/Foo Helper"
+            bundle_dirs(
+                "/Applications/Foo.app/Contents/Frameworks/Foo Helper.app/Contents/MacOS/Foo Helper",
+                dot_app
             )[0],
             "/Applications/Foo.app"
         );
     }
 
     #[test]
-    fn app_bundles_ignore_case() {
+    fn bundle_dirs_skip_a_folder_that_is_not_a_bundle() {
+        let not_plain = |dir: &str| dot_app(dir) && dir != "/Users/me/web.app";
         assert_eq!(
-            app_bundles("/Applications/Foo.APP/Contents/MacOS/Foo"),
-            vec!["/Applications/Foo.APP"]
+            bundle_dirs(
+                "/Users/me/web.app/build/Foo.app/Contents/MacOS/Foo",
+                not_plain
+            ),
+            vec!["/Users/me/web.app/build/Foo.app"]
         );
     }
 
     #[test]
-    fn app_bundles_start_at_the_first_dot_app() {
-        assert_eq!(
-            app_bundles("/Users/me/web.app/build/Foo.app/Contents/MacOS/Foo")[0],
-            "/Users/me/web.app"
+    fn bundle_dirs_of_a_tool_is_empty() {
+        assert!(bundle_dirs("/usr/bin/say", dot_app).is_empty());
+    }
+
+    #[test]
+    fn bundle_dirs_never_judge_the_executable_itself() {
+        assert!(
+            bundle_dirs("/opt/tools/x.app", |_| true)
+                .iter()
+                .all(|d| *d != "/opt/tools/x.app")
         );
-    }
-
-    #[test]
-    fn app_bundles_of_a_tool_is_empty() {
-        assert!(app_bundles("/usr/bin/say").is_empty());
-    }
-
-    #[test]
-    fn app_bundles_ignore_a_dot_app_inside_a_name() {
-        assert!(app_bundles("/opt/x.application/bin/y").is_empty());
     }
 
     /// Answers from queues, so a test can change an answer between calls.
     #[derive(Default)]
     struct FakeSys {
+        /// Bundles besides any directory named `.app`.
+        bundle_dirs: Mutex<HashSet<String>>,
+        /// Directories named `.app` that aren't bundles.
+        plain_dirs: Mutex<HashSet<String>>,
         starts: Mutex<HashMap<i32, VecDeque<u64>>>,
         paths: Mutex<HashMap<i32, String>>,
         bundles: Mutex<HashMap<String, VecDeque<Option<String>>>>,
@@ -1595,6 +1606,11 @@ mod tests {
     }
 
     impl SystemWindows for FakeSys {
+        fn is_bundle(&self, dir: &str) -> bool {
+            self.bundle_dirs.lock().unwrap().contains(dir)
+                || (dot_app(dir) && !self.plain_dirs.lock().unwrap().contains(dir))
+        }
+
         fn on_screen_owners(&self) -> Option<Vec<i32>> {
             self.read_called_at
                 .lock()
@@ -3456,15 +3472,67 @@ mod tests {
     }
 
     #[test]
-    fn app_bundles_lists_every_app_on_the_path_outermost_first() {
+    fn bundle_dirs_lists_every_bundle_on_the_path_outermost_first() {
         assert_eq!(
-            app_bundles("/Applications/Foo.app/Contents/Developer/Sim.app/Contents/MacOS/Sim"),
+            bundle_dirs(
+                "/Applications/Foo.app/Contents/Developer/Sim.app/Contents/MacOS/Sim",
+                dot_app
+            ),
             vec![
                 "/Applications/Foo.app",
                 "/Applications/Foo.app/Contents/Developer/Sim.app"
             ]
         );
-        assert!(app_bundles("/usr/bin/say").is_empty());
+    }
+
+    const STEAM_DIR: &str = "/Users/me/Library/Application Support/Steam/Steam.AppBundle/Steam";
+
+    #[test]
+    fn a_bundle_not_named_dot_app_is_listed_by_its_id() {
+        let sys = apps_sys();
+        sys.bundle_dirs.lock().unwrap().insert(STEAM_DIR.into());
+        sys.starts.lock().unwrap().insert(60, [5].into());
+        sys.paths
+            .lock()
+            .unwrap()
+            .insert(60, format!("{STEAM_DIR}/Contents/MacOS/steam_osx"));
+        sys.bundles.lock().unwrap().insert(
+            STEAM_DIR.into(),
+            [Some("com.example.game".to_string())].into(),
+        );
+        let state = ExclusionState::new(Arc::new(sys));
+        state.set_excluded(["com.example.game".to_string()]);
+        assert!(state.hides_process(60));
+        assert_eq!(state.target_for(&[], &[60]).listed, vec![0]);
+    }
+
+    #[test]
+    fn a_plain_folder_named_dot_app_is_not_a_bundle_and_does_not_hold() {
+        let sys = apps_sys();
+        sys.plain_dirs
+            .lock()
+            .unwrap()
+            .insert("/Users/me/acme.app".into());
+        sys.starts.lock().unwrap().insert(61, [5].into());
+        sys.paths.lock().unwrap().insert(
+            61,
+            "/Users/me/acme.app/build/Acme.app/Contents/MacOS/Acme".into(),
+        );
+        sys.bundles.lock().unwrap().insert(
+            "/Users/me/acme.app/build/Acme.app".into(),
+            [Some("com.example.acme".to_string())].into(),
+        );
+        let sys = Arc::new(sys);
+        let state = ExclusionState::new(sys.clone());
+        state.set_excluded(["com.foo".to_string()]);
+        assert!(!state.hides_process(61), "not a failed lookup");
+        let owner = BundleCache::default().lookup(&*sys, 61);
+        assert_eq!(owner.1, BundleOf::App(vec!["com.example.acme".into()]));
+        let excluded = BTreeSet::from(["com.foo".to_string()]);
+        assert_eq!(
+            judge_owners(0, &[owner], &excluded, &CoverageBook::default()).0,
+            Verdict::Safe
+        );
     }
 
     /// `apps_sys` plus pid 50, an app nested inside Foo with its own id, and
