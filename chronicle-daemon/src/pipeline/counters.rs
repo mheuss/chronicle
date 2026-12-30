@@ -1,6 +1,6 @@
 //! Atomic counters for the screenshot and audio pipelines.
 //!
-//! Values are exported via the Status IPC. All fields use `AtomicU64` and
+//! Values are exported via the Status IPC. Counter fields use `AtomicU64` and
 //! `Ordering::Relaxed` — these counters are eventually-consistent
 //! observability, never used for synchronization.
 
@@ -30,6 +30,7 @@ pub struct PipelineCounters {
     /// apart from a real fault within one lifetime; compare across restarts.
     /// It counts serve events, not distinct rows. See CHR-34.
     pub media_absent: AtomicU64,
+    pub transcribe_speed: Arc<TranscribeSpeed>,
     pub logs: crate::pipeline::PipelineLogs,
 }
 
@@ -65,4 +66,89 @@ pub struct CountersSnapshot {
     pub transcription_dropped: u64,
     pub media_served: u64,
     pub media_absent: u64,
+}
+
+/// Decode plus whisper time since the daemon started: totals and the longest
+/// job.
+#[derive(Default)]
+pub struct TranscribeSpeed {
+    segments_timed: AtomicU64,
+    decode_whisper_ms_total: AtomicU64,
+    decode_whisper_ms_max: AtomicU64,
+    audio_ms_total: AtomicU64,
+}
+
+impl TranscribeSpeed {
+    /// Count one job that returned a transcript.
+    pub fn record(&self, took: std::time::Duration, audio_ms: u64) {
+        let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        self.segments_timed.fetch_add(1, Ordering::Relaxed);
+        self.decode_whisper_ms_total
+            .fetch_add(ms, Ordering::Relaxed);
+        self.decode_whisper_ms_max.fetch_max(ms, Ordering::Relaxed);
+        self.audio_ms_total.fetch_add(audio_ms, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> chronicle_ipc::TranscriptionSpeed {
+        let total = self.decode_whisper_ms_total.load(Ordering::Relaxed);
+        let audio = self.audio_ms_total.load(Ordering::Relaxed);
+        chronicle_ipc::TranscriptionSpeed {
+            segments_timed: self.segments_timed.load(Ordering::Relaxed),
+            decode_whisper_ms_total: total,
+            decode_whisper_ms_max: self.decode_whisper_ms_max.load(Ordering::Relaxed),
+            audio_ms_total: audio,
+            percent_of_audio: percent_of_audio(total, audio),
+        }
+    }
+}
+
+/// `work_ms` as a percentage of `audio_ms`, rounded up. `None` without audio.
+fn percent_of_audio(work_ms: u64, audio_ms: u64) -> Option<u32> {
+    (audio_ms > 0)
+        .then(|| u32::try_from(work_ms.saturating_mul(100).div_ceil(audio_ms)).unwrap_or(u32::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn percent_of_audio_rounds_up_and_is_absent_without_audio() {
+        assert_eq!(percent_of_audio(1_500, 30_000), Some(5));
+        assert_eq!(percent_of_audio(1, 30_000), Some(1));
+        assert_eq!(percent_of_audio(36_000, 30_000), Some(120));
+        assert_eq!(percent_of_audio(0, 0), None);
+        assert_eq!(percent_of_audio(5, 0), None);
+        assert_eq!(percent_of_audio(u64::MAX, 1), Some(u32::MAX));
+    }
+
+    #[test]
+    fn transcribe_speed_sums_and_keeps_the_longest() {
+        let speed = TranscribeSpeed::default();
+        assert_eq!(
+            speed.snapshot(),
+            chronicle_ipc::TranscriptionSpeed::default()
+        );
+        speed.record(Duration::from_millis(2_000), 30_000);
+        speed.record(Duration::from_millis(1_000), 30_000);
+        assert_eq!(
+            speed.snapshot(),
+            chronicle_ipc::TranscriptionSpeed {
+                segments_timed: 2,
+                decode_whisper_ms_total: 3_000,
+                decode_whisper_ms_max: 2_000,
+                audio_ms_total: 60_000,
+                percent_of_audio: Some(5),
+            }
+        );
+    }
+
+    #[test]
+    fn pipeline_counters_share_one_speed_record() {
+        let counters = PipelineCounters::new();
+        let held = Arc::clone(&counters.transcribe_speed);
+        held.record(Duration::from_millis(10), 1_000);
+        assert_eq!(counters.transcribe_speed.snapshot().segments_timed, 1);
+    }
 }

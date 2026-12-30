@@ -404,6 +404,7 @@ async fn process_job(
     engine: Arc<dyn chronicle_transcription::Transcriber>,
     storage: &Storage,
     logs: &TranscribeLogs,
+    speed: &crate::pipeline::counters::TranscribeSpeed,
     row_id: i64,
     audio_path: PathBuf,
     cancel: Option<&chronicle_ipc::CancellationToken>,
@@ -438,16 +439,24 @@ async fn process_job(
     // `engine.variant()` is usable after the await.
     let engine_for_blocking = Arc::clone(&engine);
     let path = audio_path.clone();
+    let started = std::time::Instant::now();
     let result = tokio::task::spawn_blocking(move || {
         crate::qos::at_utility(|| {
             let pcm = chronicle_transcription::decode_opus_16k_mono(&path)?;
-            engine_for_blocking.transcribe(&pcm)
+            let samples = pcm.len();
+            engine_for_blocking
+                .transcribe(&pcm)
+                .map(|transcript| (transcript, samples))
         })
     })
     .await;
+    let took = started.elapsed();
 
     match result {
-        Ok(Ok(transcript)) => {
+        Ok(Ok((transcript, samples))) => {
+            // 16 samples per ms at 16 kHz mono. Timed before the write, so a
+            // job whose write fails still counts (CHR-73).
+            speed.record(took, u64::try_from(samples / 16).unwrap_or(u64::MAX));
             logs.engine
                 .recovered(format_args!("transcription works again"));
             // Whitespace normalization only, and deliberately only that: trim
@@ -565,17 +574,25 @@ enum Next {
     Backfill(crate::pipeline::sinks::BackfillJob),
 }
 
+/// What a backfill job must still pass when the worker starts it.
+struct StartChecks<'a> {
+    cancel: &'a chronicle_ipc::CancellationToken,
+    ready: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
 /// Run one backfill job if it is still worth running.
 async fn run_backfill(
     handle: &crate::provisioning::EngineHandle,
     storage: &Storage,
     logs: &TranscribeLogs,
-    cancel: &chronicle_ipc::CancellationToken,
+    speed: &crate::pipeline::counters::TranscribeSpeed,
+    checks: StartChecks<'_>,
     row_id: i64,
     audio_path: PathBuf,
 ) -> crate::pipeline::sinks::BackfillOutcome {
-    use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
     use crate::pipeline::sinks::BackfillOutcome;
+    use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
+    let StartChecks { cancel, ready } = checks;
 
     let Some(engine) = handle.get() else {
         return BackfillOutcome::Skipped;
@@ -590,10 +607,27 @@ async fn run_backfill(
                 .recovered(format_args!("segments can be checked again"));
             BackfillOutcome::Skipped
         }
+        // The check above can wait on the pool, so the rule is read again. The
+        // attempt write in process_job can wait too, but a check after it
+        // would count an attempt for a row that never ran, so that window stays.
+        Ok(true) if !ready() => {
+            logs.check
+                .recovered(format_args!("segments can be checked again"));
+            BackfillOutcome::NotNow
+        }
         Ok(true) => {
             logs.check
                 .recovered(format_args!("segments can be checked again"));
-            process_job(engine, storage, logs, row_id, audio_path, Some(cancel)).await
+            process_job(
+                engine,
+                storage,
+                logs,
+                speed,
+                row_id,
+                audio_path,
+                Some(cancel),
+            )
+            .await
         }
         Ok(false) => {
             logs.check
@@ -663,14 +697,17 @@ async fn run_backfill(
 /// transcript is produced and stamped by the same engine (CHR-47). A job
 /// that arrives while the handle is empty is skipped as idle — matching the
 /// sink's `Disabled` semantics — not treated as a failure.
+///
+/// Each job that returns a transcript is timed into `speed` (CHR-73).
 pub async fn transcribe_loop(
     engine: Arc<crate::provisioning::EngineHandle>,
     storage: Arc<Storage>,
     mut rx: mpsc::Receiver<crate::pipeline::sinks::TranscriptionJob>,
     mut backfill_rx: mpsc::Receiver<crate::pipeline::sinks::BackfillJob>,
+    speed: Arc<crate::pipeline::counters::TranscribeSpeed>,
     stop_after_current: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
+    use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
     use std::sync::atomic::Ordering;
 
     let logs = TranscribeLogs::default();
@@ -738,7 +775,16 @@ pub async fn transcribe_loop(
                 if matches!(pending, Ok(false)) {
                     log::debug!("segment {} is no longer pending; skipping", job.row_id);
                 } else {
-                    process_job(engine, &storage, &logs, job.row_id, job.audio_path, None).await;
+                    process_job(
+                        engine,
+                        &storage,
+                        &logs,
+                        &speed,
+                        job.row_id,
+                        job.audio_path,
+                        None,
+                    )
+                    .await;
                 }
             }
             Next::Backfill(job) => {
@@ -747,12 +793,23 @@ pub async fn transcribe_loop(
                         "backfill for segment {} was discarded before it ran",
                         job.row_id
                     );
+                } else if !(job.ready)() {
+                    // Also checked inside run_backfill. This one answers before
+                    // any storage read, and without a loaded engine.
+                    log::debug!("backfill for segment {} waits for its gate", job.row_id);
+                    let _ = job
+                        .reply
+                        .send(crate::pipeline::sinks::BackfillOutcome::NotNow);
                 } else {
                     let outcome = run_backfill(
                         &engine,
                         &storage,
                         &logs,
-                        &job.cancel,
+                        &speed,
+                        StartChecks {
+                            cancel: &job.cancel,
+                            ready: &*job.ready,
+                        },
                         job.row_id,
                         job.audio_path,
                     )
@@ -2444,6 +2501,59 @@ done"#,
         Arc::new(std::sync::atomic::AtomicBool::new(false))
     }
 
+    /// A `ready` check that always says yes.
+    fn always_ready() -> Arc<dyn Fn() -> bool + Send + Sync> {
+        Arc::new(|| true)
+    }
+
+    /// Await `f`, failing after 10 s instead of hanging the suite.
+    async fn bounded<F: std::future::Future>(f: F) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(10), f)
+            .await
+            .expect("timed out after 10 s")
+    }
+
+    /// A speed record a test doesn't read.
+    fn no_speed() -> Arc<crate::pipeline::counters::TranscribeSpeed> {
+        Arc::default()
+    }
+
+    /// A gate that is always open: external power, live OCR idle.
+    fn open_gate() -> backfill::BackfillGate {
+        let live = crate::pipeline::sinks::LiveOcr::new();
+        live.finish();
+        backfill::BackfillGate::new(|| true, Arc::new(live))
+    }
+
+    fn gate_with_power(
+        power: &Arc<std::sync::atomic::AtomicBool>,
+        live: &Arc<crate::pipeline::sinks::LiveOcr>,
+    ) -> backfill::BackfillGate {
+        let power = Arc::clone(power);
+        backfill::BackfillGate::new(
+            move || power.load(std::sync::atomic::Ordering::Relaxed),
+            Arc::clone(live),
+        )
+    }
+
+    fn idle_live_ocr() -> Arc<crate::pipeline::sinks::LiveOcr> {
+        let live = crate::pipeline::sinks::LiveOcr::new();
+        live.finish();
+        Arc::new(live)
+    }
+
+    /// Wait, under paused time, until something waits on `live`. Fails after
+    /// 1,000 polls instead of hanging.
+    async fn wait_for_ocr_waiter(live: &crate::pipeline::sinks::LiveOcr) {
+        for _ in 0..1_000 {
+            if live.has_waiter() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("nothing waited on live OCR");
+    }
+
     /// A backfill receiver whose sender is already gone. A closed backfill
     /// channel only disables its branch, so the loop behaves as before.
     fn no_backfill() -> mpsc::Receiver<crate::pipeline::sinks::BackfillJob> {
@@ -2464,6 +2574,7 @@ done"#,
             storage,
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -2473,6 +2584,7 @@ done"#,
                 audio_path,
                 reply: reply_tx,
                 cancel: chronicle_ipc::CancellationToken::new(),
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -2482,8 +2594,9 @@ done"#,
         outcome
     }
 
-    /// A running `transcribe_loop` and `backfill_loop`, wired as `run` wires them
-    /// apart from a smaller live channel.
+    /// A running `transcribe_loop` and `backfill_loop`, wired as `run` wires them,
+    /// apart from a smaller live channel, an always-open gate and a speed record
+    /// of its own.
     struct Worker {
         live_tx: mpsc::Sender<crate::pipeline::sinks::TranscriptionJob>,
         cancel: chronicle_ipc::CancellationToken,
@@ -2503,12 +2616,15 @@ done"#,
             Arc::clone(&storage),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
         let backfill_handle = tokio::spawn(backfill::backfill_loop(
             handle,
             storage,
             backfill_tx,
+            open_gate(),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         Worker {
@@ -2609,6 +2725,7 @@ done"#,
             Arc::clone(&storage),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         ));
         for (row_id, audio_path) in missing {
@@ -2652,6 +2769,7 @@ done"#,
             Arc::clone(&storage),
             rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
         for _ in 0..200 {
@@ -2674,6 +2792,7 @@ done"#,
                 audio_path: path.clone(),
                 reply,
                 cancel,
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -2723,6 +2842,7 @@ done"#,
                 Arc::clone(&engine),
                 &storage,
                 &logs,
+                &no_speed(),
                 row,
                 missing.clone(),
                 None,
@@ -2733,6 +2853,7 @@ done"#,
             Arc::clone(&engine),
             &storage,
             &logs,
+            &no_speed(),
             good_row,
             good_path,
             None,
@@ -2771,9 +2892,18 @@ done"#,
         let engine: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(PanicsWithAPath);
         let logs = TranscribeLogs::default();
         let log = crate::test_log::start();
-        process_job(engine, &storage, &logs, row, path.clone(), None).await;
+        process_job(
+            engine,
+            &storage,
+            &logs,
+            &no_speed(),
+            row,
+            path.clone(),
+            None,
+        )
+        .await;
         let good: Arc<dyn chronicle_transcription::Transcriber> = Arc::new(base_engine("hi"));
-        process_job(good, &storage, &logs, row, path, None).await;
+        process_job(good, &storage, &logs, &no_speed(), row, path, None).await;
         let lines = log.take();
         let errors =
             crate::test_log::matching(&lines, log::Level::Error, "transcription task failed");
@@ -2809,6 +2939,7 @@ done"#,
                 Arc::clone(&engine),
                 &storage,
                 &logs,
+                &no_speed(),
                 row,
                 missing.clone(),
                 None,
@@ -2822,6 +2953,7 @@ done"#,
             Arc::clone(&engine),
             &storage,
             &logs,
+            &no_speed(),
             row,
             missing.clone(),
             None,
@@ -2865,6 +2997,7 @@ done"#,
                 Arc::clone(&engine),
                 &storage,
                 &logs,
+                &no_speed(),
                 row,
                 path.clone(),
                 None,
@@ -2878,6 +3011,7 @@ done"#,
             Arc::clone(&engine),
             &storage,
             &logs,
+            &no_speed(),
             row,
             path.clone(),
             None,
@@ -2913,11 +3047,35 @@ done"#,
         let logs = TranscribeLogs::default();
         let log = crate::test_log::start();
         for _ in 0..200 {
-            run_backfill(&handle, &storage, &logs, &cancel, row, path.clone()).await;
+            run_backfill(
+                &handle,
+                &storage,
+                &logs,
+                &no_speed(),
+                StartChecks {
+                    cancel: &cancel,
+                    ready: &|| true,
+                },
+                row,
+                path.clone(),
+            )
+            .await;
         }
         db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
             .unwrap();
-        run_backfill(&handle, &storage, &logs, &cancel, row, path.clone()).await;
+        run_backfill(
+            &handle,
+            &storage,
+            &logs,
+            &no_speed(),
+            StartChecks {
+                cancel: &cancel,
+                ready: &|| true,
+            },
+            row,
+            path.clone(),
+        )
+        .await;
         let lines = log.take();
         let warns = crate::test_log::matching(&lines, log::Level::Warn, "could not check segment");
         assert_eq!(warns.len(), 1, "{lines:#?}");
@@ -2945,7 +3103,19 @@ done"#,
             let logs = TranscribeLogs::default();
             let log = crate::test_log::start();
             for _ in 0..3 {
-                run_backfill(&handle, &storage, &logs, &cancel, row, path.clone()).await;
+                run_backfill(
+                    &handle,
+                    &storage,
+                    &logs,
+                    &no_speed(),
+                    StartChecks {
+                        cancel: &cancel,
+                        ready: &|| true,
+                    },
+                    row,
+                    path.clone(),
+                )
+                .await;
             }
             db.execute_batch("ALTER TABLE hidden_segments RENAME TO audio_segments")
                 .unwrap();
@@ -2957,8 +3127,19 @@ done"#,
             } else {
                 row + 1_000
             };
-            let outcome =
-                run_backfill(&handle, &storage, &logs, &cancel, target, path.clone()).await;
+            let outcome = run_backfill(
+                &handle,
+                &storage,
+                &logs,
+                &no_speed(),
+                StartChecks {
+                    cancel: &cancel,
+                    ready: &|| true,
+                },
+                target,
+                path.clone(),
+            )
+            .await;
             assert!(
                 matches!(outcome, crate::pipeline::sinks::BackfillOutcome::Skipped),
                 "cancelled={cancelled}"
@@ -3190,6 +3371,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         ));
         tokio::task::yield_now().await;
@@ -3264,6 +3446,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         ));
         tokio::task::yield_now().await;
@@ -3317,7 +3500,15 @@ done"#,
         .await
         .unwrap();
         drop(tx);
-        transcribe_loop(handle, storage.clone(), rx, no_backfill(), never_stop()).await;
+        transcribe_loop(
+            handle,
+            storage.clone(),
+            rx,
+            no_backfill(),
+            no_speed(),
+            never_stop(),
+        )
+        .await;
         let seg = storage.get_audio_segment(row_id).await.unwrap();
         assert!(seg.transcript.is_none(), "no engine → skipped, not errored");
     }
@@ -3334,7 +3525,15 @@ done"#,
         .await
         .unwrap();
         drop(tx);
-        transcribe_loop(engine, storage.clone(), rx, no_backfill(), never_stop()).await;
+        transcribe_loop(
+            engine,
+            storage.clone(),
+            rx,
+            no_backfill(),
+            no_speed(),
+            never_stop(),
+        )
+        .await;
 
         let seg = storage.get_audio_segment(row_id).await.unwrap();
         assert_eq!(seg.transcript.as_deref(), Some("the quick brown fox"));
@@ -3354,7 +3553,15 @@ done"#,
         .await
         .unwrap();
         drop(tx);
-        transcribe_loop(engine, storage.clone(), rx, no_backfill(), never_stop()).await;
+        transcribe_loop(
+            engine,
+            storage.clone(),
+            rx,
+            no_backfill(),
+            no_speed(),
+            never_stop(),
+        )
+        .await;
 
         let seg = storage.get_audio_segment(row_id).await.unwrap();
         assert!(
@@ -3388,7 +3595,15 @@ done"#,
         .await
         .unwrap();
         drop(tx);
-        transcribe_loop(engine, storage.clone(), rx, no_backfill(), never_stop()).await;
+        transcribe_loop(
+            engine,
+            storage.clone(),
+            rx,
+            no_backfill(),
+            no_speed(),
+            never_stop(),
+        )
+        .await;
 
         let seg = storage.get_audio_segment(row_id).await.unwrap();
         assert!(seg.transcript.is_none());
@@ -3426,6 +3641,7 @@ done"#,
             Arc::new(SaysItsQos),
             &storage,
             &TranscribeLogs::default(),
+            &no_speed(),
             row_id,
             opus_path,
             None,
@@ -3458,6 +3674,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         )
         .await;
@@ -3480,6 +3697,199 @@ done"#,
         crate::test_log::assert_no_path(&lines);
     }
 
+    /// Make the row pending again, so a second job runs it.
+    fn reset_transcription(storage: &Storage, row_id: i64) {
+        rusqlite::Connection::open(storage.base_dir().join("chronicle.db"))
+            .unwrap()
+            .execute(
+                "UPDATE audio_segments SET transcript = NULL, whisper_model = NULL,
+                 language = NULL, transcribe_attempts = 0 WHERE id = ?1",
+                [row_id],
+            )
+            .unwrap();
+    }
+
+    /// Delete the row, as retention does.
+    fn delete_audio_row(storage: &Storage, row_id: i64) {
+        rusqlite::Connection::open(storage.base_dir().join("chronicle.db"))
+            .unwrap()
+            .execute("DELETE FROM audio_segments WHERE id = ?1", [row_id])
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn transcribe_loop_times_a_transcript_and_an_empty_one() {
+        let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
+        let samples = chronicle_transcription::decode_opus_16k_mono(&opus_path)
+            .unwrap()
+            .len() as u64;
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        for text in ["hello", ""] {
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(crate::pipeline::sinks::TranscriptionJob {
+                row_id,
+                audio_path: opus_path.clone(),
+            })
+            .await
+            .unwrap();
+            drop(tx);
+            bounded(transcribe_loop(
+                handle_with(base_engine(text)),
+                Arc::clone(&storage),
+                rx,
+                no_backfill(),
+                Arc::clone(&speed),
+                never_stop(),
+            ))
+            .await;
+            reset_transcription(&storage, row_id);
+        }
+        let snap = speed.snapshot();
+        assert_eq!(snap.segments_timed, 2);
+        assert_eq!(snap.audio_ms_total, 2 * (samples / 16));
+        assert!(snap.decode_whisper_ms_max <= snap.decode_whisper_ms_total);
+    }
+
+    #[tokio::test]
+    async fn transcribe_loop_times_a_job_whose_write_fails() {
+        let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let engine = FakeTranscriber {
+            text: "hello".into(),
+            variant: "base".into(),
+            gate: Some(TranscribeGate {
+                entered: std::sync::Mutex::new(Some(entered_tx)),
+                release: std::sync::Mutex::new(Some(release_rx)),
+            }),
+        };
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        let (tx, rx) = mpsc::channel(1);
+        let loop_handle = tokio::spawn(transcribe_loop(
+            handle_with(engine),
+            Arc::clone(&storage),
+            rx,
+            no_backfill(),
+            Arc::clone(&speed),
+            never_stop(),
+        ));
+        tx.send(crate::pipeline::sinks::TranscriptionJob {
+            row_id,
+            audio_path: opus_path,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+            .await
+            .expect("timed out waiting for the job to enter transcribe")
+            .expect("job never entered transcribe");
+        // Retention deletes the row while whisper runs, so the write fails.
+        delete_audio_row(&storage, row_id);
+        release.send(()).unwrap();
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(10), loop_handle)
+            .await
+            .expect("the loop ends once the live channel closes")
+            .unwrap();
+        assert!(
+            storage
+                .get_audio_segment_opt(row_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the row is gone, so the write had nothing to update"
+        );
+        assert_eq!(speed.snapshot().segments_timed, 1);
+    }
+
+    #[tokio::test]
+    async fn transcribe_loop_times_a_backfill_job() {
+        let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        let (live_tx, live_rx) = mpsc::channel(1);
+        let (backfill_tx, backfill_rx) = mpsc::channel(1);
+        let loop_handle = tokio::spawn(transcribe_loop(
+            handle_with(base_engine("hello")),
+            Arc::clone(&storage),
+            live_rx,
+            backfill_rx,
+            Arc::clone(&speed),
+            never_stop(),
+        ));
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        backfill_tx
+            .send(crate::pipeline::sinks::BackfillJob {
+                row_id,
+                audio_path: opus_path,
+                reply: reply_tx,
+                cancel: chronicle_ipc::CancellationToken::new(),
+                ready: always_ready(),
+            })
+            .await
+            .unwrap();
+        bounded(reply_rx).await.unwrap();
+        drop(live_tx);
+        bounded(loop_handle).await.unwrap();
+        assert_eq!(speed.snapshot().segments_timed, 1);
+    }
+
+    #[tokio::test]
+    async fn transcribe_loop_does_not_time_a_decode_error() {
+        let (storage, dir) = temp_storage().await;
+        let missing = dir.path().join("missing.opus");
+        let row_id = insert_pending_row(&storage, &missing).await;
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(crate::pipeline::sinks::TranscriptionJob {
+            row_id,
+            audio_path: missing,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        bounded(transcribe_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            rx,
+            no_backfill(),
+            Arc::clone(&speed),
+            never_stop(),
+        ))
+        .await;
+        assert_eq!(
+            attempts(&storage, row_id).await,
+            1,
+            "the job reached process_job"
+        );
+        assert_eq!(speed.snapshot().segments_timed, 0);
+    }
+
+    #[tokio::test]
+    async fn transcribe_loop_does_not_time_an_engine_error() {
+        let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
+        let engine = ScriptedTranscriber::new(Script::WhisperErr);
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(crate::pipeline::sinks::TranscriptionJob {
+            row_id,
+            audio_path: opus_path,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        bounded(transcribe_loop(
+            handle_with_scripted(&engine),
+            Arc::clone(&storage),
+            rx,
+            no_backfill(),
+            Arc::clone(&speed),
+            never_stop(),
+        ))
+        .await;
+        assert_eq!(engine.calls(), 1);
+        assert_eq!(speed.snapshot().segments_timed, 0);
+    }
+
     #[tokio::test]
     async fn transcribe_loop_records_attempt_on_engine_error() {
         let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
@@ -3497,6 +3907,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         )
         .await;
@@ -3528,6 +3939,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         )
         .await;
@@ -3569,6 +3981,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         ));
 
@@ -3588,7 +4001,7 @@ done"#,
 
     #[tokio::test]
     async fn transcribe_loop_skips_live_job_for_capped_row() {
-        use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
+        use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
         let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
         for _ in 0..MAX_TRANSCRIBE_ATTEMPTS {
             storage
@@ -3610,6 +4023,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         )
         .await;
@@ -3646,6 +4060,7 @@ done"#,
                 storage.clone(),
                 rx,
                 no_backfill(),
+                no_speed(),
                 stop,
             ),
         )
@@ -3780,7 +4195,11 @@ done"#,
             &handle,
             &storage,
             &TranscribeLogs::default(),
-            &fired,
+            &no_speed(),
+            StartChecks {
+                cancel: &fired,
+                ready: &|| true,
+            },
             row_id,
             opus_path,
         )
@@ -3798,8 +4217,8 @@ done"#,
 
     #[tokio::test]
     async fn backfill_job_reports_a_failed_write_on_the_last_attempt() {
-        use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
         use crate::pipeline::sinks::BackfillOutcome;
+        use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
         let (storage, row_id, opus_path, dir) = persist_segment_with_opus().await;
         for _ in 1..MAX_TRANSCRIBE_ATTEMPTS {
             storage
@@ -3850,7 +4269,11 @@ done"#,
                     &handle,
                     &storage,
                     &TranscribeLogs::default(),
-                    &cancel,
+                    &no_speed(),
+                    StartChecks {
+                        cancel: &cancel,
+                        ready: &|| true,
+                    },
                     row_id,
                     opus_path,
                 )
@@ -3900,6 +4323,7 @@ done"#,
                 audio_path: silent_path,
                 reply: reply_tx,
                 cancel: chronicle_ipc::CancellationToken::new(),
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -3917,6 +4341,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
 
@@ -3951,6 +4376,7 @@ done"#,
                 audio_path: opus_path.clone(),
                 reply: cancelled_tx,
                 cancel: fired,
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -3961,6 +4387,7 @@ done"#,
                 audio_path: opus_path,
                 reply: reply_tx,
                 cancel: chronicle_ipc::CancellationToken::new(),
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -3969,6 +4396,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
 
@@ -3996,6 +4424,7 @@ done"#,
                 audio_path: opus_path,
                 reply: reply_tx,
                 cancel: chronicle_ipc::CancellationToken::new(),
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -4006,6 +4435,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         )
         .await;
@@ -4043,6 +4473,7 @@ done"#,
                 audio_path: opus_path.clone(),
                 reply: reply_tx,
                 cancel: chronicle_ipc::CancellationToken::new(),
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -4052,6 +4483,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             Arc::clone(&stop),
         ));
 
@@ -4101,6 +4533,7 @@ done"#,
                 audio_path: opus_path,
                 reply: reply_tx,
                 cancel: fired,
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -4114,6 +4547,7 @@ done"#,
                 storage.clone(),
                 live_rx,
                 backfill_rx,
+                no_speed(),
                 stop,
             ),
         )
@@ -4140,6 +4574,7 @@ done"#,
                 audio_path: opus_path.clone(),
                 reply: gone_tx,
                 cancel: chronicle_ipc::CancellationToken::new(),
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -4150,6 +4585,7 @@ done"#,
                 audio_path: opus_path,
                 reply: reply_tx,
                 cancel: chronicle_ipc::CancellationToken::new(),
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -4158,6 +4594,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
 
@@ -4192,6 +4629,7 @@ done"#,
                 audio_path: opus_path.clone(),
                 reply: reply_tx,
                 cancel: chronicle_ipc::CancellationToken::new(),
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -4200,6 +4638,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
         assert_eq!(reply_rx.await.unwrap(), BackfillOutcome::Skipped);
@@ -4219,6 +4658,7 @@ done"#,
                 audio_path: opus_path.clone(),
                 reply: reply_tx,
                 cancel: chronicle_ipc::CancellationToken::new(),
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -4227,6 +4667,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
         assert_eq!(reply_rx.await.unwrap(), BackfillOutcome::Transcribed);
@@ -4285,6 +4726,7 @@ done"#,
                 audio_path: opus_path,
                 reply: first_tx,
                 cancel: chronicle_ipc::CancellationToken::new(),
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -4295,6 +4737,7 @@ done"#,
                 audio_path: next_path,
                 reply: next_tx,
                 cancel: chronicle_ipc::CancellationToken::new(),
+                ready: always_ready(),
             })
             .await
             .unwrap();
@@ -4303,6 +4746,7 @@ done"#,
             storage.clone(),
             live_rx,
             backfill_rx,
+            no_speed(),
             never_stop(),
         ));
 
@@ -4411,7 +4855,7 @@ done"#,
         )
         .await;
         let row_id = storage
-            .pending_transcriptions(0, backfill::MAX_TRANSCRIBE_ATTEMPTS, 1)
+            .pending_transcriptions(0, chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS, 1)
             .await
             .unwrap()[0]
             .id;
@@ -4473,6 +4917,7 @@ done"#,
             Arc::clone(&storage),
             rx,
             no_backfill(),
+            no_speed(),
             Arc::clone(&stop),
         ));
         // The grace expires while the first job is inside whisper, as in `run`.
@@ -4638,7 +5083,8 @@ done"#,
 
     #[tokio::test(start_paused = true)]
     async fn backfill_gives_up_at_the_attempt_cap() {
-        use crate::pipeline::backfill::{MAX_TRANSCRIBE_ATTEMPTS, PASS_INTERVAL};
+        use crate::pipeline::backfill::PASS_INTERVAL;
+        use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
         let (storage, row_id, _opus_path, _dir) = persist_segment_with_opus().await;
         let engine = ScriptedTranscriber::new(Script::WhisperErr);
         let worker = start_worker(handle_with_scripted(&engine), Arc::clone(&storage));
@@ -4651,7 +5097,8 @@ done"#,
 
     #[tokio::test(start_paused = true)]
     async fn backfill_brings_every_pending_row_to_a_final_state() {
-        use crate::pipeline::backfill::{MAX_TRANSCRIBE_ATTEMPTS, PASS_INTERVAL};
+        use crate::pipeline::backfill::PASS_INTERVAL;
+        use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
         let (storage, speech, _opus_path, dir) = persist_segment_with_opus().await;
         let silent_path = dir.path().join("silent.opus");
         write_opus(&silent_path, 0.0);
@@ -4699,6 +5146,8 @@ done"#,
             Arc::new(crate::provisioning::EngineHandle::new()),
             Arc::clone(&storage),
             tx,
+            open_gate(),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         tokio::time::sleep(in_time).await;
@@ -4716,6 +5165,7 @@ done"#,
             audio_path: opus_path.clone(),
             reply: filler_reply,
             cancel: chronicle_ipc::CancellationToken::new(),
+            ready: always_ready(),
         })
         .await
         .unwrap();
@@ -4724,6 +5174,8 @@ done"#,
             handle_with(base_engine("x")),
             Arc::clone(&storage),
             tx,
+            open_gate(),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         tokio::time::sleep(in_time).await;
@@ -4740,6 +5192,8 @@ done"#,
             handle_with(base_engine("x")),
             Arc::clone(&storage),
             tx,
+            open_gate(),
+            Arc::new(backfill::BackfillStatus::default()),
             cancel.clone(),
         ));
         let job = rx.recv().await.expect("a pending row is sent");
@@ -4752,6 +5206,530 @@ done"#,
             job.reply.is_closed(),
             "the worker will discard this job unrun"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_sends_no_row_on_battery_and_resumes_on_power() {
+        let (storage, row_id, _opus_path, _dir) = persist_segment_with_opus().await;
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &idle_live_ocr()),
+            Arc::new(backfill::BackfillStatus::default()),
+            cancel.clone(),
+        ));
+        let waited = tokio::time::timeout(backfill::PASS_INTERVAL, rx.recv()).await;
+        assert!(waited.is_err(), "no row is sent on battery");
+        assert_eq!(
+            attempts(&storage, row_id).await,
+            0,
+            "waiting adds no attempt"
+        );
+
+        power.store(true, std::sync::atomic::Ordering::Relaxed);
+        let job = tokio::time::timeout(
+            backfill::POWER_RECHECK + std::time::Duration::from_secs(1),
+            rx.recv(),
+        )
+        .await
+        .expect("the row is sent within one recheck of power returning")
+        .unwrap();
+        assert_eq!(job.row_id, row_id);
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the backfill loop")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_sends_no_row_while_live_ocr_is_busy() {
+        let (storage, row_id, _opus_path, _dir) = persist_segment_with_opus().await;
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // A new LiveOcr counts one job until `finish`.
+        let live = Arc::new(crate::pipeline::sinks::LiveOcr::new());
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &live),
+            Arc::new(backfill::BackfillStatus::default()),
+            cancel.clone(),
+        ));
+        let waited = tokio::time::timeout(backfill::PASS_INTERVAL, rx.recv()).await;
+        assert!(waited.is_err(), "no row is sent while live OCR is busy");
+
+        live.finish();
+        let job = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the row is sent once live OCR goes idle")
+            .unwrap();
+        assert_eq!(job.row_id, row_id);
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the backfill loop")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_rechecks_power_after_live_ocr_goes_idle() {
+        let (storage, row_id, _opus_path, _dir) = persist_segment_with_opus().await;
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let live = Arc::new(crate::pipeline::sinks::LiveOcr::new());
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &live),
+            Arc::new(backfill::BackfillStatus::default()),
+            cancel.clone(),
+        ));
+        wait_for_ocr_waiter(&live).await;
+        // The switch lands while the gate waits on live OCR.
+        power.store(false, std::sync::atomic::Ordering::Relaxed);
+        live.finish();
+        let waited = tokio::time::timeout(backfill::PASS_INTERVAL, rx.recv()).await;
+        assert!(waited.is_err(), "the final check stops the send on battery");
+
+        power.store(true, std::sync::atomic::Ordering::Relaxed);
+        let job = tokio::time::timeout(
+            backfill::POWER_RECHECK + std::time::Duration::from_secs(1),
+            rx.recv(),
+        )
+        .await
+        .expect("the row is sent once power returns")
+        .unwrap();
+        assert_eq!(job.row_id, row_id);
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the backfill loop")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_stops_on_cancel_while_waiting_for_live_ocr() {
+        let (storage, _row, _opus_path, _dir) = persist_segment_with_opus().await;
+        let live = Arc::new(crate::pipeline::sinks::LiveOcr::new());
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (tx, _rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &live),
+            Arc::new(backfill::BackfillStatus::default()),
+            cancel.clone(),
+        ));
+        wait_for_ocr_waiter(&live).await;
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the wait on live OCR")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_sends_no_second_row_after_a_switch_to_battery() {
+        let (storage, first, _opus_path, dir) = persist_segment_with_opus().await;
+        let second = insert_pending_row(&storage, &dir.path().join("second.opus")).await;
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &idle_live_ocr()),
+            Arc::new(backfill::BackfillStatus::default()),
+            cancel.clone(),
+        ));
+        let job = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the first row is sent on power")
+            .unwrap();
+        assert_eq!(job.row_id, first);
+
+        // The first row's reply comes back. The next one waits at the gate.
+        power.store(false, std::sync::atomic::Ordering::Relaxed);
+        job.reply
+            .send(crate::pipeline::sinks::BackfillOutcome::Transcribed)
+            .unwrap();
+        let waited = tokio::time::timeout(backfill::PASS_INTERVAL, rx.recv()).await;
+        assert!(waited.is_err(), "row {second} is not sent on battery");
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the backfill loop")
+            .unwrap();
+    }
+
+    /// Poll `status` until it reads `want`, under paused time. Fails after
+    /// 1,000 polls instead of hanging.
+    async fn wait_for_phase(status: &backfill::BackfillStatus, want: chronicle_ipc::BackfillState) {
+        for _ in 0..1_000 {
+            if status.get() == want {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("phase stayed {:?}, wanted {want:?}", status.get());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_status_follows_the_loop() {
+        use chronicle_ipc::BackfillState;
+        let (storage, _row, _opus_path, _dir) = persist_segment_with_opus().await;
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let live = Arc::new(crate::pipeline::sinks::LiveOcr::new());
+        let status = Arc::new(backfill::BackfillStatus::default());
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &live),
+            Arc::clone(&status),
+            cancel.clone(),
+        ));
+        wait_for_phase(&status, BackfillState::WaitingForPower).await;
+        power.store(true, std::sync::atomic::Ordering::Relaxed);
+        wait_for_phase(&status, BackfillState::WaitingForLiveOcr).await;
+        live.finish();
+        let job = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the row is sent once the gate opens")
+            .unwrap();
+        assert_eq!(status.get(), BackfillState::Working);
+
+        // A switch to battery during the reply wait leaves the phase as it is.
+        power.store(false, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(backfill::POWER_RECHECK * 2).await;
+        assert_eq!(status.get(), BackfillState::Working);
+
+        power.store(true, std::sync::atomic::Ordering::Relaxed);
+        job.reply
+            .send(crate::pipeline::sinks::BackfillOutcome::Transcribed)
+            .unwrap();
+        wait_for_phase(&status, BackfillState::Idle).await;
+        // A switch during the wait between passes leaves `Idle` until the next
+        // pass reaches the gate, up to PASS_INTERVAL later.
+        power.store(false, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(backfill::POWER_RECHECK).await;
+        assert_eq!(status.get(), BackfillState::Idle);
+        // The row is still pending, since the reply was faked, so the next pass
+        // reaches the gate.
+        tokio::time::sleep(backfill::PASS_INTERVAL).await;
+        wait_for_phase(&status, BackfillState::WaitingForPower).await;
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the backfill loop")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn transcribe_loop_starts_no_backfill_job_whose_rule_fails() {
+        use crate::pipeline::sinks::BackfillOutcome;
+        let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
+        let engine = ScriptedTranscriber::new(Script::Text("x"));
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        let (live_tx, live_rx) = mpsc::channel(1);
+        let (backfill_tx, backfill_rx) = mpsc::channel(1);
+        let loop_handle = tokio::spawn(transcribe_loop(
+            handle_with_scripted(&engine),
+            Arc::clone(&storage),
+            live_rx,
+            backfill_rx,
+            Arc::clone(&speed),
+            never_stop(),
+        ));
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        backfill_tx
+            .send(crate::pipeline::sinks::BackfillJob {
+                row_id,
+                audio_path: opus_path,
+                reply: reply_tx,
+                cancel: chronicle_ipc::CancellationToken::new(),
+                ready: Arc::new(|| false),
+            })
+            .await
+            .unwrap();
+        assert_eq!(bounded(reply_rx).await.unwrap(), BackfillOutcome::NotNow);
+        drop(live_tx);
+        bounded(loop_handle).await.unwrap();
+        assert_eq!(engine.calls(), 0, "nothing decoded");
+        assert_eq!(attempts(&storage, row_id).await, 0, "no attempt counted");
+        assert_eq!(speed.snapshot().segments_timed, 0);
+    }
+
+    #[tokio::test]
+    async fn run_backfill_starts_nothing_when_its_rule_fails() {
+        use crate::pipeline::sinks::BackfillOutcome;
+        let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
+        let engine = ScriptedTranscriber::new(Script::Text("x"));
+        let outcome = run_backfill(
+            &handle_with_scripted(&engine),
+            &storage,
+            &TranscribeLogs::default(),
+            &no_speed(),
+            StartChecks {
+                cancel: &chronicle_ipc::CancellationToken::new(),
+                ready: &|| false,
+            },
+            row_id,
+            opus_path,
+        )
+        .await;
+        assert_eq!(outcome, BackfillOutcome::NotNow);
+        assert_eq!(engine.calls(), 0, "nothing decoded");
+        assert_eq!(attempts(&storage, row_id).await, 0, "no attempt counted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_backfill_row_waits_while_live_ocr_is_busy() {
+        use chronicle_ipc::BackfillState;
+        // The backfill sends rows in id order, so its row comes first.
+        let (storage, backfill_row, opus_path, dir) = persist_segment_with_opus().await;
+        let live_path = dir.path().join("live.opus");
+        std::fs::copy(&opus_path, &live_path).unwrap();
+        // Pending too, so the pass also sends it once its live job has run. It
+        // then comes back Skipped.
+        let live_row = insert_pending_row(&storage, &live_path).await;
+
+        let live = idle_live_ocr();
+        let (ocr_tx, _ocr_rx) = mpsc::channel(1);
+        let ocr_sink = crate::pipeline::sinks::TokioOcrSink::new(ocr_tx, Arc::clone(&live));
+        let status = Arc::new(backfill::BackfillStatus::default());
+        let (backfill_tx, backfill_rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let backfill_task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("hello")),
+            Arc::clone(&storage),
+            backfill_tx,
+            backfill::BackfillGate::new(|| true, Arc::clone(&live)),
+            Arc::clone(&status),
+            cancel.clone(),
+        ));
+        wait_for_phase(&status, BackfillState::Working).await;
+        // A live OCR job arrives while the row waits for a worker.
+        assert!(matches!(
+            crate::pipeline::sinks::OcrSink::try_enqueue(
+                &ocr_sink,
+                crate::pipeline::sinks::OcrJob {
+                    row_id: 1,
+                    image_path: dir.path().join("frame.png"),
+                },
+            ),
+            crate::pipeline::sinks::OcrEnqueueResult::Enqueued
+        ));
+        assert!(!live.is_idle());
+
+        let (live_tx, live_rx) = mpsc::channel(1);
+        live_tx
+            .send(crate::pipeline::sinks::TranscriptionJob {
+                row_id: live_row,
+                audio_path: live_path,
+            })
+            .await
+            .unwrap();
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        let worker = tokio::spawn(transcribe_loop(
+            handle_with(base_engine("hello")),
+            Arc::clone(&storage),
+            live_rx,
+            backfill_rx,
+            Arc::clone(&speed),
+            never_stop(),
+        ));
+        wait_for_phase(&status, BackfillState::WaitingForLiveOcr).await;
+        assert_eq!(speed.snapshot().segments_timed, 1, "only the live job ran");
+        assert_eq!(attempts(&storage, backfill_row).await, 0);
+
+        live.finish();
+        tokio::time::timeout(backfill::POWER_RECHECK * 2, async {
+            while storage
+                .get_audio_segment(backfill_row)
+                .await
+                .unwrap()
+                .whisper_model
+                .is_none()
+            {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the row runs once live OCR is idle");
+        cancel.cancel();
+        bounded(backfill_task).await.unwrap();
+        drop(live_tx);
+        bounded(worker).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_backfill_row_waits_at_the_gate_after_a_switch_to_battery() {
+        use chronicle_ipc::BackfillState;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        // The backfill sends rows in id order, so its row comes first.
+        let (storage, backfill_row, opus_path, dir) = persist_segment_with_opus().await;
+        let live_path = dir.path().join("live.opus");
+        std::fs::copy(&opus_path, &live_path).unwrap();
+        // Pending too, so the pass also sends it once its live job has run. It
+        // then comes back Skipped.
+        let live_row = insert_pending_row(&storage, &live_path).await;
+
+        let power = Arc::new(AtomicBool::new(true));
+        let power_reads = Arc::new(AtomicUsize::new(0));
+        let gate = {
+            let power = Arc::clone(&power);
+            let reads = Arc::clone(&power_reads);
+            backfill::BackfillGate::new(
+                move || {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    power.load(Ordering::Relaxed)
+                },
+                idle_live_ocr(),
+            )
+        };
+        let status = Arc::new(backfill::BackfillStatus::default());
+        let (backfill_tx, backfill_rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let backfill_task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("hello")),
+            Arc::clone(&storage),
+            backfill_tx,
+            gate,
+            Arc::clone(&status),
+            cancel.clone(),
+        ));
+        // The gate is open, so the first row is sent. No worker takes it yet,
+        // which is how it waits behind live work.
+        wait_for_phase(&status, BackfillState::Working).await;
+        power.store(false, Ordering::Relaxed);
+
+        // A live job sits ahead of it, so the worker runs that first.
+        let (live_tx, live_rx) = mpsc::channel(1);
+        live_tx
+            .send(crate::pipeline::sinks::TranscriptionJob {
+                row_id: live_row,
+                audio_path: live_path,
+            })
+            .await
+            .unwrap();
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        let worker = tokio::spawn(transcribe_loop(
+            handle_with(base_engine("hello")),
+            Arc::clone(&storage),
+            live_rx,
+            backfill_rx,
+            Arc::clone(&speed),
+            never_stop(),
+        ));
+        wait_for_phase(&status, BackfillState::WaitingForPower).await;
+        let reads_before = power_reads.load(Ordering::Relaxed);
+        tokio::time::sleep(backfill::POWER_RECHECK * 5).await;
+        assert_eq!(status.get(), BackfillState::WaitingForPower);
+        assert!(
+            power_reads.load(Ordering::Relaxed) - reads_before <= 6,
+            "one power read per recheck, no spin"
+        );
+        assert_eq!(speed.snapshot().segments_timed, 1, "only the live job ran");
+        assert_eq!(attempts(&storage, backfill_row).await, 0);
+
+        power.store(true, Ordering::Relaxed);
+        tokio::time::timeout(backfill::POWER_RECHECK * 2, async {
+            while storage
+                .get_audio_segment(backfill_row)
+                .await
+                .unwrap()
+                .whisper_model
+                .is_none()
+            {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the row runs within a recheck of power returning");
+        cancel.cancel();
+        bounded(backfill_task).await.unwrap();
+        drop(live_tx);
+        bounded(worker).await.unwrap();
+    }
+
+    #[test]
+    fn backfill_status_round_trips_every_phase() {
+        use chronicle_ipc::BackfillState;
+        let status = backfill::BackfillStatus::default();
+        for phase in [
+            BackfillState::Idle,
+            BackfillState::Working,
+            BackfillState::WaitingForPower,
+            BackfillState::WaitingForLiveOcr,
+            BackfillState::NoModel,
+        ] {
+            status.set(phase);
+            assert_eq!(status.get(), phase);
+        }
+        status.set(BackfillState::Unknown);
+        assert_eq!(status.get(), BackfillState::Idle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_status_reads_idle_after_the_loop_stops() {
+        let (storage, _row, _opus_path, _dir) = persist_segment_with_opus().await;
+        let status = Arc::new(backfill::BackfillStatus::default());
+        // No transcribe_loop takes the job, so the send fails and the pass stops.
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("x")),
+            Arc::clone(&storage),
+            tx,
+            open_gate(),
+            Arc::clone(&status),
+            chronicle_ipc::CancellationToken::new(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("the loop ends when its send fails")
+            .unwrap();
+        assert_eq!(status.get(), chronicle_ipc::BackfillState::Idle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_status_reads_no_model_before_power() {
+        let (storage, _row, _opus_path, _dir) = persist_segment_with_opus().await;
+        let power = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let status = Arc::new(backfill::BackfillStatus::default());
+        let (tx, _rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let task = tokio::spawn(backfill::backfill_loop(
+            Arc::new(crate::provisioning::EngineHandle::new()),
+            Arc::clone(&storage),
+            tx,
+            gate_with_power(&power, &idle_live_ocr()),
+            Arc::clone(&status),
+            cancel.clone(),
+        ));
+        wait_for_phase(&status, chronicle_ipc::BackfillState::NoModel).await;
+        tokio::time::sleep(backfill::IDLE_POLL * 2).await;
+        assert_eq!(status.get(), chronicle_ipc::BackfillState::NoModel);
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("cancel ends the backfill loop")
+            .unwrap();
     }
 
     /// `audio_pipeline.stop()` flushes the session's final partial segments, so they
@@ -4787,6 +5765,7 @@ done"#,
             storage.clone(),
             rx,
             no_backfill(),
+            no_speed(),
             never_stop(),
         ));
         // `tokio::spawn` only queues the task, and a `send` into a channel with free
@@ -4859,7 +5838,7 @@ done"#,
         // that regression into a clean failure instead of a wedged test suite.
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            transcribe_loop(engine, storage.clone(), rx, no_backfill(), stop),
+            transcribe_loop(engine, storage.clone(), rx, no_backfill(), no_speed(), stop),
         )
         .await
         .expect("loop ignored stop_after_current");
@@ -4915,7 +5894,7 @@ done"#,
         // the empty path and this times out.
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            transcribe_loop(engine, storage.clone(), rx, no_backfill(), stop),
+            transcribe_loop(engine, storage.clone(), rx, no_backfill(), no_speed(), stop),
         )
         .await
         .expect("empty transcript must not bypass stop_after_current");

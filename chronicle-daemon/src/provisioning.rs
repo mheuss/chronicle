@@ -76,6 +76,8 @@ impl TranscriptionStatusCell {
             download_bytes: downloading.then(|| self.download_bytes.load(Ordering::Relaxed)),
             download_total_bytes: (downloading && total > 0).then_some(total),
             models: models_report(base_dir),
+            backlog: None,
+            speed: None,
         }
     }
 
