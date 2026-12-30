@@ -619,6 +619,30 @@ struct CodableTests {
         #expect(resp.data.transcription == nil, "old daemon → nil, no crash")
     }
 
+    @Test("StatusData decodes a transcription block with backlog and speed")
+    func statusDataIgnoresBacklogAndSpeed() throws {
+        // A newer daemon adds these keys (CHR-73). This UI declares neither.
+        // Synthesized Codable has to skip them and keep the block.
+        let json = """
+        {"type":"status","ok":true,"data":{"uptime_secs":5,"version":"0.1.0",
+         "transcription":{"state":"ready","variant":"base",
+         "loaded_variant":"base","error":null,
+         "download_bytes":null,"download_total_bytes":null,
+         "models":[{"variant":"base","downloaded":true,"size_bytes":148000000}],
+         "backlog":{"segments":12,"audio_ms":360000,"backfill":"waiting_for_power"},
+         "speed":{"segments_timed":4,"decode_whisper_ms_total":6000,
+                  "decode_whisper_ms_max":2000,"audio_ms_total":120000,
+                  "percent_of_audio":5}}}}
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let resp = try decoder.decode(StatusResponse.self, from: Data(json.utf8))
+        let t = try #require(resp.data.transcription)
+        #expect(t.state == .ready)
+        #expect(t.loadedVariant == "base")
+        #expect(t.models.count == 1)
+    }
+
     @Test("Old UI schema ignores the transcription block")
     func oldUISchemaIgnoresTranscriptionBlock() throws {
         // NFR-7, reverse direction: an old UI must ignore a new daemon's extra

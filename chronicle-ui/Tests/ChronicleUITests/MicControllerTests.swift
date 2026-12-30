@@ -367,7 +367,7 @@ struct MicControllerTests {
         let daemon = FakeMicDaemon()
         daemon.replies = [SetMicEnabledResponse(type: "set_mic_enabled", ok: false, state: .off, pending: true)]
         daemon.statuses = [statusWithMic(.off)]
-        let mic = controller(daemon, pollLimit: 10)
+        let mic = controller(daemon, pollLimit: 50)
         let confirmed = await mic.setEnabled(true)
         #expect(!confirmed)
         #expect(mic.mark == .unconfirmed)

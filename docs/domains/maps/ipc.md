@@ -1,6 +1,6 @@
 # Domain: IPC
 
-**Status:** Decided 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21
+**Status:** Decided 2026-09-18, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21, revised 2026-12-30
 **Owns:** The daemon–UI wire — the request and response vocabulary, the value types carried on it, the socket transport at both ends, the dispatch that turns a request into a response and gathers what it reports, and the rules that keep the two sides talking across a version gap. It also owns finding the data folder both sides use. It owns the MCP helper and its times too. The helper is an assistant's side of `assist.sock`.
 **Code:** `chronicle-daemon/crates/ipc/src/lib.rs`, `chronicle-daemon/crates/ipc/src/retention.rs`, `chronicle-daemon/crates/ipc/src/server.rs`, `chronicle-daemon/crates/ipc/src/assist.rs`, `chronicle-daemon/crates/ipc/src/data_root.rs`, `chronicle-daemon/crates/mcp/src/lib.rs`, `chronicle-daemon/crates/mcp/src/main.rs`, `chronicle-daemon/crates/mcp/src/time.rs`, `chronicle-daemon/crates/mcp/src/client.rs`, `chronicle-daemon/crates/mcp/src/errors.rs`, `chronicle-daemon/crates/mcp/src/fake.rs`, `chronicle-daemon/crates/mcp/src/render.rs`, `chronicle-daemon/crates/mcp/src/tools.rs`, `chronicle-daemon/src/ipc_handler.rs`, `chronicle-daemon/src/media_presence.rs`, `chronicle-daemon/src/peer_auth.rs`, `chronicle-daemon/src/assist/mod.rs`, `chronicle-daemon/src/assist/token.rs`, `chronicle-daemon/src/assist/clock.rs`, `chronicle-daemon/src/assist/registry.rs`, `chronicle-daemon/src/assist/protocol.rs`, `chronicle-daemon/src/assist/socket.rs`, `chronicle-daemon/src/assist/layer.rs`, `chronicle-daemon/src/assist/reads.rs`, `chronicle-daemon/src/assist/stub.rs`, `chronicle-ui/Sources/ChronicleUI/DaemonConnection.swift`, `chronicle-ui/Sources/ChronicleUI/ConnectionSession.swift`, `chronicle-ui/Sources/ChronicleUI/DataRoot.swift`, `chronicle-ui/Sources/ChronicleUI/AssistantWire.swift`
 
@@ -81,6 +81,7 @@
 
 - storage — `chronicle-daemon/src/ipc_handler.rs` — `Storage`
 - pipeline — `chronicle-daemon/src/ipc_handler.rs` — `PipelineCounters`
+- pipeline — `chronicle-daemon/src/ipc_handler.rs` — `BackfillStatus`
 - transcription — `chronicle-daemon/src/ipc_handler.rs` — `TranscriptionStatusCell`
 - capture — `chronicle-daemon/src/ipc_handler.rs` — `EngineState`
 - audio — `chronicle-daemon/src/ipc_handler.rs` — `MicToggleOutcome`
@@ -90,6 +91,8 @@
 ## Depended On By
 
 - pipeline — `chronicle-daemon/src/main.rs` — `IpcServer`
+- pipeline — the backfill phase and the speed record use the wire types — `chronicle-daemon/src/pipeline/backfill.rs` — `BackfillState`
+- pipeline — `chronicle-daemon/src/pipeline/counters.rs` — `TranscriptionSpeed`
 - capture — `chronicle-daemon/src/mic_gate.rs` — `map_outcome`
 - capture — `chronicle-daemon/src/permission_gate.rs` — `MicState`
 - capture — through this crate's re-export of `tokio_util`'s type at `crates/ipc/src/lib.rs:960`, not the wire — `chronicle-daemon/src/permission_monitor.rs` — `CancellationToken`

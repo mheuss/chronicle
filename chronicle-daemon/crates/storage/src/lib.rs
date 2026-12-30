@@ -45,12 +45,14 @@ pub use assist_reader::{
 pub use assistants::{
     AssistPruneStats, AssistantRow, CommitOutcome, NewReadLogEntry, ReadLogEntry,
 };
+pub use audio::MAX_TRANSCRIBE_ATTEMPTS;
 pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
 pub use models::{
     APP_GROUP_ID, AudioSegment, AudioSegmentMetadata, CleanupOutcome, CleanupStats, DataRootError,
-    PendingOcr, PendingTranscription, RetentionChange, Screenshot, ScreenshotMetadata,
-    SearchFilter, SearchResult, SearchSource, StorageConfig, StorageStatus, data_root,
+    PendingAudio, PendingOcr, PendingTranscription, RetentionChange, Screenshot,
+    ScreenshotMetadata, SearchFilter, SearchResult, SearchSource, StorageConfig, StorageStatus,
+    data_root,
 };
 pub use playback_cache::{PreparedPlayback, PreparedRange, RangeFile};
 /// Largest accepted `retention_days`. Exposed so a caller can validate or
@@ -603,6 +605,17 @@ impl Storage {
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
             audio::needs_transcription(&conn, id, &audio_path, max_attempts)
+        })
+        .await?
+    }
+
+    /// The audio still owed a transcription attempt, under
+    /// [`MAX_TRANSCRIBE_ATTEMPTS`]. `status` does not include it.
+    pub async fn transcription_backlog(&self) -> Result<PendingAudio> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            audio::pending_backlog(&conn, MAX_TRANSCRIBE_ATTEMPTS)
         })
         .await?
     }
@@ -2307,6 +2320,39 @@ mod tests {
 
         let value = storage.get_config("nonexistent_key").await.unwrap();
         assert_eq!(value, None);
+    }
+
+    #[tokio::test]
+    async fn transcription_backlog_counts_an_untranscribed_segment() {
+        let dir = tempdir().unwrap();
+        let config = StorageConfig {
+            base_dir: dir.path().to_path_buf(),
+            pool_size: 2,
+        };
+        let storage = Storage::open(config).await.unwrap();
+        assert_eq!(
+            storage.transcription_backlog().await.unwrap(),
+            PendingAudio::default()
+        );
+        storage
+            .insert_audio_segment(AudioSegmentMetadata {
+                start_timestamp: 1_000,
+                end_timestamp: 31_000,
+                source: "mic".into(),
+                audio_path: "/data/audio.opus".into(),
+                transcript: None,
+                whisper_model: None,
+                language: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.transcription_backlog().await.unwrap(),
+            PendingAudio {
+                segments: 1,
+                audio_ms: 30_000
+            }
+        );
     }
 
     #[tokio::test]

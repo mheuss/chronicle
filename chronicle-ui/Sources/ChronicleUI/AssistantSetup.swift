@@ -25,7 +25,7 @@ final class AssistantSetup: Identifiable {
     private(set) var failure: AssistantFailure?
     private(set) var copyFailed = false
     private(set) var socketPathTooLong = false
-    private(set) var addedName = ""
+    private var redactedAddedName = RedactedText("")
     private(set) var handover: TokenHandover?
     /// True while an abandon is cleaning up: waiting for the late add reply, a running write,
     /// or the remove. A quit that cuts off a write skips the clean-up.
@@ -42,6 +42,8 @@ final class AssistantSetup: Identifiable {
     /// True when a write was running or was cut off while the app quit, so the client may hold the entry.
     @ObservationIgnored private var writeUnknown = false
 
+    /// Kept out of dump and Mirror.
+    var addedName: String { redactedAddedName.value }
     var isOpen: Bool { stage != .done && stage != .abandoned }
     var handedOver: Bool { handover?.handedOver ?? false }
 
@@ -84,7 +86,7 @@ final class AssistantSetup: Identifiable {
         case .added(let handover, let tooLong):
             self.handover = handover
             socketPathTooLong = tooLong
-            addedName = name
+            redactedAddedName = RedactedText(name)
             stage = .handingOver
         case .failed(let f):
             // An unreadable reply may hide an add that landed.

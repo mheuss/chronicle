@@ -1,6 +1,6 @@
 # Domain: power
 
-**Status:** Decided 2026-09-16, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21, revised 2026-11-29, revised 2026-12-24
+**Status:** Decided 2026-09-16, revised 2026-09-21, revised 2026-10-05, revised 2026-11-21, revised 2026-11-29, revised 2026-12-24, revised 2026-12-30
 **Owns:** Hearing the operating system report sleep, wake, a screen lock or an unlock, and saying so in one word. Also reading whether the Mac is on external power.
 **Code:** `chronicle-daemon/src/power.rs`, `chronicle-daemon/src/session_lock.rs`
 
@@ -10,6 +10,7 @@
 - inside: the two-word vocabulary the rest of the daemon reacts to — `chronicle-daemon/src/power.rs` — `PowerEvent`
 - inside: reading whether the Mac is on external power — `chronicle-daemon/src/power.rs` — `on_external_power`
 - outside: deciding what waits for external power — `chronicle-daemon/src/pipeline/ocr_backfill.rs` — `external_power`
+- outside: deciding what waits for external power — `chronicle-daemon/src/pipeline/backfill.rs` — `BackfillGate`
 - inside: reading the screen lock state loginwindow publishes through notify(3) — `chronicle-daemon/src/session_lock.rs` — `read`
 - inside: turning loginwindow's lock and unlock posts into a readable descriptor — `chronicle-daemon/src/session_lock.rs` — `SessionLockWatcher`
 - outside: deciding what a sleep event means for recording — `chronicle-daemon/src/capture_supervisor.rs` — `mark_system_asleep`
@@ -33,6 +34,7 @@
 
 - pipeline — `chronicle-daemon/src/main.rs` — `spawn_power_observer`
 - pipeline — `chronicle-daemon/src/pipeline/ocr_backfill.rs` — `on_external_power`
+- pipeline — `chronicle-daemon/src/main.rs` — `on_external_power`
 - capture — `chronicle-daemon/src/capture_supervisor.rs` — `LockReading`
 - ipc — `chronicle-daemon/src/assist/protocol.rs` — `LockReading`
 - pipeline — `chronicle-daemon/src/main.rs` — `SessionLockWatcher`

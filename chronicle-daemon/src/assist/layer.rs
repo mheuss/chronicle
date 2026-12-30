@@ -9,7 +9,7 @@ use chronicle_ipc::{LogLimiter, SearchFilter};
 use chronicle_storage::assistants::{CommitOutcome, NewReadLogEntry};
 use chronicle_storage::{
     AssistError, AssistItem, AssistOutput, AssistScope, AssistSearch, AssistSource, AssistText,
-    Storage, StorageError,
+    MAX_TRANSCRIBE_ATTEMPTS, Storage, StorageError,
 };
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -17,7 +17,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use super::protocol::{LockProbe, warn_limited};
 use super::registry::{DAILY_TOKENS, Entry, Limits, MIN_TOKENS_LEFT, Registry};
 use crate::ipc_handler::CAPTURE_INTERVAL_MS;
-use crate::pipeline::backfill::MAX_TRANSCRIBE_ATTEMPTS;
 use crate::session_lock::LockReading;
 
 pub use chronicle_ipc::assist::REPLY_TOKENS;
