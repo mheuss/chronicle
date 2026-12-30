@@ -3697,9 +3697,16 @@ done"#,
         delete_audio_row(&storage, row_id);
         release.send(()).unwrap();
         drop(tx);
-        loop_handle.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), loop_handle)
+            .await
+            .expect("the loop ends once the live channel closes")
+            .unwrap();
         assert!(
-            storage.get_audio_segment(row_id).await.is_err(),
+            storage
+                .get_audio_segment_opt(row_id)
+                .await
+                .unwrap()
+                .is_none(),
             "the row is gone, so the write had nothing to update"
         );
         assert_eq!(speed.snapshot().segments_timed, 1);
@@ -3751,13 +3758,18 @@ done"#,
         drop(tx);
         transcribe_loop(
             handle_with(base_engine("x")),
-            storage.clone(),
+            Arc::clone(&storage),
             rx,
             no_backfill(),
             Arc::clone(&speed),
             never_stop(),
         )
         .await;
+        assert_eq!(
+            attempts(&storage, row_id).await,
+            1,
+            "the job reached process_job"
+        );
         assert_eq!(speed.snapshot().segments_timed, 0);
     }
 
