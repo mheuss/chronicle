@@ -2,7 +2,7 @@
 //!
 //! A snapshot from before the daemon's matching was settled. Its `owners`
 //! maps a process to its outermost `.app` only. The daemon now matches any
-//! `.app` on the path (`exclusion::app_bundles`).
+//! bundle on the path (`exclusion::bundle_dirs`).
 //!
 //! Runs only in the test VM. Each subcommand prints one JSON line per result.
 //!

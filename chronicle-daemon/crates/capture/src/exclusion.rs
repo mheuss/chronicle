@@ -18,7 +18,7 @@ pub struct ProcessId {
 /// The app a process belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BundleOf {
-    /// The process runs outside any `.app`, so it is never excluded.
+    /// The process runs outside any bundle, so it is never excluded.
     NoApp,
     LookupFailed,
     /// The id of every bundle on the path, outermost first. The
@@ -42,7 +42,8 @@ impl BundleOf {
         }
     }
 
-    /// The process's own bundle id: the innermost one read.
+    /// The innermost bundle id read, which is the process's own unless that
+    /// read failed.
     fn own_id(&self) -> Option<&str> {
         match self {
             BundleOf::App(ids) => ids.last().map(String::as_str),
