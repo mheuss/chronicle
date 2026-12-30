@@ -21,7 +21,8 @@ pub struct CaptureDropCounters {
     pub closed: AtomicU64,
     /// Dropped by the exclusion gate.
     pub excluded: AtomicU64,
-    /// The frame's stream already had its gate queue slots full.
+    /// The gate queue refused the frame: its stream's slots were full, or the
+    /// queue was full or closed.
     pub gate_queue_full: AtomicU64,
 }
 
@@ -47,9 +48,9 @@ impl CaptureDropCounters {
 
 /// Record one discarded frame.
 ///
-/// Takes the error rather than a pre-classified cause so the callback carries
-/// no logic at all: every step from `TrySendError` to counter field sits
-/// inside something a test can call without a real `CMSampleBuffer`.
+/// Takes the error rather than a pre-classified cause so the gate thread's path
+/// carries no untested logic: every step from `TrySendError` to counter field
+/// sits inside something a test can call without a real `CMSampleBuffer`.
 pub(crate) fn count_frame_drop<T>(
     counters: &CaptureDropCounters,
     err: &tokio::sync::mpsc::error::TrySendError<T>,

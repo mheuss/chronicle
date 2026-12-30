@@ -369,7 +369,7 @@ pub(crate) fn verdict(
 /// three times spike S2's p95 delay of 16.3 ms.
 pub const CHECK_BUDGET: Duration = Duration::from_millis(49);
 
-/// How often the checker reads the windows while a hold is active.
+/// How often the checker reads the windows while `set_holding` is on.
 const RECHECK: Duration = Duration::from_secs(2);
 
 /// The on-screen window owners at one moment, each with its app.
@@ -506,6 +506,9 @@ impl ExclusionState {
         let result = match host_ns {
             None => {
                 let mut inner = self.lock();
+                if !inner.book.has_stream(stream) {
+                    return Verdict::Retired;
+                }
                 let v = Verdict::Drop {
                     kind: HoldKind::CheckSlow,
                     bundle_id: None,
@@ -563,8 +566,9 @@ impl ExclusionState {
         self.refresh_notified.load(Ordering::Relaxed)
     }
 
-    /// While a hold is active, the checker reads the windows every 2 s even
-    /// when no frame asks. Setting a hold starts the checker.
+    /// While this is on, the checker reads the windows every 2 s even when no
+    /// frame asks. Turning it on starts the checker. The gate's own hold does
+    /// not turn it on.
     #[cfg_attr(not(test), expect(dead_code, reason = "no caller outside tests yet"))]
     pub(crate) fn set_holding(self: &Arc<Self>, holding: bool) {
         self.check_lock().holding = holding;
@@ -1928,6 +1932,15 @@ mod tests {
         let (state, sys) = checking(0);
         *sys.owners.lock().unwrap() = vec![12];
         assert_eq!(state.check_frame(7, 1, host_now()), Verdict::Retired);
+        assert_eq!(state.refresh_notifies(), 0);
+    }
+
+    #[test]
+    fn a_retired_stream_frame_without_a_host_time_sets_no_hold() {
+        let (state, _sys, s) = gated(0);
+        state.retire_all(&[s]);
+        assert_eq!(state.check_frame(s, 1, None), Verdict::Retired);
+        assert!(state.hold().is_none());
         assert_eq!(state.refresh_notifies(), 0);
     }
 }

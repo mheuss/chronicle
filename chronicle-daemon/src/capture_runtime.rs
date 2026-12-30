@@ -21,8 +21,8 @@
 //!   Dropping the engine before awaiting is load-bearing: `engine.stop()`
 //!   alone does NOT close the frame channel, because the engine keeps a
 //!   `Sender` clone alive in `_sender` until the engine itself drops.
-//!   A poisoned engine stop aborts the join instead, because a surviving
-//!   stream can keep the channel open.
+//!   A poisoned engine stop aborts the join instead, as a safeguard for a
+//!   store loop that never sees the channel close.
 //! - `drop` without `stop`: aborts the JoinHandle via `JoinHandle::abort`
 //!   for best-effort cleanup. The engine's own `Drop` impl tears down
 //!   SCStreams. Final state is not guaranteed clean — prefer `stop().await`.
@@ -128,8 +128,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureRuntime<'a, M> {
     /// for up to `STOP_JOIN_LIMIT`, then detach it if it is still running.
     ///
     /// After a poisoned stop (`engine_poisoned`) the loop is aborted
-    /// instead: a surviving stream can keep its handler's frame sender alive,
-    /// so the channel may never close. `on_poisoned` runs before that join,
+    /// instead, as a safeguard for a loop that never sees the channel close.
+    /// `on_poisoned` runs before that join,
     /// because abort cannot stop a task that is blocked without yielding.
     pub async fn stop(mut self, on_poisoned: impl FnOnce()) -> Result<()> {
         let store_handle = self
