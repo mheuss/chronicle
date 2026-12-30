@@ -571,7 +571,8 @@ impl BackfillState {
     }
 }
 
-/// Opus decode plus whisper time per segment, since the daemon started.
+/// Opus decode plus whisper time since the daemon started: totals, the
+/// longest job and the audio length.
 /// The time is wall clock at utility QoS. It includes time spent waiting
 /// for a CPU.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

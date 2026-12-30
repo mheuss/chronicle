@@ -30,7 +30,8 @@ pub struct PipelineCounters {
     /// apart from a real fault within one lifetime; compare across restarts.
     /// It counts serve events, not distinct rows. See CHR-34.
     pub media_absent: AtomicU64,
-    /// Decode plus whisper time, summed over transcribed segments (CHR-73).
+    /// Decode plus whisper time over transcribed segments: totals and the
+    /// longest one (CHR-73).
     pub transcribe_speed: Arc<TranscribeSpeed>,
     pub logs: crate::pipeline::PipelineLogs,
 }
@@ -69,7 +70,8 @@ pub struct CountersSnapshot {
     pub media_absent: u64,
 }
 
-/// Decode plus whisper time, summed since the daemon started.
+/// Decode plus whisper time since the daemon started: totals and the longest
+/// job.
 #[derive(Default)]
 pub struct TranscribeSpeed {
     segments_timed: AtomicU64,
