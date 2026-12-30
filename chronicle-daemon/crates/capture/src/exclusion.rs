@@ -63,14 +63,15 @@ impl BundleCache {
                     .map_or(BundleOf::LookupFailed, BundleOf::App),
             },
         };
-        // A pid reused between the two reads would pin this process's bundle
-        // to the old identity.
+        if bundle == BundleOf::LookupFailed {
+            return (Some(id), bundle);
+        }
+        // A pid reused between the two reads would cache the new process's
+        // bundle under the old identity.
         if sys.process_identity(pid) != Some(id) {
             return (Some(id), BundleOf::LookupFailed);
         }
-        if bundle != BundleOf::LookupFailed {
-            self.by_process.insert(id, bundle.clone());
-        }
+        self.by_process.insert(id, bundle.clone());
         (Some(id), bundle)
     }
 
@@ -172,7 +173,9 @@ mod tests {
 
     #[test]
     fn bundle_cache_forgets_a_reused_pid() {
-        let sys = fake(7, &[100, 200], &[Some("com.foo")]);
+        // The first lookup and its recheck both see 100, so the answer is
+        // cached under that identity before the pid is reused.
+        let sys = fake(7, &[100, 100, 200], &[Some("com.foo")]);
         let mut cache = BundleCache::default();
         let (first, _) = cache.lookup(&sys, 7);
         let (second, bundle) = cache.lookup(&sys, 7);

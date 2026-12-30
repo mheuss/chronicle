@@ -14,7 +14,7 @@ use core_graphics::window::{
 
 use crate::exclusion::{ProcessId, SystemWindows};
 
-/// Reads windows and processes from CoreGraphics, libproc and CFBundle.
+/// Reads windows and processes from CoreGraphics, sysctl, libproc and CFBundle.
 pub struct MacWindows;
 
 impl SystemWindows for MacWindows {
