@@ -361,6 +361,7 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     exclusion_schedule: ExclusionSchedule,
     hold_log: crate::limited_log::LimitedLog,
     hold_end_log: crate::limited_log::LimitedLog,
+    hold_dropped_log: crate::limited_log::LimitedLog,
 }
 
 impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
@@ -421,6 +422,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             exclusion_schedule: ExclusionSchedule::default(),
             hold_log: crate::limited_log::LimitedLog::new(module_path!()),
             hold_end_log: crate::limited_log::LimitedLog::new(module_path!()),
+            hold_dropped_log: crate::limited_log::LimitedLog::new(module_path!()),
         }
     }
 
@@ -684,7 +686,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     fn log_holds(&self) {
         let (entries, dropped) = self.exclusion.take_hold_log();
         if dropped > 0 {
-            self.hold_log
+            self.hold_dropped_log
                 .failed(log::Level::Info, format_args!("hold log dropped {dropped}"));
         }
         for entry in entries {
@@ -3225,6 +3227,7 @@ mod tests {
         // A refresh that never ran changes nothing.
         supervisor.apply_refresh_result(Ok(None), now);
         assert_eq!(supervisor.exclusion.last_refresh_settled(), Some(true));
+        assert_eq!(supervisor.next_exclusion_refresh(), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

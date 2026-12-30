@@ -655,13 +655,11 @@ impl ExclusionState {
     ) -> Verdict {
         {
             let mut inner = self.lock();
-            if inner.settings_unreadable {
-                if !inner.book.has_stream(stream) {
-                    return Verdict::Retired;
-                }
-                return self
-                    .unreadable_drop(&mut inner, stream, display_id)
-                    .unwrap_or(Verdict::Retired);
+            if inner.settings_unreadable && !inner.book.has_stream(stream) {
+                return Verdict::Retired;
+            }
+            if let Some(v) = self.unreadable_drop(&mut inner, stream, display_id) {
+                return v;
             }
             if inner.excluded.is_empty() {
                 if inner.book.has_stream(stream) {
@@ -3131,7 +3129,9 @@ mod tests {
             state.plan_refresh(&BTreeSet::from([ident(10)]), Instant::now())[0].clone();
         state.finish_update(stream, generation, None, host_now());
         state.after_refresh(true);
-        assert_ne!(kind(&state), Some(HoldKind::NotListed));
+        // The 20 ms recheck may clear the hold first. Either way it isn't
+        // relabelled.
+        assert!(matches!(kind(&state), Some(HoldKind::Launching) | None));
     }
 
     #[test]
