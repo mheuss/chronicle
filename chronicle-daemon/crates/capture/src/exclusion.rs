@@ -679,7 +679,8 @@ impl ExclusionState {
     /// a refresh. A frame of a stream no longer in the book is dropped with
     /// neither. The next accepted frame clears the hold, and every held
     /// display's release carries `at`, so the frame lies inside the span that
-    /// opens. A drop's own display starts its hold at `at` too.
+    /// opens. A drop starts the hold at `at` on every display that hasn't
+    /// had one.
     pub fn check_frame_at(
         self: &Arc<Self>,
         stream: StreamId,
@@ -1015,8 +1016,9 @@ impl ExclusionState {
                 inner.held_displays.entry(display_id)
             {
                 e.insert(since);
-                // The gate judges frames in queue order, so every picture a
-                // display already sent was stamped before a drop's `at`.
+                // The gate judges frames in queue order, so a picture a
+                // display already sent was stamped no later than `at`, up to
+                // the gap between a frame's stamp and its enqueue.
                 self.send(run, display_id, true, at);
             }
         }

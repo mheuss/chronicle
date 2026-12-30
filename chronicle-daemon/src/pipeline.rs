@@ -5039,8 +5039,6 @@ done"#,
         let meta = without_excluded(front(Some(42)), |_| false);
         assert_eq!(meta.app_name.as_deref(), Some("Zephyrly"));
         assert_eq!(meta.window_title.as_deref(), Some("draft"));
-        let meta = without_excluded(front(None), |_| false);
-        assert!(has_no_app_fields(&meta), "no pid to judge fails closed");
     }
 
     #[test]
@@ -5068,5 +5066,11 @@ done"#,
             (kept.timestamp, kept.resolution.as_deref()),
             (1_700_000_000_000, Some("10x10"))
         );
+    }
+
+    #[test]
+    fn no_front_pid_stores_no_app_fields() {
+        let meta = without_excluded(front(None), |_| false);
+        assert!(has_no_app_fields(&meta));
     }
 }
