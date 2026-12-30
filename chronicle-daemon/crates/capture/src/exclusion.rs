@@ -42,14 +42,9 @@ impl BundleOf {
     }
 }
 
-/// The outermost `.app` bundle in an executable path, so a helper app maps to
-/// the app that contains it. The match ignores case, as the file system does.
-pub fn outermost_app(path: &str) -> Option<&str> {
-    app_bundles(path).into_iter().next()
-}
-
-/// Every `.app` bundle in an executable path, outermost first, so a nested app
-/// can match its own id as well as its outer app's.
+/// Every `.app` bundle in an executable path, outermost first, so a helper
+/// matches its outer app's id and a nested app its own. The match ignores
+/// case, as the file system does.
 pub fn app_bundles(path: &str) -> Vec<&str> {
     let lower = path.to_ascii_lowercase();
     lower
@@ -1522,47 +1517,47 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn outermost_app_of_a_main_binary() {
+    fn app_bundles_of_a_main_binary() {
         assert_eq!(
-            outermost_app("/Applications/Foo.app/Contents/MacOS/Foo"),
-            Some("/Applications/Foo.app")
+            app_bundles("/Applications/Foo.app/Contents/MacOS/Foo"),
+            vec!["/Applications/Foo.app"]
         );
     }
 
     #[test]
-    fn outermost_app_of_a_helper() {
+    fn a_helper_lists_its_outer_app_first() {
         assert_eq!(
-            outermost_app(
+            app_bundles(
                 "/Applications/Foo.app/Contents/Frameworks/Foo Helper.app/Contents/MacOS/Foo Helper"
-            ),
-            Some("/Applications/Foo.app")
+            )[0],
+            "/Applications/Foo.app"
         );
     }
 
     #[test]
-    fn outermost_app_ignores_case() {
+    fn app_bundles_ignore_case() {
         assert_eq!(
-            outermost_app("/Applications/Foo.APP/Contents/MacOS/Foo"),
-            Some("/Applications/Foo.APP")
+            app_bundles("/Applications/Foo.APP/Contents/MacOS/Foo"),
+            vec!["/Applications/Foo.APP"]
         );
     }
 
     #[test]
-    fn outermost_app_takes_the_first_dot_app() {
+    fn app_bundles_start_at_the_first_dot_app() {
         assert_eq!(
-            outermost_app("/Users/me/web.app/build/Foo.app/Contents/MacOS/Foo"),
-            Some("/Users/me/web.app")
+            app_bundles("/Users/me/web.app/build/Foo.app/Contents/MacOS/Foo")[0],
+            "/Users/me/web.app"
         );
     }
 
     #[test]
-    fn outermost_app_of_a_tool_is_none() {
-        assert_eq!(outermost_app("/usr/bin/say"), None);
+    fn app_bundles_of_a_tool_is_empty() {
+        assert!(app_bundles("/usr/bin/say").is_empty());
     }
 
     #[test]
-    fn outermost_app_ignores_a_dot_app_inside_a_name() {
-        assert_eq!(outermost_app("/opt/x.application/bin/y"), None);
+    fn app_bundles_ignore_a_dot_app_inside_a_name() {
+        assert!(app_bundles("/opt/x.application/bin/y").is_empty());
     }
 
     /// Answers from queues, so a test can change an answer between calls.

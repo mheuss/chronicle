@@ -175,7 +175,7 @@ mod tests {
             .executable_path(std::process::id() as i32)
             .expect("this process has a path");
         assert!(path.starts_with('/'), "{path}");
-        assert_eq!(crate::exclusion::outermost_app(&path), None, "{path}");
+        assert!(crate::exclusion::app_bundles(&path).is_empty(), "{path}");
     }
 
     #[test]
