@@ -2557,8 +2557,9 @@ done"#,
         outcome
     }
 
-    /// A running `transcribe_loop` and `backfill_loop`, wired as `run` wires them
-    /// apart from a smaller live channel.
+    /// A running `transcribe_loop` and `backfill_loop`, wired as `run` wires them,
+    /// apart from a smaller live channel, an always-open gate and a speed record
+    /// of its own.
     struct Worker {
         live_tx: mpsc::Sender<crate::pipeline::sinks::TranscriptionJob>,
         cancel: chronicle_ipc::CancellationToken,
