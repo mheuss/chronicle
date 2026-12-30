@@ -28,9 +28,9 @@ pub const POWER_RECHECK: Duration = Duration::from_secs(60);
 const BATCH: u32 = 32;
 
 /// What the backfill waits for before it sends each row (CHR-73): external
-/// power and an idle live OCR, the same rule as the OCR backfill. It reads
-/// neither the screen lock nor the capture pause. On external power the
-/// backfill runs even while the screen is locked or capture is paused.
+/// power and an idle live OCR, the same rule as the OCR backfill. On external
+/// power, the backfill runs even while the screen is locked or capture is
+/// paused.
 pub struct BackfillGate {
     on_external_power: Box<dyn Fn() -> bool + Send + Sync>,
     live: Arc<LiveOcr>,

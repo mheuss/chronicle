@@ -454,8 +454,8 @@ async fn process_job(
 
     match result {
         Ok(Ok((transcript, samples))) => {
-            // 16 samples per ms at 16 kHz mono. Timed before the write
-            // (CHR-73).
+            // 16 samples per ms at 16 kHz mono. Timed before the write, so a
+            // job whose write fails still counts (CHR-73).
             speed.record(took, u64::try_from(samples / 16).unwrap_or(u64::MAX));
             logs.engine
                 .recovered(format_args!("transcription works again"));
@@ -2488,7 +2488,6 @@ done"#,
         backfill::BackfillGate::new(|| true, Arc::new(live))
     }
 
-    /// A gate whose power source the test flips.
     fn gate_with_power(
         power: &Arc<std::sync::atomic::AtomicBool>,
         live: &Arc<crate::pipeline::sinks::LiveOcr>,

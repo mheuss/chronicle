@@ -610,8 +610,7 @@ impl Storage {
     }
 
     /// The audio still owed a transcription attempt, under
-    /// [`MAX_TRANSCRIBE_ATTEMPTS`]. `status` does not include it. A caller reads
-    /// it on its own.
+    /// [`MAX_TRANSCRIBE_ATTEMPTS`]. `status` does not include it.
     pub async fn transcription_backlog(&self) -> Result<PendingAudio> {
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || {

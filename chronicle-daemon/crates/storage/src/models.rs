@@ -139,7 +139,6 @@ pub struct PendingTranscription {
 /// `pending_transcriptions` uses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PendingAudio {
-    /// Rows still pending.
     pub segments: u64,
     /// Their total length in ms. A row that ends before it starts counts as 0.
     pub audio_ms: u64,

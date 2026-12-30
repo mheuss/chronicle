@@ -30,8 +30,6 @@ pub struct PipelineCounters {
     /// apart from a real fault within one lifetime; compare across restarts.
     /// It counts serve events, not distinct rows. See CHR-34.
     pub media_absent: AtomicU64,
-    /// Decode plus whisper time over transcribed segments: totals and the
-    /// longest one (CHR-73).
     pub transcribe_speed: Arc<TranscribeSpeed>,
     pub logs: crate::pipeline::PipelineLogs,
 }
