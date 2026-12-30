@@ -407,6 +407,57 @@ mod tests {
     }
 
     #[test]
+    fn pin_start_opens_every_display_in_start_order() {
+        let mut rig = Rig::started(&[3, 1]);
+        assert_eq!(rig.take(), [(1, 3, 0, 0, None), (2, 1, 0, 0, None)]);
+    }
+
+    #[test]
+    fn pin_stop_closes_every_display_with_the_reason() {
+        let mut rig = Rig::started(&[3, 1]);
+        rig.tick(&[3, 1]);
+        rig.pass(3);
+        rig.take();
+        rig.stop(EndReason::Quit);
+        let quit = Some(EndReason::Quit);
+        assert_eq!(rig.take(), [(1, 3, 0, 8, quit), (2, 1, 0, 8, quit)]);
+    }
+
+    #[test]
+    fn pin_clock_change_splits_every_display_at_the_last_check() {
+        let mut rig = Rig::started(&[3, 1]);
+        for _ in 0..7 {
+            rig.tick(&[3, 1]);
+        }
+        rig.take();
+        rig.now.wall_ms += 3_600_000;
+        rig.tick(&[3, 1]);
+        let at = 40 + 3_600;
+        let changed = Some(EndReason::ClockChanged);
+        assert_eq!(
+            rig.take(),
+            [
+                (1, 3, 0, 35, changed),
+                (2, 1, 0, 35, changed),
+                (3, 3, at - 5, at, None),
+                (4, 1, at - 5, at, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn pin_quiet_display_ends_where_it_last_moved() {
+        let mut rig = Rig::started(&[3, 1]);
+        rig.tick(&[3, 1]);
+        rig.tick(&[3]);
+        rig.pass(3);
+        rig.take();
+        rig.stop(EndReason::Paused);
+        let paused = Some(EndReason::Paused);
+        assert_eq!(rig.take(), [(1, 3, 0, 13, paused), (2, 1, 0, 5, paused)]);
+    }
+
+    #[test]
     fn spans_grow_every_thirty_seconds_in_one_send() {
         let mut rig = Rig::started(&[1, 2]);
         rig.take();
