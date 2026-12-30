@@ -336,6 +336,25 @@ mod tests {
     }
 
     #[test]
+    fn an_exclusion_hold_that_drops_every_frame_is_not_a_stall() {
+        // The gate drops every frame during a hold, so frames_captured stays
+        // still. Buffers still arrive, and they are what the watch reads.
+        let p = probe(EngineState::Running, &[(1, 0)]);
+        let t0 = Instant::now();
+        let mut watch = StallWatch::new(T);
+        watch.reset(t0, buffer_counts(&p));
+        for k in 1..=10u32 {
+            p.display_buffers[0].count.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(
+                decide_stall(&p, &mut watch, 7, t0 + H * k),
+                StallCheck::Quiet
+            );
+        }
+        assert_eq!(p.frames_captured.load(Ordering::Relaxed), 0);
+        assert_eq!(p.snapshot().state, EngineState::Running);
+    }
+
+    #[test]
     fn an_engine_that_left_running_loses_the_stall() {
         for start in [
             EngineState::Failed,
