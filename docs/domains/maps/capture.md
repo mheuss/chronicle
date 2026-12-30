@@ -7,7 +7,7 @@
 ## Boundary
 
 - inside: the ScreenCaptureKit stream and its frame callback — `chronicle-daemon/crates/capture/src/engine.rs` — `CaptureEngine`
-- inside: the excluded app list and each stream's filter coverage — `chronicle-daemon/crates/capture/src/exclusion.rs` — `ExclusionState`
+- inside: deciding whether a frame may show an excluded app — `chronicle-daemon/crates/capture/src/exclusion.rs` — `ExclusionState`
 - inside: encoding a captured frame to HEIF — `chronicle-daemon/crates/capture/src/encoder.rs` — `encode_heif`
 - inside: the foreground-app metadata attached to a frame — `chronicle-daemon/crates/capture/src/metadata.rs` — `get_frontmost_app`
 - inside: binding an engine's lifetime to the task that consumes its frames — `chronicle-daemon/src/capture_runtime.rs` — `CaptureRuntime`

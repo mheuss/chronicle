@@ -1,32 +1,124 @@
-//! Frame handler bridging ScreenCaptureKit callbacks to an mpsc channel.
+//! Frame handler bridging ScreenCaptureKit callbacks to the exclusion gate.
 //!
 //! `CaptureOutputHandler` is an Objective-C class (defined via `define_class!`)
 //! that conforms to the `SCStreamOutput` protocol. Each callback extracts frame
-//! metadata, wraps the raw sample buffer into a `CapturedFrame`, and sends it
-//! over a bounded channel via `try_send` to avoid blocking the SCK callback
-//! thread.
+//! metadata, wraps the raw sample buffer into a `CapturedFrame`, and queues it
+//! for the gate thread with `try_send`, so the SCK callback thread never
+//! blocks. The gate thread forwards safe frames to the frame channel.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, Message, define_class};
-use objc2_core_media::CMSampleBuffer;
+use objc2_core_media::{CMClock, CMSampleBuffer, CMSyncConvertTime, CMTimeFlags};
 use objc2_screen_capture_kit::{SCStream, SCStreamOutput, SCStreamOutputType};
-use tokio::sync::mpsc;
 
-use crate::drops::send_frame;
+use crate::exclusion::{HostNs, StreamId, host_ns};
 use crate::pixel_buffer;
 use crate::{CapturedFrame, SendableSampleBuffer};
 
+/// Frames one stream may have waiting for the gate (design section 1.5).
+pub(crate) const GATE_SLOTS_PER_STREAM: usize = 2;
+
+/// One frame waiting for the gate. It holds its stream's slot until the gate
+/// forwards or drops it.
+pub(crate) struct GateItem<T> {
+    pub frame: T,
+    pub stream_id: StreamId,
+    pub display_id: u32,
+    /// `None` when the frame's time couldn't be put on the host clock.
+    pub host_ns: Option<HostNs>,
+    pub slot: Arc<AtomicUsize>,
+}
+
+impl<T> GateItem<T> {
+    pub(crate) fn release(&self) {
+        self.slot.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// One stream's way into the gate queue, with its slot count.
+pub(crate) struct GateSender<T> {
+    tx: SyncSender<GateItem<T>>,
+    stream_id: StreamId,
+    display_id: u32,
+    slot: Arc<AtomicUsize>,
+}
+
+impl<T> GateSender<T> {
+    pub(crate) fn new(tx: SyncSender<GateItem<T>>, stream_id: StreamId, display_id: u32) -> Self {
+        Self {
+            tx,
+            stream_id,
+            display_id,
+            slot: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.slot.load(Ordering::Acquire)
+    }
+}
+
+/// Queue one frame for the gate, never blocking. A frame whose stream already
+/// has its slots taken, or that the queue refuses, is dropped and counted.
+pub(crate) fn queue_frame<T>(
+    gate: &GateSender<T>,
+    frame: T,
+    host_ns: Option<HostNs>,
+    dropped: &AtomicU64,
+    drops: &crate::CaptureDropCounters,
+) -> bool {
+    let refuse = || {
+        dropped.fetch_add(1, Ordering::Relaxed);
+        drops.gate_queue_full.fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    if gate.slot.fetch_add(1, Ordering::AcqRel) >= GATE_SLOTS_PER_STREAM {
+        gate.slot.fetch_sub(1, Ordering::AcqRel);
+        return refuse();
+    }
+    let item = GateItem {
+        frame,
+        stream_id: gate.stream_id,
+        display_id: gate.display_id,
+        host_ns,
+        slot: Arc::clone(&gate.slot),
+    };
+    match gate.tx.try_send(item) {
+        Ok(()) => true,
+        Err(TrySendError::Full(item) | TrySendError::Disconnected(item)) => {
+            item.release();
+            refuse()
+        }
+    }
+}
+
+/// The frame's presentation time on the host clock. SCK stamps frames on the
+/// stream's synchronization clock, which spike S2 found is the host clock, but
+/// the conversion holds either way.
+fn frame_host_ns(stream: &SCStream, sample_buffer: &CMSampleBuffer) -> Option<HostNs> {
+    // SAFETY: both objects are live for this callback, and the clock getters
+    // return retained objects or null.
+    unsafe {
+        let pts = sample_buffer.presentation_time_stamp();
+        let clock = stream.synchronizationClock()?;
+        let host = CMClock::host_time_clock();
+        let t = CMSyncConvertTime(pts, &clock, &host);
+        host_ns(t.flags.contains(CMTimeFlags::Valid), t.value, t.timescale)
+    }
+}
+
 /// Ivars for the `CaptureOutputHandler` ObjC class.
 pub(crate) struct CaptureOutputHandlerIvars {
-    sender: mpsc::Sender<CapturedFrame>,
+    gate: GateSender<CapturedFrame>,
     display_id: u32,
     scale_factor: f64,
-    frames_captured: Arc<AtomicU64>,
     frames_dropped: Arc<AtomicU64>,
     /// Every screen buffer for this display, imageless ones included. The
     /// engine hands it out on its probe's `display_buffers`.
@@ -53,7 +145,7 @@ define_class!(
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
         unsafe fn stream_did_output_sample_buffer_of_type(
             &self,
-            _stream: &SCStream,
+            stream: &SCStream,
             sample_buffer: &CMSampleBuffer,
             r#type: SCStreamOutputType,
         ) {
@@ -93,19 +185,13 @@ define_class!(
                 scale_factor: ivars.scale_factor,
             };
 
-            // Two counters by design: `frames_dropped` stays per-engine because
-            // CaptureStats reports it over IPC, while `drop_counters` is shared
-            // across engine rebuilds so the reporter's totals stay monotonic.
-            // No logger here — pipeline.md flags this delivery thread as
+            // No logger here: pipeline.md flags this delivery thread as
             // latency-sensitive, and the drop reporter logs off-thread instead.
-            //
-            // The accounting lives in `send_frame` so a test can drive it with
-            // a real channel; this body is a call precisely so there is nothing
-            // here for a test to be unable to reach.
-            send_frame(
-                &ivars.sender,
+            // The queueing lives in `queue_frame` so a test can drive it.
+            queue_frame(
+                &ivars.gate,
                 frame,
-                &ivars.frames_captured,
+                frame_host_ns(stream, sample_buffer),
                 &ivars.frames_dropped,
                 &ivars.drop_counters,
             );
@@ -116,28 +202,26 @@ define_class!(
 impl CaptureOutputHandler {
     /// Create a new handler for a specific display.
     ///
-    /// * `sender`          -- bounded channel sender for delivering frames
+    /// * `gate`            -- this stream's way into the exclusion gate queue
     /// * `display_id`      -- macOS CGDirectDisplayID
     /// * `scale_factor`    -- retina scale (1.0 or 2.0)
-    /// * `frames_captured` -- shared counter incremented on each successful send
-    /// * `frames_dropped`  -- shared counter incremented when the channel is full
+    /// * `frames_dropped`  -- shared counter incremented when the gate queue
+    ///   refuses a frame
     /// * `drop_counters`   -- process-lifetime counters read by the daemon's
     ///   drop reporter, which does all the logging for these drops
     /// * `buffers`         -- per-display count of every screen buffer
     pub(crate) fn new(
-        sender: mpsc::Sender<CapturedFrame>,
+        gate: GateSender<CapturedFrame>,
         display_id: u32,
         scale_factor: f64,
-        frames_captured: Arc<AtomicU64>,
         frames_dropped: Arc<AtomicU64>,
         drop_counters: Arc<crate::CaptureDropCounters>,
         buffers: Arc<AtomicU64>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(CaptureOutputHandlerIvars {
-            sender,
+            gate,
             display_id,
             scale_factor,
-            frames_captured,
             frames_dropped,
             buffers,
             drop_counters,
@@ -155,18 +239,16 @@ impl CaptureOutputHandler {
     /// — `Arc::clone` to `Arc::new` — used to pass the entire suite.
     pub(crate) fn for_display(
         config: &crate::CaptureConfig<'_>,
-        sender: mpsc::Sender<CapturedFrame>,
+        gate: GateSender<CapturedFrame>,
         display_id: u32,
         scale_factor: f64,
-        frames_captured: Arc<AtomicU64>,
         frames_dropped: Arc<AtomicU64>,
         buffers: Arc<AtomicU64>,
     ) -> Retained<Self> {
         Self::new(
-            sender,
+            gate,
             display_id,
             scale_factor,
-            frames_captured,
             frames_dropped,
             Arc::clone(&config.drop_counters),
             buffers,
@@ -187,15 +269,14 @@ mod tests {
     fn handler_class_registers_with_runtime() {
         // Verifies that the ObjC class created by define_class! is valid
         // and can be instantiated.
-        let (tx, _rx) = mpsc::channel(4);
-        let frames_captured = Arc::new(AtomicU64::new(0));
+        let (tx, _rx) = std::sync::mpsc::sync_channel(4);
+        let tx = GateSender::new(tx, 1, 1);
         let frames_dropped = Arc::new(AtomicU64::new(0));
 
         let handler = CaptureOutputHandler::new(
             tx,
             1,   // display_id
             2.0, // scale_factor
-            frames_captured,
             frames_dropped,
             Arc::new(crate::CaptureDropCounters::default()),
             Arc::new(AtomicU64::new(0)),
@@ -209,13 +290,13 @@ mod tests {
     fn handler_writes_into_the_counters_it_was_given() {
         // A handler wired to its own fresh set compiles cleanly and counts
         // where the reporter never looks — assert it shares the caller's.
-        let (tx, _rx) = mpsc::channel(4);
+        let (tx, _rx) = std::sync::mpsc::sync_channel(4);
+        let tx = GateSender::new(tx, 1, 1);
         let drops = Arc::new(crate::CaptureDropCounters::default());
         let handler = CaptureOutputHandler::new(
             tx,
             42,
             2.0,
-            Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&drops),
             Arc::new(AtomicU64::new(0)),
@@ -228,14 +309,14 @@ mod tests {
     fn for_display_takes_the_counters_from_the_config() {
         // Covers the hop that engine.rs used to own, where a fresh set
         // instead of a clone passed the whole workspace suite.
-        let (tx, _rx) = mpsc::channel(4);
+        let (tx, _rx) = std::sync::mpsc::sync_channel(4);
+        let tx = GateSender::new(tx, 1, 1);
         let config = crate::CaptureConfig::default();
         let handler = CaptureOutputHandler::for_display(
             &config,
             tx,
             7,
             1.0,
-            Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
         );
@@ -251,14 +332,14 @@ mod tests {
         // The mutation this pins: `new` storing a fresh counter instead of
         // the one passed in. The handler would then count where the engine
         // probe never looks.
-        let (tx, _rx) = mpsc::channel(4);
+        let (tx, _rx) = std::sync::mpsc::sync_channel(4);
+        let tx = GateSender::new(tx, 1, 1);
         let buffers = Arc::new(AtomicU64::new(0));
         let handler = CaptureOutputHandler::for_display(
             &crate::CaptureConfig::default(),
             tx,
             7,
             1.0,
-            Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
             Arc::clone(&buffers),
         );
@@ -267,15 +348,14 @@ mod tests {
 
     #[test]
     fn handler_ivars_are_accessible() {
-        let (tx, _rx) = mpsc::channel(4);
-        let frames_captured = Arc::new(AtomicU64::new(0));
+        let (tx, _rx) = std::sync::mpsc::sync_channel(4);
+        let tx = GateSender::new(tx, 1, 1);
         let frames_dropped = Arc::new(AtomicU64::new(0));
 
         let handler = CaptureOutputHandler::new(
             tx,
             42,
             2.0,
-            Arc::clone(&frames_captured),
             Arc::clone(&frames_dropped),
             Arc::new(crate::CaptureDropCounters::default()),
             Arc::new(AtomicU64::new(0)),
@@ -284,5 +364,32 @@ mod tests {
         let ivars = handler.ivars();
         assert_eq!(ivars.display_id, 42);
         assert!((ivars.scale_factor - 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn queue_frame_only_queues_and_counts() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let gate = GateSender::new(tx, 7, 3);
+        let drops = crate::CaptureDropCounters::default();
+        let dropped = AtomicU64::new(0);
+        assert!(queue_frame(&gate, 1u8, Some(42), &dropped, &drops));
+        assert!(queue_frame(&gate, 2u8, None, &dropped, &drops));
+        assert!(!queue_frame(&gate, 3u8, Some(43), &dropped, &drops));
+        assert_eq!(drops.snapshot().gate_queue_full, 1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(drops.snapshot().full, 0);
+        let first = rx.try_recv().unwrap();
+        assert_eq!(
+            (
+                first.frame,
+                first.stream_id,
+                first.display_id,
+                first.host_ns
+            ),
+            (1, 7, 3, Some(42))
+        );
+        let second = rx.try_recv().unwrap();
+        assert_eq!((second.frame, second.host_ns), (2, None));
+        assert!(rx.try_recv().is_err());
     }
 }

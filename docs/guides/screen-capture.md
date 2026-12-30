@@ -8,21 +8,30 @@ SCK threading details.
 ## How frames flow
 
 ```
-SCK callback thread          FrameHandler           mpsc channel           daemon
-     |                            |                      |                   |
-     |-- did_output_sample_buffer |                      |                   |
-     |                            |-- try_send(frame) -->|                   |
-     |                            |                      |-- recv() -------->|
+SCK callback thread   CaptureOutputHandler   gate queue   gate thread       mpsc channel   daemon
+     |                        |                   |             |                  |          |
+     |-- stream:didOutput.. ->|                   |             |                  |          |
+     |                        |-- try_send ------>|             |                  |          |
+     |                        |                   |-- recv ---->|                  |          |
+     |                        |                   |             |-- try_send ----->|          |
+     |                        |                   |             |                  |-- recv ->|
 ```
 
-1. ScreenCaptureKit fires `did_output_sample_buffer` on its own thread,
-   once per frame interval per display.
-2. `FrameHandler` wraps the raw `CMSampleBuffer` into a `CapturedFrame`
-   with metadata (display ID, dimensions, scale factor, timestamp).
-3. The handler calls `try_send` on a bounded `mpsc::Sender`. This never
-   blocks the SCK thread. If the channel is full, the frame is dropped and
-   the drop counter increments.
-4. The daemon reads frames from the `mpsc::Receiver` at its own pace.
+1. ScreenCaptureKit calls the handler on its own thread, once per frame
+   interval per display.
+2. `CaptureOutputHandler` wraps the raw `CMSampleBuffer` into a
+   `CapturedFrame` with metadata (display ID, dimensions, scale factor,
+   timestamp). It also puts the frame's presentation time on the host clock.
+3. The handler calls `try_send` on the gate queue. This never blocks the SCK
+   thread. Each stream may have 2 frames waiting. A frame past that is dropped
+   and counted as `gate_queue_full`.
+4. The gate thread checks each frame against the user's excluded apps. While
+   the list is empty, every frame passes. A frame that could show an excluded
+   app is dropped and counted as `excluded`.
+5. The gate thread calls `try_send` on the bounded frame channel with each
+   frame that passed. If the channel is full, the frame is dropped and the
+   drop counter increments.
+6. The daemon reads frames from the `mpsc::Receiver` at its own pace.
 
 ## Module structure
 
@@ -81,7 +90,7 @@ version. If the library isn't found, check what's available under
 The frame channel is bounded. The default buffer size is 32 frames (set in
 `CaptureConfig::default()`). When the consumer can't keep up:
 
-1. `FrameHandler::try_send` returns `TrySendError::Full`.
+1. The gate thread's `try_send` returns `TrySendError::Full`.
 2. The frame is silently discarded. No retry, no blocking.
 3. The `frames_dropped` atomic counter increments — that one is per-engine and
    is what `CaptureStats` reports over IPC.

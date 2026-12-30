@@ -249,9 +249,12 @@ impl CoverageBook {
     }
 
     /// Every stream id the book holds.
-    #[cfg(test)]
     pub(crate) fn stream_ids(&self) -> Vec<StreamId> {
         self.streams.keys().copied().collect()
+    }
+
+    pub(crate) fn has_stream(&self, s: StreamId) -> bool {
+        self.streams.contains_key(&s)
     }
 }
 
@@ -263,7 +266,7 @@ pub(crate) fn host_now() -> Option<HostNs> {
     host_ns(t.flags.contains(CMTimeFlags::Valid), t.value, t.timescale)
 }
 
-fn host_ns(valid: bool, value: i64, timescale: i32) -> Option<HostNs> {
+pub(crate) fn host_ns(valid: bool, value: i64, timescale: i32) -> Option<HostNs> {
     if !valid || timescale <= 0 || value < 0 {
         return None;
     }
@@ -281,6 +284,85 @@ pub struct Targets {
 struct Inner {
     excluded: BTreeSet<String>,
     book: CoverageBook,
+    hold: Option<Hold>,
+}
+
+/// Why capture is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldKind {
+    Launching,
+    NotListed,
+    FilterFailed,
+    CheckSlow,
+    LookupFailed,
+    SettingsUnreadable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hold {
+    pub kind: HoldKind,
+    pub bundle_id: Option<String>,
+    /// Unix time in milliseconds when the hold began.
+    pub since_ms: i64,
+}
+
+/// What the gate does with one frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Safe,
+    Drop {
+        kind: HoldKind,
+        bundle_id: Option<String>,
+    },
+    /// The frame's stream is no longer in the book. It is dropped with no hold
+    /// and no refresh.
+    Retired,
+}
+
+/// Decides one frame (design section 1.5). It is safe when `snapshot` was read
+/// after `frame_at` and every on-screen window owned by a listed app, or by a
+/// process whose lookup failed, is covered on every stream at or before
+/// `frame_at`. An empty book covers nothing.
+pub(crate) fn verdict(
+    frame_at: HostNs,
+    snapshot: Option<&Snapshot>,
+    excluded: &BTreeSet<String>,
+    book: &CoverageBook,
+) -> Verdict {
+    let check_slow = Verdict::Drop {
+        kind: HoldKind::CheckSlow,
+        bundle_id: None,
+    };
+    let Some(owners) = snapshot
+        .filter(|s| s.read_at > frame_at)
+        .and_then(|s| s.owners.as_ref())
+    else {
+        return check_slow;
+    };
+    let streams = book.stream_ids();
+    for (id, bundle) in owners {
+        let failure = match bundle {
+            BundleOf::LookupFailed => Verdict::Drop {
+                kind: HoldKind::LookupFailed,
+                bundle_id: None,
+            },
+            BundleOf::App(b) if excluded.contains(b) => Verdict::Drop {
+                kind: HoldKind::Launching,
+                bundle_id: Some(b.clone()),
+            },
+            _ => continue,
+        };
+        let covered = id.is_some_and(|p| {
+            !streams.is_empty()
+                && streams
+                    .iter()
+                    .all(|s| book.covered_from(*s, p).is_some_and(|t| t <= frame_at))
+        });
+        if !covered {
+            return failure;
+        }
+    }
+    Verdict::Safe
 }
 
 /// How long a frame waits for its window snapshot: the larger of 20 ms and
@@ -319,7 +401,7 @@ impl CheckState {
 }
 
 /// The excluded list, every stream's filter coverage, and the checker that
-/// reads window snapshots. The engine and the daemon share it.
+/// reads window snapshots. The engine, the gate and the daemon share it.
 ///
 /// Its two locks, `inner` and `check`, are never held together. Call
 /// `snapshot_after` with neither held.
@@ -337,6 +419,13 @@ pub struct ExclusionState {
     /// snapshot at once, without waiting out the budget.
     checker_failed: AtomicBool,
     recheck: Duration,
+    /// Set by a dropped frame until the refresh takes it, so repeated drops
+    /// notify `refresh_wanted` once.
+    refresh_requested: AtomicBool,
+    /// Wakes whoever runs the exclusion refresh.
+    pub refresh_wanted: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    refresh_notified: AtomicU64,
 }
 
 impl ExclusionState {
@@ -345,6 +434,7 @@ impl ExclusionState {
             inner: Mutex::new(Inner {
                 excluded: BTreeSet::new(),
                 book: CoverageBook::default(),
+                hold: None,
             }),
             sys,
             next_stream: AtomicU64::new(1),
@@ -354,6 +444,10 @@ impl ExclusionState {
             checker: Once::new(),
             checker_failed: AtomicBool::new(false),
             recheck: RECHECK,
+            refresh_requested: AtomicBool::new(false),
+            refresh_wanted: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            refresh_notified: AtomicU64::new(0),
         }
     }
 
@@ -363,7 +457,7 @@ impl ExclusionState {
 
     /// A snapshot read after host time `t`, or `None` when none arrives within
     /// `CHECK_BUDGET`. Also `None`, without asking the checker, while the list
-    /// is empty. No check is needed then.
+    /// is empty: the gate forwards frames without a check then.
     pub fn snapshot_after(self: &Arc<Self>, t: HostNs) -> Option<Arc<Snapshot>> {
         if self.lock().excluded.is_empty() {
             return None;
@@ -389,6 +483,84 @@ impl ExclusionState {
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
+    }
+
+    /// Decides one frame from stream `stream`, taken at host time `host_ns`.
+    /// While the list is empty every frame passes, with no snapshot. A drop
+    /// sets the hold and requests a refresh. A frame of a stream no longer in
+    /// the book is dropped with neither. The next accepted frame clears the
+    /// hold.
+    pub fn check_frame(
+        self: &Arc<Self>,
+        stream: StreamId,
+        _display_id: u32,
+        host_ns: Option<HostNs>,
+    ) -> Verdict {
+        {
+            let mut inner = self.lock();
+            if inner.excluded.is_empty() {
+                inner.hold = None;
+                return Verdict::Safe;
+            }
+        }
+        let result = match host_ns {
+            None => {
+                let mut inner = self.lock();
+                let v = Verdict::Drop {
+                    kind: HoldKind::CheckSlow,
+                    bundle_id: None,
+                };
+                Self::note(&mut inner, &v);
+                v
+            }
+            Some(t) => {
+                let snapshot = self.snapshot_after(t);
+                let mut inner = self.lock();
+                if !inner.book.has_stream(stream) {
+                    return Verdict::Retired;
+                }
+                let v = verdict(t, snapshot.as_deref(), &inner.excluded, &inner.book);
+                Self::note(&mut inner, &v);
+                v
+            }
+        };
+        if matches!(result, Verdict::Drop { .. })
+            && !self.refresh_requested.swap(true, Ordering::AcqRel)
+        {
+            #[cfg(test)]
+            self.refresh_notified.fetch_add(1, Ordering::Relaxed);
+            self.refresh_wanted.notify_one();
+        }
+        result
+    }
+
+    fn note(inner: &mut Inner, v: &Verdict) {
+        match v {
+            Verdict::Safe => inner.hold = None,
+            Verdict::Drop { kind, bundle_id } if inner.hold.is_none() => {
+                inner.hold = Some(Hold {
+                    kind: *kind,
+                    bundle_id: bundle_id.clone(),
+                    since_ms: unix_ms(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// True once after a drop asked for a refresh. Clears the request, so the
+    /// next drop notifies again.
+    pub fn take_refresh_request(&self) -> bool {
+        self.refresh_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn hold(&self) -> Option<Hold> {
+        self.lock().hold.clone()
+    }
+
+    #[cfg(test)]
+    fn refresh_notifies(&self) -> u64 {
+        self.refresh_notified.load(Ordering::Relaxed)
     }
 
     /// While a hold is active, the checker reads the windows every 2 s even
@@ -480,6 +652,12 @@ impl ExclusionState {
     fn stream_ids(&self) -> Vec<StreamId> {
         self.lock().book.stream_ids()
     }
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// The checker thread. It keeps only a `Weak` between loop passes. Once every
@@ -680,6 +858,7 @@ mod tests {
         owners: Mutex<Vec<i32>>,
         read_delay_ms: AtomicU64,
         owners_fail: std::sync::atomic::AtomicBool,
+        bundle_delay_ms: AtomicU64,
         reads: AtomicUsize,
         read_called_at: Mutex<Vec<HostNs>>,
     }
@@ -714,6 +893,9 @@ mod tests {
             self.paths.lock().unwrap().get(&pid).cloned()
         }
         fn bundle_id(&self, app_path: &str) -> Option<String> {
+            std::thread::sleep(Duration::from_millis(
+                self.bundle_delay_ms.load(Ordering::SeqCst),
+            ));
             let mut bundles = self.bundles.lock().unwrap();
             let queue = bundles.get_mut(app_path)?;
             if queue.len() > 1 {
@@ -1498,5 +1680,254 @@ mod tests {
         assert!(state.snapshot_after(ahead).is_none());
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(sys.reads.load(Ordering::SeqCst), 1);
+    }
+
+    fn foo() -> (Option<ProcessId>, BundleOf) {
+        (Some(ident(10)), BundleOf::App("com.foo".into()))
+    }
+
+    fn bar() -> (Option<ProcessId>, BundleOf) {
+        (Some(ident(12)), BundleOf::App("com.bar".into()))
+    }
+
+    fn snap(read_at: HostNs, owners: Vec<(Option<ProcessId>, BundleOf)>) -> Snapshot {
+        Snapshot {
+            read_at,
+            owners: Some(owners),
+        }
+    }
+
+    fn listed() -> BTreeSet<String> {
+        BTreeSet::from(["com.foo".to_string()])
+    }
+
+    fn launching() -> Verdict {
+        Verdict::Drop {
+            kind: HoldKind::Launching,
+            bundle_id: Some("com.foo".into()),
+        }
+    }
+
+    fn check_slow() -> Verdict {
+        Verdict::Drop {
+            kind: HoldKind::CheckSlow,
+            bundle_id: None,
+        }
+    }
+
+    /// One stream that covers Foo from `SETTLE` after a completion at 1 s.
+    fn book_covering_foo_after_completion() -> CoverageBook {
+        let mut book = CoverageBook::default();
+        book.add_stream(1, 1, BTreeSet::new(), 0);
+        book.set_target(1, BTreeSet::from([ident(10)]));
+        let (generation, _) = book.submit(1, Instant::now()).unwrap();
+        book.complete(1, generation, 1_000_000_000);
+        book
+    }
+
+    const MS: HostNs = 1_000_000;
+
+    #[test]
+    fn a_frame_with_no_excluded_window_is_safe() {
+        let mut book = CoverageBook::default();
+        book.add_stream(1, 1, BTreeSet::new(), 0);
+        let s = snap(10 * MS, vec![bar(), (Some(ident(13)), BundleOf::NoApp)]);
+        assert_eq!(verdict(5 * MS, Some(&s), &listed(), &book), Verdict::Safe);
+    }
+
+    #[test]
+    fn a_frame_99_ms_after_completion_is_dropped() {
+        let book = book_covering_foo_after_completion();
+        let frame = 1_000 * MS + 99 * MS;
+        let s = snap(frame + 1, vec![foo()]);
+        assert_eq!(verdict(frame, Some(&s), &listed(), &book), launching());
+    }
+
+    #[test]
+    fn a_frame_100_ms_after_completion_passes() {
+        let book = book_covering_foo_after_completion();
+        let frame = 1_000 * MS + SETTLE;
+        let s = snap(frame + 1, vec![foo()]);
+        assert_eq!(verdict(frame, Some(&s), &listed(), &book), Verdict::Safe);
+    }
+
+    #[test]
+    fn a_frame_stamped_before_completion_is_dropped() {
+        let book = book_covering_foo_after_completion();
+        let frame = 900 * MS;
+        let s = snap(frame + 1, vec![foo()]);
+        assert_eq!(verdict(frame, Some(&s), &listed(), &book), launching());
+    }
+
+    #[test]
+    fn a_superseded_completion_never_passes_a_frame() {
+        let mut book = CoverageBook::default();
+        book.add_stream(1, 1, BTreeSet::new(), 0);
+        book.set_target(1, BTreeSet::from([ident(10)]));
+        let (old, _) = book.submit(1, Instant::now()).unwrap();
+        book.fail(1, old);
+        book.submit(1, Instant::now()).unwrap();
+        book.complete(1, old, 1_000 * MS);
+        let frame = 2_000 * MS;
+        let s = snap(frame + 1, vec![foo()]);
+        assert_eq!(verdict(frame, Some(&s), &listed(), &book), launching());
+    }
+
+    #[test]
+    fn an_uncovered_excluded_window_drops_the_frame() {
+        let mut book = CoverageBook::default();
+        book.add_stream(1, 1, BTreeSet::new(), 0);
+        let s = snap(10 * MS, vec![bar(), foo()]);
+        assert_eq!(verdict(5 * MS, Some(&s), &listed(), &book), launching());
+    }
+
+    #[test]
+    fn a_window_covered_after_the_frame_drops_it() {
+        let mut book = CoverageBook::default();
+        book.add_stream(1, 1, BTreeSet::from([ident(10)]), 50 * MS);
+        let s = snap(60 * MS, vec![foo()]);
+        assert_eq!(verdict(40 * MS, Some(&s), &listed(), &book), launching());
+        assert_eq!(verdict(50 * MS, Some(&s), &listed(), &book), Verdict::Safe);
+    }
+
+    #[test]
+    fn a_window_covered_on_one_stream_only_drops_every_display() {
+        let mut book = CoverageBook::default();
+        book.add_stream(1, 1, BTreeSet::from([ident(10)]), 0);
+        book.add_stream(2, 2, BTreeSet::new(), 0);
+        let s = snap(10 * MS, vec![foo()]);
+        assert_eq!(verdict(5 * MS, Some(&s), &listed(), &book), launching());
+    }
+
+    #[test]
+    fn a_lookup_failed_owner_drops_the_frame() {
+        let mut book = CoverageBook::default();
+        book.add_stream(1, 1, BTreeSet::new(), 0);
+        let failed = Verdict::Drop {
+            kind: HoldKind::LookupFailed,
+            bundle_id: None,
+        };
+        for owner in [
+            (Some(ident(30)), BundleOf::LookupFailed),
+            (None, BundleOf::LookupFailed),
+        ] {
+            let s = snap(10 * MS, vec![owner]);
+            assert_eq!(verdict(5 * MS, Some(&s), &listed(), &book), failed);
+        }
+    }
+
+    #[test]
+    fn an_excluded_window_with_no_streams_drops_the_frame() {
+        let book = CoverageBook::default();
+        let s = snap(10 * MS, vec![foo()]);
+        assert_eq!(verdict(5 * MS, Some(&s), &listed(), &book), launching());
+    }
+
+    #[test]
+    fn no_snapshot_drops_the_frame_as_check_slow() {
+        let book = CoverageBook::default();
+        assert_eq!(verdict(5 * MS, None, &listed(), &book), check_slow());
+    }
+
+    #[test]
+    fn a_snapshot_read_before_the_frame_drops_it_as_check_slow() {
+        let mut book = CoverageBook::default();
+        book.add_stream(1, 1, BTreeSet::new(), 0);
+        let s = snap(5 * MS, vec![bar()]);
+        assert_eq!(verdict(5 * MS, Some(&s), &listed(), &book), check_slow());
+    }
+
+    #[test]
+    fn a_failed_window_read_drops_the_frame() {
+        let book = CoverageBook::default();
+        let s = Snapshot {
+            read_at: 10 * MS,
+            owners: None,
+        };
+        assert_eq!(verdict(5 * MS, Some(&s), &listed(), &book), check_slow());
+    }
+
+    /// A checking state whose one stream covers nothing, from a time before
+    /// any frame the test stamps.
+    fn gated(delay_ms: u64) -> (Arc<ExclusionState>, Arc<FakeSys>, StreamId) {
+        let (state, sys) = checking(delay_ms);
+        let mut run = StartRun::new(&state);
+        let s = run.register();
+        assert!(run.record(&[(s, 1)], &BTreeSet::new()));
+        run.finish();
+        (state, sys, s)
+    }
+
+    #[test]
+    fn a_hung_bundle_read_does_not_block_check_frame() {
+        let (state, sys, s) = gated(0);
+        sys.bundle_delay_ms.store(5_000, Ordering::SeqCst);
+        let began = Instant::now();
+        assert_eq!(state.check_frame(s, 1, host_now()), check_slow());
+        assert!(began.elapsed() < CHECK_BUDGET + Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_dropped_frame_requests_one_coalesced_refresh() {
+        let (state, _sys, s) = gated(0);
+        assert_eq!(state.check_frame(s, 1, host_now()), launching());
+        assert_eq!(state.check_frame(s, 1, host_now()), launching());
+        assert_eq!(state.refresh_notifies(), 1);
+        assert!(state.take_refresh_request());
+        assert!(!state.take_refresh_request());
+        assert_eq!(state.hold().map(|h| h.kind), Some(HoldKind::Launching));
+    }
+
+    #[test]
+    fn a_drop_after_the_request_was_taken_notifies_again() {
+        let (state, _sys, s) = gated(0);
+        state.check_frame(s, 1, host_now());
+        assert!(state.take_refresh_request());
+        state.check_frame(s, 1, host_now());
+        assert_eq!(state.refresh_notifies(), 2);
+    }
+
+    #[test]
+    fn the_next_accepted_frame_clears_the_hold() {
+        let (state, sys, s) = gated(0);
+        state.check_frame(s, 1, host_now());
+        assert!(state.hold().is_some());
+        *sys.owners.lock().unwrap() = vec![12];
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        assert!(state.hold().is_none());
+    }
+
+    #[test]
+    fn check_frame_passes_every_frame_with_an_empty_list() {
+        let (state, sys, _) = gated(0);
+        state.set_excluded(Vec::new());
+        assert_eq!(state.check_frame(99, 1, None), Verdict::Safe);
+        assert_eq!(state.check_frame(99, 1, host_now()), Verdict::Safe);
+        assert_eq!(sys.reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_frame_without_a_host_time_drops_as_check_slow() {
+        let (state, _sys, s) = gated(0);
+        assert_eq!(state.check_frame(s, 1, None), check_slow());
+    }
+
+    #[test]
+    fn a_queued_frame_of_a_retired_stream_is_dropped() {
+        let (state, sys, s) = gated(0);
+        *sys.owners.lock().unwrap() = vec![12];
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        state.retire_all(&[s]);
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Retired);
+        assert!(state.hold().is_none());
+        assert!(!state.take_refresh_request());
+    }
+
+    #[test]
+    fn a_queued_frame_is_dropped_when_no_stream_is_left() {
+        let (state, sys) = checking(0);
+        *sys.owners.lock().unwrap() = vec![12];
+        assert_eq!(state.check_frame(7, 1, host_now()), Verdict::Retired);
+        assert_eq!(state.refresh_notifies(), 0);
     }
 }

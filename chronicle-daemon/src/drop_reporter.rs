@@ -13,6 +13,8 @@ pub(crate) struct DropTotals {
     pub system_closed: u64,
     pub frames_full: u64,
     pub frames_closed: u64,
+    pub frames_excluded: u64,
+    pub frames_gate_full: u64,
 }
 
 /// Previous-period totals. `Default` means "nothing seen yet", which is why
@@ -40,7 +42,7 @@ impl ReporterState {
     /// down entirely rather than printing one absurd number.
     pub(crate) fn observe(&mut self, current: DropTotals) -> Option<String> {
         // Fixed order: the output is greppable and the tests can assert on it.
-        let fields: [(&str, u64, u64); 7] = [
+        let fields: [(&str, u64, u64); 9] = [
             (
                 "mic_full",
                 current.mic_full - self.previous.mic_full,
@@ -75,6 +77,16 @@ impl ReporterState {
                 "frames_closed",
                 current.frames_closed - self.previous.frames_closed,
                 current.frames_closed,
+            ),
+            (
+                "frames_excluded",
+                current.frames_excluded - self.previous.frames_excluded,
+                current.frames_excluded,
+            ),
+            (
+                "frames_gate_full",
+                current.frames_gate_full - self.previous.frames_gate_full,
+                current.frames_gate_full,
             ),
         ];
         self.previous = current;
@@ -119,6 +131,8 @@ pub(crate) fn totals_from(
         system_closed: audio.system_closed,
         frames_full: capture.full,
         frames_closed: capture.closed,
+        frames_excluded: capture.excluded,
+        frames_gate_full: capture.gate_queue_full,
     }
 }
 
@@ -245,7 +259,7 @@ mod tests {
 
     #[test]
     fn totals_from_maps_every_field_to_its_own_name() {
-        // Seven distinct values: any swapped pair must fail. Same reasoning as
+        // Nine distinct values: any swapped pair must fail. Same reasoning as
         // the snapshot tests in each crate, one layer up — this is the layer
         // where the two field vocabularies get translated.
         let audio = chronicle_audio::AudioDropSnapshot {
@@ -255,7 +269,12 @@ mod tests {
             system_full: 4,
             system_closed: 5,
         };
-        let capture = chronicle_capture::CaptureDropSnapshot { full: 6, closed: 7 };
+        let capture = chronicle_capture::CaptureDropSnapshot {
+            full: 6,
+            closed: 7,
+            excluded: 8,
+            gate_queue_full: 9,
+        };
 
         let t = totals_from(audio, capture);
 
@@ -266,6 +285,23 @@ mod tests {
         assert_eq!(t.system_closed, 5);
         assert_eq!(t.frames_full, 6);
         assert_eq!(t.frames_closed, 7);
+        assert_eq!(t.frames_excluded, 8);
+        assert_eq!(t.frames_gate_full, 9);
+    }
+
+    #[test]
+    fn drop_report_includes_exclusion_drops() {
+        let capture = chronicle_capture::CaptureDropSnapshot {
+            full: 0,
+            closed: 0,
+            excluded: 4,
+            gate_queue_full: 2,
+        };
+        let t = totals_from(chronicle_audio::AudioDropSnapshot::default(), capture);
+        assert_eq!((t.frames_excluded, t.frames_gate_full), (4, 2));
+        let line = ReporterState::default().observe(t).unwrap();
+        assert!(line.contains("frames_excluded=4"), "{line}");
+        assert!(line.contains("frames_gate_full=2"), "{line}");
     }
 
     #[tokio::test(start_paused = true)]

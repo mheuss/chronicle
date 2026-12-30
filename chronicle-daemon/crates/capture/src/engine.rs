@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -21,9 +23,10 @@ use tokio::sync::mpsc;
 
 use crate::delegate::StreamDelegate;
 use crate::deps::EngineDeps;
+use crate::drops::send_frame;
 use crate::error::{CaptureError, Result};
-use crate::exclusion::{ExclusionState, StartRun, StartStep, StreamId, start_steps};
-use crate::handler::CaptureOutputHandler;
+use crate::exclusion::{ExclusionState, StartRun, StartStep, StreamId, Verdict, start_steps};
+use crate::handler::{CaptureOutputHandler, GATE_SLOTS_PER_STREAM, GateItem, GateSender};
 use crate::{CaptureConfig, CaptureStatus, CapturedFrame};
 
 // ---------------------------------------------------------------------------
@@ -103,6 +106,9 @@ pub struct CaptureEngine<'a> {
     _audio_token: Option<chronicle_audio::AudioHandlerToken<'a>>,
     /// Every stream in `streams` is retired from it at stop and on drop.
     exclusion: Arc<ExclusionState>,
+    /// Checks each frame before it reaches the frame channel. Stopped at stop
+    /// and on drop.
+    gate: GateThread,
 }
 
 /// A start's progress lines. A loud start logs each line at once. A quiet start
@@ -253,6 +259,17 @@ impl<'a> CaptureEngine<'a> {
         let mut started_display_ids: Vec<u32> = Vec::with_capacity(displays.len());
         let mut display_buffers: Vec<DisplayBuffers> = Vec::with_capacity(displays.len());
 
+        let (gate_tx, gate_rx) =
+            std::sync::mpsc::sync_channel(GATE_SLOTS_PER_STREAM * displays.len());
+        let gate = GateThread::spawn(
+            gate_rx,
+            Arc::clone(&config.exclusion),
+            sender.clone(),
+            Arc::clone(&frames_captured),
+            Arc::clone(&frames_dropped),
+            Arc::clone(&config.drop_counters),
+        )
+        .map_err(|e| CaptureError::ScreenCaptureKit(format!("gate thread failed to start: {e}")))?;
         let mut run = StartRun::new(&config.exclusion);
         let mut built: Vec<Option<Building>> = Vec::with_capacity(displays.len());
         for step in start_steps(displays.len()) {
@@ -264,10 +281,9 @@ impl<'a> CaptureEngine<'a> {
                         &config,
                         &displays[i],
                         &filter_apps,
-                        &sender,
+                        &gate_tx,
                         primary_display_id,
                         frame_interval,
-                        &frames_captured,
                         &frames_dropped,
                         &state_atom,
                         &mut start_log,
@@ -359,6 +375,7 @@ impl<'a> CaptureEngine<'a> {
             excluded_pids: Some(sorted_pids(&ui_apps)),
             ui_exclusion_known: Arc::new(AtomicBool::new(!ui_apps.is_empty())),
             exclusion: Arc::clone(&config.exclusion),
+            gate,
             _audio_token: config.audio,
         };
 
@@ -389,6 +406,7 @@ impl<'a> CaptureEngine<'a> {
             }
         }
         self.retire_streams();
+        self.gate.stop();
         self.handlers.clear();
         self.delegates.clear();
         self.display_ids.clear();
@@ -591,6 +609,85 @@ impl Drop for CaptureEngine<'_> {
 // SCK helpers
 // ---------------------------------------------------------------------------
 
+/// The thread between the capture handlers and the frame channel. It checks
+/// each frame and forwards only safe ones (design section 1.1).
+pub(crate) struct GateThread {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl GateThread {
+    pub(crate) fn spawn<T: Send + 'static>(
+        rx: Receiver<GateItem<T>>,
+        state: Arc<ExclusionState>,
+        out: mpsc::Sender<T>,
+        captured: Arc<AtomicU64>,
+        dropped: Arc<AtomicU64>,
+        drops: Arc<crate::CaptureDropCounters>,
+    ) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("capture-gate".into())
+            .spawn(move || {
+                while !stopping.load(Ordering::Acquire) {
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(item) => pass_gate(item, &state, &out, &captured, &dropped, &drops),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    #[cfg(test)]
+    fn stopped() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(true)),
+            handle: None,
+        }
+    }
+
+    /// Stop the thread and wait for it. Frames still queued are released
+    /// without reaching the channel.
+    pub(crate) fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for GateThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Check one queued frame, forward it if safe, and free its stream's slot.
+pub(crate) fn pass_gate<T>(
+    item: GateItem<T>,
+    state: &Arc<ExclusionState>,
+    out: &mpsc::Sender<T>,
+    captured: &AtomicU64,
+    dropped: &AtomicU64,
+    drops: &crate::CaptureDropCounters,
+) {
+    let verdict = state.check_frame(item.stream_id, item.display_id, item.host_ns);
+    let GateItem { frame, slot, .. } = item;
+    if verdict == Verdict::Safe {
+        send_frame(out, frame, captured, dropped, drops);
+    } else {
+        drops.excluded.fetch_add(1, Ordering::Relaxed);
+        drop(frame);
+    }
+    slot.fetch_sub(1, Ordering::AcqRel);
+}
+
 /// Bundle id of the menu bar app, whose audio and windows capture leaves out.
 pub const UI_BUNDLE_ID: &str = "dev.heuss.chronicle.ui";
 
@@ -645,10 +742,9 @@ fn build_stream(
     config: &CaptureConfig<'_>,
     display: &SCDisplay,
     excluded_apps: &[Retained<SCRunningApplication>],
-    sender: &mpsc::Sender<CapturedFrame>,
+    gate_tx: &SyncSender<GateItem<CapturedFrame>>,
     primary_display_id: u32,
     frame_interval: CMTime,
-    frames_captured: &Arc<AtomicU64>,
     frames_dropped: &Arc<AtomicU64>,
     state_atom: &Arc<AtomicU8>,
     start_log: &mut StartLog,
@@ -693,14 +789,13 @@ fn build_stream(
         (filter, sc_config)
     });
 
-    // Create the handler wired to our frame channel.
+    // Create the handler wired to the exclusion gate.
     let buffers = Arc::new(AtomicU64::new(0));
     let handler = CaptureOutputHandler::for_display(
         config,
-        sender.clone(),
+        GateSender::new(gate_tx.clone(), stream_id, display_id),
         display_id,
         scale_factor,
-        Arc::clone(frames_captured),
         Arc::clone(frames_dropped),
         Arc::clone(&buffers),
     );
@@ -1156,6 +1251,109 @@ mod tests {
         assert_ne!(EngineState::Stopping, EngineState::Poisoned);
     }
 
+    use crate::handler::queue_frame;
+
+    struct NoWindows;
+
+    impl crate::exclusion::SystemWindows for NoWindows {
+        fn on_screen_owners(&self) -> Option<Vec<i32>> {
+            Some(Vec::new())
+        }
+        fn process_identity(&self, _pid: i32) -> Option<crate::exclusion::ProcessId> {
+            None
+        }
+        fn executable_path(&self, _pid: i32) -> Option<String> {
+            None
+        }
+        fn bundle_id(&self, _app_path: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn gate_queue_holds_at_most_two_frames_per_stream() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let a = GateSender::new(tx.clone(), 1, 1);
+        let b = GateSender::new(tx, 2, 2);
+        let drops = crate::CaptureDropCounters::default();
+        let dropped = AtomicU64::new(0);
+        assert!(queue_frame(&a, 1u8, Some(1), &dropped, &drops));
+        assert!(queue_frame(&a, 2u8, Some(1), &dropped, &drops));
+        assert!(!queue_frame(&a, 3u8, Some(1), &dropped, &drops));
+        assert!(queue_frame(&b, 4u8, Some(1), &dropped, &drops));
+        assert_eq!(drops.snapshot().gate_queue_full, 1);
+    }
+
+    #[test]
+    fn a_full_gate_slot_drops_and_counts_the_frame() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let a = GateSender::new(tx.clone(), 1, 1);
+        let b = GateSender::new(tx, 2, 2);
+        let drops = crate::CaptureDropCounters::default();
+        let dropped = AtomicU64::new(0);
+        assert!(queue_frame(&a, 1u8, Some(1), &dropped, &drops));
+        assert!(!queue_frame(&b, 2u8, Some(1), &dropped, &drops));
+        assert_eq!(drops.snapshot().gate_queue_full, 1);
+        assert_eq!(b.queued(), 0, "a refused frame gives its slot back");
+    }
+
+    #[test]
+    fn a_stream_slot_is_freed_only_after_forward_or_drop() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let a = GateSender::new(tx, 1, 1);
+        let drops = crate::CaptureDropCounters::default();
+        let dropped = AtomicU64::new(0);
+        queue_frame(&a, 1u8, Some(1), &dropped, &drops);
+        queue_frame(&a, 2u8, Some(1), &dropped, &drops);
+        let item = rx.try_recv().unwrap();
+        assert_eq!(a.queued(), 2, "a taken frame still holds its slot");
+        let state = Arc::new(ExclusionState::new(Arc::new(NoWindows)));
+        let (out, _out_rx) = mpsc::channel(4);
+        let captured = AtomicU64::new(0);
+        pass_gate(item, &state, &out, &captured, &dropped, &drops);
+        assert_eq!(a.queued(), 1);
+    }
+
+    #[test]
+    fn the_gate_thread_forwards_only_safe_frames_to_the_channel() {
+        let state = Arc::new(ExclusionState::new(Arc::new(NoWindows)));
+        state.set_excluded(["com.example.foo".to_string()]);
+        let mut run = crate::exclusion::StartRun::new(&state);
+        let live = run.register();
+        assert!(run.record(&[(live, 1)], &std::collections::BTreeSet::new()));
+        run.finish();
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let a = GateSender::new(tx.clone(), live, 1);
+        let gone = GateSender::new(tx, live + 100, 2);
+        let (out, mut out_rx) = mpsc::channel(8);
+        let drops = Arc::new(crate::CaptureDropCounters::default());
+        let gate = GateThread::spawn(
+            rx,
+            Arc::clone(&state),
+            out,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&drops),
+        )
+        .unwrap();
+        let dropped = AtomicU64::new(0);
+        let now = crate::exclusion::host_now();
+        queue_frame(&a, 1u8, now, &dropped, &drops);
+        queue_frame(&gone, 2u8, now, &dropped, &drops);
+        queue_frame(&a, 3u8, now, &dropped, &drops);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (a.queued() > 0 || gone.queued() > 0) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(gate);
+        let mut got = Vec::new();
+        while let Ok(f) = out_rx.try_recv() {
+            got.push(f);
+        }
+        assert_eq!(got, vec![1, 3]);
+        assert_eq!(drops.snapshot().excluded, 1);
+    }
+
     #[test]
     fn ui_refresh_refuses_a_non_empty_list() {
         let mut engine = test_engine_with_state(EngineState::Running);
@@ -1404,6 +1602,7 @@ mod tests {
             excluded_pids: Some(vec![42]),
             ui_exclusion_known: Arc::new(AtomicBool::new(true)),
             exclusion: Arc::new(ExclusionState::new(Arc::new(crate::windows::MacWindows))),
+            gate: GateThread::stopped(),
             _audio_token: None,
         }
     }
