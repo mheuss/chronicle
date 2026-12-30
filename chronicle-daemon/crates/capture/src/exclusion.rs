@@ -125,6 +125,10 @@ impl CoverageBook {
         set: BTreeSet<ProcessId>,
         at: HostNs,
     ) {
+        debug_assert!(
+            !self.streams.contains_key(&s),
+            "stream ids are never reused"
+        );
         let covered = set.iter().map(|p| (*p, at)).collect();
         self.streams.insert(
             s,
@@ -174,14 +178,14 @@ impl CoverageBook {
         let Some((_, set, _)) = r.pending.take() else {
             return;
         };
-        r.covered.retain(|p, _| set.contains(p));
         for p in &set {
             r.covered.entry(*p).or_insert(at + SETTLE);
         }
         r.applied = Some(set);
     }
 
-    /// An update SCK reported as failed.
+    /// An update SCK reported as failed. SCStream.h doesn't say whether the old
+    /// filter stays in place after a failure, so all coverage is revoked.
     pub(crate) fn fail(&mut self, s: StreamId, generation: u64) {
         if let Some(r) = self.current(s, generation) {
             r.covered.clear();
@@ -515,9 +519,12 @@ mod tests {
         let mut book = started(&[]);
         book.set_target(S, set(&[1]));
         let (old, _) = book.submit(S, Instant::now()).unwrap();
+        assert!(book.invariant_holds());
         book.fail(S, old);
+        assert!(book.invariant_holds());
         book.set_target(S, set(&[2]));
         let (new, _) = book.submit(S, Instant::now()).unwrap();
+        assert!(book.invariant_holds());
         assert_ne!(old, new);
         book.complete(S, old, 5_000);
         assert_eq!(book.covered_from(S, pid(1)), None);
@@ -554,10 +561,12 @@ mod tests {
     fn a_timeout_clears_coverage_and_keeps_the_update_pending() {
         let mut book = started(&[1]);
         book.set_target(S, set(&[1, 2]));
-        let (generation, _) = book.submit(S, Instant::now()).unwrap();
+        let sent = Instant::now();
+        let (generation, _) = book.submit(S, sent).unwrap();
+        assert!(book.invariant_holds());
         book.time_out(S, generation);
         assert_eq!(book.covered_from(S, pid(1)), None);
-        assert!(book.pending_since().is_some());
+        assert_eq!(book.pending_since(), Some((7, sent)));
         assert!(book.submit(S, Instant::now()).is_none());
         assert!(book.invariant_holds());
     }
@@ -567,7 +576,9 @@ mod tests {
         let mut book = started(&[1]);
         book.set_target(S, set(&[1, 2]));
         let (generation, _) = book.submit(S, Instant::now()).unwrap();
+        assert!(book.invariant_holds());
         book.time_out(S, generation);
+        assert!(book.invariant_holds());
         book.complete(S, generation, 9_000);
         assert_eq!(book.covered_from(S, pid(1)), Some(9_000 + SETTLE));
         assert_eq!(book.covered_from(S, pid(2)), Some(9_000 + SETTLE));
@@ -598,7 +609,9 @@ mod tests {
         let mut book = started(&[1]);
         book.set_target(S, set(&[1, 2]));
         let (generation, _) = book.submit(S, Instant::now()).unwrap();
+        assert!(book.invariant_holds());
         book.fail(S, generation);
+        assert!(book.invariant_holds());
         book.set_target(S, set(&[1]));
         assert_eq!(
             book.submit(S, Instant::now()).map(|(_, s)| s),
@@ -648,5 +661,100 @@ mod tests {
         assert_eq!(book.pending_since(), Some((20, early)));
 
         assert!(book.invariant_holds());
+    }
+
+    #[test]
+    fn submit_keeps_a_process_in_both_the_new_set_and_the_filter() {
+        let mut book = started(&[1, 2]);
+        book.set_target(S, set(&[1, 3]));
+        book.submit(S, Instant::now()).unwrap();
+        assert_eq!(book.covered_from(S, pid(1)), Some(1_000));
+        assert_eq!(book.covered_from(S, pid(2)), None);
+        assert_eq!(book.covered_from(S, pid(3)), None);
+        assert!(book.invariant_holds());
+    }
+
+    #[test]
+    fn a_failed_update_revokes_processes_kept_from_before() {
+        let mut book = started(&[1]);
+        book.set_target(S, set(&[1, 2]));
+        let (generation, _) = book.submit(S, Instant::now()).unwrap();
+        assert_eq!(book.covered_from(S, pid(1)), Some(1_000));
+        book.fail(S, generation);
+        assert_eq!(book.covered_from(S, pid(1)), None);
+        assert!(book.invariant_holds());
+    }
+
+    #[test]
+    fn a_superseded_completion_keeps_and_extends_nothing() {
+        let mut book = started(&[]);
+        book.set_target(S, set(&[1]));
+        let (first, _) = book.submit(S, Instant::now()).unwrap();
+        book.complete(S, first, 5_000);
+        book.set_target(S, set(&[1, 2]));
+        book.submit(S, Instant::now()).unwrap();
+        book.complete(S, first, 9_000);
+        assert_eq!(book.covered_from(S, pid(1)), Some(5_000 + SETTLE));
+        assert_eq!(book.covered_from(S, pid(2)), None);
+        assert!(book.pending_since().is_some());
+        assert!(book.invariant_holds());
+    }
+
+    #[test]
+    fn a_stale_timeout_changes_nothing() {
+        let mut book = started(&[]);
+        book.set_target(S, set(&[1]));
+        let (first, _) = book.submit(S, Instant::now()).unwrap();
+        book.complete(S, first, 5_000);
+        book.time_out(S, first);
+        assert!(book.settled());
+        book.set_target(S, set(&[1, 2]));
+        let (second, _) = book.submit(S, Instant::now()).unwrap();
+        book.time_out(S, first);
+        assert_eq!(book.covered_from(S, pid(1)), Some(5_000 + SETTLE));
+        book.complete(S, second, 9_000);
+        assert!(book.settled());
+        assert!(book.invariant_holds());
+    }
+
+    #[test]
+    fn a_stale_failure_changes_nothing() {
+        let mut book = started(&[]);
+        book.set_target(S, set(&[1]));
+        let (first, _) = book.submit(S, Instant::now()).unwrap();
+        book.fail(S, first);
+        let (second, _) = book.submit(S, Instant::now()).unwrap();
+        book.fail(S, first);
+        assert!(book.submit(S, Instant::now()).is_none());
+        book.complete(S, second, 5_000);
+        assert_eq!(book.covered_from(S, pid(1)), Some(5_000 + SETTLE));
+        assert!(book.invariant_holds());
+    }
+
+    #[test]
+    fn an_update_in_flight_is_not_settled() {
+        let mut book = started(&[1]);
+        book.set_target(S, set(&[1, 2]));
+        book.submit(S, Instant::now()).unwrap();
+        book.set_target(S, set(&[1]));
+        assert!(!book.settled());
+        assert!(book.invariant_holds());
+    }
+
+    #[test]
+    fn invariant_holds_catches_coverage_outside_the_filter() {
+        let mut book = started(&[1]);
+        book.streams.get_mut(&S).unwrap().covered.insert(pid(2), 0);
+        assert!(!book.invariant_holds());
+
+        let mut book = started(&[1, 2]);
+        book.set_target(S, set(&[1]));
+        book.submit(S, Instant::now()).unwrap();
+        book.streams.get_mut(&S).unwrap().covered.insert(pid(2), 0);
+        assert!(!book.invariant_holds());
+
+        let mut book = started(&[1]);
+        book.streams.get_mut(&S).unwrap().applied = None;
+        assert!(!book.invariant_holds());
     }
 }
