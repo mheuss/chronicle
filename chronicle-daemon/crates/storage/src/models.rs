@@ -141,7 +141,7 @@ pub struct PendingTranscription {
 pub struct PendingAudio {
     /// Rows still pending.
     pub segments: u64,
-    /// Their total length in ms: the sum of `end_timestamp - start_timestamp`.
+    /// Their total length in ms. A row that ends before it starts counts as 0.
     pub audio_ms: u64,
 }
 
