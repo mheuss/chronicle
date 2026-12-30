@@ -151,22 +151,41 @@ where
         return Err(e.into());
     }
 
-    // Judged at store time, so metadata cached before a list change is
-    // judged against the list now.
+    let record = screenshot_record(
+        frame.timestamp,
+        display_id,
+        image_path.to_string_lossy().into_owned(),
+        resolution,
+        metadata,
+        hides,
+    );
+
+    insert_and_enqueue(record, image_path, storage.as_ref(), ocr, counters).await
+}
+
+/// The row to store for one frame. The app fields are judged here, at store
+/// time, so metadata cached before a list change is judged against the list
+/// as it is now.
+pub(crate) fn screenshot_record(
+    timestamp: i64,
+    display_id: String,
+    image_path: String,
+    resolution: String,
+    metadata: chronicle_capture::metadata::AppMetadata,
+    hides: impl Fn(i32) -> bool,
+) -> ScreenshotMetadata {
     let metadata = without_excluded(metadata, hides);
-    let record = ScreenshotMetadata {
-        timestamp: frame.timestamp,
+    ScreenshotMetadata {
+        timestamp,
         display_id,
         app_name: metadata.app_name,
         app_bundle_id: metadata.app_bundle_id,
         window_title: metadata.window_title,
-        image_path: image_path.to_string_lossy().into_owned(),
+        image_path,
         ocr_text: None,
         phash: None,
         resolution: Some(resolution),
-    };
-
-    insert_and_enqueue(record, image_path, storage.as_ref(), ocr, counters).await
+    }
 }
 
 /// The frontmost app's fields, or none of them when `hides` says its process
@@ -5021,6 +5040,33 @@ done"#,
             meta.app_name.as_deref(),
             Some("Zephyrly"),
             "no pid, nothing to judge"
+        );
+    }
+
+    #[test]
+    fn a_stored_row_for_an_excluded_front_app_has_no_app_fields() {
+        let row = |hides: bool| {
+            screenshot_record(
+                1_700_000_000_000,
+                "1".into(),
+                "/p".into(),
+                "10x10".into(),
+                front(Some(42)),
+                move |_| hides,
+            )
+        };
+        let hidden = row(true);
+        assert_eq!(
+            (hidden.app_name, hidden.app_bundle_id, hidden.window_title),
+            (None, None, None)
+        );
+        let kept = row(false);
+        assert_eq!(kept.app_name.as_deref(), Some("Zephyrly"));
+        assert_eq!(kept.app_bundle_id.as_deref(), Some("com.example.zephyrly"));
+        assert_eq!(kept.window_title.as_deref(), Some("draft"));
+        assert_eq!(
+            (kept.timestamp, kept.resolution.as_deref()),
+            (1_700_000_000_000, Some("10x10"))
         );
     }
 }
