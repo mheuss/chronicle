@@ -3689,12 +3689,19 @@ done"#,
         })
         .await
         .unwrap();
-        entered.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+            .await
+            .expect("timed out waiting for the job to enter transcribe")
+            .expect("job never entered transcribe");
         // Retention deletes the row while whisper runs, so the write fails.
         delete_audio_row(&storage, row_id);
         release.send(()).unwrap();
         drop(tx);
         loop_handle.await.unwrap();
+        assert!(
+            storage.get_audio_segment(row_id).await.is_err(),
+            "the row is gone, so the write had nothing to update"
+        );
         assert_eq!(speed.snapshot().segments_timed, 1);
     }
 
@@ -3726,6 +3733,32 @@ done"#,
         drop(live_tx);
         loop_handle.await.unwrap();
         assert_eq!(speed.snapshot().segments_timed, 1);
+    }
+
+    #[tokio::test]
+    async fn transcribe_loop_does_not_time_a_decode_error() {
+        let (storage, dir) = temp_storage().await;
+        let missing = dir.path().join("missing.opus");
+        let row_id = insert_pending_row(&storage, &missing).await;
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(crate::pipeline::sinks::TranscriptionJob {
+            row_id,
+            audio_path: missing,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        transcribe_loop(
+            handle_with(base_engine("x")),
+            storage.clone(),
+            rx,
+            no_backfill(),
+            Arc::clone(&speed),
+            never_stop(),
+        )
+        .await;
+        assert_eq!(speed.snapshot().segments_timed, 0);
     }
 
     #[tokio::test]
