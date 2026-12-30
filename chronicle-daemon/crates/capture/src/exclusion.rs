@@ -767,7 +767,7 @@ impl ExclusionState {
         }
     }
 
-    /// A `SettingsUnreadable` drop while the flag is set. `check_frame` asks
+    /// A `SettingsUnreadable` drop while the flag is set. `check_frame_at` asks
     /// again under its second lock, since the flag can change while it waits
     /// for a snapshot.
     fn unreadable_drop(
@@ -805,7 +805,11 @@ impl ExclusionState {
                 {
                     self.send(run, display_id, false, at);
                 }
-                if self.clear_hold(inner) {
+                let ended = self.clear_hold(inner);
+                if inner.hold.is_none() {
+                    self.release_held(inner, at);
+                }
+                if ended {
                     HoldChange::Ended
                 } else {
                     HoldChange::Same
@@ -908,7 +912,7 @@ impl ExclusionState {
 
     /// Test helper: turn the checker's 2 s rechecks on or off. Turning them on
     /// also starts the checker. In production `note` sets the flag through
-    /// `holding_locked`, and `check_frame` starts the checker.
+    /// `holding_locked`, and `check_frame_at` starts the checker.
     #[cfg(test)]
     pub(crate) fn set_holding(self: &Arc<Self>, holding: bool) {
         self.check_lock().holding = holding;
@@ -997,6 +1001,21 @@ impl ExclusionState {
                 self.send(run, display_id, true, FrameTime::now());
             }
         }
+    }
+
+    /// A frame was safe with no hold left. `judge_owners` calls a frame safe
+    /// only when every stream covers every excluded window, so every other
+    /// held display is safe too: release it at the frame's time `at`. A still
+    /// display sends the gate no frame, so it would otherwise stay closed until
+    /// its screen changed. The recheck releases nothing, since its time is
+    /// later than a waiting frame's picture.
+    fn release_held(&self, inner: &mut Inner, at: FrameTime) {
+        for (display_id, run) in inner.book.displays() {
+            if inner.held_displays.remove(&display_id).is_some() {
+                self.send(run, display_id, false, at);
+            }
+        }
+        inner.held_displays.clear();
     }
 
     /// Clear any hold but `SettingsUnreadable`. Returns whether one cleared.
@@ -2711,11 +2730,16 @@ mod tests {
     /// A state listing Foo, with Foo (pid 10) on screen, that reports holds
     /// and rechecks every 20 ms.
     fn held() -> (Arc<ExclusionState>, Arc<FakeSys>, Events) {
+        held_with(Duration::from_millis(20))
+    }
+
+    /// `held` with rechecks every `recheck`.
+    fn held_with(recheck: Duration) -> (Arc<ExclusionState>, Arc<FakeSys>, Events) {
         let sys = Arc::new(apps_sys());
         *sys.owners.lock().unwrap() = vec![10];
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let state = ExclusionState {
-            recheck: Duration::from_millis(20),
+            recheck,
             ..ExclusionState::new(sys.clone()).with_hold_events(tx)
         };
         let state = Arc::new(state);
@@ -2788,23 +2812,23 @@ mod tests {
     }
 
     #[test]
-    fn the_next_accepted_frame_ends_that_display_hold() {
-        let (state, sys, mut rx) = held();
+    fn the_next_accepted_frame_ends_every_display_hold() {
+        let (state, sys, mut rx) = held_with(Duration::from_secs(60));
         let a = stream_on(&state, 1, 3);
         let b = stream_on(&state, 2, 3);
         state.check_frame(a, 1, host_now());
         got(&mut rx);
         sys.owners.lock().unwrap().clear();
         assert_eq!(state.check_frame(a, 1, host_now()), Verdict::Safe);
-        assert_eq!(got(&mut rx), vec![(1, false, 3)]);
-        assert_eq!(state.held_displays(), vec![2]);
+        assert_eq!(got(&mut rx), vec![(1, false, 3), (2, false, 3)]);
+        assert!(state.held_displays().is_empty());
         assert_eq!(state.check_frame(b, 2, host_now()), Verdict::Safe);
-        assert_eq!(got(&mut rx), vec![(2, false, 3)]);
+        assert!(got(&mut rx).is_empty());
     }
 
     #[test]
     fn a_short_hold_sends_both_events() {
-        let (state, sys, mut rx) = held();
+        let (state, sys, mut rx) = held_with(Duration::from_secs(60));
         let a = stream_on(&state, 1, 3);
         state.check_frame(a, 1, host_now());
         sys.owners.lock().unwrap().clear();
@@ -2829,18 +2853,6 @@ mod tests {
         state.check_frame(a, 1, host_now());
         state.after_refresh(false);
         assert_eq!(kind(&state), Some(HoldKind::FilterFailed));
-    }
-
-    #[test]
-    fn the_recheck_clears_a_hold_with_no_frame() {
-        let (state, sys, mut rx) = held();
-        let a = stream_on(&state, 1, 3);
-        state.check_frame(a, 1, host_now());
-        got(&mut rx);
-        sys.owners.lock().unwrap().clear();
-        assert!(wait_for(|| state.hold().is_none()));
-        assert!(got(&mut rx).is_empty(), "the span reopens only at a frame");
-        assert_eq!(state.held_displays(), vec![1]);
     }
 
     #[test]
@@ -3224,7 +3236,7 @@ mod tests {
 
     #[test]
     fn a_release_carries_the_accepted_frame_time() {
-        let (state, sys, mut rx) = held();
+        let (state, sys, mut rx) = held_with(Duration::from_secs(60));
         let a = stream_on(&state, 1, 3);
         state.check_frame(a, 1, host_now());
         got(&mut rx);
@@ -3241,19 +3253,86 @@ mod tests {
 
     #[test]
     fn each_hold_event_wakes_the_loop() {
-        let (state, _sys, _rx) = held();
+        let (state, sys, _rx) = held();
         let a = stream_on(&state, 1, 3);
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
+        let woke = || {
+            rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = state.hold_events_ready.notified() => true,
+                    _ = std::future::ready(()) => false,
+                }
+            })
+        };
         state.check_frame(a, 1, None);
-        let woke = rt.block_on(async {
-            tokio::select! {
-                biased;
-                _ = state.hold_events_ready.notified() => true,
-                _ = std::future::ready(()) => false,
-            }
-        });
-        assert!(woke);
+        assert!(woke(), "a start wakes the loop");
+        assert!(!woke(), "one permit per wake");
+        sys.owners.lock().unwrap().clear();
+        state.check_frame(a, 1, host_now());
+        assert!(woke(), "a release wakes the loop");
+    }
+
+    #[test]
+    fn a_hold_clear_releases_every_held_display_at_the_frame_time() {
+        let (state, sys, mut rx) = held_with(Duration::from_secs(60));
+        let a = stream_on(&state, 1, 3);
+        stream_on(&state, 2, 3);
+        state.check_frame(a, 1, host_now());
+        got(&mut rx);
+        sys.owners.lock().unwrap().clear();
+        let at = FrameTime {
+            wall_ms: 4_321,
+            uptime: Instant::now(),
+        };
+        state.check_frame_at(a, 1, host_now(), at);
+        let mut released: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| (e.display_id, e.started, e.wall_ms))
+            .collect();
+        released.sort();
+        assert_eq!(released, [(1, false, 4_321), (2, false, 4_321)]);
+    }
+
+    #[test]
+    fn the_recheck_clears_a_hold_with_no_frame() {
+        let (state, sys, mut rx) = held();
+        let a = stream_on(&state, 1, 3);
+        stream_on(&state, 2, 3);
+        state.check_frame(a, 1, host_now());
+        got(&mut rx);
+        sys.owners.lock().unwrap().clear();
+        assert!(wait_for(|| state.hold().is_none()));
+        assert!(got(&mut rx).is_empty(), "the spans reopen only at a frame");
+        assert_eq!(state.held_displays(), vec![1, 2]);
+        let at = FrameTime {
+            wall_ms: 5_678,
+            uptime: Instant::now(),
+        };
+        state.check_frame_at(a, 1, host_now(), at);
+        let mut released: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| (e.display_id, e.started, e.wall_ms))
+            .collect();
+        released.sort();
+        assert_eq!(released, [(1, false, 5_678), (2, false, 5_678)]);
+    }
+
+    #[test]
+    fn a_display_whose_stream_is_uncovered_stays_held() {
+        let (state, _sys, mut rx) = held();
+        let mut run = StartRun::new(&state, 3);
+        let a = run.register();
+        assert!(run.record(&[(a, 1)], &BTreeSet::from([ident(10)])));
+        run.finish();
+        stream_on(&state, 2, 3);
+        state.check_frame(a, 1, None);
+        got(&mut rx);
+        // Stream a covers the window and display 2's stream doesn't, so the
+        // hold stays and neither display is released.
+        let v = state.check_frame(a, 1, host_now());
+        assert_ne!(v, Verdict::Safe);
+        assert!(got(&mut rx).iter().all(|(_, started, _)| *started));
+        assert!(state.hold().is_some());
     }
 }

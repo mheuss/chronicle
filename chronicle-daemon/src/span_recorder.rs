@@ -147,8 +147,8 @@ impl SpanRecorder {
         if self.live.is_empty() {
             if !self.held.is_empty() {
                 // Every display is held. Keep the last check current, so a
-                // clock change while every display is held isn't charged to
-                // the span a release opens.
+                // clock change before this check isn't charged to the span a
+                // release opens.
                 self.checked = Some(now);
             }
             return;
