@@ -574,16 +574,23 @@ enum Next {
     Backfill(crate::pipeline::sinks::BackfillJob),
 }
 
+/// What a backfill job must still pass when the worker starts it.
+struct StartChecks<'a> {
+    cancel: &'a chronicle_ipc::CancellationToken,
+    ready: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
 /// Run one backfill job if it is still worth running.
 async fn run_backfill(
     handle: &crate::provisioning::EngineHandle,
     storage: &Storage,
     logs: &TranscribeLogs,
     speed: &crate::pipeline::counters::TranscribeSpeed,
-    cancel: &chronicle_ipc::CancellationToken,
+    checks: StartChecks<'_>,
     row_id: i64,
     audio_path: PathBuf,
 ) -> crate::pipeline::sinks::BackfillOutcome {
+    let StartChecks { cancel, ready } = checks;
     use crate::pipeline::sinks::BackfillOutcome;
     use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
 
@@ -599,6 +606,12 @@ async fn run_backfill(
             logs.check
                 .recovered(format_args!("segments can be checked again"));
             BackfillOutcome::Skipped
+        }
+        // The check above can wait on the pool, so the rule is read again.
+        Ok(true) if !ready() => {
+            logs.check
+                .recovered(format_args!("segments can be checked again"));
+            BackfillOutcome::NotNow
         }
         Ok(true) => {
             logs.check
@@ -789,7 +802,10 @@ pub async fn transcribe_loop(
                         &storage,
                         &logs,
                         &speed,
-                        &job.cancel,
+                        StartChecks {
+                            cancel: &job.cancel,
+                            ready: &*job.ready,
+                        },
                         job.row_id,
                         job.audio_path,
                     )
@@ -3032,7 +3048,10 @@ done"#,
                 &storage,
                 &logs,
                 &no_speed(),
-                &cancel,
+                StartChecks {
+                    cancel: &cancel,
+                    ready: &|| true,
+                },
                 row,
                 path.clone(),
             )
@@ -3045,7 +3064,10 @@ done"#,
             &storage,
             &logs,
             &no_speed(),
-            &cancel,
+            StartChecks {
+                cancel: &cancel,
+                ready: &|| true,
+            },
             row,
             path.clone(),
         )
@@ -3082,7 +3104,10 @@ done"#,
                     &storage,
                     &logs,
                     &no_speed(),
-                    &cancel,
+                    StartChecks {
+                        cancel: &cancel,
+                        ready: &|| true,
+                    },
                     row,
                     path.clone(),
                 )
@@ -3103,7 +3128,10 @@ done"#,
                 &storage,
                 &logs,
                 &no_speed(),
-                &cancel,
+                StartChecks {
+                    cancel: &cancel,
+                    ready: &|| true,
+                },
                 target,
                 path.clone(),
             )
@@ -4164,7 +4192,10 @@ done"#,
             &storage,
             &TranscribeLogs::default(),
             &no_speed(),
-            &fired,
+            StartChecks {
+                cancel: &fired,
+                ready: &|| true,
+            },
             row_id,
             opus_path,
         )
@@ -4235,7 +4266,10 @@ done"#,
                     &storage,
                     &TranscribeLogs::default(),
                     &no_speed(),
-                    &cancel,
+                    StartChecks {
+                        cancel: &cancel,
+                        ready: &|| true,
+                    },
                     row_id,
                     opus_path,
                 )
@@ -5436,6 +5470,109 @@ done"#,
         assert_eq!(speed.snapshot().segments_timed, 0);
     }
 
+    #[tokio::test]
+    async fn run_backfill_starts_nothing_when_the_rule_fails_after_its_check() {
+        use crate::pipeline::sinks::BackfillOutcome;
+        let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
+        let engine = ScriptedTranscriber::new(Script::Text("x"));
+        let outcome = run_backfill(
+            &handle_with_scripted(&engine),
+            &storage,
+            &TranscribeLogs::default(),
+            &no_speed(),
+            StartChecks {
+                cancel: &chronicle_ipc::CancellationToken::new(),
+                ready: &|| false,
+            },
+            row_id,
+            opus_path,
+        )
+        .await;
+        assert_eq!(outcome, BackfillOutcome::NotNow);
+        assert_eq!(engine.calls(), 0, "nothing decoded");
+        assert_eq!(attempts(&storage, row_id).await, 0, "no attempt counted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_backfill_row_waits_while_live_ocr_is_busy() {
+        use chronicle_ipc::BackfillState;
+        // The backfill sends rows in id order, so its row comes first.
+        let (storage, backfill_row, opus_path, dir) = persist_segment_with_opus().await;
+        let live_path = dir.path().join("live.opus");
+        std::fs::copy(&opus_path, &live_path).unwrap();
+        // Pending too, so the pass also sends it once its live job has run. It
+        // then comes back Skipped.
+        let live_row = insert_pending_row(&storage, &live_path).await;
+
+        let live = idle_live_ocr();
+        let (ocr_tx, _ocr_rx) = mpsc::channel(1);
+        let ocr_sink = crate::pipeline::sinks::TokioOcrSink::new(ocr_tx, Arc::clone(&live));
+        let status = Arc::new(backfill::BackfillStatus::default());
+        let (backfill_tx, backfill_rx) = mpsc::channel(1);
+        let cancel = chronicle_ipc::CancellationToken::new();
+        let backfill_task = tokio::spawn(backfill::backfill_loop(
+            handle_with(base_engine("hello")),
+            Arc::clone(&storage),
+            backfill_tx,
+            backfill::BackfillGate::new(|| true, Arc::clone(&live)),
+            Arc::clone(&status),
+            cancel.clone(),
+        ));
+        wait_for_phase(&status, BackfillState::Working).await;
+        // A live OCR job arrives while the row waits for a worker.
+        assert!(matches!(
+            crate::pipeline::sinks::OcrSink::try_enqueue(
+                &ocr_sink,
+                crate::pipeline::sinks::OcrJob {
+                    row_id: 1,
+                    image_path: dir.path().join("frame.png"),
+                },
+            ),
+            crate::pipeline::sinks::OcrEnqueueResult::Enqueued
+        ));
+        assert!(!live.is_idle());
+
+        let (live_tx, live_rx) = mpsc::channel(1);
+        live_tx
+            .send(crate::pipeline::sinks::TranscriptionJob {
+                row_id: live_row,
+                audio_path: live_path,
+            })
+            .await
+            .unwrap();
+        let speed = Arc::new(crate::pipeline::counters::TranscribeSpeed::default());
+        let worker = tokio::spawn(transcribe_loop(
+            handle_with(base_engine("hello")),
+            Arc::clone(&storage),
+            live_rx,
+            backfill_rx,
+            Arc::clone(&speed),
+            never_stop(),
+        ));
+        wait_for_phase(&status, BackfillState::WaitingForLiveOcr).await;
+        assert_eq!(speed.snapshot().segments_timed, 1, "only the live job ran");
+        assert_eq!(attempts(&storage, backfill_row).await, 0);
+
+        live.finish();
+        tokio::time::timeout(backfill::POWER_RECHECK * 2, async {
+            while storage
+                .get_audio_segment(backfill_row)
+                .await
+                .unwrap()
+                .whisper_model
+                .is_none()
+            {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the row runs once live OCR is idle");
+        cancel.cancel();
+        bounded(backfill_task).await.unwrap();
+        drop(live_tx);
+        bounded(worker).await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_queued_backfill_row_waits_at_the_gate_after_a_switch_to_battery() {
         use chronicle_ipc::BackfillState;
@@ -5444,6 +5581,8 @@ done"#,
         let (storage, backfill_row, opus_path, dir) = persist_segment_with_opus().await;
         let live_path = dir.path().join("live.opus");
         std::fs::copy(&opus_path, &live_path).unwrap();
+        // Pending too, so the pass also sends it once its live job has run. It
+        // then comes back Skipped.
         let live_row = insert_pending_row(&storage, &live_path).await;
 
         let power = Arc::new(AtomicBool::new(true));

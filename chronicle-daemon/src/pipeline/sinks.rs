@@ -152,9 +152,9 @@ pub enum BackfillOutcome {
     /// or could not be checked, or the job's token fired first. The row may
     /// already hold this job's attempt.
     Skipped,
-    /// `ready` said no when the worker reached the job. Nothing ran, no
-    /// attempt was counted, and the backfill sends the row again once its gate
-    /// opens.
+    /// `ready` said no when the worker reached the job, or again after its
+    /// pending check. Nothing ran, no attempt was counted, and the backfill
+    /// sends the row again once its gate opens.
     NotNow,
 }
 
