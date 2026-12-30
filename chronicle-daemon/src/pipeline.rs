@@ -590,9 +590,9 @@ async fn run_backfill(
     row_id: i64,
     audio_path: PathBuf,
 ) -> crate::pipeline::sinks::BackfillOutcome {
-    let StartChecks { cancel, ready } = checks;
     use crate::pipeline::sinks::BackfillOutcome;
     use chronicle_storage::MAX_TRANSCRIBE_ATTEMPTS;
+    let StartChecks { cancel, ready } = checks;
 
     let Some(engine) = handle.get() else {
         return BackfillOutcome::Skipped;
@@ -607,7 +607,9 @@ async fn run_backfill(
                 .recovered(format_args!("segments can be checked again"));
             BackfillOutcome::Skipped
         }
-        // The check above can wait on the pool, so the rule is read again.
+        // The check above can wait on the pool, so the rule is read again. The
+        // attempt write in process_job can wait too, but a check after it
+        // would count an attempt for a row that never ran, so that window stays.
         Ok(true) if !ready() => {
             logs.check
                 .recovered(format_args!("segments can be checked again"));
@@ -792,6 +794,8 @@ pub async fn transcribe_loop(
                         job.row_id
                     );
                 } else if !(job.ready)() {
+                    // Also checked inside run_backfill. This one answers before
+                    // any storage read, and without a loaded engine.
                     log::debug!("backfill for segment {} waits for its gate", job.row_id);
                     let _ = job
                         .reply
@@ -5471,7 +5475,7 @@ done"#,
     }
 
     #[tokio::test]
-    async fn run_backfill_starts_nothing_when_the_rule_fails_after_its_check() {
+    async fn run_backfill_starts_nothing_when_its_rule_fails() {
         use crate::pipeline::sinks::BackfillOutcome;
         let (storage, row_id, opus_path, _dir) = persist_segment_with_opus().await;
         let engine = ScriptedTranscriber::new(Script::Text("x"));
