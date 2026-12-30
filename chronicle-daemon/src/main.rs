@@ -180,7 +180,7 @@ async fn prime_storage_status(storage: &Storage) -> ipc_handler::StorageStatusSn
             // `status()` failing says nothing about the retention setting,
             // so read it anyway rather than publishing a defaulted 30-day
             // policy the daemon never looked at. The IPC server starts
-            // immediately after, so a Status landing in this window would
+            // soon after, so a Status landing in this window would
             // otherwise be served that claim for up to one refresh period.
             log::warn!("initial storage status read failed: {e}");
             ipc_handler::StorageStatusSnapshot {
