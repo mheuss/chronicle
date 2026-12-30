@@ -101,7 +101,8 @@ pub struct CaptureEngine<'a> {
     /// only job is to keep the borrow alive.
     _audio_token: Option<chronicle_audio::AudioHandlerToken<'a>>,
     exclusion: Arc<ExclusionState>,
-    /// Every stream this engine registered with `exclusion`, retired at stop.
+    /// Every stream this engine registered with `exclusion`, retired at stop
+    /// and on drop.
     stream_ids: Vec<StreamId>,
 }
 
@@ -285,7 +286,15 @@ impl<'a> CaptureEngine<'a> {
                 }
                 StartStep::RecordCoverage(_) => {
                     let b = building.as_ref().expect("a stream is registered first");
-                    run.record(b.stream_id, b.display_id, targets.set.clone());
+                    if !run.record(b.stream_id, b.display_id, targets.set.clone()) {
+                        drop(run);
+                        return Err(rollback_started(
+                            &streams,
+                            &started_display_ids,
+                            |s: &Retained<SCStream>| (deps.stop_stream)(s),
+                            CaptureError::ScreenCaptureKit("host clock unreadable".into()),
+                        ));
+                    }
                 }
                 StartStep::StartCapture(_) => {
                     let b = building.take().expect("a stream is registered first");
@@ -428,6 +437,10 @@ impl<'a> CaptureEngine<'a> {
     /// `Ok(true)` when the lookup ran and every filter is current. Otherwise
     /// returns the first failure, for the caller to log.
     pub fn refresh_ui_exclusion(&mut self) -> std::result::Result<bool, String> {
+        debug_assert!(
+            self.exclusion.excluded().is_empty(),
+            "this refresh rebuilds filters from ChronicleUI alone"
+        );
         if self.state() != EngineState::Running {
             return Ok(false);
         }
@@ -763,12 +776,12 @@ fn build_stream(
 /// apps. The exclusion refresh passes ChronicleUI only.
 fn content_filter(
     display: &SCDisplay,
-    ui_apps: &[Retained<SCRunningApplication>],
+    apps: &[Retained<SCRunningApplication>],
 ) -> Retained<SCContentFilter> {
     let no_windows = NSArray::new();
-    match ui_apps {
+    match apps {
         [_, ..] => {
-            let apps = NSArray::from_retained_slice(ui_apps);
+            let apps = NSArray::from_retained_slice(apps);
             unsafe {
                 SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
                     SCContentFilter::alloc(),

@@ -1,4 +1,5 @@
-//! Mapping processes to apps, for app exclusion.
+//! App exclusion: mapping processes to apps, the excluded list, and each
+//! stream's filter coverage.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -241,6 +242,7 @@ impl CoverageBook {
             }),
         })
     }
+
     /// Every stream id the book holds.
     #[cfg(test)]
     pub(crate) fn stream_ids(&self) -> Vec<StreamId> {
@@ -248,15 +250,19 @@ impl CoverageBook {
     }
 }
 
-/// The host clock now, in nanoseconds. Coverage times use it (design
-/// section 1.3).
-pub(crate) fn host_now() -> HostNs {
+/// The host clock now, in nanoseconds, or `None` when the read is invalid.
+/// Coverage times use it (design section 1.3).
+pub(crate) fn host_now() -> Option<HostNs> {
     // SAFETY: the host time clock is a process-wide singleton.
     let t = unsafe { CMClock::host_time_clock().time() };
-    if !t.flags.contains(CMTimeFlags::Valid) || t.timescale <= 0 || t.value < 0 {
-        return 0;
+    host_ns(t.flags.contains(CMTimeFlags::Valid), t.value, t.timescale)
+}
+
+fn host_ns(valid: bool, value: i64, timescale: i32) -> Option<HostNs> {
+    if !valid || timescale <= 0 || value < 0 {
+        return None;
     }
-    (t.value as i128 * 1_000_000_000 / t.timescale as i128) as HostNs
+    HostNs::try_from(value as i128 * 1_000_000_000 / timescale as i128).ok()
 }
 
 /// What a stream's filter excludes: the indexes of listed apps among those
@@ -313,6 +319,7 @@ impl ExclusionState {
             let mut cache = BundleCache::default();
             for (i, pid) in app_pids.iter().enumerate() {
                 if let (Some(id), BundleOf::App(bundle)) = cache.lookup(&*self.sys, *pid)
+                    && bundle != crate::engine::UI_BUNDLE_ID
                     && excluded.contains(&bundle)
                 {
                     targets.listed.push(i);
@@ -373,8 +380,8 @@ pub(crate) fn start_steps(displays: usize) -> Vec<StartStep> {
         .collect()
 }
 
-/// The streams one engine start registers. An abort retires all of them,
-/// including the one whose start failed.
+/// The streams one engine start registers. Unless `finish` hands them over,
+/// dropping the run retires all of them, including the one whose start failed.
 pub(crate) struct StartRun<'s> {
     state: &'s ExclusionState,
     registered: Vec<StreamId>,
@@ -395,20 +402,36 @@ impl<'s> StartRun<'s> {
         id
     }
 
-    /// Record the first filter's coverage. Call it just before starting capture.
-    pub(crate) fn record(&self, s: StreamId, display_id: u32, set: BTreeSet<ProcessId>) {
-        self.state
-            .lock()
-            .book
-            .add_stream(s, display_id, set, host_now());
+    /// Record the first filter's coverage. Call it just before starting
+    /// capture. Returns false, recording nothing, when the clock read fails.
+    pub(crate) fn record(&self, s: StreamId, display_id: u32, set: BTreeSet<ProcessId>) -> bool {
+        self.record_at(s, display_id, set, host_now())
     }
 
-    pub(crate) fn abort(self) {
+    fn record_at(
+        &self,
+        s: StreamId,
+        display_id: u32,
+        set: BTreeSet<ProcessId>,
+        at: Option<HostNs>,
+    ) -> bool {
+        let Some(at) = at else {
+            return false;
+        };
+        self.state.lock().book.add_stream(s, display_id, set, at);
+        true
+    }
+
+    pub(crate) fn abort(self) {}
+
+    pub(crate) fn finish(mut self) -> Vec<StreamId> {
+        std::mem::take(&mut self.registered)
+    }
+}
+
+impl Drop for StartRun<'_> {
+    fn drop(&mut self) {
         self.state.retire_all(&self.registered);
-    }
-
-    pub(crate) fn finish(self) -> Vec<StreamId> {
-        self.registered
     }
 }
 
@@ -1017,9 +1040,9 @@ mod tests {
         let set = BTreeSet::from([ident(10)]);
         let mut run = StartRun::new(&state);
         let first = run.register();
-        run.record(first, 1, set.clone());
+        assert!(run.record(first, 1, set.clone()));
         let second = run.register();
-        run.record(second, 2, set.clone());
+        assert!(run.record(second, 2, set.clone()));
         assert!(state.covered_from(second, ident(10)).is_some());
         run.abort();
         assert_eq!(state.covered_from(first, ident(10)), None);
@@ -1033,16 +1056,54 @@ mod tests {
         let set = BTreeSet::from([ident(10)]);
         let mut failed = StartRun::new(&state);
         let dead = failed.register();
-        failed.record(dead, 1, set.clone());
+        assert!(failed.record(dead, 1, set.clone()));
         failed.abort();
         let mut retry = StartRun::new(&state);
         let live = retry.register();
-        retry.record(live, 1, set.clone());
+        assert!(retry.record(live, 1, set.clone()));
         let ids = retry.finish();
         assert_eq!(ids, vec![live]);
         assert_ne!(dead, live);
         assert_eq!(state.stream_ids(), vec![live]);
         state.retire_all(&ids);
         assert!(state.stream_ids().is_empty());
+    }
+
+    #[test]
+    fn an_invalid_clock_read_gives_no_time() {
+        assert_eq!(host_ns(false, 5, 1), None);
+        assert_eq!(host_ns(true, 5, 0), None);
+        assert_eq!(host_ns(true, -1, 1), None);
+        assert_eq!(host_ns(true, 3, 1), Some(3_000_000_000));
+        assert!(host_now().is_some_and(|t| t > 0));
+    }
+
+    #[test]
+    fn a_start_with_no_clock_records_no_coverage() {
+        let state = state_with(&["com.foo"]);
+        let run = &mut StartRun::new(&state);
+        let s = run.register();
+        assert!(!run.record_at(s, 1, BTreeSet::from([ident(10)]), None));
+        assert_eq!(state.covered_from(s, ident(10)), None);
+        assert!(state.stream_ids().is_empty());
+    }
+
+    #[test]
+    fn dropping_an_unfinished_start_retires_its_streams() {
+        let state = state_with(&["com.foo"]);
+        {
+            let mut run = StartRun::new(&state);
+            let s = run.register();
+            assert!(run.record(s, 1, BTreeSet::from([ident(10)])));
+        }
+        assert!(state.stream_ids().is_empty());
+    }
+
+    #[test]
+    fn target_set_never_holds_chronicle_ui_through_the_list() {
+        let state = state_with(&["dev.heuss.chronicle.ui"]);
+        let t = state.target_for(&[], &[20]);
+        assert!(t.listed.is_empty());
+        assert!(t.set.is_empty());
     }
 }
