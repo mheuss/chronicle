@@ -2476,7 +2476,6 @@ done"#,
         Arc::new(std::sync::atomic::AtomicBool::new(false))
     }
 
-    /// A speed record a test doesn't read.
     /// Await `f`, failing after 10 s instead of hanging the suite.
     async fn bounded<F: std::future::Future>(f: F) -> F::Output {
         tokio::time::timeout(std::time::Duration::from_secs(10), f)
@@ -2484,6 +2483,7 @@ done"#,
             .expect("timed out after 10 s")
     }
 
+    /// A speed record a test doesn't read.
     fn no_speed() -> Arc<crate::pipeline::counters::TranscribeSpeed> {
         Arc::default()
     }
