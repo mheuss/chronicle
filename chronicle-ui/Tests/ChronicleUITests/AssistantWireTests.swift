@@ -25,6 +25,7 @@ struct AssistantWireTests {
         {"type":"assistant_list","ok":true,"socket_open":false,"assistants":[{"id":3,"name":"Claude","limits":{"max_age_days":null,"screen":true,"audio":true,"allow_locked":false},"added_at_ms":10,"last_used_at_ms":null,"expires_at_ms":20,"expired":true}]}
         """
         let reply = try decoder().decode(AssistantListReply.self, from: Data(json.utf8))
+        #expect(reply.assistants.first?.name == "Claude")
         #expect(reply.assistants.first?.limits == .defaults)
         #expect(reply.assistants.first?.lastUsedAtMs == nil)
         let open = try #require(reply.socketOpen)
@@ -67,6 +68,42 @@ struct AssistantWireTests {
             #expect(!text.contains("SECRETVALUE"), "\(text)")
         }
         #expect(Mirror(reflecting: reply.token).children.isEmpty)
+    }
+
+    @Test("a reads reply in the daemon's shape decodes, query included")
+    func readsReplyDecodes() throws {
+        let json = """
+        {"type":"assistant_reads","ok":true,"entries":[{"id":5,"assistant_id":1,"at_ms":40,"tool":"search","query":"budget","result_count":2,"from_ms":1,"to_ms":2,"tokens":12}]}
+        """
+        let reply = try decoder().decode(AssistantReadsReply.self, from: Data(json.utf8))
+        #expect(reply.entries == [AssistantReadEntry(id: 5, assistantId: 1, atMs: 40, tool: "search", query: "budget",
+                                                     resultCount: 2, fromMs: 1, toMs: 2, tokens: 12)])
+        #expect(reply.entries.first?.query == "budget")
+    }
+
+    @Test("an assistant's name and a read's query never show in description, debugDescription, Mirror or dump")
+    func nameAndQueryAreRedacted() throws {
+        let list = try decoder().decode(AssistantListReply.self, from: Data("""
+        {"type":"assistant_list","ok":true,"assistants":[{"id":3,"name":"SECRETNAME","limits":{"max_age_days":null,"screen":true,"audio":true,"allow_locked":false},"added_at_ms":10,"last_used_at_ms":null,"expires_at_ms":20,"expired":false}]}
+        """.utf8))
+        let reads = try decoder().decode(AssistantReadsReply.self, from: Data("""
+        {"type":"assistant_reads","ok":true,"entries":[{"id":5,"assistant_id":3,"at_ms":40,"tool":"search","query":"SECRETQUERY","result_count":2,"from_ms":null,"to_ms":null,"tokens":12}]}
+        """.utf8))
+        let info = try #require(list.assistants.first)
+        let entry = try #require(reads.entries.first)
+        #expect(info.name == "SECRETNAME")
+        #expect(entry.query == "SECRETQUERY")
+        let cases: [(Any, String)] = [(info, "SECRETNAME"), (entry, "SECRETQUERY"),
+                                      (list, "SECRETNAME"), (reads, "SECRETQUERY")]
+        for (value, secret) in cases {
+            var dumped = ""
+            dump(value, to: &dumped)
+            var texts = [String(describing: value), String(reflecting: value), dumped]
+            texts += Mirror(reflecting: value).children.map { String(reflecting: $0.value) }
+            for text in texts {
+                #expect(!text.contains(secret), "\(text)")
+            }
+        }
     }
 
     @Test("the eight assistant error codes decode")

@@ -89,28 +89,81 @@ struct ClientServerEntry: Sendable, CustomStringConvertible, CustomDebugStringCo
     var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }
 }
 
-/// One assistant on the list. It never carries the token.
+/// A string that description, debugDescription, dump and Mirror never print.
+private struct RedactedText: Decodable, Equatable, Sendable, CustomStringConvertible,
+    CustomDebugStringConvertible, CustomReflectable {
+    let value: String
+
+    init(_ value: String) { self.value = value }
+
+    init(from decoder: Decoder) throws {
+        value = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    var description: String { "…" }
+    var debugDescription: String { "…" }
+    var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }
+}
+
+/// One assistant on the list. It never carries the token, and nothing prints
+/// its name.
 struct AssistantInfo: Decodable, Equatable, Identifiable, Sendable {
     let id: Int64
-    let name: String
+    private let redactedName: RedactedText
     let limits: AssistantLimits
     let addedAtMs: Int64
     let lastUsedAtMs: Int64?
     let expiresAtMs: Int64
     let expired: Bool
+
+    var name: String { redactedName.value }
+
+    init(id: Int64, name: String, limits: AssistantLimits, addedAtMs: Int64, lastUsedAtMs: Int64?,
+         expiresAtMs: Int64, expired: Bool) {
+        self.id = id
+        self.redactedName = RedactedText(name)
+        self.limits = limits
+        self.addedAtMs = addedAtMs
+        self.lastUsedAtMs = lastUsedAtMs
+        self.expiresAtMs = expiresAtMs
+        self.expired = expired
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, redactedName = "name", limits, addedAtMs, lastUsedAtMs, expiresAtMs, expired
+    }
 }
 
-/// One read-log entry. It holds no captured text.
+/// One read-log entry. It holds no captured text, and nothing prints its query.
 struct AssistantReadEntry: Decodable, Equatable, Identifiable, Sendable {
     let id: Int64
     let assistantId: Int64
     let atMs: Int64
     let tool: String
-    let query: String?
+    private let redactedQuery: RedactedText?
     let resultCount: UInt32
     let fromMs: Int64?
     let toMs: Int64?
     let tokens: UInt32
+
+    var query: String? { redactedQuery?.value }
+
+    init(id: Int64, assistantId: Int64, atMs: Int64, tool: String, query: String?, resultCount: UInt32,
+         fromMs: Int64?, toMs: Int64?, tokens: UInt32) {
+        self.id = id
+        self.assistantId = assistantId
+        self.atMs = atMs
+        self.tool = tool
+        self.redactedQuery = query.map(RedactedText.init)
+        self.resultCount = resultCount
+        self.fromMs = fromMs
+        self.toMs = toMs
+        self.tokens = tokens
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, assistantId, atMs, tool, redactedQuery = "query", resultCount, fromMs, toMs, tokens
+    }
 }
 
 /// The assistant reading now, or else the last to read or to take the read
