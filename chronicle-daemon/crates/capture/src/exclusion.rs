@@ -605,8 +605,9 @@ impl<'s> StartRun<'s> {
 
     pub(crate) fn abort(self) {}
 
-    pub(crate) fn finish(mut self) -> Vec<StreamId> {
-        std::mem::take(&mut self.registered)
+    /// Hands the registered streams to the engine, which retires them.
+    pub(crate) fn finish(mut self) {
+        self.registered.clear();
     }
 }
 
@@ -1301,8 +1302,8 @@ mod tests {
         let mut retry = StartRun::new(&state);
         let live = retry.register();
         assert!(retry.record(&[(live, 1)], &set));
-        let ids = retry.finish();
-        assert_eq!(ids, vec![live]);
+        retry.finish();
+        let ids = vec![live];
         assert_ne!(dead, live);
         assert_eq!(state.stream_ids(), vec![live]);
         state.retire_all(&ids);
