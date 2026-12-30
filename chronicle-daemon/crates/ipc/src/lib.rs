@@ -537,6 +537,7 @@ pub struct TranscriptionBacklog {
     /// Their total audio length in ms. Left out with `segments`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_ms: Option<u64>,
+    #[serde(default)]
     pub backfill: BackfillState,
 }
 
@@ -2176,6 +2177,8 @@ mod tests {
         assert_eq!(value["speed"]["decode_whisper_ms_max"], 2_000);
         assert_eq!(value["speed"]["audio_ms_total"], 120_000);
         assert_eq!(value["speed"]["percent_of_audio"], 5);
+        let decoded: TranscriptionStats = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, stats);
         for (state, wire) in [
             (BackfillState::Idle, "idle"),
             (BackfillState::Working, "working"),
