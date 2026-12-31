@@ -3356,6 +3356,7 @@ mod tests {
         let storage = open_in(&dir).await;
         let now = wall_now();
         jumped_from(&storage, now - 10 * DAY_MS);
+        let before = state_row(&storage);
         let shots = storage.base_dir().join("screenshots");
         std::fs::create_dir_all(&shots).unwrap();
         let orphan = shots.join("held.heif");
@@ -3373,6 +3374,11 @@ mod tests {
             .unwrap();
 
         assert!(orphan.exists(), "newer than the held present");
+        assert_eq!(
+            state_row(&storage),
+            before,
+            "the sweep saves no clock state"
+        );
     }
 
     #[tokio::test]

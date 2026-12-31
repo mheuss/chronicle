@@ -813,13 +813,17 @@ fn modified_since(
     Ok(meta.modified()? >= cutoff)
 }
 
-/// True when `modified` is before `trusted_ms`. A trusted time past what a
-/// `SystemTime` can hold lets every file through.
+/// True when `modified` is before `trusted_ms`, which may be before the epoch.
+/// A trusted time past what a `SystemTime` can hold lets every file through,
+/// and one before what it can hold keeps every file.
 fn before_trusted(modified: std::time::SystemTime, trusted_ms: i64) -> bool {
-    let since_epoch = std::time::Duration::from_millis(trusted_ms.max(0) as u64);
-    std::time::UNIX_EPOCH
-        .checked_add(since_epoch)
-        .is_none_or(|trusted| modified < trusted)
+    let span = std::time::Duration::from_millis(trusted_ms.unsigned_abs());
+    let trusted = if trusted_ms >= 0 {
+        std::time::UNIX_EPOCH.checked_add(span)
+    } else {
+        std::time::UNIX_EPOCH.checked_sub(span)
+    };
+    trusted.map_or(trusted_ms > 0, |trusted| modified < trusted)
 }
 
 #[cfg(test)]
@@ -3382,6 +3386,19 @@ mod tests {
 
     fn ms_ago(ms: u64) -> std::time::SystemTime {
         std::time::SystemTime::now() - std::time::Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn before_trusted_handles_a_trusted_time_before_the_epoch() {
+        let ms = std::time::Duration::from_millis;
+        let epoch = std::time::UNIX_EPOCH;
+        assert!(
+            !before_trusted(epoch - ms(1), -5_000),
+            "after a pre-epoch trusted time"
+        );
+        assert!(before_trusted(epoch - ms(6_000), -5_000));
+        assert!(!before_trusted(epoch, 0), "a tie is kept");
+        assert!(before_trusted(epoch + ms(1), 2));
     }
 
     #[test]
