@@ -912,7 +912,22 @@ impl Storage {
                     chronicle_ipc::Retention::Days { value } => {
                         match retention::begin_run(&conn, &reading) {
                             Err(e) => (Err(e), None),
-                            Ok(clock) => {
+                            // The setting changed to keep everything after the read
+                            // above. Nothing was saved or deleted, so it reports like
+                            // the arms below.
+                            Ok(retention::RunStart::Ended(setting)) => (
+                                Ok(CleanupStats {
+                                    outcome: match setting {
+                                        chronicle_ipc::Retention::Invalid => {
+                                            CleanupOutcome::ConfigInvalid
+                                        }
+                                        _ => CleanupOutcome::Disabled,
+                                    },
+                                    ..CleanupStats::default()
+                                }),
+                                None,
+                            ),
+                            Ok(retention::RunStart::Ready(clock)) => {
                                 let mut window = retention::RunWindow::at(
                                     i64::from(value),
                                     clock.trusted_ms,

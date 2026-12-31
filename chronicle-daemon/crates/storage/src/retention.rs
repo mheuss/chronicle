@@ -147,15 +147,29 @@ pub(crate) fn assess_clock(conn: &Connection, reading: &ClockReading) -> Result<
     trusted_clock::assess(prev.as_ref(), reading, newest)
 }
 
-/// Assesses the clock and saves the new state. It commits before the first
-/// batch, so no delete can happen without the hold already saved.
-pub(crate) fn begin_run(conn: &Connection, reading: &ClockReading) -> Result<Assessment> {
+/// How a run's clock check ended.
+pub(crate) enum RunStart {
+    /// The state is saved, and the run may delete by this assessment.
+    Ready(Assessment),
+    /// The setting read under the lock keeps everything, so nothing was saved.
+    Ended(Retention),
+}
+
+/// Reads the setting, assesses the clock and saves the new state, all under one
+/// write lock. It commits before the first batch, so no delete can happen
+/// without the hold already saved. Keep Forever or an invalid setting saves
+/// nothing.
+pub(crate) fn begin_run(conn: &Connection, reading: &ClockReading) -> Result<RunStart> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let setting = Retention::from_stored(stored_setting(&tx)?.as_deref());
+    if !matches!(setting, Retention::Days { .. }) {
+        return Ok(RunStart::Ended(setting));
+    }
     let assessment = assess_clock(&tx, reading)?;
     crate::write_config(&tx, trusted_clock::STATE_KEY, &assessment.state.to_json()?)?;
     tx.commit()?;
     log_assessment(&assessment);
-    Ok(assessment)
+    Ok(RunStart::Ready(assessment))
 }
 
 fn log_assessment(a: &Assessment) {
@@ -3237,5 +3251,43 @@ mod tests {
         assert_eq!(span(59 * DAY_MS), "59 d 0 h");
         assert_eq!(span(90 * 60_000), "1 h 30 min");
         assert_eq!(span(-4_000), "-4 s");
+    }
+
+    #[test]
+    fn begin_run_reads_the_setting_in_its_own_transaction() {
+        let reading = ClockReading {
+            wall_ms: T,
+            mono_ms: Some(1_000),
+            boot: Some("a".into()),
+        };
+        for (stored, ended) in [("0", Retention::Disabled), ("abc", Retention::Invalid)] {
+            let conn = setup_db();
+            crate::write_config(&conn, "retention_days", stored).unwrap();
+            let start = begin_run(&conn, &reading).unwrap();
+            assert!(
+                matches!(start, RunStart::Ended(r) if r == ended),
+                "{stored}"
+            );
+            assert_eq!(
+                stored_clock_row(&conn),
+                None,
+                "{stored}: no clock state may be written"
+            );
+        }
+        let conn = setup_db();
+        assert!(matches!(
+            begin_run(&conn, &reading).unwrap(),
+            RunStart::Ready(_)
+        ));
+        assert!(stored_clock_row(&conn).is_some());
+    }
+
+    fn stored_clock_row(conn: &Connection) -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM config WHERE key = ?1",
+            [trusted_clock::STATE_KEY],
+            |r| r.get(0),
+        )
+        .ok()
     }
 }

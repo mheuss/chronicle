@@ -342,8 +342,9 @@ where
                     // setting someone chose, a refused value is a fault nobody
                     // chose. Neither the value nor `{stats:?}` appears here —
                     // `ConfigInvalid` carries no payload and its counts are
-                    // structural zeros. The storage warning this outcome comes
-                    // from names the value once.
+                    // structural zeros. When storage refuses the value on its first
+                    // read, its own warning names the value once. A value that turns
+                    // invalid under the run's lock is not named.
                     CleanupOutcome::ConfigInvalid => log::warn!(
                         "retention cleanup skipped, no checkpoint recorded: \
                          retention_days was refused"
@@ -1133,13 +1134,13 @@ mod loop_tests {
         task.await.unwrap().unwrap();
     }
 
-    /// The production adapter, which every other test in this file bypasses.
+    /// The only test that runs the production adapter's cleanup.
     ///
-    /// `FakeOps` implements `CleanupOps` directly, so nothing else here reaches
-    /// `StorageCleanupOps` at all — and it is the only place that decides
-    /// whether the interruptible variant is called. Swap
-    /// `run_cleanup_interruptible` back to `run_cleanup` and the whole
-    /// workspace stays green apart from a dead-field lint, which vanishes the
+    /// The loop tests use `FakeOps`, and the prune tests below reach
+    /// `StorageCleanupOps` only through `prune_assist`. This adapter is the
+    /// only place that decides whether the interruptible variant is called. Without
+    /// this test, swap `run_cleanup_interruptible` back to `run_cleanup` and the
+    /// whole workspace stays green apart from a dead-field lint, which vanishes the
     /// moment someone deletes the field too.
     #[tokio::test]
     async fn the_production_ops_honour_their_stop_signal() {
