@@ -55,9 +55,9 @@ pub struct ScreenshotMetadata {
     pub resolution: Option<String>,
     /// The picture's place in its video, in ms. `None` for a still row.
     pub media_offset_ms: Option<i64>,
-    /// A temporary HEIF still that OCR reads instead of `image_path`.
+    /// A temporary HEIF still for OCR. `None` for a still row.
     pub ocr_still_path: Option<String>,
-    /// True for a row that gets no OCR on purpose.
+    /// The mark for a row that is meant to get no OCR.
     pub ocr_skipped: bool,
 }
 

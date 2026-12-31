@@ -2,9 +2,8 @@
 -- old row stays a still row, with every new column at its default.
 --
 -- `media_offset_ms` is NULL for a still row and the picture's place in its
--- video, in ms, otherwise. `ocr_still_path` names a temporary HEIF still that
--- OCR reads, until OCR is done with it. `ocr_skipped` is 1 for a row that gets
--- no OCR on purpose.
+-- video, in ms, otherwise. `ocr_still_path` names a temporary HEIF still for
+-- OCR. `ocr_skipped` is 1 for a row that is meant to get no OCR.
 ALTER TABLE screenshots ADD COLUMN media_offset_ms INTEGER;
 ALTER TABLE screenshots ADD COLUMN ocr_still_path TEXT;
 ALTER TABLE screenshots ADD COLUMN ocr_skipped INTEGER NOT NULL DEFAULT 0
@@ -24,9 +23,9 @@ CREATE INDEX idx_screenshots_path_time ON screenshots(image_path, timestamp);
 CREATE INDEX idx_screenshots_ocr_still ON screenshots(ocr_still_path)
     WHERE ocr_still_path IS NOT NULL;
 
--- A video row needs a still for OCR or the skip mark. This binds inserts only:
--- a row may lose its still later, once OCR is done with it. An older build
--- inserts only still rows, so this never fires on its inserts.
+-- A video row needs a still for OCR or the skip mark. This binds inserts only,
+-- so an update may later clear a row's still. An older build inserts only
+-- still rows, so this never fires on its inserts.
 CREATE TRIGGER screenshots_video_needs_ocr_choice BEFORE INSERT ON screenshots
 WHEN new.media_offset_ms IS NOT NULL AND new.ocr_still_path IS NULL AND new.ocr_skipped = 0
 BEGIN
