@@ -2311,6 +2311,25 @@ mod tests {
     }
 
     #[test]
+    fn an_unlisted_lasting_failure_still_settles() {
+        let sys = crate::exclusion::tests::apps_sys();
+        sys.starts.lock().unwrap().insert(30, [5].into());
+        let state = Arc::new(ExclusionState::new(Arc::new(sys)));
+        state.set_excluded(["com.foo".to_string()]);
+        let mut run = crate::exclusion::StartRun::new(&state, 0);
+        let s = run.register();
+        assert!(run.record(&[(s, 1)], &PidSet::new()));
+        run.finish();
+        let sh = plain(Vec::new(), vec![entry("other", 30, "com.other")]);
+        let fake = FakeUpdater::new(Reply::Complete);
+        for _ in 0..2 {
+            let plan = plan_filter(&state, &sh);
+            assert!(settle_refresh(&state, &plan.targets, &fake, WAIT));
+        }
+        assert!(fake.streams().is_empty());
+    }
+
+    #[test]
     fn refresh_skips_when_ui_pids_unchanged() {
         let (state, _ids) = book_state(&[&[20]]);
         let fake = FakeUpdater::new(Reply::Complete);

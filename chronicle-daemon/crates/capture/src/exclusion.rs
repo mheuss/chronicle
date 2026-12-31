@@ -3325,6 +3325,64 @@ pub(crate) mod tests {
         assert_eq!(state.hold(), None);
     }
 
+    /// A held state with `com.qt` listed. Its only window owner is pid 30,
+    /// whose lookup fails.
+    fn held_on_a_failed_lookup() -> (Arc<ExclusionState>, Arc<FakeSys>, Events) {
+        let (state, sys, rx) = held_with(Duration::from_secs(60));
+        sys.starts.lock().unwrap().insert(30, [5].into());
+        *sys.owners.lock().unwrap() = vec![30];
+        state.set_excluded(["com.qt".to_string()]);
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        assert_eq!(kind(&state), Some(HoldKind::LookupFailed));
+        (state, sys, rx)
+    }
+
+    fn failed_owner(id: Option<ProcessId>) -> Option<Vec<(Option<ProcessId>, BundleOf)>> {
+        Some(vec![(id, BundleOf::LookupFailed)])
+    }
+
+    #[test]
+    fn a_covered_lookup_failed_owner_ends_its_hold() {
+        let (state, _sys, _rx) = held_on_a_failed_lookup();
+        let t = state.target_for(&[], &[(30, "com.qt")]);
+        let (stream, generation, _) = state.plan_refresh(&t.set, Instant::now())[0].clone();
+        let done = 1_000_000_000;
+        state.finish_update(stream, generation, None, Some(done));
+        state.recheck(&Snapshot {
+            read_at: done + SETTLE,
+            owners: failed_owner(Some(ident(30))),
+        });
+        assert_eq!(state.hold(), None);
+    }
+
+    #[test]
+    fn an_uncovered_lookup_failed_owner_stays_held() {
+        let (state, _sys, _rx) = held_on_a_failed_lookup();
+        let t = state.target_for(&[], &[(30, "com.other")]);
+        assert!(state.plan_refresh(&t.set, Instant::now()).is_empty());
+        state.recheck(&Snapshot {
+            read_at: host_now().unwrap() + SETTLE,
+            owners: failed_owner(Some(ident(30))),
+        });
+        assert_eq!(kind(&state), Some(HoldKind::LookupFailed));
+    }
+
+    #[test]
+    fn a_lookup_failed_owner_with_no_identity_stays_held() {
+        let (state, _sys, _rx) = held_on_a_failed_lookup();
+        let t = state.target_for(&[], &[(30, "com.qt"), (31, "com.qt")]);
+        assert_eq!(t.listed, vec![0, 1]);
+        let (stream, generation, _) = state.plan_refresh(&t.set, Instant::now())[0].clone();
+        let done = 1_000_000_000;
+        state.finish_update(stream, generation, None, Some(done));
+        state.recheck(&Snapshot {
+            read_at: done + SETTLE,
+            owners: failed_owner(None),
+        });
+        assert_eq!(kind(&state), Some(HoldKind::LookupFailed));
+    }
+
     #[test]
     fn a_stale_update_failure_records_no_error() {
         let (state, _sys, _rx) = held_with(Duration::from_secs(60));
