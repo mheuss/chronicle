@@ -344,10 +344,9 @@ records that hang when it starts. Five more test the exclusion gate.
 for a minute, so a refresh holds them as `not_listed`. `stick-filter-update`
 makes the next filter update never complete, and `stick-filter-updates` does
 so for every update in the next 5 minutes. `exclusion-downloads-fail` makes
-the bundle lookup of any program under `~/Downloads` fail for a minute, then
-refreshes once. Create it again within the minute to keep it on. Each file is
-deleted before its
-fault starts. Every debug daemon on the Mac reads the same directory. So does
+the bundle lookup of any program under `~/Downloads` fail for a minute. It
+also asks for one refresh right away. Create it again within the minute to
+keep it on. Each file is deleted before its fault starts. Every debug daemon on the Mac reads the same directory. So does
 `cargo test`, where a test that takes `hang-stop-join` fails or hangs. Remove a
 trigger you no longer want.
 `scripts/make-app.sh` fails a release build whose daemon binary contains
