@@ -38,9 +38,9 @@ struct SearchArgs {
     #[serde(default)]
     sources: Option<String>,
     #[serde(default)]
-    limit: Option<i64>,
+    limit: Option<i128>,
     #[serde(default)]
-    offset: Option<i64>,
+    offset: Option<i128>,
 }
 
 #[derive(Deserialize)]
@@ -48,7 +48,7 @@ struct SearchArgs {
 struct ReadAroundArgs {
     at: String,
     #[serde(default)]
-    minutes: Option<i64>,
+    minutes: Option<i128>,
     #[serde(default)]
     direction: Option<String>,
     #[serde(default)]
@@ -138,9 +138,9 @@ pub fn window(at_ms: i64, minutes: u32, direction: Direction) -> (i64, i64) {
     }
 }
 
-fn within(field: &'static str, value: i64, low: i64, high: i64) -> Result<u32, InputError> {
+fn within(field: &'static str, value: i128, low: i64, high: i64) -> Result<u32, InputError> {
     let out = InputError::OutOfRange { field, low, high };
-    if !(low..=high).contains(&value) {
+    if !(i128::from(low)..=i128::from(high)).contains(&value) {
         return Err(out);
     }
     u32::try_from(value).map_err(|_| out)
@@ -550,6 +550,109 @@ mod tests {
                 "{tool} {key}: null"
             );
         }
+    }
+
+    #[test]
+    fn an_integer_past_i64_is_out_of_range_and_a_float_past_u64_is_the_wrong_shape() {
+        let past_i64 = json!(u64::try_from(i64::MAX).unwrap() + 1);
+        let past_u64: Value = serde_json::from_str("18446744073709551616").unwrap();
+        assert!(past_u64.is_f64(), "serde_json reads it as a float");
+        let search = |key: &str, value: &Value| {
+            let mut arguments = json!({"query": "a", "from": "2026-12-28", "to": "2026-12-29"});
+            arguments[key] = value.clone();
+            (SEARCH, arguments)
+        };
+        let read_around = |value: &Value| {
+            (
+                READ_AROUND,
+                json!({"at": "2026-12-28T09:00", "minutes": value}),
+            )
+        };
+        let cases = [
+            (search("limit", &past_i64), "limit", 1, 50),
+            (
+                search("offset", &past_i64),
+                "offset",
+                0,
+                i64::from(u32::MAX),
+            ),
+            (read_around(&past_i64), "minutes", 1, 240),
+        ];
+        for ((tool, arguments), field, low, high) in cases {
+            assert_eq!(
+                request(tool, args(arguments.clone()), NY),
+                Some(Err(InputError::OutOfRange { field, low, high })),
+                "{tool} {arguments}"
+            );
+        }
+        for (tool, arguments) in [
+            search("limit", &past_u64),
+            search("offset", &past_u64),
+            read_around(&past_u64),
+        ] {
+            assert_eq!(
+                request(tool, args(arguments.clone()), NY),
+                Some(Err(InputError::Shape)),
+                "{tool} {arguments}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_highest_accepted_values_pass_and_offset_stops_at_u32() {
+        let search = |limit: u64, offset: u64| {
+            request(
+                SEARCH,
+                args(
+                    json!({"query": "a", "from": "2026-12-28", "to": "2026-12-29",
+                    "limit": limit, "offset": offset}),
+                ),
+                NY,
+            )
+        };
+        let Some(Ok(AssistRequest::Search(sent))) = search(50, u64::from(u32::MAX)) else {
+            panic!("a search");
+        };
+        assert_eq!((sent.limit, sent.offset), (50, u32::MAX));
+        assert_eq!(
+            search(50, u64::from(u32::MAX) + 1),
+            Some(Err(InputError::OutOfRange {
+                field: "offset",
+                low: 0,
+                high: i64::from(u32::MAX),
+            }))
+        );
+        let arguments = json!({"at": "2026-12-28T09:00", "minutes": 240, "direction": "after"});
+        let Some(Ok(AssistRequest::ReadText(sent))) = request(READ_AROUND, args(arguments), NY)
+        else {
+            panic!("a text read");
+        };
+        assert_eq!(sent.to_ms - sent.from_ms, 240 * MINUTE_MS);
+    }
+
+    #[test]
+    fn a_search_from_a_time_to_the_same_time_is_refused() {
+        let arguments = json!({"query": "a", "from": "2026-12-28T09:00",
+            "to": "2026-12-28T09:00"});
+        assert_eq!(
+            request(SEARCH, args(arguments), NY),
+            Some(Err(InputError::FromNotBeforeTo))
+        );
+    }
+
+    #[test]
+    fn audio_sources_ask_the_daemon_for_audio_only() {
+        let search = json!({"query": "a", "from": "2026-12-28", "to": "2026-12-29",
+            "sources": "audio"});
+        let Some(Ok(AssistRequest::Search(sent))) = request(SEARCH, args(search), NY) else {
+            panic!("a search");
+        };
+        assert_eq!(sent.filter, SearchFilter::AudioOnly);
+        let read = json!({"at": "2026-12-28T09:00", "sources": "audio"});
+        let Some(Ok(AssistRequest::ReadText(sent))) = request(READ_AROUND, args(read), NY) else {
+            panic!("a text read");
+        };
+        assert_eq!(sent.filter, SearchFilter::AudioOnly);
     }
 
     #[test]

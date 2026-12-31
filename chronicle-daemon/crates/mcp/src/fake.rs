@@ -12,6 +12,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 
 type Answer = dyn Fn(&Value) -> String + Send + Sync;
+type Delay = dyn Fn(&Value) -> Duration + Send + Sync;
 
 pub struct FakeDaemon {
     _dir: tempfile::TempDir,
@@ -29,12 +30,23 @@ impl FakeDaemon {
         delay: Duration,
         answer: impl Fn(&Value) -> String + Send + Sync + 'static,
     ) -> Self {
+        Self::start_with_delays(token, move |_| delay, answer)
+    }
+
+    /// As [`FakeDaemon::start`], but each request waits as long as `delay`
+    /// gives for it.
+    pub fn start_with_delays(
+        token: &str,
+        delay: impl Fn(&Value) -> Duration + Send + Sync + 'static,
+        answer: impl Fn(&Value) -> String + Send + Sync + 'static,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("assist.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let open_most = Arc::new(AtomicUsize::new(0));
         let answer: Arc<Answer> = Arc::new(answer);
+        let delay: Arc<Delay> = Arc::new(delay);
         let token = token.to_owned();
         let task = {
             let requests = Arc::clone(&requests);
@@ -47,9 +59,10 @@ impl FakeDaemon {
                     let token = token.clone();
                     let requests = Arc::clone(&requests);
                     let answer = Arc::clone(&answer);
+                    let delay = Arc::clone(&delay);
                     let open_now = Arc::clone(&open_now);
                     tokio::spawn(async move {
-                        serve(stream, &token, delay, &requests, answer.as_ref()).await;
+                        serve(stream, &token, delay.as_ref(), &requests, answer.as_ref()).await;
                         open_now.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
@@ -88,7 +101,7 @@ impl Drop for FakeDaemon {
 async fn serve(
     stream: UnixStream,
     token: &str,
-    delay: Duration,
+    delay: &Delay,
     requests: &Mutex<Vec<Value>>,
     answer: &Answer,
 ) {
@@ -111,7 +124,7 @@ async fn serve(
     };
     let request: Value = serde_json::from_str(&line).unwrap_or_default();
     requests.lock().unwrap().push(request.clone());
-    tokio::time::sleep(delay).await;
+    tokio::time::sleep(delay(&request)).await;
     let reply = answer(&request);
     if reply.is_empty() {
         return;
