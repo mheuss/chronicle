@@ -39,8 +39,9 @@ pub(crate) struct WalkMark {
 ///
 /// A still or a temporary still adds its file when its row is inserted. A video
 /// is counted by the growth its writer reports. A deleted temporary still and
-/// the files a successful cleanup freed are subtracted. Every cleanup also marks the total stale. So does an
-/// orphan sweep that deleted something. The next walk replaces a stale total.
+/// the files a successful cleanup freed are subtracted. Every cleanup also
+/// marks the total stale. So does an orphan sweep that deleted something. The
+/// next walk replaces a stale total.
 #[derive(Default)]
 pub(crate) struct MediaTotal {
     state: Mutex<TotalState>,

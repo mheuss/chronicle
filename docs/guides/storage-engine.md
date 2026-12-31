@@ -48,8 +48,8 @@ before transcription completes. The crate handles this with update methods:
    `COALESCE(ocr_still_path, image_path)`, which `pending_ocr` returns too. The
    same write clears `ocr_still_path` and returns the still it cleared.
    `give_up_ocr` and the last failed attempt in `record_failed_ocr` clear it
-   the same way. The daemon then calls `Storage::delete_ocr_still`, which
-   deletes the still once no row names it.
+   the same way. The daemon then calls `Storage::delete_ocr_still`. It deletes
+   the still, unless a row still names it.
 2. The `screenshots_au` trigger fires, deletes the old FTS entry, and inserts
    the new one.
 3. The same pattern applies for
