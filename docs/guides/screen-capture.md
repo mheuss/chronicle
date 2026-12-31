@@ -26,8 +26,8 @@ SCK callback thread   CaptureOutputHandler   gate queue   gate thread       mpsc
    thread. Each stream may have 2 frames waiting. A frame past that is dropped
    and counted as `gate_queue_full`.
 4. The gate thread checks each frame against the user's excluded apps. While
-   the list is empty, every frame passes, unless the settings file can't be
-   read. A frame that could show an excluded
+   the list is empty, every frame passes. The exception is a settings file
+   that can't be read. A frame that could show an excluded
    app is dropped and counted as `excluded`.
 5. The gate thread calls `try_send` on the bounded frame channel with each
    frame that passed. If the channel is full, the frame is dropped and the

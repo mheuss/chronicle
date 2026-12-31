@@ -3317,7 +3317,7 @@ mod tests {
         // Hops 1-4 of the stuck-update restart: decide_stuck marks the engine
         // Failed, and the failure it reports restarts capture through the
         // death budget, until the budget holds. The stop, the new start and
-        // its coverage need ScreenCaptureKit (plan Task 15, Step 5c).
+        // its coverage need ScreenCaptureKit (checked in the CHR-287 VM run).
         let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;
         let mut supervisor = clear_supervisor(

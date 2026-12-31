@@ -920,7 +920,6 @@ pub(crate) struct Shareable {
     pub displays: Vec<Retained<SCDisplay>>,
     /// Every running ChronicleUI process.
     pub ui_apps: Vec<Retained<SCRunningApplication>>,
-    /// Every application the lookup listed.
     pub listed: Vec<Retained<SCRunningApplication>>,
 }
 
@@ -1003,7 +1002,6 @@ fn build_stream(
         (filter, sc_config)
     });
 
-    // Create the handler wired to the exclusion gate.
     let buffers = Arc::new(AtomicU64::new(0));
     let handler = CaptureOutputHandler::for_display(
         config,

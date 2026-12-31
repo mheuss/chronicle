@@ -133,7 +133,6 @@ impl BundleCache {
         (Some(id), bundle)
     }
 
-    /// Keep only the entries for `live` processes.
     pub(crate) fn retain(&mut self, live: &HashSet<ProcessId>) {
         self.by_process.retain(|id, _| live.contains(id));
     }
@@ -297,7 +296,6 @@ impl CoverageBook {
         })
     }
 
-    /// Every stream id the book holds.
     pub(crate) fn stream_ids(&self) -> Vec<StreamId> {
         self.streams.keys().copied().collect()
     }
@@ -745,14 +743,9 @@ impl ExclusionState {
     }
 
     /// Decides one frame from stream `stream`, taken at host time `host_ns`
-    /// and stamped `at`. While the settings file can't be read, every frame
-    /// drops and no refresh is asked for. Otherwise, while the list is empty
-    /// every frame passes, with no snapshot. A drop sets the hold and requests
-    /// a refresh. A frame of a stream no longer in the book is dropped with
-    /// neither. The next accepted frame clears the hold, and every held
-    /// display's release carries `at`, so the frame lies inside the span that
-    /// opens. A drop starts the hold at `at` on every display that hasn't
-    /// had one.
+    /// and stamped `at`. Every frame drops while the settings file can't be
+    /// read. A release carries `at`, so the frame lies inside the span that
+    /// opens.
     pub fn check_frame_at(
         self: &Arc<Self>,
         stream: StreamId,
@@ -1098,12 +1091,9 @@ impl ExclusionState {
         }
     }
 
-    /// A frame was safe with no hold left. `judge_owners` calls a frame safe
-    /// only when every stream covers every excluded window, so every other
-    /// held display is safe too: release it at the frame's time `at`. A still
-    /// display sends the gate no frame, so it would otherwise stay closed until
-    /// its screen changed. The recheck releases nothing, since its time is
-    /// later than a waiting frame's picture.
+    /// A safe frame means every stream covers every excluded window, so release
+    /// every held display at `at`. A still display sends the gate no frame. The
+    /// recheck releases nothing, since its time is later than a waiting frame's.
     fn release_held(&self, inner: &mut Inner, at: FrameTime) {
         if inner.held_displays.is_empty() {
             return;
@@ -1152,13 +1142,9 @@ impl ExclusionState {
         self.wake.notify_one();
     }
 
-    /// After a refresh whose lookup succeeded, a hold for an app's window
-    /// becomes `FilterFailed` while an update failed or is pending, or
-    /// `NotListed` once the refresh settles, unless the latest snapshot shows
-    /// that app covered or gone. A missing snapshot or a failed read counts as
-    /// uncovered (design section 3.1). Holds that name no app keep
-    /// their kind. The next accepted frame or recheck clears a hold the refresh
-    /// fixed.
+    /// After a successful lookup, relabels an uncovered app's hold as
+    /// `FilterFailed` or `NotListed`. A missing snapshot or failed read counts
+    /// as uncovered (design section 3.1).
     pub fn after_refresh(&self, settled: bool) {
         let latest = self.check_lock().latest.clone();
         let mut inner = self.lock();
@@ -1225,12 +1211,8 @@ impl ExclusionState {
         }
     }
 
-    /// Capture stopped, or a start failed, and every stream is retired. That
-    /// covers a pause, a lock, a sleep, a Screen Recording loss, a restart and
-    /// a budget hold. Clear any exclusion hold but `SettingsUnreadable`. An
-    /// empty book covers nothing, so a hold for a window still on screen
-    /// would last the whole stop. The rechecks stop with it, so the checker
-    /// reads no windows while no stream runs.
+    /// Every stream is retired, so clear any hold but `SettingsUnreadable`.
+    /// An empty book covers nothing, so the hold would last the whole stop.
     pub fn on_capture_stopped(&self) {
         let mut inner = self.lock();
         self.clear_hold(&mut inner);
@@ -1322,7 +1304,6 @@ impl ExclusionState {
             .is_some_and(|t| Instant::now() < t)
     }
 
-    /// Whether the settings file is flagged unreadable.
     pub fn settings_unreadable(&self) -> bool {
         self.lock().settings_unreadable
     }
@@ -3363,7 +3344,7 @@ mod tests {
         state.finish_update(stream, generation, None, host_now());
         state.after_refresh(true);
         // The 20 ms recheck may clear the hold first. Either way it isn't
-        // relabelled.
+        // relabeled.
         assert!(matches!(kind(&state), Some(HoldKind::Launching) | None));
     }
 
