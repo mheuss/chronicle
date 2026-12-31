@@ -41,7 +41,6 @@ struct PrivacyTab: View {
             guard let model else { return }
             Task { await model.holdChanged(to: kind) }
         }
-        .background(KeyLoopRefresh(token: model?.isUnavailable ?? false))
     }
 
     @ViewBuilder
@@ -135,26 +134,5 @@ struct PrivacyTab: View {
             guard response == .OK, let url = panel.url else { return }
             Task { @MainActor in await model.addChosenApp(at: url) }
         }
-    }
-}
-
-/// Rebuilds the window's key view loop when `token` changes. Without it,
-/// controls that appear in place of others, such as Retry when the list can't
-/// load, can be left out of the Tab order. It moves no focus.
-private struct KeyLoopRefresh: NSViewRepresentable {
-    let token: Bool
-
-    func makeNSView(context: Context) -> NSView { NSView() }
-
-    func updateNSView(_ view: NSView, context: Context) {
-        guard context.coordinator.last != token else { return }
-        context.coordinator.last = token
-        DispatchQueue.main.async { view.window?.recalculateKeyViewLoop() }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    final class Coordinator {
-        var last: Bool?
     }
 }
