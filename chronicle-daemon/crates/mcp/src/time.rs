@@ -182,19 +182,19 @@ mod tests {
 
     #[test]
     fn a_wall_time_in_a_dst_gap_moves_forward_by_the_gap() {
-        // New York's clocks go from 02:00 to 03:00 on 2027-03-14.
+        // New York's clocks went from 02:00 to 03:00 on 2026-03-08.
         assert_eq!(
-            parse("2027-03-14T02:30", NY, false),
-            Some(ms("2027-03-14T03:30:00-04:00"))
+            parse("2026-03-08T02:30", NY, false),
+            Some(ms("2026-03-08T03:30:00-04:00"))
         );
     }
 
     #[test]
     fn a_wall_time_in_a_dst_overlap_takes_the_earlier_instant() {
-        // New York has 01:30 twice on 2027-11-07, first at -04:00.
+        // New York had 01:30 twice on 2026-11-01, first at -04:00.
         assert_eq!(
-            parse("2027-11-07T01:30", NY, false),
-            Some(ms("2027-11-07T01:30:00-04:00"))
+            parse("2026-11-01T01:30", NY, false),
+            Some(ms("2026-11-01T01:30:00-04:00"))
         );
     }
 
@@ -208,10 +208,10 @@ mod tests {
 
     #[test]
     fn an_ambiguous_time_listed_later_first_gives_the_earlier_instant() {
-        let at = wall("2027-11-07T01:30");
-        let (earlier, later) = (ny("2027-11-07T05:30:00Z"), ny("2027-11-07T06:30:00Z"));
+        let at = wall("2026-11-01T01:30");
+        let (earlier, later) = (ny("2026-11-01T05:30:00Z"), ny("2026-11-01T06:30:00Z"));
         let both = |a: &DateTime<Tz>, b: &DateTime<Tz>| LocalResult::Ambiguous(*a, *b);
-        let first = Some(ms("2027-11-07T05:30:00Z"));
+        let first = Some(ms("2026-11-01T05:30:00Z"));
         assert_eq!(earliest_ms(&New_York, at, both(&later, &earlier)), first);
         assert_eq!(earliest_ms(&New_York, at, both(&earlier, &later)), first);
         assert_eq!(earliest_ms(&New_York, at, LocalResult::None), None);
@@ -220,30 +220,30 @@ mod tests {
     #[test]
     fn a_candidate_that_does_not_show_the_asked_wall_time_is_dropped() {
         // 06:00Z is already 01:00 EST, so it can't be 02:00. Only 07:00Z is.
-        let at = wall("2027-11-07T02:00");
-        let not_it = utc(ms("2027-11-07T06:00:00Z"))
+        let at = wall("2026-11-01T02:00");
+        let not_it = utc(ms("2026-11-01T06:00:00Z"))
             .with_timezone(&FixedOffset::west_opt(4 * 3600).unwrap())
             .with_timezone(&New_York);
-        let real = ny("2027-11-07T07:00:00Z");
+        let real = ny("2026-11-01T07:00:00Z");
         let found = earliest_ms(&New_York, at, LocalResult::Ambiguous(not_it, real));
-        assert_eq!(found, Some(ms("2027-11-07T07:00:00Z")));
+        assert_eq!(found, Some(ms("2026-11-01T07:00:00Z")));
         assert_eq!(earliest_ms(&New_York, at, LocalResult::Single(real)), found);
     }
 
     #[test]
     fn the_edges_of_a_named_zones_changes_resolve_to_their_one_instant() {
         assert_eq!(
-            parse("2027-11-07T02:00", NY, false),
-            Some(ms("2027-11-07T07:00:00Z"))
+            parse("2026-11-01T02:00", NY, false),
+            Some(ms("2026-11-01T07:00:00Z"))
         );
         assert_eq!(
-            parse("2027-03-14T03:00", NY, false),
-            Some(ms("2027-03-14T07:00:00Z"))
+            parse("2026-03-08T03:00", NY, false),
+            Some(ms("2026-03-08T07:00:00Z"))
         );
         let havana = Zone::Named(chrono_tz::America::Havana);
         assert_eq!(
-            parse("2027-03-14", havana, false),
-            Some(ms("2027-03-14T01:00:00-04:00"))
+            parse("2026-03-08", havana, false),
+            Some(ms("2026-03-08T01:00:00-04:00"))
         );
         assert_eq!(
             parse("2026-12-28T14:00z", NY, false),
