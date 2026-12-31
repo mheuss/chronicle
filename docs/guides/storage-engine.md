@@ -497,12 +497,13 @@ Forever and an invalid setting read no clock state and save none.
   from the newest screenshot, audio segment or capture span. The daemon
   takes that first assessment at startup, before capture starts, under any
   setting. The newest row therefore predates any row stamped by this start's
-  clock. The daemon keeps the assessment in memory. It saves it when a
-  period is set. The assessment deletes nothing.
+  clock. The daemon keeps the assessment in memory when its clock read
+  succeeds. It saves it when a period is set. The assessment deletes nothing.
 - A cleanup run or orphan sweep that finds no usable saved state measures
   from the kept assessment. It treats that assessment as a checkpoint in this
-  boot. So a period set between a Keep Forever start and the next restart
-  still holds a clock that was already ahead at startup.
+  boot. So a period set within 24 hours of a Keep Forever start still holds a
+  clock that was already ahead at startup. This lasts until the next restart.
+  With no kept assessment, the run measures from the newest row.
 - The run deletes by the wall clock minus the doubt. Once the clock has
   agreed with the monotonic clock for 24 hours, the doubt is dropped. Those
   hours are measured within a boot, at each cleanup run and each agreeing
@@ -527,6 +528,9 @@ Known limits:
   captures rows. Then it restarts under Keep Forever with the clock still
   ahead. The second seed measures from those jumped rows and finds no gap. A
   period set after that deletes by the wall clock.
+- If the startup clock read fails, the daemon keeps no assessment. A period
+  set later then measures from rows this start captured, and deletes by the
+  wall clock.
 - A Mac used only a few hours a week rarely gets 24 hours of agreement
   between power-offs of over a day. At 3 hours once a week, its doubt grows
   by about 141 hours a week. Data then stays well past its period.

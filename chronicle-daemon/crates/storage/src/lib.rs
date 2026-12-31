@@ -93,8 +93,8 @@ pub struct Storage {
     /// A db, WAL or SHM metadata failure was logged, and no `status` call has
     /// read all three since.
     metadata_failure_logged: Arc<std::sync::atomic::AtomicBool>,
-    /// The first startup seed's assessment, taken before capture. Cleanup and
-    /// the orphan sweep measure from it when no usable state is saved.
+    /// The first usable startup seed's assessment, taken before capture.
+    /// Cleanup and the orphan sweep measure from it when no usable state is saved.
     startup_clock: std::sync::OnceLock<trusted_clock::ClockState>,
 }
 
@@ -1027,10 +1027,10 @@ impl Storage {
         .await?
     }
 
-    /// Takes a first clock assessment at `reading` from the newest stored stamp,
-    /// and keeps the first one in memory under any setting. Saves it when a
-    /// retention period is set and no usable state is saved. Call it before
-    /// capture starts. Deletes nothing. Returns whether it wrote.
+    /// Takes a first clock assessment at `reading` from the newest stored stamp.
+    /// Under any setting, it keeps the first one whose clock read succeeded. Saves
+    /// it when a retention period is set and no usable state is saved. Call it
+    /// before capture starts. Deletes nothing. Returns whether it wrote.
     pub async fn seed_clock_state(&self, reading: ClockReading) -> Result<bool> {
         let pool = self.pool.clone();
         let seed = tokio::task::spawn_blocking(move || {
@@ -1039,7 +1039,7 @@ impl Storage {
         })
         .await??;
         if let Some(state) = seed.startup {
-            // A later seed would see rows this start captured, so the first stays.
+            // A later seed would see rows this start captured, so the first usable one stays.
             let _ = self.startup_clock.set(state);
         }
         Ok(seed.wrote)
