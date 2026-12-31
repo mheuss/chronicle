@@ -170,8 +170,8 @@ fn read_kinfo_proc(pid: i32) -> Option<(Vec<u64>, usize)> {
 }
 
 /// Debug fault hook: for a while, the path of a program under `~/Downloads`
-/// can't be read, so its bundle lookup fails on both the gate and the filter
-/// side.
+/// can't be read, so its bundle lookup fails on the gate side, the filter side
+/// and the stored-row check.
 #[cfg(debug_assertions)]
 pub mod debug_path_fail {
     use std::sync::Mutex;
@@ -182,11 +182,14 @@ pub mod debug_path_fail {
     /// Fails lookups under `~/Downloads` for the next `for_`. Returns whether
     /// the fault was off before this call.
     pub fn fail_for(for_: Duration) -> bool {
-        let now = Instant::now();
         let mut until = UNTIL.lock().unwrap_or_else(|p| p.into_inner());
-        let was_off = !until.is_some_and(|t| now < t);
-        *until = Some(now + for_);
+        let (next, was_off) = renew(*until, Instant::now(), for_);
+        *until = Some(next);
         was_off
+    }
+
+    pub(crate) fn renew(until: Option<Instant>, now: Instant, for_: Duration) -> (Instant, bool) {
+        (now + for_, !until.is_some_and(|t| now < t))
     }
 
     pub(crate) fn fails(until: Option<Instant>, path: &str, home: &str, now: Instant) -> bool {
@@ -225,6 +228,27 @@ mod tests {
             "/Users/a",
             now
         ));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_path_fail_renew_reports_off_only_when_no_deadline_is_ahead() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let minute = Duration::from_secs(60);
+        assert_eq!(
+            debug_path_fail::renew(None, now, minute),
+            (now + minute, true)
+        );
+        let ahead = Some(now + Duration::from_secs(30));
+        assert_eq!(
+            debug_path_fail::renew(ahead, now, minute),
+            (now + minute, false)
+        );
+        assert_eq!(
+            debug_path_fail::renew(Some(now), now, minute),
+            (now + minute, true)
+        );
     }
 
     #[test]
