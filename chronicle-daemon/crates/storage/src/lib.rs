@@ -299,7 +299,8 @@ impl Storage {
     }
 
     /// Stop trying OCR on the row at `id` that reads `ocr_path`, and clear its
-    /// still. Unchanged in the same cases as [`Storage::record_failed_ocr`].
+    /// still. [`OcrWrite::Unchanged`] when the row is gone, reads another file,
+    /// or already has a result.
     pub async fn give_up_ocr(&self, id: i64, ocr_path: &Path) -> Result<OcrWrite> {
         let pool = self.pool.clone();
         let ocr_path = ocr_path.to_path_buf();

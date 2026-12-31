@@ -96,9 +96,9 @@ fn still_of_matching(
     tx: &Transaction<'_>,
     id: i64,
     ocr_path: &Path,
-    condition: &str,
+    condition: &'static str,
     extra: &dyn rusqlite::ToSql,
-) -> Result<Option<(Option<String>, u32)>> {
+) -> Result<Option<(Option<String>, i64)>> {
     Ok(tx
         .query_row(
             &format!(
@@ -128,8 +128,8 @@ pub(crate) fn complete_ocr(
     tx.execute(
         "UPDATE screenshots
          SET ocr_text = ?2, ocr_completed_at = unixepoch('subsec') * 1000, ocr_still_path = NULL
-         WHERE id = ?1",
-        params![id, text],
+         WHERE id = ?1 AND COALESCE(ocr_still_path, image_path) = ?3",
+        params![id, text, ocr_path.to_string_lossy()],
     )?;
     tx.commit()?;
     Ok(OcrWrite::Changed {
@@ -145,6 +145,8 @@ const PENDING_QUERY: &str = "SELECT id, COALESCE(ocr_still_path, image_path) FRO
      WHERE ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts = ?1 AND id < ?2
      ORDER BY id DESC LIMIT ?3";
 
+/// `still_of_matching` always binds `?3`, so a condition with no use for it
+/// still names it. `?3 IS NULL` with a NULL argument is always true.
 const WAITING: &str = "ocr_completed_at IS NULL AND ocr_text IS NULL AND ?3 IS NULL";
 
 pub(crate) fn record_failed_ocr(conn: &Connection, id: i64, ocr_path: &Path) -> Result<FailedOcr> {
@@ -153,12 +155,12 @@ pub(crate) fn record_failed_ocr(conn: &Connection, id: i64, ocr_path: &Path) -> 
     else {
         return Ok(FailedOcr::Unchanged);
     };
-    let gave_up = attempts + 1 >= MAX_OCR_ATTEMPTS;
+    let gave_up = attempts.saturating_add(1) >= i64::from(MAX_OCR_ATTEMPTS);
     tx.execute(
         "UPDATE screenshots SET ocr_attempts = ocr_attempts + 1,
              ocr_still_path = iif(?2, NULL, ocr_still_path)
-         WHERE id = ?1",
-        params![id, gave_up],
+         WHERE id = ?1 AND COALESCE(ocr_still_path, image_path) = ?3",
+        params![id, gave_up, ocr_path.to_string_lossy()],
     )?;
     tx.commit()?;
     Ok(if gave_up {
@@ -176,8 +178,9 @@ pub(crate) fn give_up_ocr(conn: &Connection, id: i64, ocr_path: &Path) -> Result
         return Ok(OcrWrite::Unchanged);
     };
     tx.execute(
-        "UPDATE screenshots SET ocr_attempts = ?2, ocr_still_path = NULL WHERE id = ?1",
-        params![id, MAX_OCR_ATTEMPTS],
+        "UPDATE screenshots SET ocr_attempts = ?2, ocr_still_path = NULL
+         WHERE id = ?1 AND COALESCE(ocr_still_path, image_path) = ?3",
+        params![id, MAX_OCR_ATTEMPTS, ocr_path.to_string_lossy()],
     )?;
     tx.commit()?;
     Ok(OcrWrite::Changed {
@@ -602,6 +605,27 @@ mod tests {
             assert_eq!(still_of(&conn, id), None);
             assert_not_pending(&conn, id, Path::new("/v.mov"));
         }
+    }
+
+    #[test]
+    fn a_failed_attempt_past_the_limit_still_gives_the_row_up() {
+        let conn = setup_db();
+        let path = Path::new("/a.heif");
+        let id = insert_textless(&conn, "/a.heif");
+        conn.execute(
+            "UPDATE screenshots SET ocr_attempts = 5 WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        let failed = record_failed_ocr(&conn, id, path).unwrap();
+        assert_eq!(
+            failed,
+            FailedOcr::GaveUp {
+                cleared_still: None
+            }
+        );
+        assert!(failed.changed());
+        assert_eq!(ocr_state(&conn, id), (false, None, 6));
     }
 
     #[test]
