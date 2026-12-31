@@ -365,7 +365,7 @@ unsafe extern "C" fn on_log(level: u32, text: *const c_char, _user_data: *mut c_
             return;
         }
         let level = map_level(level);
-        if level == log::Level::Debug && !log::log_enabled!(target: TARGET, level) {
+        if level >= log::Level::Debug && !log::log_enabled!(target: TARGET, level) {
             return;
         }
         // SAFETY: non-null and NUL-terminated per this function's contract.
@@ -936,7 +936,34 @@ mod tests {
         // SAFETY: a NUL-terminated literal.
         unsafe { on_log(1, c"token 'hello'".as_ptr(), std::ptr::null_mut()) };
         assert_eq!(cleans(), before, "a filtered Debug line is never decoded");
-        assert!(log.take().is_empty());
+        assert!(
+            log.take().is_empty(),
+            "the filter drops it with or without the early return"
+        );
+    }
+
+    #[test]
+    fn the_callback_still_decodes_filtered_lines_a_capture_may_attach() {
+        let _log = crate::test_log::start(Some("error"));
+        let guard = open_with(leaked_latch(), fixed_clock);
+        let before = cleans();
+        // SAFETY: each pointer is a NUL-terminated literal.
+        unsafe {
+            on_log(2, c"held info".as_ptr(), std::ptr::null_mut());
+            on_log(3, c"held warn".as_ptr(), std::ptr::null_mut());
+        }
+        assert_eq!(
+            cleans(),
+            before + 2,
+            "an Error site's log_attached logs held context at Error, past this filter"
+        );
+        let texts: Vec<_> = guard
+            .into_attached()
+            .lines
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(texts, ["held info", "held warn"]);
     }
 
     #[test]
