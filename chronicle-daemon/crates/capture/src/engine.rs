@@ -681,6 +681,12 @@ impl crate::exclusion::FilterUpdater for SckUpdater<'_> {
         _set: &std::collections::BTreeSet<crate::exclusion::ProcessId>,
         done: Box<dyn FnOnce(Option<String>) + Send>,
     ) {
+        #[cfg(debug_assertions)]
+        if debug_stick::take() {
+            // Never answered, as a stuck SCK update holds its block.
+            std::mem::forget(done);
+            return;
+        }
         let Some((sc_stream, filter)) = self.stream_and_filter(stream) else {
             done(Some("no stream or display for this update".into()));
             return;
@@ -695,6 +701,53 @@ impl crate::exclusion::FilterUpdater for SckUpdater<'_> {
         });
         unsafe {
             sc_stream.updateContentFilter_completionHandler(&filter, Some(&block));
+        }
+    }
+}
+
+/// Debug fault hooks: filter updates that SCK is never asked for and that
+/// never complete, as a stuck update does.
+#[cfg(debug_assertions)]
+pub mod debug_stick {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct Stick {
+        next: bool,
+        until: Option<Instant>,
+    }
+
+    static STICK: Mutex<Stick> = Mutex::new(Stick {
+        next: false,
+        until: None,
+    });
+
+    /// The next filter update never completes.
+    pub fn stick_next() {
+        STICK.lock().unwrap_or_else(|p| p.into_inner()).next = true;
+    }
+
+    /// Every filter update sent in the next `for_` never completes.
+    pub fn stick_for(for_: Duration) {
+        STICK.lock().unwrap_or_else(|p| p.into_inner()).until = Some(Instant::now() + for_);
+    }
+
+    pub(super) fn take() -> bool {
+        let mut stick = STICK.lock().unwrap_or_else(|p| p.into_inner());
+        let next = std::mem::take(&mut stick.next);
+        next || stick.until.is_some_and(|t| Instant::now() < t)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn stick_next_sticks_one_update() {
+            stick_next();
+            assert!(take());
+            assert!(!take());
         }
     }
 }

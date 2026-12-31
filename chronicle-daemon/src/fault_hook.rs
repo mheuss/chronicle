@@ -21,6 +21,10 @@ pub(crate) const HANG_CHECKER: &str = "hang-checker";
 /// Hides listed apps from the filter targets for a minute, so a settled
 /// refresh marks a hold `not_listed`.
 pub(crate) const EXCLUSION_UNLISTED: &str = "exclusion-unlisted";
+/// The next capture filter update never completes.
+pub(crate) const STICK_FILTER_UPDATE: &str = "stick-filter-update";
+/// Every capture filter update in the next 5 minutes never completes.
+pub(crate) const STICK_FILTER_UPDATES: &str = "stick-filter-updates";
 
 fn trigger_dir(home: &OsStr) -> Option<PathBuf> {
     let home = Path::new(home);
@@ -83,6 +87,8 @@ mod tests {
             HANG_OCR,
             HANG_CHECKER,
             EXCLUSION_UNLISTED,
+            STICK_FILTER_UPDATE,
+            STICK_FILTER_UPDATES,
         ] {
             assert!(
                 guard.contains(name),

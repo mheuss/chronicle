@@ -1834,6 +1834,16 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     exclusion.debug_hide_from_lookup();
                     supervisor.on_exclusion_list_change(tokio::time::Instant::now());
                 }
+                #[cfg(debug_assertions)]
+                if fault_hook::take(fault_hook::STICK_FILTER_UPDATE) {
+                    chronicle_capture::engine::debug_stick::stick_next();
+                }
+                #[cfg(debug_assertions)]
+                if fault_hook::take(fault_hook::STICK_FILTER_UPDATES) {
+                    chronicle_capture::engine::debug_stick::stick_for(
+                        std::time::Duration::from_secs(300),
+                    );
+                }
                 if !excluded_loaded {
                     excluded_loaded = load_excluded_apps(storage.base_dir(), &exclusion);
                     if excluded_loaded {
