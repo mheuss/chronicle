@@ -2806,20 +2806,21 @@ mod tests {
             .await;
         let h = setup.load().await;
         h.lock.set(LockReading::Locked);
-        let read = |asked| StubRead::asking(asked, SearchFilter::ScreenOnly, answer(vec![]));
-        let reply = h.layer.serve(screen_off, read(Some(MIN_MAX_TOKENS))).await;
-        assert_eq!(code(&reply).as_deref(), Some("source_off"));
-        let all = StubRead::asking(Some(MIN_MAX_TOKENS), SearchFilter::All, answer(vec![]));
-        let reply = h.layer.serve(screen_off, all).await;
-        assert_eq!(code(&reply).as_deref(), Some("locked"));
-        let reply = h
-            .layer
-            .serve(screen_off, read(Some(MIN_MAX_TOKENS - 1)))
-            .await;
-        assert_eq!(code(&reply).as_deref(), Some("bad_request"));
-        let all = StubRead::asking(Some(MIN_MAX_TOKENS - 1), SearchFilter::All, answer(vec![]));
-        let reply = h.layer.serve(screen_off, all).await;
-        assert_eq!(code(&reply).as_deref(), Some("bad_request"));
+        let cases = [
+            (MIN_MAX_TOKENS, SearchFilter::ScreenOnly, "source_off"),
+            (MIN_MAX_TOKENS, SearchFilter::All, "locked"),
+            (MIN_MAX_TOKENS - 1, SearchFilter::ScreenOnly, "bad_request"),
+            (MIN_MAX_TOKENS - 1, SearchFilter::All, "bad_request"),
+        ];
+        for (asked, wanted, expected) in cases {
+            let read = StubRead::asking(Some(asked), wanted, answer(vec![]));
+            let reply = h.layer.serve(screen_off, read).await;
+            assert_eq!(
+                code(&reply).as_deref(),
+                Some(expected),
+                "{asked} {wanted:?}"
+            );
+        }
     }
 
     #[tokio::test]

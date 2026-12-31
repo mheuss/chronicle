@@ -569,6 +569,7 @@ mod read_tests {
             assert_eq!(value["type"], "read", "{line}");
         }
         let entries = h.log(id).await.len();
+        assert_eq!(entries, 2, "each good read logs");
         for max_tokens in ["-1", r#""5000""#, &under] {
             for line in [search(max_tokens), text(max_tokens)] {
                 let value = reply_value(&protocol, id, &line).await;

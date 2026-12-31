@@ -316,12 +316,13 @@ mod tests {
                 read_reply(json!([]), (offset, offset + 1), json!({"kind": "search"}))
             },
         );
-        let client =
+        let mut client =
             Client::new(token(), Some(fake.socket())).with_deadline(Duration::from_millis(200));
         assert_eq!(
             client.read(&search(0)).await.unwrap_err(),
             CallError::TimedOut
         );
+        client.deadline = Duration::from_secs(10);
         let data = client.read(&search(1)).await.unwrap();
         assert_eq!((data.covered.from_ms, data.covered.to_ms), (1, 2));
         let offsets: Vec<_> = fake
@@ -335,8 +336,13 @@ mod tests {
     /// An error reply line for `locked` that is `bytes` long, newline included.
     fn error_line_of(bytes: usize) -> String {
         let base = error_reply("locked").len() - "stub".len() + 1;
-        let line = json!({"type": "error", "ok": false, "code": "locked", "message": "m".repeat(bytes - base)})
-            .to_string();
+        let line = json!({
+            "type": "error",
+            "ok": false,
+            "code": "locked",
+            "message": "m".repeat(bytes - base),
+        })
+        .to_string();
         assert_eq!(line.len() + 1, bytes);
         line
     }
