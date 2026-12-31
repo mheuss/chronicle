@@ -1027,12 +1027,18 @@ impl Storage {
     /// Prune read-log entries older than the retention cutoff, but none at or
     /// after `day_start_ms`. Then delete the removed assistants that have no
     /// entries left, and return their ids. Keeping everything, or an invalid
-    /// setting, prunes nothing.
-    pub async fn prune_assist(&self, now_ms: i64, day_start_ms: i64) -> Result<AssistPruneStats> {
+    /// setting, prunes nothing. The retention cutoff is measured from the
+    /// smaller of `now_ms` and `trusted_ms`.
+    pub async fn prune_assist(
+        &self,
+        now_ms: i64,
+        day_start_ms: i64,
+        trusted_ms: i64,
+    ) -> Result<AssistPruneStats> {
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            retention::prune_assist(&conn, now_ms, day_start_ms)
+            retention::prune_assist(&conn, now_ms.min(trusted_ms), day_start_ms)
         })
         .await?
     }

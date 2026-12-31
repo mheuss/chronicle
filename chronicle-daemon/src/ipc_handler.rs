@@ -6198,7 +6198,7 @@ mod tests {
         assert_eq!(rows.len(), 2, "no add while the list isn't loaded");
         let ops = StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false))
             .with_assist(Arc::clone(&registry));
-        let pruned = ops.prune_assist().await.unwrap();
+        let pruned = ops.prune_assist(i64::MAX).await.unwrap();
         assert_eq!(
             pruned, None,
             "nothing is pruned while the list isn't loaded"
@@ -6707,7 +6707,7 @@ mod tests {
         let ops = StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false))
             .with_assist(Arc::clone(&registry));
         let pruned = ops
-            .prune_assist()
+            .prune_assist(i64::MAX)
             .await
             .unwrap()
             .expect("the list is loaded");

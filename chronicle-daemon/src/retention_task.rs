@@ -109,7 +109,8 @@ pub(crate) trait CleanupOps: Send + Sync {
     async fn write_last_cleanup(&self, value_ms: i64) -> Result<(), StorageError>;
     /// Prune the assistants' read log under the assistant list's write lock.
     /// `None` when no list is wired or it isn't loaded, so nothing ran.
-    async fn prune_assist(&self) -> Result<Option<AssistPruneStats>, StorageError>;
+    async fn prune_assist(&self, trusted_ms: i64)
+    -> Result<Option<AssistPruneStats>, StorageError>;
 }
 
 /// The production implementation, over the real [`Storage`].
@@ -165,7 +166,10 @@ impl CleanupOps for StorageCleanupOps {
             .await
     }
 
-    async fn prune_assist(&self) -> Result<Option<AssistPruneStats>, StorageError> {
+    async fn prune_assist(
+        &self,
+        trusted_ms: i64,
+    ) -> Result<Option<AssistPruneStats>, StorageError> {
         let Some(registry) = &self.assist else {
             return Ok(None);
         };
@@ -178,7 +182,7 @@ impl CleanupOps for StorageCleanupOps {
         let day_start_ms = registry.clock().day_start_ms(now_ms);
         let stats = registry
             .storage()
-            .prune_assist(now_ms, day_start_ms)
+            .prune_assist(now_ms, day_start_ms, trusted_ms)
             .await?;
         if !stats.assistant_ids.is_empty() {
             let pruned: HashSet<i64> = stats.assistant_ids.iter().copied().collect();
@@ -324,21 +328,26 @@ where
                                 "retention cleanup finished: {stats:?}; {LAST_CLEANUP_KEY} not recorded: {e}"
                             ),
                         }
-                        match ops.prune_assist().await {
-                            Ok(Some(pruned)) => {
-                                log::info!("assistant read log pruned: {pruned:?}")
-                            }
-                            Ok(None) => {}
-                            Err(e) if is_worker_panic(&e) => {
-                                log::error!(
-                                    "assistant read log prune panicked; stopping the scheduler: {}",
-                                    e.for_log()
-                                );
-                                return Err(e);
-                            }
-                            Err(e) => {
-                                log::warn!("assistant read log prune failed: {}", e.for_log())
-                            }
+                        match stats.trusted_now_ms {
+                            None => log::warn!(
+                                "assistant read log prune skipped: the run reported no trusted time"
+                            ),
+                            Some(trusted_ms) => match ops.prune_assist(trusted_ms).await {
+                                Ok(Some(pruned)) => {
+                                    log::info!("assistant read log pruned: {pruned:?}")
+                                }
+                                Ok(None) => {}
+                                Err(e) if is_worker_panic(&e) => {
+                                    log::error!(
+                                        "assistant read log prune panicked; stopping the scheduler: {}",
+                                        e.for_log()
+                                    );
+                                    return Err(e);
+                                }
+                                Err(e) => {
+                                    log::warn!("assistant read log prune failed: {}", e.for_log())
+                                }
+                            },
                         }
                     }
                     // Reports what the run did, not what it implies about the
@@ -570,6 +579,10 @@ mod loop_tests {
         refreshes: AtomicUsize,
         /// Calls to `prune_assist`.
         prunes: AtomicUsize,
+        /// What `run_cleanup` reports as its trusted time.
+        trusted_now: Option<i64>,
+        /// Every `trusted_ms` that `prune_assist` received.
+        prune_args: Mutex<Vec<i64>>,
         /// Return an ordinary error from the prune — the loop must keep going.
         prune_fails: bool,
         /// Panic the prune — fatal.
@@ -598,6 +611,8 @@ mod loop_tests {
                 readings: Mutex::new(Vec::new()),
                 refreshes: AtomicUsize::new(0),
                 prunes: AtomicUsize::new(0),
+                trusted_now: Some(NOW),
+                prune_args: Mutex::new(Vec::new()),
                 prune_fails: false,
                 prune_panics: false,
             }
@@ -639,6 +654,7 @@ mod loop_tests {
             }
             Ok(CleanupStats {
                 outcome: self.outcome,
+                trusted_now_ms: self.trusted_now,
                 ..CleanupStats::default()
             })
         }
@@ -673,7 +689,11 @@ mod loop_tests {
             }
             Ok(())
         }
-        async fn prune_assist(&self) -> Result<Option<AssistPruneStats>, StorageError> {
+        async fn prune_assist(
+            &self,
+            trusted_ms: i64,
+        ) -> Result<Option<AssistPruneStats>, StorageError> {
+            self.prune_args.lock().unwrap().push(trusted_ms);
             self.prunes.fetch_add(1, Ordering::SeqCst);
             if self.prune_panics {
                 return Err(StorageError::Join(join_error_from_panic().await));
@@ -1292,7 +1312,7 @@ mod loop_tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = crate::assist::testing::open_storage(dir.path()).await;
         let ops = StorageCleanupOps::new(storage, Arc::new(|| false));
-        assert_eq!(ops.prune_assist().await.unwrap(), None);
+        assert_eq!(ops.prune_assist(i64::MAX).await.unwrap(), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1366,7 +1386,7 @@ mod loop_tests {
         let held = registry.write().await;
         let prune = tokio::spawn({
             let ops = Arc::clone(&ops);
-            async move { ops.prune_assist().await }
+            async move { ops.prune_assist(i64::MAX).await }
         });
         // A database call holds the paused clock still, so a prune that skipped
         // the lock would finish before this sleep ends.
@@ -1451,7 +1471,7 @@ mod loop_tests {
         let ops = StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false))
             .with_assist(Arc::clone(&registry));
 
-        let stats = ops.prune_assist().await.unwrap().unwrap();
+        let stats = ops.prune_assist(i64::MAX).await.unwrap().unwrap();
 
         assert_eq!(stats.assistant_ids, [first, last]);
         assert!(registry.lookup(&first_token.hash()).is_none(), "pruned");
@@ -1498,7 +1518,7 @@ mod loop_tests {
         let ops =
             StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false)).with_assist(registry);
 
-        let stats = ops.prune_assist().await.unwrap();
+        let stats = ops.prune_assist(i64::MAX).await.unwrap();
 
         assert_eq!(stats, None, "nothing ran");
         let entries = storage.read_log_page(Some(gone), None, 200).await.unwrap();
@@ -1554,5 +1574,38 @@ mod loop_tests {
         task.await.unwrap().unwrap();
 
         assert_eq!(ops.refreshes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_without_trusted_time_skips_the_prune() {
+        let ops = Arc::new(FakeOps {
+            trusted_now: None,
+            ..FakeOps::new()
+        });
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(CLEANUP_START_DELAY + Duration::from_secs(1)).await;
+        assert_eq!(ops.run_count(), 1);
+        assert_eq!(ops.prunes.load(Ordering::SeqCst), 0);
+
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_prune_gets_the_runs_trusted_time() {
+        let ops = Arc::new(FakeOps {
+            trusted_now: Some(NOW - 1_000),
+            ..FakeOps::new()
+        });
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(CLEANUP_START_DELAY + Duration::from_secs(1)).await;
+        assert_eq!(*ops.prune_args.lock().unwrap(), [NOW - 1_000]);
+
+        cancel.cancel();
+        task.await.unwrap().unwrap();
     }
 }

@@ -625,7 +625,10 @@ ever added for an old file. So an old file with no row never gets one.
 
 ### Assistant read log (`prune_assist`)
 
-`Storage::prune_assist` deletes read-log entries older than the cleanup cutoff.
+`Storage::prune_assist` deletes read-log entries older than the retention cutoff.
+It measures that cutoff from the smaller of `now_ms` and `trusted_ms`, the
+cleanup run's trusted time (ADR-032). The daemon skips the prune when the run
+reports no trusted time.
 It never deletes an entry from the current local day, even when the cutoff is
 later than the day's start. The caller passes that start in `day_start_ms`.
 Then it deletes each removed assistant that has no entries left, with its token
