@@ -15,6 +15,14 @@ pub const JUMP_MS: i64 = 24 * 60 * 60 * 1000;
 /// How long the clock must agree with the monotonic clock before a doubt is dropped.
 pub const CONFIRM_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// The fixed part of the tolerance when a cleanup run assesses the clock.
+const ASSESS_TOLERANCE_MS: i64 = 60_000;
+
+/// The fixed part of the tolerance for an hourly checkpoint refresh. Tighter
+/// than an assessment's, to limit how much small steps add up between
+/// assessments.
+const REFRESH_TOLERANCE_MS: i64 = 5_000;
+
 /// The warning for a saved state that can't be used. A constant, so the row's
 /// content can't reach the log.
 pub const CORRUPT_STATE_LOG: &str =
@@ -161,12 +169,13 @@ pub fn assess(
     })
 }
 
-/// `prev` with its checkpoint moved to `r`, or `None` when `r` is in another
-/// boot or the clock moved. The doubt and the confirmation never change here.
+/// `prev` with its checkpoint moved to `r`, or `None` unless `r` is in the same
+/// boot and the clock agrees within 5 s plus 0.1% of the time elapsed. The
+/// doubt and the confirmation never change here.
 pub fn refresh(prev: &ClockState, r: &ClockReading) -> Option<ClockState> {
     let elapsed = same_boot(prev, r)?;
     let moved = r.wall_ms.checked_sub(prev.wall_ms.checked_add(elapsed)?)?;
-    if !agrees(moved, elapsed).ok()? {
+    if !agrees_within(REFRESH_TOLERANCE_MS, moved, elapsed).ok()? {
         return None;
     }
     Some(ClockState {
@@ -199,7 +208,12 @@ fn since_assessment(p: &ClockState, r: &ClockReading) -> i64 {
 
 /// True when the clock moved no more than 60 s plus 0.1% of `elapsed`.
 fn agrees(moved: i64, elapsed: i64) -> Result<bool> {
-    let limit = add(60_000, elapsed / 1000)?;
+    agrees_within(ASSESS_TOLERANCE_MS, moved, elapsed)
+}
+
+/// True when the clock moved no more than `base_ms` plus 0.1% of `elapsed`.
+fn agrees_within(base_ms: i64, moved: i64, elapsed: i64) -> Result<bool> {
+    let limit = add(base_ms, elapsed / 1000)?;
     Ok(moved.checked_abs().ok_or_else(overflow)? <= limit)
 }
 
@@ -572,6 +586,18 @@ mod tests {
             refresh(&prev, &reading(NOW + HOUR + 10 * DAY, 1_000 + HOUR, "a")),
             None
         );
+    }
+
+    #[test]
+    fn a_refresh_does_not_absorb_a_30s_step_that_an_assessment_would() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        let r = reading(NOW + HOUR + 30_000, 1_000 + HOUR, "a");
+        assert_eq!(refresh(&prev, &r), None);
+        assert_eq!(assess(Some(&prev), &r, None).unwrap().step_ms, None);
+        let inside = reading(NOW + HOUR + 8_600, 1_000 + HOUR, "a");
+        assert!(refresh(&prev, &inside).is_some());
+        let outside = reading(NOW + HOUR + 8_601, 1_000 + HOUR, "a");
+        assert_eq!(refresh(&prev, &outside), None);
     }
 
     #[test]
