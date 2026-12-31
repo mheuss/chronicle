@@ -202,11 +202,8 @@ impl<'a> CaptureEngine<'a> {
 
         let (sender, receiver) = mpsc::channel(config.channel_buffer_size);
 
-        let Shareable {
-            displays,
-            ui_apps,
-            listed,
-        } = (deps.enumerate_shareable)()?;
+        let shareable = (deps.enumerate_shareable)()?;
+        let displays = &shareable.displays;
         if displays.is_empty() {
             return Err(CaptureError::NoDisplays);
         }
@@ -214,7 +211,7 @@ impl<'a> CaptureEngine<'a> {
             log::Level::Info,
             format!(
                 "Capture filter excludes ChronicleUI: {}",
-                !ui_apps.is_empty()
+                !shareable.ui_apps.is_empty()
             ),
         );
 
@@ -248,10 +245,11 @@ impl<'a> CaptureEngine<'a> {
             first_display_id
         };
 
-        let ui_pids = sorted_pids(&ui_apps);
-        let app_pids: Vec<i32> = listed.iter().map(|a| unsafe { a.processID() }).collect();
-        let targets = config.exclusion.target_for(&ui_pids, &app_pids);
-        let filter_apps = filter_apps(&ui_apps, &listed, &targets.listed);
+        let FilterPlan {
+            apps: filter_apps,
+            targets,
+            ui_pids,
+        } = plan_filter(&config.exclusion, &shareable);
 
         let mut delegates: Vec<Retained<StreamDelegate>> = Vec::with_capacity(displays.len());
         let mut streams: Vec<(StreamId, Retained<SCStream>)> = Vec::with_capacity(displays.len());
@@ -371,8 +369,8 @@ impl<'a> CaptureEngine<'a> {
             state_atom,
             active_displays_atom,
             deps,
-            excluded_pids: Some(sorted_pids(&ui_apps)),
-            ui_exclusion_known: Arc::new(AtomicBool::new(!ui_apps.is_empty())),
+            excluded_pids: Some(ui_pids),
+            ui_exclusion_known: Arc::new(AtomicBool::new(!shareable.ui_apps.is_empty())),
             exclusion: Arc::clone(&config.exclusion),
             gate,
             _audio_token: config.audio,
@@ -465,14 +463,11 @@ impl<'a> CaptureEngine<'a> {
                 return Err(format!("lookup failed: {e}"));
             }
         };
-        let pids = sorted_pids(&shareable.ui_apps);
-        let app_pids: Vec<i32> = shareable
-            .listed
-            .iter()
-            .map(|a| unsafe { a.processID() })
-            .collect();
-        let targets = self.exclusion.target_for(&pids, &app_pids);
-        let apps = filter_apps(&shareable.ui_apps, &shareable.listed, &targets.listed);
+        let FilterPlan {
+            apps,
+            targets,
+            ui_pids: pids,
+        } = plan_filter(&self.exclusion, &shareable);
         let updater = SckUpdater {
             streams: &self.streams,
             display_ids: &self.display_ids,
@@ -924,12 +919,51 @@ fn ui_app_indices<'s>(ids: impl Iterator<Item = &'s str>) -> Vec<usize> {
         .collect()
 }
 
+/// One app from a `SCShareableContent` lookup, with the pid and bundle id read
+/// from that same object.
+#[derive(Clone)]
+pub(crate) struct AppEntry<A> {
+    pub object: A,
+    pub pid: i32,
+    pub sck_id: String,
+}
+
 /// What one `SCShareableContent` lookup returns to the engine.
-pub(crate) struct Shareable {
+pub(crate) struct Shareable<A = Retained<SCRunningApplication>> {
     pub displays: Vec<Retained<SCDisplay>>,
-    /// Every running ChronicleUI process.
-    pub ui_apps: Vec<Retained<SCRunningApplication>>,
-    pub listed: Vec<Retained<SCRunningApplication>>,
+    /// Every ChronicleUI app in the snapshot.
+    pub ui_apps: Vec<AppEntry<A>>,
+    /// Every app in the snapshot, ChronicleUI included.
+    pub apps: Vec<AppEntry<A>>,
+}
+
+/// One lookup's filter. `apps` are the apps to leave out, with ChronicleUI
+/// first. `targets` records which apps are listed.
+pub(crate) struct FilterPlan<A> {
+    pub apps: Vec<A>,
+    pub targets: crate::exclusion::Targets,
+    /// ChronicleUI's pids, sorted.
+    pub ui_pids: Vec<i32>,
+}
+
+/// The filter a lookup gives every stream. Capture start and the exclusion
+/// refresh both build theirs here.
+pub(crate) fn plan_filter<A: Clone>(
+    exclusion: &ExclusionState,
+    shareable: &Shareable<A>,
+) -> FilterPlan<A> {
+    let mut ui_pids: Vec<i32> = shareable.ui_apps.iter().map(|e| e.pid).collect();
+    ui_pids.sort_unstable();
+    let pids: Vec<i32> = shareable.apps.iter().map(|e| e.pid).collect();
+    let targets = exclusion.target_for(&ui_pids, &pids);
+    let ui: Vec<A> = shareable.ui_apps.iter().map(|e| e.object.clone()).collect();
+    let all: Vec<A> = shareable.apps.iter().map(|e| e.object.clone()).collect();
+    let apps = filter_apps(&ui, &all, &targets.listed);
+    FilterPlan {
+        apps,
+        targets,
+        ui_pids,
+    }
 }
 
 /// The apps every stream's first filter leaves out: each ChronicleUI process,
@@ -1119,13 +1153,6 @@ fn content_filter(
     }
 }
 
-/// Sorted process ids of `apps`.
-fn sorted_pids(apps: &[Retained<SCRunningApplication>]) -> Vec<i32> {
-    let mut pids: Vec<i32> = apps.iter().map(|a| unsafe { a.processID() }).collect();
-    pids.sort_unstable();
-    pids
-}
-
 /// Enumerate connected displays and find ChronicleUI via SCShareableContent.
 ///
 /// Uses a synchronous channel + block2 callback to bridge the async SCK API.
@@ -1163,18 +1190,26 @@ fn enumerate_shareable_within(timeout: Duration) -> Result<Shareable> {
                 result.push(displays.objectAtIndex(i));
             }
             let apps = unsafe { content.applications() };
-            let ids: Vec<String> = (0..apps.len())
-                .map(|i| unsafe { apps.objectAtIndex(i).bundleIdentifier() }.to_string())
+            let entries: Vec<AppEntry<Retained<SCRunningApplication>>> = (0..apps.len())
+                .map(|i| {
+                    let object = apps.objectAtIndex(i);
+                    let pid = unsafe { object.processID() };
+                    let sck_id = unsafe { object.bundleIdentifier() }.to_string();
+                    AppEntry {
+                        object,
+                        pid,
+                        sck_id,
+                    }
+                })
                 .collect();
-            let ui_apps = ui_app_indices(ids.iter().map(String::as_str))
+            let ui_apps = ui_app_indices(entries.iter().map(|e| e.sck_id.as_str()))
                 .into_iter()
-                .map(|i| apps.objectAtIndex(i))
+                .map(|i| entries[i].clone())
                 .collect();
-            let listed = (0..apps.len()).map(|i| apps.objectAtIndex(i)).collect();
             let _ = tx.send(Ok(Shareable {
                 displays: result,
                 ui_apps,
-                listed,
+                apps: entries,
             }));
         },
     );
@@ -1716,6 +1751,51 @@ mod tests {
         assert_eq!(filter_apps::<&str>(&[], &listed, &[1]), vec!["foo"]);
     }
 
+    fn entry(object: &'static str, pid: i32, sck_id: &str) -> AppEntry<&'static str> {
+        AppEntry {
+            object,
+            pid,
+            sck_id: sck_id.to_string(),
+        }
+    }
+
+    fn plain(
+        ui_apps: Vec<AppEntry<&'static str>>,
+        apps: Vec<AppEntry<&'static str>>,
+    ) -> Shareable<&'static str> {
+        Shareable {
+            displays: Vec::new(),
+            ui_apps,
+            apps,
+        }
+    }
+
+    /// An exclusion state over the exclusion tests' fake apps, with `list`.
+    fn listing(list: &[&str]) -> ExclusionState {
+        let state = ExclusionState::new(Arc::new(crate::exclusion::tests::apps_sys()));
+        state.set_excluded(list.iter().map(|s| s.to_string()));
+        state
+    }
+
+    #[test]
+    fn plan_filter_puts_ui_then_listed_objects_in_the_filter() {
+        use crate::exclusion::tests::ident;
+        let state = listing(&["com.foo"]);
+        let ui = entry("ui", 20, UI_BUNDLE_ID);
+        let sh = plain(
+            vec![ui.clone()],
+            vec![entry("foo", 10, ""), entry("bar", 12, ""), ui],
+        );
+        let plan = plan_filter(&state, &sh);
+        assert_eq!(plan.apps, vec!["ui", "foo"]);
+        assert_eq!(plan.targets.listed, vec![0]);
+        assert_eq!(plan.ui_pids, vec![20]);
+        assert_eq!(
+            plan.targets.set,
+            std::collections::BTreeSet::from([ident(10), ident(20)])
+        );
+    }
+
     #[test]
     fn ui_app_indices_picks_every_chronicle_ui_bundle_id() {
         let ids = [
@@ -1741,7 +1821,7 @@ mod tests {
             Ok(Shareable {
                 displays: Vec::new(),
                 ui_apps: Vec::new(),
-                listed: Vec::new(),
+                apps: Vec::new(),
             })
         }
         fn unreachable_start(_: &SCStream) -> std::result::Result<(), StartStreamError> {
@@ -1954,7 +2034,7 @@ mod tests {
         Ok(Shareable {
             displays: Vec::new(),
             ui_apps: Vec::new(),
-            listed: Vec::new(),
+            apps: Vec::new(),
         })
     }
 

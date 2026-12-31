@@ -1631,7 +1631,7 @@ impl Drop for StartRun<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::{HashMap, VecDeque};
     use std::sync::Arc;
@@ -1690,14 +1690,14 @@ mod tests {
 
     /// Answers from queues, so a test can change an answer between calls.
     #[derive(Default)]
-    struct FakeSys {
+    pub(crate) struct FakeSys {
         /// Bundles besides any directory named `.app`.
         bundle_dirs: Mutex<HashSet<String>>,
         /// Directories named `.app` that aren't bundles.
         plain_dirs: Mutex<HashSet<String>>,
         /// Directories whose bundle check fails.
         unknown_dirs: Mutex<HashSet<String>>,
-        starts: Mutex<HashMap<i32, VecDeque<u64>>>,
+        pub(crate) starts: Mutex<HashMap<i32, VecDeque<u64>>>,
         paths: Mutex<HashMap<i32, String>>,
         bundles: Mutex<HashMap<String, VecDeque<Option<String>>>>,
         path_reads: AtomicUsize,
@@ -2210,7 +2210,7 @@ mod tests {
 
     /// A fake system with three apps: Foo (pid 10), Foo's helper (pid 11) and
     /// Bar (pid 12), plus ChronicleUI (pid 20).
-    fn apps_sys() -> FakeSys {
+    pub(crate) fn apps_sys() -> FakeSys {
         let sys = FakeSys::default();
         for (pid, path) in [
             (10, "/Applications/Foo.app/Contents/MacOS/Foo"),
@@ -2243,7 +2243,7 @@ mod tests {
         state
     }
 
-    fn ident(n: i32) -> ProcessId {
+    pub(crate) fn ident(n: i32) -> ProcessId {
         ProcessId {
             pid: n,
             started_us: 5,
