@@ -321,7 +321,8 @@ final class LookbackModel {
         positionMs = ms
         do {
             let isFresh = needsOpening
-            try await timeline.load(around: ms, opening: needsOpening)
+            // A result can be dated after the clock, if it was set back after recording.
+            try await timeline.load(around: ms, opening: needsOpening, anyDay: true)
             // A held day can be from before the result was recorded.
             if !isFresh, !timeline.isKnown(at: ms) { try? await timeline.refresh(around: ms) }
             guard mine == generation else { return }
@@ -545,7 +546,7 @@ final class LookbackModel {
         isScrubbing = scrubbing
         if phase != .playing { phase = .paused }
         clock.stop(at: uptime())
-        clock.move(to: min(max(0, ms), nowMs), at: uptime())
+        clock.move(to: min(max(0, ms), timeline.latestMs), at: uptime())
         positionMs = clockMs
         runEndMs = nil
         removed = nil
@@ -570,7 +571,7 @@ final class LookbackModel {
         typedMs = ms
         guard isAtATime, reopen == nil else { return }
         endIntent()
-        let mine = intent, target = min(max(0, ms), nowMs)
+        let mine = intent, target = min(max(0, ms), timeline.latestMs)
         Task {
             do {
                 try await bringTimeline(to: target)
@@ -938,7 +939,8 @@ final class LookbackModel {
 
     private func setPanes(_ displays: [String?]) {
         for display in displays.compactMap({ $0 }) where frameLists[display] == nil {
-            frameLists[display] = FrameList(source: source, displayId: display, now: now)
+            frameLists[display] = FrameList(
+                source: source, displayId: display, presentMs: { [timeline] in timeline.latestMs })
         }
         guard displays != panes.map(\.displayId) else { return }
         for pane in panes where !displays.contains(pane.displayId) {
@@ -1126,7 +1128,7 @@ final class LookbackModel {
             let length = min(Self.loadAfterMs << attempt, Self.longestStepMs)
             let from = forward ? ms : max(0, ms - length)
             var to = forward ? ms + length : ms
-            guard from < to, from < nowMs else { return nil }
+            guard from < to, from < timeline.latestMs else { return nil }
             do {
                 guard try await frames.load(fromMs: from, toMs: to, stepMs: 0) else {
                     // Another range took its place, so it asks again.

@@ -10,7 +10,7 @@ struct FrameListTests {
     let clock = Clock()
 
     func list() -> FrameList {
-        FrameList(source: source, displayId: "7", now: { [clock] in Date(timeIntervalSince1970: Double(clock.ms) / 1000) })
+        FrameList(source: source, displayId: "7", presentMs: { [clock] in clock.ms })
     }
 
     static func frame(_ id: Int64, _ from: Int64, _ to: Int64) -> ScreenFrame {
@@ -652,7 +652,7 @@ struct FrameListRandomTests {
         let source = FakeLookbackSource()
         let clock = FrameListTests.Clock()
         clock.ms = 300_000
-        let list = FrameList(source: source, displayId: "7", now: { Date(timeIntervalSince1970: Double(clock.ms) / 1000) })
+        let list = FrameList(source: source, displayId: "7", presentMs: { clock.ms })
         for _ in 0..<100 {
             clock.ms += .random(in: 0...15_000, using: &random)
             let now = clock.ms
