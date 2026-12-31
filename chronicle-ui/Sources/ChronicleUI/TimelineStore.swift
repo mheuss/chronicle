@@ -65,7 +65,12 @@ final class TimelineStore {
 
     private func hold(_ n: Int64, asked: Bool) async throws {
         if blocks[n] != nil { return }
-        if let task = loading[n] { return try await task.value }
+        if let task = loading[n] {
+            try await task.value
+            // A nearby load skips a day after `latestMs`, which a result can still need.
+            guard asked, blocks[n] == nil else { return }
+            return try await fetch(n, opening: false, asked: true)
+        }
         let task = Task { try await fetch(n, opening: false, asked: asked) }
         loading[n] = task
         defer { loading[n] = nil }

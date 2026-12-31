@@ -10,7 +10,7 @@ final class FrameList {
     /// The longest range the daemon takes.
     static let maxRangeMs: Int64 = 86_400_000
     /// A picture can be stored a moment after it was taken. So a range that ends
-    /// this close to the present counts as loaded only up to its last frame's start.
+    /// this close to `presentMs` counts as loaded only up to its last frame's start.
     static let storeLagMs: Int64 = 10_000
     private static let askAheadAgainMs: Int64 = 5_000
 
@@ -92,7 +92,7 @@ final class FrameList {
 
     // MARK: Loading
 
-    /// Loads the range up to the present, at most 24 h of it. Leaves out what is
+    /// Loads the range up to `presentMs`, at most 24 h of it. Leaves out what is
     /// already loaded at either end. Returns false, with less loaded, when a newer
     /// range or a reset replaced this one, or after a cancel while it waited.
     @discardableResult
