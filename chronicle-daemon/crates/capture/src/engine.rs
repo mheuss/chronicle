@@ -95,9 +95,9 @@ pub struct CaptureEngine<'a> {
     /// excludes. `None` after a refresh failed to update a stream's filter, so
     /// the filters are unknown. A failed lookup leaves it as it was.
     excluded_pids: Option<Vec<i32>>,
-    /// True only while `excluded_pids` is `Some` and not empty, and the last
-    /// lookup succeeded: the filters are known to exclude a running ChronicleUI.
-    /// Shared through the status probe.
+    /// True when the filters are known to exclude a running ChronicleUI. That
+    /// needs a non-empty `excluded_pids`, a successful last lookup and every
+    /// ChronicleUI identity read. Shared through the status probe.
     ui_exclusion_known: Arc<AtomicBool>,
     /// Borrows the `AudioPipeline` for as long as the engine lives. Lets
     /// the borrow checker enforce that callers keep the pipeline alive
@@ -249,6 +249,7 @@ impl<'a> CaptureEngine<'a> {
             apps: filter_apps,
             targets,
             ui_pids,
+            ui_known,
         } = plan_filter(&config.exclusion, &shareable);
 
         let mut delegates: Vec<Retained<StreamDelegate>> = Vec::with_capacity(displays.len());
@@ -370,7 +371,7 @@ impl<'a> CaptureEngine<'a> {
             active_displays_atom,
             deps,
             excluded_pids: Some(ui_pids),
-            ui_exclusion_known: Arc::new(AtomicBool::new(!shareable.ui_apps.is_empty())),
+            ui_exclusion_known: Arc::new(AtomicBool::new(ui_known)),
             exclusion: Arc::clone(&config.exclusion),
             gate,
             _audio_token: config.audio,
@@ -467,6 +468,7 @@ impl<'a> CaptureEngine<'a> {
             apps,
             targets,
             ui_pids: pids,
+            ui_known: _,
         } = plan_filter(&self.exclusion, &shareable);
         let updater = SckUpdater {
             streams: &self.streams,
@@ -544,8 +546,8 @@ pub struct EngineStatusSnapshot {
 
 impl EngineStatusProbe {
     /// True only while the filters are known to exclude a running
-    /// ChronicleUI. False when the last lookup failed or found none, or a
-    /// filter update failed.
+    /// ChronicleUI. False when the last lookup failed or found none, a
+    /// ChronicleUI identity couldn't be read, or a filter update failed.
     pub fn ui_exclusion_known(&self) -> bool {
         self.ui_exclusion_known.load(Ordering::Acquire)
     }
@@ -952,6 +954,8 @@ pub(crate) struct FilterPlan<A> {
     pub targets: crate::exclusion::Targets,
     /// ChronicleUI's pids, sorted.
     pub ui_pids: Vec<i32>,
+    /// ChronicleUI is running and every one of its identities was read.
+    pub ui_known: bool,
 }
 
 /// The filter a lookup gives every stream. Capture start and the exclusion
@@ -971,10 +975,12 @@ pub(crate) fn plan_filter<A: Clone>(
     let ui: Vec<A> = shareable.ui_apps.iter().map(|e| e.object.clone()).collect();
     let all: Vec<A> = shareable.apps.iter().map(|e| e.object.clone()).collect();
     let apps = filter_apps(&ui, &all, &targets.listed);
+    let ui_known = !ui_pids.is_empty() && !targets.ui_unresolved;
     FilterPlan {
         apps,
         targets,
         ui_pids,
+        ui_known,
     }
 }
 
@@ -1787,6 +1793,16 @@ mod tests {
         let state = ExclusionState::new(Arc::new(crate::exclusion::tests::apps_sys()));
         state.set_excluded(list.iter().map(|s| s.to_string()));
         state
+    }
+
+    #[test]
+    fn plan_filter_ui_known_needs_a_resolved_ui() {
+        let state = listing(&[]);
+        assert!(!plan_filter(&state, &plain(Vec::new(), Vec::new())).ui_known);
+        let resolved = entry("ui", 20, UI_BUNDLE_ID);
+        assert!(plan_filter(&state, &plain(vec![resolved.clone()], vec![resolved])).ui_known);
+        let unresolved = entry("ui", 99, UI_BUNDLE_ID);
+        assert!(!plan_filter(&state, &plain(vec![unresolved.clone()], vec![unresolved])).ui_known);
     }
 
     #[test]
