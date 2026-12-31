@@ -147,13 +147,8 @@ pub(crate) fn assess_clock(conn: &Connection, reading: &ClockReading) -> Result<
     assess_from(conn, read_clock_state(conn)?, reading)
 }
 
-/// As [`assess_clock`], for a path that saves nothing. A corrupt row counts as
-/// no state with no log line, since the next cleanup run with a retention period
-/// resets it and logs that.
-///
-/// Without a retention period the saved state is ignored. No cleanup run moves
-/// it then, so it would hold back every newer orphan after a reboot, while
-/// nothing is deleted by age for it to protect.
+/// As [`assess_clock`], but saves and logs nothing. Without a retention period
+/// it ignores the saved state, which would otherwise hold back newer orphans.
 pub(crate) fn assess_read_only(conn: &Connection, reading: &ClockReading) -> Result<Assessment> {
     let has_period = matches!(
         Retention::from_stored(stored_setting(conn)?.as_deref()),
@@ -187,10 +182,8 @@ pub(crate) enum RunStart {
     Ended(Retention),
 }
 
-/// Reads the setting, assesses the clock and saves the new state, all under one
-/// write lock. It commits before the first batch, so no delete can happen
-/// without the hold already saved. Keep Forever or an invalid setting saves
-/// nothing.
+/// One write lock covers the setting read, the assessment and the save. It
+/// commits before the first batch, so no delete can happen without the hold saved.
 pub(crate) fn begin_run(conn: &Connection, reading: &ClockReading) -> Result<RunStart> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let setting = Retention::from_stored(stored_setting(&tx)?.as_deref());

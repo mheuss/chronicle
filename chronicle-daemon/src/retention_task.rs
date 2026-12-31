@@ -42,8 +42,6 @@ pub(crate) const CLEANUP_START_DELAY: Duration = Duration::from_secs(3 * 60);
 pub(crate) const CLEANUP_PERIOD: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Time between refreshes of the clock checkpoint (ADR-032), in running time.
-/// While refreshes are accepted, a reboot gap reads at most this much running
-/// time, plus any sleep in it, longer than it was.
 pub(crate) const CHECKPOINT_PERIOD: Duration = Duration::from_secs(60 * 60);
 
 /// The clamp in `run_cleanup_loop` is a no-op in normal operation only while the
@@ -387,10 +385,8 @@ where
     Ok(())
 }
 
-/// Refresh the clock checkpoint every [`CHECKPOINT_PERIOD`] until cancelled.
-/// A separate loop, so the cleanup loop keeps its single deadline. It keeps
-/// going if the cleanup loop stops on a panic: a refresh can only move the
-/// checkpoint, never change a hold.
+/// Separate from the cleanup loop, which keeps its single deadline. This one
+/// outlives a cleanup panic, which is safe: a refresh never changes a hold.
 pub(crate) async fn run_checkpoint_loop<O>(ops: Arc<O>, cancel: CancellationToken)
 where
     O: CleanupOps + 'static,
@@ -1217,14 +1213,9 @@ mod loop_tests {
         task.await.unwrap().unwrap();
     }
 
-    /// The only test that runs the production adapter's cleanup.
-    ///
-    /// The loop tests use `FakeOps`, and the prune tests below reach
-    /// `StorageCleanupOps` only through `prune_assist`. This adapter is the
-    /// only place that decides whether the interruptible variant is called. Without
-    /// this test, swap `run_cleanup_interruptible` back to `run_cleanup` and the
-    /// whole workspace stays green apart from a dead-field lint, which vanishes the
-    /// moment someone deletes the field too.
+    /// The only test that runs the production adapter's cleanup. Without it, swap
+    /// `run_cleanup_interruptible` back to `run_cleanup` and the workspace stays
+    /// green apart from a dead-field lint.
     #[tokio::test]
     async fn the_production_ops_honour_their_stop_signal() {
         let dir = tempfile::tempdir().unwrap();

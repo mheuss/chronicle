@@ -206,12 +206,10 @@ fn since_assessment(p: &ClockState, r: &ClockReading) -> i64 {
     }
 }
 
-/// True when the clock moved no more than 60 s plus 0.1% of `elapsed`.
 fn agrees(moved: i64, elapsed: i64) -> Result<bool> {
     agrees_within(ASSESS_TOLERANCE_MS, moved, elapsed)
 }
 
-/// True when the clock moved no more than `base_ms` plus 0.1% of `elapsed`.
 fn agrees_within(base_ms: i64, moved: i64, elapsed: i64) -> Result<bool> {
     let limit = add(base_ms, elapsed / 1000)?;
     Ok(moved.checked_abs().ok_or_else(overflow)? <= limit)

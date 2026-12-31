@@ -410,10 +410,11 @@ rather than restarting it.
    seeded at 30, and an absent key also falls back to 30. `0` disables cleanup
    entirely.
    An accepted value gives the cutoff: the trusted present minus
-   `retention_days * 86400 * 1000`, with checked arithmetic so a large value
-   cannot wrap it into the future. The trusted present comes from
-   `trusted_clock` (ADR-032). It is the wall clock unless the clock jumped, or
-   the Mac was off for over 24 hours, and that can't be confirmed yet.
+   `retention_days * 86400 * 1000`. The arithmetic is checked, so a large value
+   cannot wrap the cutoff into the future. The trusted present comes from
+   `trusted_clock` (ADR-032). It is usually the wall clock. It differs after a
+   clock jump, or after the Mac was off for over 24 hours. This lasts until the
+   time can be confirmed.
 2. A value that is not a number, is negative, or is above 36,500 days is
    *refused*, not treated as an error. The run reports
    `CleanupOutcome::ConfigInvalid`, deletes nothing, writes no checkpoint, and
@@ -495,9 +496,9 @@ clock state and save none.
   from the newest screenshot, audio segment or capture span.
 - The run deletes by the wall clock minus the doubt. Once the clock has
   agreed with the monotonic clock for 24 hours, the doubt is dropped. Those
-  hours count only between cleanup runs within one boot, so a Mac that reboots
-  often takes longer to get there.
-- The daemon refreshes the checkpoint every hour of running time, and tries
+  hours count only between cleanup runs within one boot. A Mac that reboots
+  often therefore takes longer to get there.
+- The daemon refreshes the checkpoint every hour of running time. It tries
   once more at an orderly shutdown. It writes only when the clock agrees.
 - The read-log prune and the orphan sweep use the same present. The sweep's
   limit of 20 files still counts by the wall clock. With no retention period,
@@ -505,7 +506,7 @@ clock state and save none.
 
 Known limits:
 
-- A jump of up to 24 hours across a reboot is not caught, and can delete up to
+- A jump of up to 24 hours across a reboot is not caught. It can delete up to
   a day early at the retention edge.
 - A clock that stays wrong is accepted after 24 hours.
 - If the `trusted_clock` row is corrupt during a hold, the hold is lost.
@@ -522,9 +523,9 @@ The checkpoint can be more than an hour old. Causes include:
 - Keep Forever or an invalid setting, under which nothing moves it.
 - The daemon not running while the Mac is on.
 
-A later reboot gap then reads long, which starts or extends a hold. A refused
-step back is the exception: it leaves the saved wall time ahead, so a later gap
-can read a little short.
+A later reboot gap then reads long. That starts or extends a hold. A refused
+step back is the exception. It leaves the saved wall time ahead. A later gap can
+then read a little short.
 
 ### Changing the period (`Storage::set_retention`)
 
@@ -592,9 +593,9 @@ The exceptions are settings where cleanup never re-selects the row:
   production.
 - **Raising `retention_days` after a row is stranded.** This is the one you are
   most likely to hit. The cutoff is the trusted present minus
-  `retention_days * 86_400 * 1000`. So a larger window moves it *earlier*:
-  a row stranded at 31 days old under a 30-day policy is newer than a 365-day cutoff, and is not re-selected until it is 365
-  days old.
+  `retention_days * 86_400 * 1000`. So a larger window moves it *earlier*.
+  For example, a row stranded at 31 days old under a 30-day policy is newer
+  than a 365-day cutoff. It is not re-selected until it is 365 days old.
 
 This is why CHR-34 ships a counter rather than a repair. On the one database
 anyone had measured at the time — a single developer machine on 2026-08-26,
@@ -655,10 +656,10 @@ A file is deleted only if all of these hold:
   folder rule doesn't need it.
 - **It was last written before the trusted present (ADR-032).** The sweep
   reads the saved clock state and assesses the clock the way a cleanup run
-  does, but saves nothing. During a hold, a file newer than the trusted time is
+  does. It saves nothing. During a hold, a file newer than the trusted time is
   kept. With retention set to keep everything, or to a value that isn't valid,
-  the sweep ignores the saved state. No cleanup run moves it then, so it would
-  hold back every newer orphan after a reboot.
+  the sweep ignores the saved state. No cleanup run moves the state then.
+  Reading it would hold back every newer orphan after a reboot.
 
 In any other folder, the file is from an earlier process. That process has
 ended, because each daemon locks `chronicle.lock` before it opens storage. So no

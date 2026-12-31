@@ -1006,7 +1006,6 @@ impl Storage {
         let media_total = Arc::clone(&self.media_total);
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            // Read-only: the sweep saves no clock state.
             let trusted_ms = retention::assess_read_only(&conn, &reading)?.trusted_ms;
             let bytes_freed = retention::sweep_orphans(&conn, &media_mgr, &stop, trusted_ms)?;
             if bytes_freed > 0 {
@@ -1256,8 +1255,7 @@ pub mod test_support {
     /// returns a reading that agrees with it, so cleanup takes the wall clock as
     /// the present.
     ///
-    /// It models a healthy clock only. A test of a clock jump builds its own
-    /// state and readings.
+    /// A test of a clock jump builds its own state and readings.
     pub async fn trusted_reading(storage: &Storage) -> ClockReading {
         let reading = ClockReading {
             wall_ms: chrono::Utc::now().timestamp_millis(),
