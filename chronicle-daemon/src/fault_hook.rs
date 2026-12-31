@@ -81,6 +81,13 @@ mod tests {
     #[test]
     fn the_release_guard_checks_every_trigger_name() {
         let guard = include_str!("../../scripts/check-no-fault-hook.sh");
+        let checked: Vec<&str> = guard
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("for name in "))
+            .and_then(|l| l.strip_suffix("; do"))
+            .expect("the guard's name loop")
+            .split_whitespace()
+            .collect();
         for name in [
             HANG_STOP_JOIN,
             HANG_ARM,
@@ -91,7 +98,7 @@ mod tests {
             STICK_FILTER_UPDATES,
         ] {
             assert!(
-                guard.contains(name),
+                checked.contains(&name),
                 "check-no-fault-hook.sh must check {name}"
             );
         }

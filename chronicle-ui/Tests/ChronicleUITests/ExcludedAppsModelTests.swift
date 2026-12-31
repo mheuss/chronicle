@@ -315,4 +315,39 @@ struct ExcludedAppsModelTests {
         #expect(model.canEdit)
         #expect(model.ids == ["com.example.a", "com.example.c"])
     }
+
+    @Test func aChoiceWhileTheListIsBeingReadSaysToTryAgain() async {
+        let model = await loaded(["com.example.a"])
+        daemon.getReplies = [list(["com.example.a"])]
+        var seen: String?
+        daemon.whileGetOut = {
+            await model.add("com.example.b")
+            seen = model.error
+        }
+        await model.load()
+        #expect(seen == ExcludedAppsCopy.busy)
+        #expect(!daemon.calls.contains(.set(["com.example.a", "com.example.b"])))
+    }
+
+    @Test func holdChangesDuringEachFollowUpReadReadAgainEachTime() async {
+        let model = await loaded(["com.example.a"])
+        await model.holdChanged(to: "settings_unreadable")
+        daemon.getReplies = [list(ok: false, []), list(ok: false, []), list(["com.example.a"])]
+        daemon.whileGetOut = {
+            await model.holdChanged(to: nil)
+            daemon.whileGetOut = {
+                await model.holdChanged(to: "settings_unreadable")
+                await model.holdChanged(to: nil)
+            }
+        }
+        await model.load()
+        #expect(daemon.calls.filter { $0 == .get }.count == 4, "the first load and three reads")
+        #expect(model.canEdit)
+    }
+
+    @Test func noChronicleBundleIsUsable() {
+        #expect(!ExcludedAppsModel.isUsable("dev.heuss.chronicle.daemon"))
+        #expect(!ExcludedAppsModel.isUsable("Dev.Heuss.Chronicle.UI"))
+        #expect(ExcludedAppsModel.isUsable("dev.heuss.chronicler"))
+    }
 }

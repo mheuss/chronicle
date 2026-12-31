@@ -44,7 +44,7 @@ enum ExcludedAppsCopy {
     static let alreadyListed = "This app is already on the list."
     static let locked = "Chronicle couldn't read the saved list. Retry to edit it."
     static let noRunningApps = "No other running apps"
-    static let busy = "Chronicle is still saving the list. Try again in a moment."
+    static let busy = "Chronicle is still updating the list. Try again in a moment."
     static let refused = "Chronicle refused this list. The saved list is shown."
 }
 
@@ -179,7 +179,6 @@ final class ExcludedAppsModel {
         installed ?? knownNames[id] ?? id
     }
 
-    /// Running apps that aren't listed, leaving out Chronicle.
     /// Leaves out every Chronicle bundle, such as the UI and the daemon, and
     /// the apps already listed.
     nonisolated static func addable(_ running: [RunningApp], listed: [String]) -> [RunningApp] {
@@ -201,15 +200,15 @@ final class ExcludedAppsModel {
         }
     }
 
-    /// The same rule the daemon applies: 1 to 255 ASCII letters, digits, `.`,
-    /// `-` or `_`, and never Chronicle's own id.
+    /// The daemon's rule, 1 to 255 ASCII letters, digits, `.`, `-` or `_`, and
+    /// no Chronicle bundle at all, where the daemon refuses only the UI's id.
     nonisolated static func isUsable(_ id: String) -> Bool {
         (1...255).contains(id.utf8.count)
             && id.utf8.allSatisfy { b in
                 (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
                     || b == 0x2E || b == 0x2D || b == 0x5F
             }
-            && id != chronicleId
+            && !isChronicle(id)
     }
 
     private func read() async {

@@ -712,10 +712,17 @@ pub mod debug_stick {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    #[derive(Default)]
     struct Stick {
         next: bool,
         until: Option<Instant>,
+    }
+
+    impl Stick {
+        /// Whether the update being sent now sticks. Uses up `next`.
+        fn take(&mut self, now: Instant) -> bool {
+            let next = std::mem::take(&mut self.next);
+            next || self.until.is_some_and(|t| now < t)
+        }
     }
 
     static STICK: Mutex<Stick> = Mutex::new(Stick {
@@ -734,20 +741,40 @@ pub mod debug_stick {
     }
 
     pub(super) fn take() -> bool {
-        let mut stick = STICK.lock().unwrap_or_else(|p| p.into_inner());
-        let next = std::mem::take(&mut stick.next);
-        next || stick.until.is_some_and(|t| Instant::now() < t)
+        STICK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take(Instant::now())
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
 
+        fn unstuck() -> Stick {
+            Stick {
+                next: false,
+                until: None,
+            }
+        }
+
         #[test]
         fn stick_next_sticks_one_update() {
-            stick_next();
-            assert!(take());
-            assert!(!take());
+            let now = Instant::now();
+            let mut stick = unstuck();
+            stick.next = true;
+            assert!(stick.take(now));
+            assert!(!stick.take(now));
+        }
+
+        #[test]
+        fn stick_for_sticks_every_update_until_it_ends() {
+            let now = Instant::now();
+            let mut stick = unstuck();
+            stick.until = Some(now + Duration::from_secs(300));
+            assert!(stick.take(now));
+            assert!(stick.take(now + Duration::from_secs(299)));
+            assert!(!stick.take(now + Duration::from_secs(300)));
         }
     }
 }
