@@ -163,6 +163,10 @@ final class ExcludedAppsModel {
     }
 
     func addChosenApp(at url: URL) async {
+        guard canEdit, !isBusy else {
+            if canEdit { error = ExcludedAppsCopy.busy }
+            return
+        }
         guard let id = Bundle(url: url)?.bundleIdentifier else {
             error = ExcludedAppsCopy.unusableId
             return

@@ -294,6 +294,8 @@ struct ExcludedAppsModelTests {
         await model.add("com.example.b")
         #expect(daemon.calls == [.get])
         #expect(model.error == ExcludedAppsCopy.settingsUnreadable)
+        await model.addChosenApp(at: URL(fileURLWithPath: "/nonexistent/Zephyrly.app"))
+        #expect(model.error == ExcludedAppsCopy.settingsUnreadable, "a chosen app with no id too")
     }
 
     @Test func aHoldClearingDuringAFailedSavesReadReadsAgain() async {
