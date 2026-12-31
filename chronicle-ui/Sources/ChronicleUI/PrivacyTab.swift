@@ -49,28 +49,48 @@ struct PrivacyTab: View {
             HStack {
                 Label(ExcludedAppsCopy.unavailable, systemImage: "exclamationmark.triangle")
                 Button("Retry") { Task { await model.load() } }
-                    .accessibilityLabel("Retry loading the excluded app list")
+                    .disabled(model.isBusy)
+                    .accessibilityHint("Loads the excluded app list again")
             }
         } else {
-            List(model.ids, id: \.self) { id in
-                row(id, model: model)
+            // A VStack, not a List, so every Remove button joins the Tab order.
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(model.ids, id: \.self) { id in
+                        row(id, model: model)
+                    }
+                }
+                .padding(6)
             }
             .frame(minHeight: 160)
+            .border(Color.secondary.opacity(0.3))
+            .accessibilityElement(children: .contain)
             .accessibilityLabel("Excluded apps")
             HStack {
                 Menu("Add Running App") {
-                    ForEach(
-                        ExcludedAppsModel.addable(ExcludedAppsModel.runningApps(), listed: model.ids),
-                        id: \.bundleId
-                    ) { app in
+                    let apps = ExcludedAppsModel.addable(
+                        ExcludedAppsModel.runningApps(), listed: model.ids)
+                    if apps.isEmpty {
+                        Button(ExcludedAppsCopy.noRunningApps) {}.disabled(true)
+                    }
+                    ForEach(apps, id: \.bundleId) { app in
                         Button(app.name) { Task { await model.add(app.bundleId) } }
                     }
                 }
-                .accessibilityLabel("Add a running app to the excluded list")
+                .accessibilityHint("Adds a running app to the excluded list")
                 Button("Choose App…") { choose(model) }
-                    .accessibilityLabel("Choose an app to add to the excluded list")
+                    .accessibilityHint("Picks an app to add to the excluded list")
             }
             .disabled(!model.canEdit || model.isBusy)
+            // Locked until a read succeeds. Retry covers a read that Status
+            // gave no hold change to repeat, such as during a budget hold.
+            if !model.canEdit, !model.isBusy {
+                HStack {
+                    if model.error == nil { Text(ExcludedAppsCopy.locked) }
+                    Button("Retry") { Task { await model.load() } }
+                        .accessibilityHint("Reads the saved list again")
+                }
+            }
             if let error = model.error {
                 Label(error, systemImage: "exclamationmark.circle")
                     .accessibilityLabel("Error: \(error)")
@@ -81,15 +101,18 @@ struct PrivacyTab: View {
 
     private func row(_ id: String, model: ExcludedAppsModel) -> some View {
         let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
-        let name = ExcludedAppsModel.displayName(for: id)
+        let name = ExcludedAppsModel.displayName(for: id, at: url)
         let icon = url.map { NSWorkspace.shared.icon(forFile: $0.path) }
             ?? NSWorkspace.shared.icon(for: .application)
         return HStack {
-            Image(nsImage: icon)
-                .resizable()
-                .frame(width: 20, height: 20)
-                .accessibilityLabel(name)
-            Text(name)
+            HStack {
+                Image(nsImage: icon)
+                    .resizable()
+                    .frame(width: 20, height: 20)
+                    .accessibilityLabel(name)
+                Text(name)
+            }
+            .accessibilityElement(children: .combine)
             Spacer()
             Button("Remove") { Task { await model.remove(id) } }
                 .disabled(!model.canEdit || model.isBusy)

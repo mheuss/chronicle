@@ -34,23 +34,28 @@ enum ExcludedAppsCopy {
     static let notSaved = "Chronicle couldn't save the list. The saved list is shown."
     static let unusableId = "This app has no bundle ID Chronicle can use, so it can't be added."
     /// Removes wait in the tab until the list fits, since the daemon refuses
-    /// any list over 64.
+    /// any list over 64. They aren't saved until then.
     static func tooMany(over: Int) -> String {
         over == 1
-            ? "The list holds more than 64 apps. Remove 1 more to save it."
-            : "The list holds more than 64 apps. Remove \(over) more to save it."
+            ? "The list holds more than 64 apps. Remove 1 more to save it. Removes aren't saved until the list fits."
+            : "The list holds more than 64 apps. Remove \(over) more to save it. Removes aren't saved until the list fits."
     }
+    static let full = "The list holds 64 apps, the most it can. Remove one to add another."
+    static let alreadyListed = "This app is already on the list."
+    static let locked = "Chronicle couldn't read the saved list. Retry to edit it."
+    static let noRunningApps = "No other running apps"
     static let refused = "Chronicle refused this list. The saved list is shown."
 }
 
 /// The excluded app list, one change at a time. Every change sends the whole
-/// list, and the list shown is the one the daemon replied with.
+/// list, and the list shown is the one the daemon replied with. The exception
+/// is a list over 64: removes then only shrink the list shown until it fits.
 @MainActor @Observable
 final class ExcludedAppsModel {
-    static let chronicleId = "dev.heuss.chronicle.ui"
-    static let maxApps = 64
+    nonisolated static let chronicleId = "dev.heuss.chronicle.ui"
+    nonisolated static let maxApps = 64
     /// Names for the default ids, shown when the app isn't installed.
-    static let knownNames: [String: String] = [
+    nonisolated static let knownNames: [String: String] = [
         "com.apple.Passwords": "Passwords",
         "com.apple.keychainaccess": "Keychain Access",
         "com.1password.1password": "1Password",
@@ -107,9 +112,12 @@ final class ExcludedAppsModel {
             error = ExcludedAppsCopy.unusableId
             return
         }
-        guard !ids.contains(id) else { return }
+        guard !ids.contains(id) else {
+            error = ExcludedAppsCopy.alreadyListed
+            return
+        }
         guard ids.count < Self.maxApps else {
-            error = ExcludedAppsCopy.tooMany(over: ids.count + 1 - Self.maxApps)
+            error = ExcludedAppsCopy.full
             return
         }
         await send(ids + [id])
@@ -129,13 +137,18 @@ final class ExcludedAppsModel {
     }
 
     /// The hold kind in a Status reply, such as "settings_unreadable".
-    static func holdKind(_ status: StatusResponse?) -> String? {
+    nonisolated static func holdKind(_ status: StatusResponse?) -> String? {
         status?.data.exclusionHold?.kind
     }
 
     /// The name to show for `id`, looked up from the installed app.
     static func displayName(for id: String) -> String {
-        let installed = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+        displayName(for: id, at: NSWorkspace.shared.urlForApplication(withBundleIdentifier: id))
+    }
+
+    /// The name to show for `id`, installed at `url` if anywhere.
+    static func displayName(for id: String, at url: URL?) -> String {
+        let installed = url
             .map { FileManager.default.displayName(atPath: $0.path) }
             .map { $0.hasSuffix(".app") ? String($0.dropLast(4)) : $0 }
         return name(for: id, installed: installed)
@@ -150,12 +163,12 @@ final class ExcludedAppsModel {
     }
 
     /// The name to show for `id`: the installed app's, the default's, or the id.
-    static func name(for id: String, installed: String?) -> String {
+    nonisolated static func name(for id: String, installed: String?) -> String {
         installed ?? knownNames[id] ?? id
     }
 
     /// Running apps that aren't listed, leaving out Chronicle.
-    static func addable(_ running: [RunningApp], listed: [String]) -> [RunningApp] {
+    nonisolated static func addable(_ running: [RunningApp], listed: [String]) -> [RunningApp] {
         running.filter { $0.bundleId != chronicleId && !listed.contains($0.bundleId) }
     }
 
@@ -171,7 +184,7 @@ final class ExcludedAppsModel {
 
     /// The same rule the daemon applies: 1 to 255 ASCII letters, digits, `.`,
     /// `-` or `_`, and never Chronicle's own id.
-    static func isUsable(_ id: String) -> Bool {
+    nonisolated static func isUsable(_ id: String) -> Bool {
         (1...255).contains(id.utf8.count)
             && id.utf8.allSatisfy { b in
                 (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
@@ -186,7 +199,7 @@ final class ExcludedAppsModel {
             ids = reply.bundleIds
             canEdit = reply.ok
             isUnavailable = false
-            if !reply.ok { error = ExcludedAppsCopy.settingsUnreadable }
+            error = reply.ok ? nil : ExcludedAppsCopy.settingsUnreadable
         } catch {
             ids = []
             canEdit = false
@@ -219,6 +232,7 @@ final class ExcludedAppsModel {
         // that came too late, so show what it holds now.
         needsRead = false
         await read()
+        await readIfNeeded()
         error = message
     }
 

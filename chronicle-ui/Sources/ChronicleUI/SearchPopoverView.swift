@@ -77,8 +77,10 @@ struct SearchPopoverView: View {
                     nowMs: Int64(context.date.timeIntervalSince1970 * 1000),
                     appName: ExcludedAppsModel.displayName(for:)
                 ) {
-                    ExclusionBanner(text: text)
-                    Divider()
+                    VStack(spacing: 0) {
+                        ExclusionBanner(text: text)
+                        Divider()
+                    }
                 }
             }
 
@@ -342,8 +344,8 @@ private struct WindowObserver: NSViewRepresentable {
     }
 }
 
-/// Capture is held so an excluded app stays out. It names the app, and the
-/// icon is hidden from VoiceOver, so the text carries the whole notice.
+/// Capture is held so an excluded app stays out. The icon is hidden from
+/// VoiceOver, so the text carries the whole notice.
 private struct ExclusionBanner: View {
     let text: String
 

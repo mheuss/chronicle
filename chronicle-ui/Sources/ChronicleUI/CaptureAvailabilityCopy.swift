@@ -1,5 +1,6 @@
 /// Every capture-state string (CHR-96/97 design §6.2), so views need not write
-/// their own. Switches are exhaustive with no `default:`.
+/// their own. Switches over enums are exhaustive with no `default:`.
+/// `exclusionBanner` switches over a string, so it has one.
 enum CaptureAvailabilityCopy {
     /// Shared with the mic row's caption while not connected (BR14).
     static let notRunning = "Chronicle isn't running."

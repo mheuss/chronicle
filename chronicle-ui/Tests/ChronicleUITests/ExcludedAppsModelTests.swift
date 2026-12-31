@@ -164,6 +164,7 @@ struct ExcludedAppsModelTests {
         await model.holdChanged(to: nil)
         #expect(model.canEdit)
         #expect(model.ids == ["com.example.a"])
+        #expect(model.error == nil, "the read error clears once the list reads")
         daemon.setReplies = [list(["com.example.a", "com.example.b"])]
         await model.add("com.example.b")
         #expect(daemon.calls == [.get, .get, .set(["com.example.a", "com.example.b"])])
@@ -245,5 +246,23 @@ struct ExcludedAppsModelTests {
         let status = try decoder.decode(StatusResponse.self, from: Data(json.utf8))
         #expect(ExcludedAppsModel.holdKind(status) == "settings_unreadable")
         #expect(ExcludedAppsModel.holdKind(nil) == nil)
+    }
+
+    @Test func addingAtSixtyFourSaysTheListIsFull() async {
+        let model = await loaded((0..<64).map { "com.example.app\($0)" })
+        await model.add("com.example.more")
+        #expect(model.error == ExcludedAppsCopy.full)
+        #expect(daemon.calls == [.get])
+    }
+
+    @Test func aReloadDropsStagedRemovesAndTheirText() async {
+        let many = (0..<66).map { "com.example.app\($0)" }
+        let model = await loaded(many)
+        await model.remove(many[0])
+        #expect(model.error != nil)
+        daemon.getReplies = [list(many)]
+        await model.load()
+        #expect(model.ids.count == 66)
+        #expect(model.error == nil, "no text left over from the dropped remove")
     }
 }
