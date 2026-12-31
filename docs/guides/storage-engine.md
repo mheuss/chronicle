@@ -501,10 +501,10 @@ Forever and an invalid setting read no clock state and save none.
   succeeds. It saves it when a period is set. The assessment deletes nothing.
 - A cleanup run or orphan sweep that finds no usable saved state measures
   from the kept assessment. It treats that assessment as a checkpoint in this
-  boot. A cleanup run that measures from the kept assessment holds a clock
-  that was already ahead at startup, until 24 hours of agreement accept it.
-  The kept assessment lasts until the next restart. With no kept assessment, the run measures from the newest
-  row.
+  boot. A cleanup run that measures from the kept assessment holds a jump
+  that the seed measured at startup, until 24 hours of agreement accept it.
+  The kept assessment lasts until the next restart. With no kept assessment,
+  the run measures from the newest row.
 - The run deletes by the wall clock minus the doubt. Once the clock has
   agreed with the monotonic clock for 24 hours, the doubt is dropped. Those
   hours are measured within a boot, at each cleanup run and each agreeing
