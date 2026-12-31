@@ -31,9 +31,9 @@ const FAILED_WALK_RETRY: Duration = Duration::from_secs(10 * 60);
 /// The size of the media folders, kept so that reading it needs no walk.
 ///
 /// A still or a temporary still adds its file when its row is inserted. A video
-/// adds its growth. A deleted temporary still and the files a cleanup freed are
-/// subtracted. A cleanup also marks the total stale. So does an orphan sweep that
-/// deleted something. The next walk replaces a stale total.
+/// adds its growth. The files a cleanup freed are subtracted. A cleanup also
+/// marks the total stale. So does an orphan sweep that deleted something. The
+/// next walk replaces a stale total.
 #[derive(Default)]
 pub(crate) struct MediaTotal {
     state: Mutex<TotalState>,
