@@ -3080,6 +3080,21 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_window_read_leaves_a_hold_on_a_listed_app() {
+        let (state, sys, _rx) = held_with(Duration::from_secs(60));
+        sys.starts.lock().unwrap().insert(30, [5].into());
+        *sys.owners.lock().unwrap() = vec![30];
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        assert_eq!(kind(&state), Some(HoldKind::LookupFailed));
+        state.recheck(&Snapshot {
+            read_at: host_now().unwrap(),
+            owners: None,
+        });
+        assert_eq!(kind(&state), Some(HoldKind::LookupFailed));
+    }
+
+    #[test]
     fn the_recheck_counts_coverage_only_after_settle() {
         let (state, _sys, _rx) = held_with(Duration::from_secs(60));
         let a = stream_on(&state, 1, 3);
