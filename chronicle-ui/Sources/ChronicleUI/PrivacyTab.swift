@@ -118,6 +118,7 @@ struct PrivacyTab: View {
             Button("Remove") { Task { await model.remove(id) } }
                 .disabled(!model.canEdit || model.isBusy)
                 .accessibilityLabel("Remove \(name) from the excluded list")
+                .accessibilityInputLabels(["Remove \(name)", "Remove"])
         }
     }
 

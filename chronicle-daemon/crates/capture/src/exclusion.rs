@@ -1296,7 +1296,7 @@ impl ExclusionState {
     }
 
     /// Debug fault hook: for a minute `target_for` lists no app, so the
-    /// filters leave listed apps in and a settled refresh marks a hold for one
+    /// filters leave listed apps in and a settled refresh marks the hold
     /// `not_listed`.
     #[cfg(debug_assertions)]
     pub fn debug_hide_from_lookup(&self) {

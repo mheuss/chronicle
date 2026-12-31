@@ -44,6 +44,7 @@ enum ExcludedAppsCopy {
     static let alreadyListed = "This app is already on the list."
     static let locked = "Chronicle couldn't read the saved list. Retry to edit it."
     static let noRunningApps = "No other running apps"
+    static let busy = "Chronicle is still saving the list. Try again in a moment."
     static let refused = "Chronicle refused this list. The saved list is shown."
 }
 
@@ -108,6 +109,11 @@ final class ExcludedAppsModel {
     }
 
     func add(_ id: String) async {
+        // A choice can land after the tab locked, such as from an open panel.
+        guard canEdit, !isBusy else {
+            if canEdit { error = ExcludedAppsCopy.busy }
+            return
+        }
         guard Self.isUsable(id) else {
             error = ExcludedAppsCopy.unusableId
             return
@@ -235,12 +241,15 @@ final class ExcludedAppsModel {
         needsRead = false
         await read()
         await readIfNeeded()
-        error = message
+        // A read that found the file unreadable shows an empty, locked list,
+        // so its own text stays.
+        if canEdit || isUnavailable { error = message }
     }
 
     private func readIfNeeded() async {
-        guard needsRead else { return }
-        needsRead = false
-        await read()
+        while needsRead {
+            needsRead = false
+            await read()
+        }
     }
 }

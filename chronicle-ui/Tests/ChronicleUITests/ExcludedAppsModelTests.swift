@@ -13,9 +13,14 @@ private final class FakeExcludedAppsDaemon: ExcludedAppsDaemonClient {
     var setReplies: [Result<ExcludedAppsResponse, any Error>] = []
     /// Runs once, while a set request is out.
     var whileOut: (() async -> Void)?
+    /// Runs once, while a get request is out.
+    var whileGetOut: (() async -> Void)?
 
     func getExcludedApps() async throws -> ExcludedAppsResponse {
         calls.append(.get)
+        let hook = whileGetOut
+        whileGetOut = nil
+        await hook?()
         guard !getReplies.isEmpty else { throw IPCError.connectionClosed }
         return try getReplies.removeFirst().get()
     }
@@ -271,5 +276,35 @@ struct ExcludedAppsModelTests {
         await model.add("com.example.more")
         #expect(model.error == ExcludedAppsCopy.tooMany(over: 2))
         #expect(daemon.calls == [.get])
+    }
+
+    @Test func aFailedSaveIntoAnUnreadableFileKeepsTheReadErrorText() async {
+        let model = await loaded(["com.example.a"])
+        daemon.setReplies = [refused]
+        daemon.getReplies = [list(ok: false, [])]
+        await model.add("com.example.b")
+        #expect(!model.canEdit)
+        #expect(model.error == ExcludedAppsCopy.settingsUnreadable)
+    }
+
+    @Test func aChoiceAfterTheTabLockedIsNotSentAndKeepsTheReadError() async {
+        daemon.getReplies = [list(ok: false, [])]
+        let model = model
+        await model.load()
+        await model.add("com.example.b")
+        #expect(daemon.calls == [.get])
+        #expect(model.error == ExcludedAppsCopy.settingsUnreadable)
+    }
+
+    @Test func aHoldClearingDuringAFailedSavesReadReadsAgain() async {
+        let model = await loaded(["com.example.a"])
+        await model.holdChanged(to: "settings_unreadable")
+        daemon.setReplies = [refused]
+        daemon.getReplies = [list(ok: false, []), list(["com.example.a", "com.example.c"])]
+        daemon.whileGetOut = { await model.holdChanged(to: nil) }
+        await model.add("com.example.b")
+        #expect(daemon.calls.suffix(2) == [.get, .get])
+        #expect(model.canEdit)
+        #expect(model.ids == ["com.example.a", "com.example.c"])
     }
 }
