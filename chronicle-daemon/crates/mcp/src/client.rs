@@ -308,7 +308,7 @@ mod tests {
         let fake = FakeDaemon::start_with_delays(
             TOKEN,
             |request| match request["offset"].as_u64() {
-                Some(0) => Duration::from_secs(5),
+                Some(0) => Duration::from_secs(60),
                 _ => Duration::ZERO,
             },
             |request| {
@@ -317,7 +317,7 @@ mod tests {
             },
         );
         let mut client =
-            Client::new(token(), Some(fake.socket())).with_deadline(Duration::from_millis(200));
+            Client::new(token(), Some(fake.socket())).with_deadline(Duration::from_secs(2));
         assert_eq!(
             client.read(&search(0)).await.unwrap_err(),
             CallError::TimedOut
