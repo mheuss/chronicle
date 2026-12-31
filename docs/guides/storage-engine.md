@@ -501,7 +501,8 @@ Forever and an invalid setting read no clock state and save none.
   period is set. The assessment deletes nothing.
 - A cleanup run or orphan sweep that finds no usable saved state measures
   from the kept assessment, as a checkpoint in this boot. So a period set
-  after a Keep Forever start still holds a clock that was already ahead.
+  after a Keep Forever start, before the next restart, still holds a clock
+  that was already ahead at startup.
 - The run deletes by the wall clock minus the doubt. Once the clock has
   agreed with the monotonic clock for 24 hours, the doubt is dropped. Those
   hours are measured within a boot, at each cleanup run and each agreeing
@@ -518,7 +519,14 @@ Known limits:
 - A jump of up to 24 hours across a reboot is not caught. It can delete up to
   a day early at the retention edge.
 - A clock that stays wrong is accepted after 24 hours.
-- If the `trusted_clock` row is corrupt during a hold, the hold is lost.
+- If the `trusted_clock` row is corrupt during a hold, the startup seed
+  restores only what it saw: a jump it measured at startup, or one since. A
+  hold from an earlier start is lost when rows stamped by the jumped clock
+  already existed at startup.
+- Say the daemon starts under Keep Forever with the clock ahead, captures
+  rows, and restarts under Keep Forever with the clock still ahead. The
+  second seed measures from those jumped rows and finds no gap. A period set
+  after that deletes by the wall clock.
 - A Mac used only a few hours a week rarely gets 24 hours of agreement
   between power-offs of over a day. At 3 hours once a week, its doubt grows
   by about 141 hours a week. Data then stays well past its period.
