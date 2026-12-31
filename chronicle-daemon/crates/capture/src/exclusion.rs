@@ -98,11 +98,11 @@ pub trait SystemWindows: Send + Sync {
     fn is_bundle(&self, dir: &str) -> Option<bool>;
 }
 
-/// Bundle lookups by process. A failed lookup is not cached, so the next one
-/// asks again.
+/// Bundle lookups by process, with the executable path each was read from. A
+/// failed or incomplete lookup is not cached, so the next one asks again.
 #[derive(Default)]
 pub(crate) struct BundleCache {
-    by_process: HashMap<ProcessId, BundleOf>,
+    by_process: HashMap<ProcessId, (String, BundleOf)>,
 }
 
 impl BundleCache {
@@ -114,14 +114,20 @@ impl BundleCache {
         let Some(id) = sys.process_identity(pid) else {
             return (None, BundleOf::LookupFailed);
         };
-        if let Some(known) = self.by_process.get(&id) {
+        let path = sys.executable_path(pid);
+        // `exec` keeps the pid and start time, so a changed path means another
+        // program now runs under this identity.
+        if let (Some(path), Some((known_path, known))) = (&path, self.by_process.get(&id))
+            && path == known_path
+        {
             return (Some(id), known.clone());
         }
+        self.by_process.remove(&id);
         let mut inner_missing = false;
-        let bundle = match sys.executable_path(pid) {
+        let bundle = match &path {
             None => BundleOf::LookupFailed,
             Some(path) => {
-                let apps = bundle_dirs(&path, |dir| sys.is_bundle(dir));
+                let apps = bundle_dirs(path, |dir| sys.is_bundle(dir));
                 match apps.split_first() {
                     None => BundleOf::NoApp,
                     Some((None, _)) => BundleOf::LookupFailed,
@@ -153,8 +159,8 @@ impl BundleCache {
         if sys.process_identity(pid) != Some(id) {
             return (Some(id), BundleOf::LookupFailed);
         }
-        if !inner_missing {
-            self.by_process.insert(id, bundle.clone());
+        if !inner_missing && let Some(path) = path {
+            self.by_process.insert(id, (path, bundle.clone()));
         }
         (Some(id), bundle)
     }
@@ -1695,6 +1701,8 @@ mod tests {
         paths: Mutex<HashMap<i32, String>>,
         bundles: Mutex<HashMap<String, VecDeque<Option<String>>>>,
         path_reads: AtomicUsize,
+        /// Bundle checks, one per folder a full lookup walks.
+        bundle_checks: AtomicUsize,
         owners: Mutex<Vec<i32>>,
         read_delay_ms: AtomicU64,
         owners_fail: std::sync::atomic::AtomicBool,
@@ -1705,6 +1713,7 @@ mod tests {
 
     impl SystemWindows for FakeSys {
         fn is_bundle(&self, dir: &str) -> Option<bool> {
+            self.bundle_checks.fetch_add(1, Ordering::SeqCst);
             if self.unknown_dirs.lock().unwrap().contains(dir) {
                 return None;
             }
@@ -1809,11 +1818,12 @@ mod tests {
             cache.lookup(&sys, 7).1,
             BundleOf::App(vec!["com.foo".into()])
         );
+        let walked = sys.bundle_checks.load(Ordering::SeqCst);
         assert_eq!(
             cache.lookup(&sys, 7).1,
             BundleOf::App(vec!["com.foo".into()])
         );
-        assert_eq!(sys.path_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(sys.bundle_checks.load(Ordering::SeqCst), walked, "cached");
     }
 
     #[test]
@@ -1848,8 +1858,9 @@ mod tests {
         sys.paths.lock().unwrap().insert(7, "/usr/bin/say".into());
         let mut cache = BundleCache::default();
         assert_eq!(cache.lookup(&sys, 7).1, BundleOf::NoApp);
+        let walked = sys.bundle_checks.load(Ordering::SeqCst);
         assert_eq!(cache.lookup(&sys, 7).1, BundleOf::NoApp);
-        assert_eq!(sys.path_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(sys.bundle_checks.load(Ordering::SeqCst), walked, "cached");
     }
 
     #[test]
@@ -1875,12 +1886,18 @@ mod tests {
         let sys = fake(7, &[100], &[Some("com.foo")]);
         let mut cache = BundleCache::default();
         let (id, _) = cache.lookup(&sys, 7);
+        let walked = sys.bundle_checks.load(Ordering::SeqCst);
         cache.retain(&HashSet::new());
         cache.lookup(&sys, 7);
-        assert_eq!(sys.path_reads.load(Ordering::SeqCst), 2);
+        let walked_again = sys.bundle_checks.load(Ordering::SeqCst);
+        assert!(walked_again > walked, "dropped");
         cache.retain(&HashSet::from([id.unwrap()]));
         cache.lookup(&sys, 7);
-        assert_eq!(sys.path_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            sys.bundle_checks.load(Ordering::SeqCst),
+            walked_again,
+            "kept"
+        );
     }
 
     fn pid(n: i32) -> ProcessId {
@@ -2921,6 +2938,38 @@ mod tests {
         state.finish_update(stream, generation, Some("refused".into()), host_now());
         assert_eq!(state.take_update_error().as_deref(), Some("refused"));
         assert_eq!(state.take_update_error(), None);
+    }
+
+    #[test]
+    fn a_changed_path_under_the_same_identity_is_read_again() {
+        let sys = apps_sys();
+        let mut cache = BundleCache::default();
+        assert_eq!(
+            cache.lookup(&sys, 12).1,
+            BundleOf::App(vec!["com.bar".into()])
+        );
+        sys.paths
+            .lock()
+            .unwrap()
+            .insert(12, "/Applications/Foo.app/Contents/MacOS/Foo".into());
+        assert_eq!(
+            cache.lookup(&sys, 12).1,
+            BundleOf::App(vec!["com.foo".into()])
+        );
+    }
+
+    #[test]
+    fn an_unchanged_path_is_served_from_the_cache() {
+        let sys = fake(7, &[100], &[Some("com.foo"), Some("com.other")]);
+        let mut cache = BundleCache::default();
+        assert_eq!(
+            cache.lookup(&sys, 7).1,
+            BundleOf::App(vec!["com.foo".into()])
+        );
+        assert_eq!(
+            cache.lookup(&sys, 7).1,
+            BundleOf::App(vec!["com.foo".into()])
+        );
     }
 
     #[test]

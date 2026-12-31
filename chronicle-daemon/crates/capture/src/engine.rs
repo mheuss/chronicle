@@ -448,9 +448,10 @@ impl<'a> CaptureEngine<'a> {
 
     /// Points every stream's filter at the ChronicleUI processes and listed
     /// apps running now, through the coverage book (design section 2.4).
-    /// Blocks for at most 1 s for the lookup plus `FILTER_UPDATE_WAIT` for the
-    /// updates. A stopped engine returns `None`, since nothing ran. A failed
-    /// lookup changes no filter. It clears `ui_exclusion_known` and comes back
+    /// Blocks for at most 1 s for ScreenCaptureKit's app list, then for each
+    /// app's bundle lookup with no time bound, then up to `FILTER_UPDATE_WAIT`
+    /// for the updates. A stopped engine returns `None`, since nothing ran. A failed
+    /// app-list lookup changes no filter. It clears `ui_exclusion_known` and comes back
     /// as an error for the caller to log.
     pub fn refresh_exclusion(&mut self) -> std::result::Result<Option<RefreshResult>, String> {
         if self.state() != EngineState::Running {
