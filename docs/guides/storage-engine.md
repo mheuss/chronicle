@@ -513,6 +513,10 @@ Known limits:
 
 - A jump of up to 24 hours across a reboot is not caught. It can delete up to
   a day early at the retention edge.
+- The startup seed saves nothing under Keep Forever or an invalid setting.
+  Say the daemon starts that way with the clock already ahead by more than the
+  period. A period is then set before the next restart. The first cleanup run
+  measures from rows this start captured, so it deletes by the wall clock.
 - A clock that stays wrong is accepted after 24 hours.
 - If the `trusted_clock` row is corrupt during a hold, the hold is lost.
 - A Mac used only a few hours a week rarely gets 24 hours of agreement

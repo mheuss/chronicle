@@ -3183,8 +3183,8 @@ mod tests {
         else {
             panic!("no valid state saved");
         };
-        assert_eq!(saved.mono_ms, Some(8_000), "never behind the refresh");
-        assert_eq!(saved.confirmed_ms, 7_000, "each interval counted once");
+        assert_eq!(saved.mono_ms, Some(8_000));
+        assert_eq!(saved.confirmed_ms, 7_000);
     }
 
     #[tokio::test]
