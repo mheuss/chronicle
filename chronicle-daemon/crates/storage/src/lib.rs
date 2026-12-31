@@ -3394,4 +3394,27 @@ mod tests {
 
         assert_eq!(state_row(&storage).as_deref(), Some("not json"));
     }
+
+    #[tokio::test]
+    async fn the_sweep_ignores_a_frozen_state_without_a_retention_period() {
+        for (stored, swept) in [("0", true), ("abc", true), ("30", false)] {
+            let dir = tempdir().unwrap();
+            let storage = open_in(&dir).await;
+            seed_config(&storage, "retention_days", stored);
+            let now = wall_now();
+            jumped_from(&storage, now - 10 * DAY_MS);
+            let shots = storage.base_dir().join("screenshots");
+            std::fs::create_dir_all(&shots).unwrap();
+            let orphan = shots.join("after-the-checkpoint.heif");
+            std::fs::write(&orphan, b"x").unwrap();
+            backdate(&orphan);
+
+            storage
+                .sweep_orphans(Arc::new(|| false), at(now, 50, "b"))
+                .await
+                .unwrap();
+
+            assert_eq!(!orphan.exists(), swept, "retention_days {stored}");
+        }
+    }
 }

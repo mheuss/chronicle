@@ -150,10 +150,18 @@ pub(crate) fn assess_clock(conn: &Connection, reading: &ClockReading) -> Result<
 /// As [`assess_clock`], for a path that saves nothing. A corrupt row counts as
 /// no state with no log line, since the next cleanup run with a retention period
 /// resets it and logs that.
+///
+/// Without a retention period the saved state is ignored. No cleanup run moves
+/// it then, so it would hold back every newer orphan after a reboot, while
+/// nothing is deleted by age for it to protect.
 pub(crate) fn assess_read_only(conn: &Connection, reading: &ClockReading) -> Result<Assessment> {
+    let has_period = matches!(
+        Retention::from_stored(stored_setting(conn)?.as_deref()),
+        Retention::Days { .. }
+    );
     let prev = match stored_clock_state(conn)? {
-        Stored::Valid(state) => Some(state),
-        Stored::Missing | Stored::Corrupt => None,
+        Stored::Valid(state) if has_period => Some(state),
+        Stored::Valid(_) | Stored::Missing | Stored::Corrupt => None,
     };
     assess_from(conn, prev, reading)
 }

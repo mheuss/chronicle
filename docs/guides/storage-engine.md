@@ -609,7 +609,9 @@ A file is deleted only if all of these hold:
 - **It was last written before the trusted present (ADR-032).** The sweep
   reads the saved clock state and assesses the clock the way a cleanup run
   does, but saves nothing. During a hold, a file newer than the trusted time is
-  kept.
+  kept. With retention set to keep everything, or to a value that isn't valid,
+  the sweep ignores the saved state. No cleanup run moves it then, so it would
+  hold back every newer orphan after a reboot.
 
 In any other folder, the file is from an earlier process. That process has
 ended, because each daemon locks `chronicle.lock` before it opens storage. So no
