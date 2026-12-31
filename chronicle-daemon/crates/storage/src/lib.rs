@@ -66,6 +66,7 @@ pub use playback_cache::{PreparedPlayback, PreparedRange, RangeFile};
 pub use retention::MAX_RETENTION_DAYS;
 pub use screen_rows::{DisplayTimeline, Frame, Frames, ScreenTimeline};
 pub use screenshots::MAX_OCR_ATTEMPTS;
+pub use trusted_clock::ClockReading;
 
 /// A predicate that cleanup and the orphan sweep call to ask whether to stop.
 ///
@@ -874,20 +875,26 @@ impl Storage {
         .await?
     }
 
-    /// Delete records and media files older than the configured retention period.
+    /// Delete records and media files older than the configured retention period,
+    /// measured from the present that `reading` lets cleanup trust (ADR-032).
     ///
     /// Only a settings change can end it early. Use
     /// [`Storage::run_cleanup_interruptible`] to let a caller end a run at a
     /// batch boundary.
-    pub async fn run_cleanup(&self) -> Result<CleanupStats> {
-        self.run_cleanup_interruptible(Arc::new(|| false)).await
+    pub async fn run_cleanup(&self, reading: ClockReading) -> Result<CleanupStats> {
+        self.run_cleanup_interruptible(Arc::new(|| false), reading)
+            .await
     }
 
     /// As [`Storage::run_cleanup`], but the batches end at a batch boundary once
     /// `stop` returns true. The run then reconciles the playback cache. See
     /// docs/development/tokio-shutdown.md for why the daemon signals early and
     /// joins late.
-    pub async fn run_cleanup_interruptible(&self, stop: StopSignal) -> Result<CleanupStats> {
+    pub async fn run_cleanup_interruptible(
+        &self,
+        stop: StopSignal,
+        reading: ClockReading,
+    ) -> Result<CleanupStats> {
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
         let cache = Arc::clone(&self.playback);
@@ -903,21 +910,30 @@ impl Storage {
 
                 match chronicle_ipc::Retention::from_stored(stored.as_deref()) {
                     chronicle_ipc::Retention::Days { value } => {
-                        let mut window = retention::RunWindow::at(
-                            i64::from(value),
-                            chrono::Utc::now().timestamp_millis(),
-                            0,
-                        )?;
-                        let result = retention::run_cleanup_interruptible(
-                            &conn,
-                            &media_mgr,
-                            &mut window,
-                            &stop,
-                        );
-                        // The run's own window, so the reconcile never drops
-                        // more than the run could. With no cutoff it still
-                        // deletes files whose rows are gone.
-                        (result, window.next_cutoff(&conn).ok().flatten())
+                        match retention::begin_run(&conn, &reading) {
+                            Err(e) => (Err(e), None),
+                            Ok(clock) => {
+                                let mut window = retention::RunWindow::at(
+                                    i64::from(value),
+                                    clock.trusted_ms,
+                                    clock.doubt_ms,
+                                )?;
+                                let result = retention::run_cleanup_interruptible(
+                                    &conn,
+                                    &media_mgr,
+                                    &mut window,
+                                    &stop,
+                                )
+                                .map(|stats| CleanupStats {
+                                    trusted_now_ms: Some(clock.trusted_ms),
+                                    ..stats
+                                });
+                                // The run's own window, so the reconcile never drops
+                                // more than the run could. With no cutoff it still
+                                // deletes files whose rows are gone.
+                                (result, window.next_cutoff(&conn).ok().flatten())
+                            }
+                        }
                     }
                     chronicle_ipc::Retention::Disabled => (
                         Ok(CleanupStats {
@@ -1186,6 +1202,35 @@ impl r2d2::CustomizeConnection<rusqlite::Connection, rusqlite::Error> for Connec
             StorageError::Database(e) => e,
             other => rusqlite::Error::ModuleError(other.to_string()),
         })
+    }
+}
+
+/// Helpers for tests in this crate and in the daemon.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use crate::Storage;
+    use crate::trusted_clock::{ClockReading, ClockState, STATE_KEY};
+
+    /// A reading from a healthy clock. It saves a checkpoint at the present and
+    /// returns a reading that agrees with it, so cleanup takes the wall clock as
+    /// the present.
+    ///
+    /// It models a healthy clock only. A test of a clock jump builds its own
+    /// state and readings.
+    pub async fn trusted_reading(storage: &Storage) -> ClockReading {
+        let reading = ClockReading {
+            wall_ms: chrono::Utc::now().timestamp_millis(),
+            mono_ms: Some(0),
+            boot: Some("test-boot".into()),
+        };
+        let state = ClockState::checkpoint(&reading)
+            .to_json()
+            .expect("a clock state encodes");
+        storage
+            .set_config(STATE_KEY, &state)
+            .await
+            .expect("the clock state saves");
+        reading
     }
 }
 
@@ -1562,7 +1607,10 @@ mod tests {
             Some("30".to_string()),
             "the guard must store the trimmed form, or every reader must trim"
         );
-        let stats = storage.run_cleanup().await.unwrap();
+        let stats = storage
+            .run_cleanup(crate::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
         assert_eq!(
             stats.outcome,
             CleanupOutcome::Completed,
@@ -1690,7 +1738,10 @@ mod tests {
 
         seed_config(&storage, "retention_days", stored);
 
-        let stats = storage.run_cleanup().await.unwrap();
+        let stats = storage
+            .run_cleanup(crate::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
         assert_eq!(
             stats.outcome,
             CleanupOutcome::ConfigInvalid,
@@ -1746,7 +1797,10 @@ mod tests {
                 .unwrap();
         }
 
-        let stats = storage.run_cleanup().await.unwrap();
+        let stats = storage
+            .run_cleanup(crate::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
         assert_eq!(stats.outcome, CleanupOutcome::Completed);
         assert_eq!(stats.screenshots_deleted, 1);
         assert!(
@@ -1773,7 +1827,10 @@ mod tests {
 
         storage.set_config("retention_days", "0").await.unwrap();
 
-        let stats = storage.run_cleanup().await.unwrap();
+        let stats = storage
+            .run_cleanup(crate::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
         assert_eq!(stats.outcome, CleanupOutcome::Disabled);
         assert_eq!(stats.screenshots_deleted, 0);
         assert!(has_screenshot(&storage, shot_id), "zero means keep forever");
@@ -1831,7 +1888,9 @@ mod tests {
             }
             false
         });
-        storage.run_cleanup_interruptible(stop).await
+        storage
+            .run_cleanup_interruptible(stop, crate::test_support::trusted_reading(storage).await)
+            .await
     }
 
     fn set_to(value: &str) -> String {
@@ -1904,7 +1963,10 @@ mod tests {
             "a run never deletes past its own cutoff"
         );
 
-        let stats = storage.run_cleanup().await.unwrap();
+        let stats = storage
+            .run_cleanup(crate::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
         assert_eq!(stats.screenshots_deleted, 1);
         assert!(!recent[0].exists());
     }
@@ -2001,7 +2063,10 @@ mod tests {
             .await
             .unwrap();
 
-        let stats = storage.run_cleanup().await.unwrap();
+        let stats = storage
+            .run_cleanup(crate::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
         assert_eq!(
             stats.screenshots_deleted, 0,
             "a row aged half the bound must survive a retention of the full bound"
@@ -2048,7 +2113,10 @@ mod tests {
             .await
             .unwrap();
 
-        let stats = storage.run_cleanup().await.unwrap();
+        let stats = storage
+            .run_cleanup(crate::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
 
         assert_eq!(stats.screenshots_deleted, 1);
         assert_eq!(
@@ -2205,7 +2273,10 @@ mod tests {
             let change = storage.set_retention(7, true).await.unwrap();
             assert_eq!(change, RetentionChange::Stored(days(7)));
             assert_eq!(storage.retention().await.unwrap(), days(7));
-            let stats = storage.run_cleanup().await.unwrap();
+            let stats = storage
+                .run_cleanup(crate::test_support::trusted_reading(&storage).await)
+                .await
+                .unwrap();
             assert_eq!(
                 (stats.screenshots_deleted, stats.audio_segments_deleted),
                 (3, 1),
@@ -2676,7 +2747,10 @@ mod tests {
         storage.refresh_media_total().await;
         assert_eq!(media_bytes(&storage).await, 107, "nothing was stale");
 
-        storage.run_cleanup().await.unwrap();
+        storage
+            .run_cleanup(crate::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
         storage.refresh_media_total().await;
         assert_eq!(media_bytes(&storage).await, 57);
     }
@@ -2696,7 +2770,14 @@ mod tests {
         });
         let run = tokio::spawn({
             let storage = Arc::clone(&storage);
-            async move { storage.run_cleanup_interruptible(stop).await }
+            async move {
+                storage
+                    .run_cleanup_interruptible(
+                        stop,
+                        crate::test_support::trusted_reading(&storage).await,
+                    )
+                    .await
+            }
         });
         tokio::task::spawn_blocking(move || started.recv().unwrap())
             .await
@@ -2724,13 +2805,14 @@ mod tests {
         let storage = open_in(&dir).await;
         assert_eq!(media_bytes(&storage).await, 0);
         write_picture(&storage, 1_000, 50).await;
+        let reading = crate::test_support::trusted_reading(&storage).await;
         storage
             .pool
             .get()
             .unwrap()
             .execute_batch("ALTER TABLE config RENAME TO config_away")
             .unwrap();
-        assert!(storage.run_cleanup().await.is_err());
+        assert!(storage.run_cleanup(reading).await.is_err());
 
         storage.refresh_media_total().await;
         assert_eq!(media_bytes(&storage).await, 50);
@@ -2783,5 +2865,212 @@ mod tests {
             status.db_size_bytes, 0,
             "should report 0 for missing db file"
         );
+    }
+
+    use crate::trusted_clock::{ClockReading, ClockState, STATE_KEY};
+
+    const DAY_MS: i64 = 86_400_000;
+
+    fn wall_now() -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+
+    fn at(wall_ms: i64, mono_ms: i64, boot: &str) -> ClockReading {
+        ClockReading {
+            wall_ms,
+            mono_ms: Some(mono_ms),
+            boot: Some(boot.into()),
+        }
+    }
+
+    fn save_state(storage: &Storage, state: &ClockState) {
+        seed_config(storage, STATE_KEY, &state.to_json().unwrap());
+    }
+
+    fn state_row(storage: &Storage) -> Option<String> {
+        let conn = storage.pool.get().unwrap();
+        conn.query_row(
+            "SELECT value FROM config WHERE key = ?1",
+            [STATE_KEY],
+            |r| r.get(0),
+        )
+        .ok()
+    }
+
+    /// One screenshot row with a file, at `ts`.
+    fn shot_at(storage: &Storage, ts: i64) -> i64 {
+        let dir = storage.base_dir().join("screenshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("at-{ts}.heif"));
+        std::fs::write(&path, b"x").unwrap();
+        let conn = storage.pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO screenshots (timestamp, display_id, image_path) VALUES (?1, 'd1', ?2)",
+            rusqlite::params![ts, path.to_string_lossy()],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    /// The clock was right at `checkpoint` and then jumped to the present.
+    fn jumped_from(storage: &Storage, checkpoint: i64) {
+        save_state(
+            storage,
+            &ClockState::checkpoint(&at(checkpoint, 1_000, "a")),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_jump_past_the_period_deletes_only_what_is_due_by_trusted_now() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        let checkpoint = now - 60 * DAY_MS;
+        jumped_from(&storage, checkpoint);
+        let due = shot_at(&storage, checkpoint - 40 * DAY_MS);
+        let not_due = shot_at(&storage, checkpoint - DAY_MS);
+
+        let stats = storage.run_cleanup(at(now, 50, "b")).await.unwrap();
+
+        assert_eq!(stats.trusted_now_ms, Some(now - 59 * DAY_MS));
+        assert!(!has_screenshot(&storage, due));
+        assert!(
+            has_screenshot(&storage, not_due),
+            "due only by the jumped clock"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_boot_with_a_row_captured_under_the_jumped_clock_holds() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        let checkpoint = now - 60 * DAY_MS;
+        jumped_from(&storage, checkpoint);
+        let not_due = shot_at(&storage, checkpoint - DAY_MS);
+        let fresh = shot_at(&storage, now - 60_000);
+
+        let stats = storage.run_cleanup(at(now, 50, "b")).await.unwrap();
+
+        assert_eq!(stats.trusted_now_ms, Some(now - 59 * DAY_MS));
+        assert!(has_screenshot(&storage, not_due));
+        assert!(has_screenshot(&storage, fresh));
+    }
+
+    #[tokio::test]
+    async fn a_hold_survives_a_restart() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        let checkpoint = now - 60 * DAY_MS;
+        jumped_from(&storage, checkpoint);
+        let not_due = shot_at(&storage, checkpoint - DAY_MS);
+        storage.run_cleanup(at(now, 50, "b")).await.unwrap();
+
+        let later = wall_now();
+        let stats = storage
+            .run_cleanup(at(later, 50 + (later - now), "b"))
+            .await
+            .unwrap();
+
+        assert_eq!(stats.trusted_now_ms, Some(later - 59 * DAY_MS));
+        assert!(has_screenshot(&storage, not_due));
+        let saved = crate::trusted_clock::parse_state(state_row(&storage).as_deref());
+        assert!(
+            matches!(saved, crate::trusted_clock::Stored::Valid(s) if s.doubt_ms == 59 * DAY_MS)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_accepting_run_deletes_by_the_wall_clock() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        save_state(
+            &storage,
+            &ClockState {
+                doubt_ms: 59 * DAY_MS,
+                confirmed_ms: crate::trusted_clock::CONFIRM_MS - 1_000,
+                ..ClockState::checkpoint(&at(now - 1_000, 1_000, "a"))
+            },
+        );
+        let due = shot_at(&storage, now - 31 * DAY_MS);
+        let not_due = shot_at(&storage, now - 29 * DAY_MS);
+
+        let stats = storage.run_cleanup(at(now, 2_000, "a")).await.unwrap();
+
+        assert_eq!(stats.trusted_now_ms, Some(now));
+        assert!(!has_screenshot(&storage, due));
+        assert!(has_screenshot(&storage, not_due));
+        let saved = crate::trusted_clock::parse_state(state_row(&storage).as_deref());
+        assert!(matches!(saved, crate::trusted_clock::Stored::Valid(s) if s.doubt_ms == 0));
+    }
+
+    #[tokio::test]
+    async fn keep_forever_with_a_live_hold_deletes_nothing_and_leaves_state() {
+        for (stored, outcome) in [
+            ("0", CleanupOutcome::Disabled),
+            ("abc", CleanupOutcome::ConfigInvalid),
+        ] {
+            let dir = tempdir().unwrap();
+            let storage = open_in(&dir).await;
+            let now = wall_now();
+            save_state(
+                &storage,
+                &ClockState {
+                    doubt_ms: 5 * DAY_MS,
+                    ..ClockState::checkpoint(&at(now, 1_000, "a"))
+                },
+            );
+            let before = state_row(&storage);
+            seed_config(&storage, "retention_days", stored);
+            let old = shot_at(&storage, now - 400 * DAY_MS);
+
+            let stats = storage.run_cleanup(at(now, 1_000, "a")).await.unwrap();
+
+            assert_eq!(stats.outcome, outcome, "{stored}");
+            assert_eq!(stats.trusted_now_ms, None, "{stored}");
+            assert!(has_screenshot(&storage, old), "{stored}");
+            assert_eq!(state_row(&storage), before, "{stored}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_state_write_failure_deletes_nothing_and_leaves_state() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        save_state(&storage, &ClockState::checkpoint(&at(now, 1_000, "a")));
+        let before = state_row(&storage);
+        let due = shot_at(&storage, now - 40 * DAY_MS);
+        storage
+            .pool
+            .get()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_clock_state BEFORE UPDATE ON config
+                 WHEN NEW.key = 'trusted_clock'
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+
+        assert!(storage.run_cleanup(at(now, 1_000, "a")).await.is_err());
+
+        assert!(has_screenshot(&storage, due));
+        assert_eq!(state_row(&storage), before);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_state_takes_the_new_boot_rule() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        seed_config(&storage, STATE_KEY, "{\"v\":1,\"doubt_ms\":-5}");
+        let newest = shot_at(&storage, now - 60 * DAY_MS);
+
+        let stats = storage.run_cleanup(at(now, 50, "b")).await.unwrap();
+
+        assert_eq!(stats.trusted_now_ms, Some(now - 59 * DAY_MS));
+        assert!(has_screenshot(&storage, newest));
     }
 }

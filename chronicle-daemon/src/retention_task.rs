@@ -25,7 +25,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chronicle_ipc::CancellationToken;
 use chronicle_storage::assistants::AssistPruneStats;
-use chronicle_storage::{CleanupOutcome, CleanupStats, StopSignal, Storage, StorageError};
+use chronicle_storage::{
+    CleanupOutcome, CleanupStats, ClockReading, StopSignal, Storage, StorageError,
+};
 
 use crate::assist::registry::Registry;
 
@@ -131,8 +133,14 @@ impl CleanupOps for StorageCleanupOps {
     }
 
     async fn run_cleanup(&self) -> Result<CleanupStats, StorageError> {
+        // No boot id or monotonic value, so every run takes the new-boot rule.
+        let reading = ClockReading {
+            wall_ms: self.now_ms(),
+            mono_ms: None,
+            boot: None,
+        };
         self.storage
-            .run_cleanup_interruptible(Arc::clone(&self.stop))
+            .run_cleanup_interruptible(Arc::clone(&self.stop), reading)
             .await
     }
 
@@ -1137,6 +1145,7 @@ mod loop_tests {
         // Explicit, so a change to the absent-row default in
         // `Retention::from_stored` can't fail this test for an unrelated reason.
         storage.set_config("retention_days", "30").await.unwrap();
+        chronicle_storage::test_support::trusted_reading(&storage).await;
 
         let ops = StorageCleanupOps::new(storage, Arc::new(|| true));
         let stats = ops.run_cleanup().await.unwrap();

@@ -261,6 +261,9 @@ pub struct CleanupStats {
     pub bytes_freed: u64,
     /// Expired files that could not be deleted. Their rows are deleted anyway.
     pub files_not_deleted: usize,
+    /// The present the run trusted, or `None` when it did not reach the clock
+    /// check.
+    pub trusted_now_ms: Option<i64>,
     /// How the run ended.
     pub outcome: CleanupOutcome,
 }

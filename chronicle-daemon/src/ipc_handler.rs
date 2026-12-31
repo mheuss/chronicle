@@ -3050,7 +3050,11 @@ mod tests {
         let id = insert_audio_at(&handler, 1_700_000_000_000, Some("old"), Some("base")).await;
         storage.set_config("retention_days", "1").await.unwrap();
         assert_eq!(
-            storage.run_cleanup().await.unwrap().audio_segments_deleted,
+            storage
+                .run_cleanup(chronicle_storage::test_support::trusted_reading(&storage).await)
+                .await
+                .unwrap()
+                .audio_segments_deleted,
             1
         );
         let reused = insert_audio_at(&handler, 1_800_000_000_000, Some("new"), Some("base")).await;
@@ -4509,7 +4513,11 @@ mod tests {
         let id = insert_audio_at(&handler, 1_700_000_000_000, Some("old"), Some("base")).await;
         storage.set_config("retention_days", "1").await.unwrap();
         assert_eq!(
-            storage.run_cleanup().await.unwrap().audio_segments_deleted,
+            storage
+                .run_cleanup(chronicle_storage::test_support::trusted_reading(&storage).await)
+                .await
+                .unwrap()
+                .audio_segments_deleted,
             1
         );
 
@@ -4524,7 +4532,11 @@ mod tests {
         let id = insert_audio_at(&handler, 1_700_000_000_000, Some("old"), Some("base")).await;
         storage.set_config("retention_days", "1").await.unwrap();
         assert_eq!(
-            storage.run_cleanup().await.unwrap().audio_segments_deleted,
+            storage
+                .run_cleanup(chronicle_storage::test_support::trusted_reading(&storage).await)
+                .await
+                .unwrap()
+                .audio_segments_deleted,
             1
         );
         let reused = insert_audio_at(&handler, 1_800_000_000_000, Some("new"), Some("base")).await;

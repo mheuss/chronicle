@@ -409,8 +409,11 @@ rather than restarting it.
    for the rules. It supplies the fallback when the key is absent. The key is
    seeded at 30, and an absent key also falls back to 30. `0` disables cleanup
    entirely.
-   An accepted value gives the cutoff: `now - retention_days * 86400 * 1000`,
-   with checked arithmetic so a large value cannot wrap it into the future.
+   An accepted value gives the cutoff: the trusted present minus
+   `retention_days * 86400 * 1000`, with checked arithmetic so a large value
+   cannot wrap it into the future. The trusted present comes from
+   `trusted_clock` (ADR-032). It is the wall clock unless the clock jumped in
+   a way that can't be confirmed.
 2. A value that is not a number, is negative, or is above 36,500 days is
    *refused*, not treated as an error. The run reports
    `CleanupOutcome::ConfigInvalid`, deletes nothing, writes no checkpoint, and
@@ -424,7 +427,7 @@ rather than restarting it.
    leaves `last_cleanup_ms` alone. That makes the next boot clean early instead
    of waiting out a full period.
    Once it has the lock, each batch works out the cutoff again from the current
-   setting and the current time. It uses the earliest cutoff the run has seen. A longer
+   setting and the trusted time. It uses the earliest cutoff the run has seen. A longer
    period therefore applies from the next batch. "Keep forever" or an invalid
    value ends the run. Such a run still counts as completed and writes
    `last_cleanup_ms`. For an invalid value it also logs
@@ -540,7 +543,8 @@ The exceptions are settings where cleanup never re-selects the row:
   `Retention::classify`. The inner `Err` for the same case is unreachable from
   production.
 - **Raising `retention_days` after a row is stranded.** This is the one you are
-  most likely to hit. The cutoff is `now - retention_days * 86_400 * 1000`, so a
+  most likely to hit. The cutoff is the trusted present minus
+  `retention_days * 86_400 * 1000`, so a
   larger window moves it *earlier*: a row stranded at 31 days old under a 30-day
   policy is newer than a 365-day cutoff, and is not re-selected until it is 365
   days old.

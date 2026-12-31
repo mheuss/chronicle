@@ -2745,7 +2745,10 @@ mod tests {
         super::refresh_storage_status(&storage, &snapshot, &lock, &StatusLogs::default()).await;
         assert_eq!(media_bytes(), 0, "nothing was stale");
 
-        storage.run_cleanup().await.unwrap();
+        storage
+            .run_cleanup(chronicle_storage::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
         super::refresh_storage_status(&storage, &snapshot, &lock, &StatusLogs::default()).await;
         assert_eq!(media_bytes(), 50);
     }

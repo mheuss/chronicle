@@ -4754,7 +4754,10 @@ done"#,
             .await
             .expect("timed out waiting for the job to enter transcribe")
             .expect("job never entered transcribe");
-        let stats = storage.run_cleanup().await.unwrap();
+        let stats = storage
+            .run_cleanup(chronicle_storage::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
         assert_eq!(
             stats.audio_segments_deleted, 1,
             "fixture must delete only the old row"
@@ -4801,7 +4804,11 @@ done"#,
             .expect("timed out waiting for the job to enter transcribe")
             .expect("job never entered transcribe");
         assert_eq!(
-            storage.run_cleanup().await.unwrap().audio_segments_deleted,
+            storage
+                .run_cleanup(chronicle_storage::test_support::trusted_reading(&storage).await)
+                .await
+                .unwrap()
+                .audio_segments_deleted,
             1
         );
         let new_path = dir.path().join("new.opus");

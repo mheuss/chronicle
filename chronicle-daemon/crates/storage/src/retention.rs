@@ -12,6 +12,7 @@ use crate::assistants::AssistPruneStats;
 use crate::error::{Result, StorageError};
 use crate::media::MediaManager;
 use crate::models::{CleanupOutcome, CleanupStats};
+use crate::trusted_clock::{self, Assessment, ClockReading, ClockState, Stored};
 
 /// Rows per batch. Changing this invalidates `CLEANUP_GRACE` in
 /// `chronicle-daemon/src/main.rs`, which is four times a measured batch at this
@@ -100,6 +101,103 @@ pub(crate) fn count_expired(conn: &Connection, cutoff: i64) -> Result<(u64, u64)
     let screenshots = count("SELECT COUNT(*) FROM screenshots WHERE timestamp < ?1")?;
     let audio = count("SELECT COUNT(*) FROM audio_segments WHERE start_timestamp < ?1")?;
     Ok((screenshots as u64, audio as u64))
+}
+
+/// The saved clock state, or `None` when there is none or it can't be used.
+pub(crate) fn read_clock_state(conn: &Connection) -> Result<Option<ClockState>> {
+    let raw = match conn.query_row(
+        "SELECT value FROM config WHERE key = ?1",
+        [trusted_clock::STATE_KEY],
+        |row| row.get::<_, String>(0),
+    ) {
+        Ok(value) => Some(value),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.into()),
+    };
+    Ok(match trusted_clock::parse_state(raw.as_deref()) {
+        Stored::Missing => None,
+        Stored::Corrupt => {
+            log::warn!("{}", trusted_clock::CORRUPT_STATE_LOG);
+            None
+        }
+        Stored::Valid(state) => Some(state),
+    })
+}
+
+/// The newest timestamp in any table that cleanup deletes from.
+fn newest_stamp(conn: &Connection) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT MAX(t) FROM (
+             SELECT MAX(timestamp) AS t FROM screenshots
+             UNION ALL SELECT MAX(start_timestamp) FROM audio_segments
+             UNION ALL SELECT MAX(end_timestamp) FROM capture_spans)",
+        [],
+        |row| row.get::<_, Option<i64>>(0),
+    )?)
+}
+
+/// The trusted present for `reading`, without saving anything.
+pub(crate) fn assess_clock(conn: &Connection, reading: &ClockReading) -> Result<Assessment> {
+    let prev = read_clock_state(conn)?;
+    let newest = if prev.is_none() {
+        newest_stamp(conn)?
+    } else {
+        None
+    };
+    trusted_clock::assess(prev.as_ref(), reading, newest)
+}
+
+/// Assesses the clock and saves the new state. It commits before the first
+/// batch, so no delete can happen without the hold already saved.
+pub(crate) fn begin_run(conn: &Connection, reading: &ClockReading) -> Result<Assessment> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let assessment = assess_clock(&tx, reading)?;
+    crate::write_config(&tx, trusted_clock::STATE_KEY, &assessment.state.to_json()?)?;
+    tx.commit()?;
+    log_assessment(&assessment);
+    Ok(assessment)
+}
+
+fn log_assessment(a: &Assessment) {
+    if let Some(moved) = a.step_ms {
+        log::info!(
+            "cleanup: the clock moved {} against the monotonic clock; confirmation restarts",
+            span(moved)
+        );
+    }
+    if a.accepted {
+        log::info!("cleanup: the clock has agreed for 24 h; accepting it");
+    }
+    if a.doubt_ms > 0 {
+        log::info!(
+            "cleanup: the clock is {} ahead of what can be confirmed; deleting only what is \
+             due by {} until it has agreed for 24 h ({} to go)",
+            span(a.doubt_ms),
+            instant(a.trusted_ms),
+            span(trusted_clock::CONFIRM_MS - a.state.confirmed_ms)
+        );
+    }
+}
+
+/// A duration for a log line: days and hours, hours and minutes, or seconds.
+fn span(ms: i64) -> String {
+    let sign = if ms < 0 { "-" } else { "" };
+    let secs = ms.unsigned_abs() / 1000;
+    let (days, hours, mins) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
+    if days > 0 {
+        format!("{sign}{days} d {hours} h")
+    } else if hours > 0 {
+        format!("{sign}{hours} h {mins} min")
+    } else {
+        format!("{sign}{secs} s")
+    }
+}
+
+fn instant(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms).map_or_else(
+        || ms.to_string(),
+        |t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
 }
 
 /// What one cleanup run may delete. A setting or a clock that changes during
@@ -3125,5 +3223,12 @@ mod tests {
             window.next_cutoff_at(&conn, T + doubt - 10_000).unwrap(),
             Some(T - 10_000 - 30 * DAY_MS)
         );
+    }
+
+    #[test]
+    fn the_hold_line_spells_durations_in_days_hours_and_seconds() {
+        assert_eq!(span(59 * DAY_MS), "59 d 0 h");
+        assert_eq!(span(90 * 60_000), "1 h 30 min");
+        assert_eq!(span(-4_000), "-4 s");
     }
 }
