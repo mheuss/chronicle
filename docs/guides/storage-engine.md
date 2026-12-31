@@ -478,6 +478,46 @@ So files-first does not make a batch atomic, and calling it "crash-safe" would
 overstate it. What it buys is that the *common* failure — one bad unlink — lands
 in the recoverable direction instead of the permanent one.
 
+### The trusted present
+
+Before it deletes anything, a cleanup run reads the saved `trusted_clock` row
+and a clock reading from the daemon. The reading holds the wall clock,
+`CLOCK_MONOTONIC` and the boot session id. The run saves the new state and
+commits before its first batch. Keep Forever and an invalid setting read no
+clock state and save none.
+
+- Within one boot, the wall clock may drift from the monotonic clock by a
+  minute plus 0.1% of the time since the checkpoint. A wall clock that moves
+  ahead by more is doubted by the amount it moved. A step back shrinks the
+  doubt.
+- After a reboot, a gap over 24 hours from the saved checkpoint is doubted
+  past 24 hours. With no saved state, or a corrupt one, the gap is measured
+  from the newest screenshot, audio segment or capture span.
+- The run deletes by the wall clock minus the doubt. Once the clock has
+  agreed with the monotonic clock for 24 hours, the doubt is dropped.
+- The daemon refreshes the checkpoint every hour of running time, and tries
+  once more at an orderly shutdown. It writes only when the clock agrees.
+- The read-log prune and the orphan sweep use the same present. The sweep's
+  limit of 20 files still counts by the wall clock. With no retention period,
+  the sweep ignores the saved state.
+
+Known limits:
+
+- A jump of up to 24 hours across a reboot is not caught, and can delete up to
+  a day early at the retention edge.
+- A clock that stays wrong is accepted after 24 hours.
+- If the `trusted_clock` row is corrupt during a hold, the hold is lost.
+- Steady forward steps under the tolerance add up undetected. A refresh
+  allows 5 s plus 0.1%. A cleanup run allows 60 s plus 0.1%. With a refresh
+  every hour and a run every 6 hours, that is at most about 7 minutes a day.
+  Each extra refresh or run adds its own allowance.
+
+These make a reboot gap read long, which can only start a hold:
+
+- The hourly refresh counts running time, so the checkpoint can be older than
+  an hour. Sleep does this, and so does a refused refresh. So does a new boot
+  before its first cleanup run.
+
 ### Changing the period (`Storage::set_retention`)
 
 Settings changes the period through the `set_retention` request. The method
@@ -544,8 +584,7 @@ The exceptions are settings where cleanup never re-selects the row:
   production.
 - **Raising `retention_days` after a row is stranded.** This is the one you are
   most likely to hit. The cutoff is the trusted present minus
-  `retention_days * 86_400 * 1000`, so a
-  larger window moves it *earlier*: a row stranded at 31 days old under a 30-day
+  `retention_days * 86_400 * 1000`. So a larger window moves it *earlier*: a row stranded at 31 days old under a 30-day
   policy is newer than a 365-day cutoff, and is not re-selected until it is 365
   days old.
 
