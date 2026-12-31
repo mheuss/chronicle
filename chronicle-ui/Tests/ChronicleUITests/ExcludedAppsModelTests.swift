@@ -139,11 +139,17 @@ struct ExcludedAppsModelTests {
         let running = [
             RunningApp(bundleId: "com.example.a", name: "A"),
             RunningApp(bundleId: ExcludedAppsModel.chronicleId, name: "Chronicle"),
+            RunningApp(bundleId: "dev.heuss.chronicle.daemon", name: "chronicle-daemon"),
+            RunningApp(bundleId: "Dev.Heuss.Chronicle.Helper", name: "Helper"),
+            RunningApp(bundleId: "dev.heuss.chronicler", name: "Not ours"),
             RunningApp(bundleId: "com.example.b", name: "B"),
         ]
         #expect(
             ExcludedAppsModel.addable(running, listed: ["com.example.a"])
-                == [RunningApp(bundleId: "com.example.b", name: "B")])
+                == [
+                    RunningApp(bundleId: "dev.heuss.chronicler", name: "Not ours"),
+                    RunningApp(bundleId: "com.example.b", name: "B"),
+                ])
     }
 
     @Test func refusalWhileSettingsUnreadableShowsTheReadErrorText() async {

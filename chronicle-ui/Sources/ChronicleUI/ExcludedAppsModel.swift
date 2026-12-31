@@ -180,8 +180,15 @@ final class ExcludedAppsModel {
     }
 
     /// Running apps that aren't listed, leaving out Chronicle.
+    /// Leaves out every Chronicle bundle, such as the UI and the daemon, and
+    /// the apps already listed.
     nonisolated static func addable(_ running: [RunningApp], listed: [String]) -> [RunningApp] {
-        running.filter { $0.bundleId != chronicleId && !listed.contains($0.bundleId) }
+        running.filter { !isChronicle($0.bundleId) && !listed.contains($0.bundleId) }
+    }
+
+    nonisolated static func isChronicle(_ id: String) -> Bool {
+        let id = id.lowercased()
+        return id == "dev.heuss.chronicle" || id.hasPrefix("dev.heuss.chronicle.")
     }
 
     /// Running apps with the regular activation policy and a bundle id.
