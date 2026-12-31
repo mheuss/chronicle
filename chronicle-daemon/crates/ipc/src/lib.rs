@@ -442,7 +442,8 @@ pub struct StatusData {
     /// Additive. Left out until an assistant read has taken the read slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_reading: Option<AssistantReading>,
-    /// Additive. Capture is held because an excluded app may be on screen.
+    /// Additive. Capture is held for app exclusion: an excluded app may be on
+    /// screen, a check is slow or failed, or the settings can't be read.
     /// Left out when there is no hold, and while the stream-failure budget
     /// holds capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]

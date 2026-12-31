@@ -1428,7 +1428,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // `on_stream_failed` in the stop arm, `write_whisper_model` via
     // `handle_provision_event`, `seed_excluded_apps` via `load_excluded_apps`
     // in the stall arm (and once before this loop starts, while nothing else
-    // writes), and `write_mic_setting(false)` inside the mic
+    // writes), `write_excluded_apps` via `apply_exclusion_command` in the
+    // exclusion command arm, and `write_mic_setting(false)` inside the mic
     // gate (`mic_gate::apply_mic_intent`), which this arm, the supervisor's
     // `start()`, and `mic_gate::reapply_mic_gate` all reach. They share one
     // fixed temp path (`settings.tmp`), so one-at-a-time processing is the
@@ -1448,10 +1449,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // rule. They are the only callers of `set_sr_denied` and the only
     // permission-driven callers of `reapply_mic_gate` (design N5).
     // Open the readiness gates: from here the loop drains `mic_rx`,
-    // `capture_rx` and `model_rx`, so the IPC handler can forward toggles
-    // instead of rejecting them. All gates open together, which is why the
-    // model path reuses `capture_ready` rather than carrying a third
-    // always-equal flag.
+    // `capture_rx`, `model_rx` and `exclusion_rx`, so the IPC handler can
+    // forward toggles instead of rejecting them. All gates open together,
+    // which is why the model and exclusion paths reuse `capture_ready` rather
+    // than carrying more always-equal flags.
     mic_ready.store(true, Ordering::Release);
     capture_ready.store(true, Ordering::Release);
     // Adds 1 after each mic command and each capture start (design §3, AD20).
@@ -4018,5 +4019,26 @@ mod tests {
             settings::read_excluded_apps(dir.path()).unwrap(),
             settings::ExcludedRead::FirstRun
         ));
+    }
+
+    #[test]
+    fn a_failed_list_write_keeps_the_old_list_and_refreshes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings"), "capture_paused=false\n").unwrap();
+        let state = gate();
+        state.set_excluded(["com.example.a".to_string()]);
+        settings_mode(dir.path(), 0o500);
+        let (ok, list) =
+            apply_exclusion_command(dir.path(), &state, &["com.example.b".into()], || {
+                panic!("no refresh after a failed write")
+            });
+        settings_mode(dir.path(), 0o700);
+        assert!(!ok);
+        assert_eq!(list, ["com.example.a"]);
+        assert_eq!(
+            state.excluded(),
+            ["com.example.a"],
+            "swapped only after the write"
+        );
     }
 }

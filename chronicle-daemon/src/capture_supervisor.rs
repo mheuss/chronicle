@@ -868,6 +868,9 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
                 ReconcileOutcome::Started
             }
             Err(e) => {
+                // A stream that started before the failure may have started a
+                // hold. Its streams are retired, so clear it as any stop does.
+                self.exclusion.on_capture_stopped();
                 let CaptureRuntimeError::Engine(engine_err) = &e;
                 let partial_teardown = engine_poisoned(engine_err);
                 log::log!(
