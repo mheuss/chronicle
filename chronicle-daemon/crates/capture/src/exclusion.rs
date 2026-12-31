@@ -3080,7 +3080,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_window_read_leaves_a_hold_on_a_listed_app() {
+    fn a_failed_window_read_leaves_the_hold_while_the_list_has_apps() {
         let (state, sys, _rx) = held_with(Duration::from_secs(60));
         sys.starts.lock().unwrap().insert(30, [5].into());
         *sys.owners.lock().unwrap() = vec![30];
@@ -3300,10 +3300,7 @@ mod tests {
         assert_eq!(kind(&state), Some(HoldKind::CheckSlow));
         let began = Instant::now();
         assert_eq!(state.check_frame(a, 1, host_now()), check_slow());
-        assert!(
-            began.elapsed() < Duration::from_millis(20),
-            "no wait while down"
-        );
+        assert!(began.elapsed() < CHECK_BUDGET, "no wait while down");
         assert_eq!(
             tries.load(Ordering::SeqCst),
             1,
