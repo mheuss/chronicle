@@ -1500,13 +1500,18 @@ mod tests {
         retention(&s, "0").await;
         let (id, start) = aged_with_opus(&s, 0).await;
         prepared(&s, id, start).await;
-        let stats = s.run_cleanup().await.unwrap();
+        let stats = s
+            .run_cleanup(crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert_eq!(stats.outcome, crate::CleanupOutcome::Disabled);
         assert_eq!(cache_files(&s).len(), 1);
         direct(&s)
             .execute("DELETE FROM audio_segments WHERE id = ?1", [id])
             .unwrap();
-        s.run_cleanup().await.unwrap();
+        s.run_cleanup(crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert!(cache_files(&s).is_empty());
     }
 
@@ -1522,13 +1527,18 @@ mod tests {
             .unwrap();
         let (id, start) = aged_with_opus(&s, 0).await;
         prepared(&s, id, start).await;
-        let stats = s.run_cleanup().await.unwrap();
+        let stats = s
+            .run_cleanup(crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert_eq!(stats.outcome, crate::CleanupOutcome::ConfigInvalid);
         assert_eq!(cache_files(&s).len(), 1);
         direct(&s)
             .execute("DELETE FROM audio_segments WHERE id = ?1", [id])
             .unwrap();
-        s.run_cleanup().await.unwrap();
+        s.run_cleanup(crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert!(cache_files(&s).is_empty());
     }
 
@@ -1542,7 +1552,9 @@ mod tests {
         std::fs::write(&recording, b"opus").unwrap();
         std::os::unix::fs::symlink(&audio, s.base_dir().join(SUBDIR)).unwrap();
         assert!(s.playback.reconcile(&s.pool, None).is_err());
-        s.run_cleanup().await.unwrap();
+        s.run_cleanup(crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert!(recording.exists());
     }
 
@@ -1580,7 +1592,10 @@ mod tests {
         retention(&s, "30").await;
         let (id, start) = aged_with_opus(&s, 0).await;
         prepared(&s, id, start).await;
-        let stats = s.run_cleanup().await.unwrap();
+        let stats = s
+            .run_cleanup(crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert_eq!(stats.audio_segments_deleted, 1);
         assert!(cache_files(&s).is_empty());
     }
@@ -1608,7 +1623,9 @@ mod tests {
             .unwrap();
             false
         });
-        s.run_cleanup_interruptible(stop).await.unwrap();
+        s.run_cleanup_interruptible(stop, crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert_eq!(row_count(&s), 1);
         assert_eq!(cache_files(&s).len(), 1);
     }
@@ -1637,7 +1654,9 @@ mod tests {
             .unwrap();
             false
         });
-        s.run_cleanup_interruptible(stop).await.unwrap();
+        s.run_cleanup_interruptible(stop, crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert_eq!(row_count(&s), 1);
         assert_eq!(cache_files(&s).len(), 1);
     }
@@ -1663,7 +1682,10 @@ mod tests {
                 .unwrap();
             left < total
         });
-        let stats = s.run_cleanup_interruptible(stop).await.unwrap();
+        let stats = s
+            .run_cleanup_interruptible(stop, crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert_eq!(stats.outcome, crate::CleanupOutcome::StopObserved);
         let still: i64 = direct(&s)
             .query_row(
@@ -1688,7 +1710,11 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'blocked'); END",
             )
             .unwrap();
-        assert!(s.run_cleanup().await.is_err());
+        assert!(
+            s.run_cleanup(crate::test_support::trusted_reading(&s).await)
+                .await
+                .is_err()
+        );
         assert_eq!(row_count(&s), 1);
         assert!(cache_files(&s).is_empty());
     }
@@ -1701,12 +1727,16 @@ mod tests {
         prepared(&s, id, start).await;
         let dir = s.base_dir().join(SUBDIR);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let first = s.run_cleanup().await;
+        let first = s
+            .run_cleanup(crate::test_support::trusted_reading(&s).await)
+            .await;
         let left = cache_files(&s).len();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(first.is_ok());
         assert_eq!(left, 1);
-        s.run_cleanup().await.unwrap();
+        s.run_cleanup(crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert!(cache_files(&s).is_empty());
     }
 
@@ -1719,7 +1749,10 @@ mod tests {
         let dir = s.base_dir().join(SUBDIR);
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::write(&dir, b"not a folder").unwrap();
-        let stats = s.run_cleanup().await.unwrap();
+        let stats = s
+            .run_cleanup(crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert_eq!(stats.audio_segments_deleted, 1);
     }
 
@@ -1738,12 +1771,17 @@ mod tests {
             .unwrap();
 
         s.playback.fail_row_lookup.store(true, Ordering::SeqCst);
-        let stats = s.run_cleanup().await.unwrap();
+        let stats = s
+            .run_cleanup(crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert_eq!(stats.audio_segments_deleted, 1);
         assert_eq!(cache_files(&s), vec![cache_name(recent, recent_start)]);
 
         s.playback.fail_row_lookup.store(false, Ordering::SeqCst);
-        s.run_cleanup().await.unwrap();
+        s.run_cleanup(crate::test_support::trusted_reading(&s).await)
+            .await
+            .unwrap();
         assert!(cache_files(&s).is_empty());
     }
 
@@ -1812,7 +1850,10 @@ mod tests {
         let (entered, prepare) = held_prepare(&s, id, start, &barrier, |_| Ok(vec![0.0; 48_000]));
         wait_entered(entered).await;
         let s2 = Arc::clone(&s);
-        let cleanup = tokio::spawn(async move { s2.run_cleanup().await });
+        let cleanup = tokio::spawn(async move {
+            s2.run_cleanup(crate::test_support::trusted_reading(&s2).await)
+                .await
+        });
         let gone = rows_gone_within_5s(&s).await;
         release(&barrier).await;
         assert!(gone, "rows never purged");
@@ -1835,7 +1876,10 @@ mod tests {
         });
         wait_entered(entered).await;
         let s2 = Arc::clone(&s);
-        let cleanup = tokio::spawn(async move { s2.run_cleanup().await });
+        let cleanup = tokio::spawn(async move {
+            s2.run_cleanup(crate::test_support::trusted_reading(&s2).await)
+                .await
+        });
         let gone = rows_gone_within_5s(&s).await;
         release(&barrier).await;
         assert!(gone, "rows never purged");
@@ -1868,7 +1912,10 @@ mod tests {
             })
         };
         let s2 = Arc::clone(&s);
-        let cleanup = tokio::spawn(async move { s2.run_cleanup_interruptible(stop).await });
+        let cleanup = tokio::spawn(async move {
+            s2.run_cleanup_interruptible(stop, crate::test_support::trusted_reading(&s2).await)
+                .await
+        });
         wait_entered(held_rx).await;
 
         let s3 = Arc::clone(&s);
@@ -1898,7 +1945,10 @@ mod tests {
         let (entered, prepare) = held_prepare(&s, id, start, &barrier_b, |_| Ok(vec![0.0; 48_000]));
         wait_entered(entered).await;
         let s2 = Arc::clone(&s);
-        let cleanup = tokio::spawn(async move { s2.run_cleanup().await });
+        let cleanup = tokio::spawn(async move {
+            s2.run_cleanup(crate::test_support::trusted_reading(&s2).await)
+                .await
+        });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         release(&barrier_b).await;
         let both = async {
@@ -3289,5 +3339,40 @@ mod tests {
         let stop = p.stop.unwrap();
         assert_eq!(stop.kind, StopKind::Gap);
         assert_eq!(stop.resume_at, Some(T + 45_000));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_uses_the_held_cutoff() {
+        use crate::trusted_clock::{ClockReading, ClockState, STATE_KEY};
+        let (_d, s) = storage(2).await;
+        let now = now_ms();
+        let checkpoint = now - 60 * DAY_MS;
+        let saved = ClockState::checkpoint(&ClockReading {
+            wall_ms: checkpoint,
+            mono_ms: Some(1_000),
+            boot: Some("a".into()),
+        });
+        s.set_config(STATE_KEY, &saved.to_json().unwrap())
+            .await
+            .unwrap();
+        let start = checkpoint - DAY_MS;
+        let id = insert(&s, start, "audio/a.opus").await;
+        prepared(&s, id, start).await;
+
+        let stats = s
+            .run_cleanup(ClockReading {
+                wall_ms: now,
+                mono_ms: Some(50),
+                boot: Some("b".into()),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(stats.audio_segments_deleted, 0);
+        assert_eq!(
+            cache_files(&s).len(),
+            1,
+            "the reconcile must use the held cutoff"
+        );
     }
 }

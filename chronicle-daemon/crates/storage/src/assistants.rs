@@ -710,7 +710,10 @@ mod tests {
         let id = add(&storage, 1).await;
         log_read(&storage, id, NOW - 31 * DAY, 10).await;
         log_read(&storage, id, NOW - 29 * DAY, 10).await;
-        let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
+        let stats = storage
+            .prune_assist(NOW, NOW - HOUR, i64::MAX)
+            .await
+            .unwrap();
         assert_eq!(
             stats,
             AssistPruneStats {
@@ -732,7 +735,10 @@ mod tests {
         log_read(&storage, id, day_start - 1, 10).await;
         log_read(&storage, id, day_start, 10).await;
         log_read(&storage, id, before_cutoff_but_today, 10).await;
-        let stats = storage.prune_assist(NOW, day_start).await.unwrap();
+        let stats = storage
+            .prune_assist(NOW, day_start, i64::MAX)
+            .await
+            .unwrap();
         assert_eq!(
             stats,
             AssistPruneStats {
@@ -769,7 +775,10 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(changed, 1, "{value}");
-            let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
+            let stats = storage
+                .prune_assist(NOW, NOW - HOUR, i64::MAX)
+                .await
+                .unwrap();
             assert_eq!(stats, AssistPruneStats::default(), "{value}");
             assert_eq!(times(&storage, used).await, [NOW - 400 * DAY], "{value}");
             assert_eq!(storage.load_assistants().await.unwrap().len(), 2, "{value}");
@@ -792,7 +801,10 @@ mod tests {
         log_read(&storage, kept, NOW - 2 * DAY, 10).await;
         assert!(storage.remove_assistant(kept, NOW - DAY).await.unwrap());
 
-        let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
+        let stats = storage
+            .prune_assist(NOW, NOW - HOUR, i64::MAX)
+            .await
+            .unwrap();
 
         assert_eq!(
             stats,
@@ -818,7 +830,10 @@ mod tests {
         let unused = add(&storage, 1).await;
         let used = add(&storage, 2).await;
         log_read(&storage, used, NOW - 40 * DAY, 10).await;
-        let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
+        let stats = storage
+            .prune_assist(NOW, NOW - HOUR, i64::MAX)
+            .await
+            .unwrap();
         assert_eq!(
             stats,
             AssistPruneStats {
@@ -841,7 +856,10 @@ mod tests {
         let (_dir, storage) = open().await;
         let gone = add(&storage, 1).await;
         assert!(storage.remove_assistant(gone, NOW - DAY).await.unwrap());
-        let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
+        let stats = storage
+            .prune_assist(NOW, NOW - HOUR, i64::MAX)
+            .await
+            .unwrap();
         assert_eq!(
             stats,
             AssistPruneStats {
@@ -869,7 +887,10 @@ mod tests {
             assert!(storage.remove_assistant(id, NOW - DAY).await.unwrap());
         }
 
-        let stats = storage.prune_assist(NOW, NOW - HOUR).await.unwrap();
+        let stats = storage
+            .prune_assist(NOW, NOW - HOUR, i64::MAX)
+            .await
+            .unwrap();
 
         assert_eq!(stats.assistant_ids, [first, last], "in id order");
         let ids: Vec<i64> = storage
@@ -998,5 +1019,20 @@ mod tests {
         let id = add(&storage, 1).await;
         let result = insert_read_raw(&storage, id, 1, -1);
         assert!(refused_by(result, rusqlite::ffi::SQLITE_CONSTRAINT_CHECK));
+    }
+
+    #[tokio::test]
+    async fn prune_assist_uses_trusted_now() {
+        let (_dir, storage) = open().await;
+        storage.set_config("retention_days", "30").await.unwrap();
+        let id = add(&storage, 1).await;
+        log_read(&storage, id, NOW - 40 * DAY, 10).await;
+        log_read(&storage, id, NOW - 31 * DAY, 10).await;
+        let stats = storage
+            .prune_assist(NOW, NOW - HOUR, NOW - 2 * DAY)
+            .await
+            .unwrap();
+        assert_eq!(stats.entries, 1);
+        assert_eq!(times(&storage, id).await, [NOW - 31 * DAY]);
     }
 }
