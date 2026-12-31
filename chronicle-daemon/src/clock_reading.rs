@@ -12,10 +12,14 @@ pub(crate) fn read() -> ClockReading {
         mono_ms: monotonic_ms(),
         boot: boot_session(),
     };
-    if reading.mono_ms.is_none() || reading.boot.is_none() {
-        log::warn!(
-            "cleanup: could not read the boot session or monotonic clock; treating this as a new boot"
-        );
+    let failed = match (reading.boot.is_none(), reading.mono_ms.is_none()) {
+        (true, true) => Some("the boot session and the monotonic clock"),
+        (true, false) => Some("the boot session"),
+        (false, true) => Some("the monotonic clock"),
+        (false, false) => None,
+    };
+    if let Some(failed) = failed {
+        log::warn!("cleanup: could not read {failed}; treating this as a new boot");
     }
     reading
 }
@@ -79,6 +83,12 @@ mod tests {
     fn an_empty_buffer_is_no_boot_id() {
         assert_eq!(boot_from_buffer(b"\0"), None);
         assert_eq!(boot_from_buffer(b""), None);
+    }
+
+    #[test]
+    fn a_buffer_with_no_nul_reads_whole_and_bad_utf8_is_no_boot_id() {
+        assert_eq!(boot_from_buffer(b"ABC"), Some("ABC".to_owned()));
+        assert_eq!(boot_from_buffer(&[0xff, 0xfe, 0]), None);
     }
 
     #[test]

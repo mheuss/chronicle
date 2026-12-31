@@ -82,7 +82,7 @@ pub(crate) fn initial_deadline_ms(
     std::cmp::max(start_delay_end, due)
 }
 
-/// The scheduler's five dependencies, behind one seam.
+/// The scheduler's dependencies, behind one seam.
 ///
 /// Production uses [`StorageCleanupOps`]. Tests supply a fake with a
 /// controllable run duration, a panicking variant, and a clock that tracks
@@ -918,7 +918,7 @@ mod loop_tests {
         // The two guards are not interchangeable. The recheck is load-bearing:
         // it reads the token later than the select structurally can, narrowing
         // the window where cancel lands after the select resolves on the sleep
-        // branch but before `run_cleanup()` is entered. It cannot close that
+        // branch but before `run_cleanup(..)` is entered. It cannot close that
         // window, but the window is now bounded rather than open-ended: a run
         // that starts into it observes the token through its stop predicate and
         // ends at the next batch boundary. `biased;` is redundant given the
@@ -1157,12 +1157,8 @@ mod loop_tests {
         // `Retention::from_stored` can't fail this test for an unrelated reason.
         storage.set_config("retention_days", "30").await.unwrap();
 
+        let reading = chronicle_storage::test_support::trusted_reading(&storage).await;
         let ops = StorageCleanupOps::new(storage, Arc::new(|| true));
-        let reading = ClockReading {
-            wall_ms: ops.now_ms(),
-            mono_ms: None,
-            boot: None,
-        };
         let stats = ops.run_cleanup(reading).await.unwrap();
 
         assert_eq!(
