@@ -732,14 +732,17 @@ or to a value that isn't valid, it deletes nothing.
 media folders. Measuring that total means reading the size of every stored file,
 so a walk is rare.
 
-- **Each insert adds the size of its file.** A file that can't be read adds
-  nothing, and the insert still succeeds.
-- **Deletes are not subtracted.** The total is stale when the daemon starts, and
-  every cleanup run marks it stale again. So does an orphan sweep that deleted
-  something. The next
+- **A still row adds the size of its file when it is inserted.** A temporary
+  OCR still adds its own size with its row. A row that names a video adds
+  nothing, because many rows name one video. The video writer adds each
+  append's growth through `Storage::add_media_bytes`. A file that can't be read
+  adds nothing, and the insert still succeeds.
+- **Some deletes are subtracted.** A cleanup run subtracts the bytes it freed. The
+  total is still stale when the daemon starts, and every cleanup run marks it
+  stale again. So does an orphan sweep that deleted something. The next
   `Storage::refresh_media_total()` walks the folders and replaces it. Cleanup
   runs every six hours, even with retention off. The daemon calls the refresh
-  every 30 seconds, and it does nothing when the total isn't stale.
+  every 30 seconds. The refresh does nothing when the total isn't stale.
 - **A file stored during a walk is added to the result.** The walk may have
   passed its folder already. If it hadn't, the file counts twice until the next
   walk.

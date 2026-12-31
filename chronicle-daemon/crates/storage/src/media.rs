@@ -30,9 +30,10 @@ const FAILED_WALK_RETRY: Duration = Duration::from_secs(10 * 60);
 
 /// The size of the media folders, kept so that reading it needs no walk.
 ///
-/// Each insert adds its file. Deletes are not subtracted. A cleanup, or an orphan
-/// sweep that deleted something, marks the total stale instead, and the next walk
-/// replaces it.
+/// A still or a temporary still adds its file when its row is inserted. A video
+/// adds its growth. A deleted temporary still and the files a cleanup freed are
+/// subtracted. A cleanup also marks the total stale. So does an orphan sweep that
+/// deleted something. The next walk replaces a stale total.
 #[derive(Default)]
 pub(crate) struct MediaTotal {
     state: Mutex<TotalState>,
@@ -47,6 +48,8 @@ struct TotalState {
     /// Bytes inserted since the current walk began. The walk may have passed
     /// their folder already.
     added_during_walk: u64,
+    /// True from a `begin_walk` that returned true until that walk ends.
+    walking: bool,
     retry_at: Option<Instant>,
     failure_logged: bool,
 }
@@ -57,6 +60,7 @@ impl Default for TotalState {
             bytes: None,
             stale: true,
             added_during_walk: 0,
+            walking: false,
             retry_at: None,
             failure_logged: false,
         }
@@ -84,10 +88,21 @@ impl MediaTotal {
         }
     }
 
-    fn add(&self, len: u64) {
+    pub(crate) fn add(&self, len: u64) {
         let mut state = self.state();
         state.bytes = state.bytes.map(|b| b.saturating_add(len));
         state.added_during_walk = state.added_during_walk.saturating_add(len);
+    }
+
+    /// Take a deleted file's bytes off the total. A walk that is under way may
+    /// have counted the file already, so a delete during a walk marks the total
+    /// stale. The next refresh then walks again.
+    pub(crate) fn remove(&self, len: u64) {
+        let mut state = self.state();
+        state.bytes = state.bytes.map(|b| b.saturating_sub(len));
+        if state.walking {
+            state.stale = true;
+        }
     }
 
     pub(crate) fn mark_stale(&self) {
@@ -118,6 +133,7 @@ impl MediaTotal {
             return false;
         }
         state.stale = false;
+        state.walking = true;
         state.added_during_walk = 0;
         true
     }
@@ -126,6 +142,7 @@ impl MediaTotal {
     /// Leaving it out could drop it.
     fn finish_walk(&self, walked: DirSize, now: Instant) -> Option<u64> {
         let mut state = self.state();
+        state.walking = false;
         let total = walked.bytes.saturating_add(state.added_during_walk);
         if let Some(error) = walked.error {
             // With no total to keep, the part that could be read beats a zero.
@@ -143,6 +160,7 @@ impl MediaTotal {
     /// keep, counting starts at 0. Returns whether it logged the failure.
     pub(crate) fn walk_failed(&self, error: &str) -> bool {
         let mut state = self.state();
+        state.walking = false;
         state.bytes.get_or_insert(0);
         Self::record_failure(&mut state, error, Instant::now())
     }
@@ -777,6 +795,31 @@ mod tests {
         assert!(total.begin_walk(now), "a new walk is due");
         total.finish_walk(read(40), now);
         assert!(!total.begin_walk(now), "nothing is stale now");
+    }
+
+    /// Codex review of CHR-315, I2: a walk that counted a file must not undo
+    /// that file's delete for good.
+    #[test]
+    fn a_delete_during_a_walk_leads_to_another_walk() {
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        assert!(total.begin_walk(now));
+        total.finish_walk(read(100), now);
+        total.remove(40);
+        assert_eq!(total.bytes(), Some(60));
+        assert!(
+            !total.begin_walk(now),
+            "a delete with no walk under way marks nothing"
+        );
+
+        total.mark_stale();
+        assert!(total.begin_walk(now));
+        total.remove(10);
+        total.finish_walk(read(60), now);
+        assert!(
+            total.begin_walk(now),
+            "the walk may have counted the deleted file"
+        );
     }
 
     #[test]

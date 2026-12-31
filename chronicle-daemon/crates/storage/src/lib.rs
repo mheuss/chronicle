@@ -246,16 +246,30 @@ impl Storage {
         .await?
     }
 
-    /// Insert a screenshot record and return the assigned row ID.
+    /// Insert a screenshot record and return the assigned row ID. A still row
+    /// adds its file to the disk use, and a temporary still adds its own. A
+    /// video counts through [`Storage::add_media_bytes`] instead.
     pub async fn insert_screenshot(&self, meta: ScreenshotMetadata) -> Result<i64> {
         let pool = self.pool.clone();
         let media_total = Arc::clone(&self.media_total);
         tokio::task::spawn_blocking(move || {
             let id = screenshots::insert(&*pool.get()?, &meta)?;
-            media_total.add_file(Path::new(&meta.image_path));
+            if meta.media_offset_ms.is_none() {
+                media_total.add_file(Path::new(&meta.image_path));
+            }
+            if let Some(still) = &meta.ocr_still_path {
+                media_total.add_file(Path::new(still));
+            }
             Ok(id)
         })
         .await?
+    }
+
+    /// Add `len` bytes that a video grew by to the disk use. Many rows name one
+    /// video, so its rows add nothing. CHR-317's video writer is its production
+    /// caller. It calls this after each append.
+    pub fn add_media_bytes(&self, len: u64) {
+        self.media_total.add(len);
     }
 
     /// Return screenshots within a time range, optionally filtered by display.
@@ -906,6 +920,7 @@ impl Storage {
         let startup = self.startup_clock.get().cloned();
         // On every outcome, because a run that failed may have deleted files.
         let stale = StaleOnDrop(Arc::clone(&self.media_total));
+        let media_total = Arc::clone(&self.media_total);
         tokio::task::spawn_blocking(move || {
             let _stale = stale;
             // The block drops `conn` before the reconcile, which takes the
@@ -990,6 +1005,9 @@ impl Storage {
             };
             if let Err(e) = cache.reconcile(&pool, cutoff) {
                 log::warn!("playback cache reconcile failed: {}", e.for_log());
+            }
+            if let Ok(stats) = &result {
+                media_total.remove(stats.bytes_freed);
             }
             result
         })
@@ -2846,6 +2864,91 @@ mod tests {
 
         insert_picture(&storage, 4_000, Path::new("/no/such/file")).await;
         assert_eq!(media_bytes(&storage).await, 130);
+    }
+
+    /// A video row naming `video`, with `still` as its temporary still.
+    async fn insert_video_row(
+        storage: &Storage,
+        timestamp: i64,
+        video: &Path,
+        still: Option<&Path>,
+    ) -> i64 {
+        storage
+            .insert_screenshot(ScreenshotMetadata {
+                timestamp,
+                display_id: "1".into(),
+                app_name: None,
+                app_bundle_id: None,
+                window_title: None,
+                image_path: video.to_string_lossy().into_owned(),
+                ocr_text: None,
+                phash: None,
+                resolution: None,
+                media_offset_ms: Some(timestamp),
+                ocr_still_path: still.map(|s| s.to_string_lossy().into_owned()),
+                ocr_skipped: still.is_none(),
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Design section 1.8: a growing video counts once.
+    #[tokio::test]
+    async fn a_growing_video_counts_its_growth_once() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        assert_eq!(media_bytes(&storage).await, 0);
+        let video = storage
+            .media_manager()
+            .allocate_path("screenshots", 1_000, "1", "mov")
+            .unwrap();
+        std::fs::write(&video, [0u8; 100]).unwrap();
+        storage.add_media_bytes(100);
+        for at in [0, 500, 1_000] {
+            insert_video_row(&storage, at, &video, None).await;
+        }
+        assert_eq!(media_bytes(&storage).await, 100);
+
+        std::fs::write(&video, [0u8; 250]).unwrap();
+        storage.add_media_bytes(150);
+        insert_video_row(&storage, 1_500, &video, None).await;
+        assert_eq!(media_bytes(&storage).await, 250);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_still_counts_when_its_row_is_inserted() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        assert_eq!(media_bytes(&storage).await, 0);
+        let video = storage
+            .media_manager()
+            .allocate_path("screenshots", 1_000, "1", "mov")
+            .unwrap();
+        std::fs::write(&video, [0u8; 100]).unwrap();
+        let still = write_picture(&storage, 1_000, 40).await;
+        insert_video_row(&storage, 1_000, &video, Some(&still)).await;
+        assert_eq!(
+            media_bytes(&storage).await,
+            40,
+            "the video counts by its growth"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_takes_what_it_freed_off_the_total_at_once() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        for (timestamp, len) in [(1_000, 100), (now, 7)] {
+            let path = write_picture(&storage, timestamp, len).await;
+            insert_picture(&storage, timestamp, &path).await;
+        }
+        assert_eq!(media_bytes(&storage).await, 107);
+        storage
+            .run_cleanup(crate::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
+        assert_eq!(media_bytes(&storage).await, 7, "before any walk");
     }
 
     #[tokio::test]
