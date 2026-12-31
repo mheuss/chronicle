@@ -2462,7 +2462,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_listed_sck_id_lists_an_app_whose_path_names_other_ids() {
+    fn a_listed_sck_id_lists_an_app_whose_path_names_no_listed_id() {
         let sys = apps_sys();
         sys.starts.lock().unwrap().insert(40, [5].into());
         sys.paths.lock().unwrap().insert(40, "/usr/bin/say".into());

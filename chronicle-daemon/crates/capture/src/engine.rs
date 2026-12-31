@@ -476,21 +476,14 @@ impl<'a> CaptureEngine<'a> {
             displays: &shareable.displays,
             apps: &apps,
         };
-        let settled = settle_refresh(&self.exclusion, &targets, &updater, FILTER_UPDATE_WAIT);
-        if settled {
-            if self.excluded_pids.as_ref() != Some(&pids) {
-                log::info!(
-                    "Capture filter excludes ChronicleUI: {}",
-                    !shareable.ui_apps.is_empty()
-                );
-            }
-            self.ui_exclusion_known
-                .store(!pids.is_empty(), Ordering::Release);
-            self.excluded_pids = Some(pids);
-        } else {
-            self.ui_exclusion_known.store(false, Ordering::Release);
-            self.excluded_pids = None;
-        }
+        let settled = finish_refresh(
+            &self.exclusion,
+            &self.ui_exclusion_known,
+            &mut self.excluded_pids,
+            &targets,
+            pids,
+            &updater,
+        );
         Ok(Some(RefreshResult { settled }))
     }
 
@@ -657,6 +650,30 @@ pub(crate) fn settle_refresh(
     wait: Duration,
 ) -> bool {
     refresh_settled(run_refresh(state, &targets.set, updater, wait), targets)
+}
+
+/// Settles a refresh, then records ChronicleUI's pids and flag only if it
+/// settled.
+fn finish_refresh(
+    state: &Arc<ExclusionState>,
+    known: &AtomicBool,
+    excluded_pids: &mut Option<Vec<i32>>,
+    targets: &crate::exclusion::Targets,
+    pids: Vec<i32>,
+    updater: &dyn crate::exclusion::FilterUpdater,
+) -> bool {
+    let settled = settle_refresh(state, targets, updater, FILTER_UPDATE_WAIT);
+    if settled {
+        if excluded_pids.as_ref() != Some(&pids) {
+            log::info!("Capture filter excludes ChronicleUI: {}", !pids.is_empty());
+        }
+        known.store(!pids.is_empty(), Ordering::Release);
+        *excluded_pids = Some(pids);
+    } else {
+        known.store(false, Ordering::Release);
+        *excluded_pids = None;
+    }
+    settled
 }
 
 /// Sends a stream's filter update to SCK, built from one refresh's lookup when
@@ -946,7 +963,8 @@ pub(crate) struct Shareable<A = Retained<SCRunningApplication>> {
 }
 
 /// One lookup's filter. `apps` are the apps to leave out, with ChronicleUI
-/// first. `targets` records which apps are listed.
+/// first. `targets` holds the listed apps, the identity set and
+/// `ui_unresolved`.
 pub(crate) struct FilterPlan<A> {
     pub apps: Vec<A>,
     pub targets: crate::exclusion::Targets,
@@ -984,11 +1002,11 @@ pub(crate) fn plan_filter<A: Clone>(
 
 /// The apps every stream's first filter leaves out: each ChronicleUI process,
 /// then each listed app the exclusion list names.
-fn filter_apps<T: Clone>(ui_apps: &[T], listed: &[T], picked: &[usize]) -> Vec<T> {
+fn filter_apps<T: Clone>(ui_apps: &[T], apps: &[T], picked: &[usize]) -> Vec<T> {
     ui_apps
         .iter()
         .cloned()
-        .chain(picked.iter().filter_map(|&i| listed.get(i).cloned()))
+        .chain(picked.iter().filter_map(|&i| apps.get(i).cloned()))
         .collect()
 }
 
@@ -2317,10 +2335,48 @@ mod tests {
             ..Default::default()
         };
         assert!(settle_refresh(&state, &resolved, &fake, WAIT));
+        assert!(state.settled());
         // Pid 99 has no identity, so its ChronicleUI entry is unresolved.
         let unresolved = state.target_for(&[99], &[]);
         assert!(unresolved.ui_unresolved);
         assert!(!settle_refresh(&state, &unresolved, &fake, WAIT));
+    }
+
+    #[test]
+    fn finish_refresh_records_nothing_for_an_unresolved_ui() {
+        let (state, _ids) = book_state(&[&[20]]);
+        let fake = FakeUpdater::new(Reply::Complete);
+        let known = AtomicBool::new(true);
+        let mut excluded = Some(vec![42]);
+        let unresolved = crate::exclusion::Targets {
+            set: set(&[20]),
+            ui_unresolved: true,
+            ..Default::default()
+        };
+        assert!(!finish_refresh(
+            &state,
+            &known,
+            &mut excluded,
+            &unresolved,
+            vec![20],
+            &fake
+        ));
+        assert!(!known.load(Ordering::Acquire));
+        assert_eq!(excluded, None);
+        let resolved = crate::exclusion::Targets {
+            set: set(&[20]),
+            ..Default::default()
+        };
+        assert!(finish_refresh(
+            &state,
+            &known,
+            &mut excluded,
+            &resolved,
+            vec![20],
+            &fake
+        ));
+        assert!(known.load(Ordering::Acquire));
+        assert_eq!(excluded, Some(vec![20]));
     }
 
     #[test]
