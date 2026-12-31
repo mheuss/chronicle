@@ -282,10 +282,57 @@ struct TimelineStoreTests {
         #expect(store.isRecorded(displayId: "7", at: Self.base))
     }
 
+    @Test func aNearbyDayThatHasNotStartedIsNotAskedFor() async throws {
+        let store = store(nowMs: Self.base + 5)
+        try await store.loadNearby(around: Self.base + Self.day - 1)
+        #expect(source.timelineAsks == [.init(from: Self.base, to: Self.base + Self.day)])
+        #expect(store.latestMs == Self.base + 5)
+    }
+
+    /// The clock was set back after recording there.
+    @Test func aNearbyDayIsAskedForWhenRecordingReachesIt() async throws {
+        let store = store(nowMs: Self.base + 5)
+        source.timeline = { ask in
+            ScreenTimeline(
+                completeToMs: ask.to, more: false, displays: [], runs: [], previousRunEndMs: nil,
+                nextRunStartMs: nil, oldestMs: Self.base, newestMs: Self.base + Self.day + 100)
+        }
+        try await store.loadNearby(around: Self.base + Self.day - 1)
+        #expect(source.timelineAsks.map(\.from) == [Self.base, Self.base + Self.day])
+        #expect(store.latestMs == Self.base + Self.day + 100)
+    }
+
     @Test func aDayThatHasNotStartedIsNotAskedFor() async throws {
         let store = store(nowMs: Self.base + 5)
         try await store.load(around: Self.base + Self.day, opening: false)
         #expect(source.timelineAsks.isEmpty)
-        #expect(store.nearestRecorded(to: Self.base + Self.day) == nil)
+    }
+
+    @Test func aResultOnADayThatHasNotStartedIsAskedFor() async throws {
+        let store = store(nowMs: Self.base + 5)
+        try await store.load(around: Self.base + Self.day, opening: false, anyDay: true)
+        #expect(source.timelineAsks == [.init(from: Self.base + Self.day, to: Self.base + 2 * Self.day)])
+    }
+
+    /// Five held days after `latestMs` leave out the present's day, and none of them can be asked for.
+    @Test(arguments: [true, false]) func aLiveRefreshAsksEvenWhenEveryHeldDayIsAfterTheLatest(asTheDaemon: Bool) async throws {
+        let store = store(nowMs: Self.base + 5)
+        // The daemon ends a reply for a day that has not started where it starts, so the day stays unfinished.
+        if asTheDaemon { source.timeline = { .recorded(to: min($0.to, max($0.from, Self.base + 5))) } }
+        for day in 1...5 { try await store.load(around: Self.base + Int64(day) * Self.day, opening: false, anyDay: true) }
+        source.timelineAsks = []
+        await store.refreshLive()
+        #expect(source.timelineAsks.map(\.from) == [Self.base])
+    }
+
+    /// A nearby load beside a result's load neither drops nor adds an ask.
+    @Test func aResultLoadedWithANearbyLoadStillAsksForItsDay() async throws {
+        let store = store(nowMs: Self.base + 5)
+        try await store.load(around: Self.base, opening: false)
+        async let nearby: Void = store.loadNearby(around: Self.base + Self.day - 1)
+        await Task.yield()
+        try await store.load(around: Self.base + Self.day, opening: false, anyDay: true)
+        try await nearby
+        #expect(source.timelineAsks.map(\.from) == [Self.base, Self.base + Self.day])
     }
 }

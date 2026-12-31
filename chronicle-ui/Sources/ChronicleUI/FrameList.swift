@@ -10,7 +10,7 @@ final class FrameList {
     /// The longest range the daemon takes.
     static let maxRangeMs: Int64 = 86_400_000
     /// A picture can be stored a moment after it was taken. So a range that ends
-    /// this close to the present counts as loaded only up to its last frame's start.
+    /// this close to `presentMs` counts as loaded only up to its last frame's start.
     static let storeLagMs: Int64 = 10_000
     private static let askAheadAgainMs: Int64 = 5_000
 
@@ -32,7 +32,8 @@ final class FrameList {
 
     private let source: any LookbackSource
     private let displayId: String
-    private let now: @MainActor () -> Date
+    /// Nothing is asked for past it. It can be later than now, after the clock was set back.
+    private let presentMs: @MainActor () -> Int64
     private var exact = FrameLayer()
     /// Never overlaps `exact`.
     private var stepped = FrameLayer()
@@ -52,10 +53,10 @@ final class FrameList {
     /// range or a reset.
     private var waiting: (wanted: Wanted, turn: CheckedContinuation<Bool, Never>)?
 
-    init(source: any LookbackSource, displayId: String, now: @escaping @MainActor () -> Date) {
+    init(source: any LookbackSource, displayId: String, presentMs: @escaping @MainActor () -> Int64) {
         self.source = source
         self.displayId = displayId
-        self.now = now
+        self.presentMs = presentMs
     }
 
     // MARK: Asking
@@ -91,7 +92,7 @@ final class FrameList {
 
     // MARK: Loading
 
-    /// Loads the range up to the present, at most 24 h of it. Leaves out what is
+    /// Loads the range up to `presentMs`, at most 24 h of it. Leaves out what is
     /// already loaded at either end. Returns false, with less loaded, when a newer
     /// range or a reset replaced this one, or after a cancel while it waited.
     @discardableResult
@@ -156,7 +157,7 @@ final class FrameList {
     }
 
     private func fetch(_ wanted: Wanted) async throws -> Bool {
-        let end = min(wanted.toMs, nowMs)
+        let end = min(wanted.toMs, presentMs())
         // The edge can have moved while this waited.
         guard let range = wanted.kind == .edge
             ? edgeMs.map({ ClockRange(fromMs: $0, toMs: end) })
@@ -188,7 +189,7 @@ final class FrameList {
     }
 
     private func keep(_ page: FramePage, from: Int64, to: Int64, for wanted: Wanted) {
-        let isAtPresent = !page.more && (page.completeToMs < to || to > nowMs - Self.storeLagMs)
+        let isAtPresent = !page.more && (page.completeToMs < to || to > presentMs() - Self.storeLagMs)
         let completeTo = max(from, page.completeToMs)
         let edge = max(from, page.frames.last?.shownFromMs ?? from)
         let wholeTo = isAtPresent ? edge : completeTo
@@ -217,8 +218,6 @@ final class FrameList {
             stepped.cut(range)
         }
     }
-
-    private var nowMs: Int64 { Int64(now().timeIntervalSince1970 * 1000) }
 }
 
 /// Frames in time order that do not overlap.
