@@ -32,8 +32,8 @@ const FAILED_WALK_RETRY: Duration = Duration::from_secs(10 * 60);
 ///
 /// A still or a temporary still adds its file when its row is inserted. A video
 /// is counted by the growth its writer reports. The files a successful cleanup
-/// freed are subtracted. Every cleanup also marks the total stale. So does an orphan sweep that deleted something. The
-/// next walk replaces a stale total.
+/// freed are subtracted. Every cleanup also marks the total stale. So does an
+/// orphan sweep that deleted something. The next walk replaces a stale total.
 #[derive(Default)]
 pub(crate) struct MediaTotal {
     state: Mutex<TotalState>,
@@ -50,6 +50,8 @@ struct TotalState {
     added_during_walk: u64,
     /// True from a `begin_walk` that returned true until that walk ends.
     walking: bool,
+    /// How many walks have begun. A deleter reads it before it deletes.
+    walks_begun: u64,
     retry_at: Option<Instant>,
     failure_logged: bool,
 }
@@ -61,6 +63,7 @@ impl Default for TotalState {
             stale: true,
             added_during_walk: 0,
             walking: false,
+            walks_begun: 0,
             retry_at: None,
             failure_logged: false,
         }
@@ -94,13 +97,20 @@ impl MediaTotal {
         state.added_during_walk = state.added_during_walk.saturating_add(len);
     }
 
-    /// Take a deleted file's bytes off the total. A walk that is under way may
-    /// have counted the file already, so a delete during a walk marks the total
-    /// stale. The next refresh then walks again.
-    pub(crate) fn remove(&self, len: u64) {
+    /// Read before deleting a file, and pass to [`MediaTotal::remove`].
+    pub(crate) fn walks_begun(&self) -> u64 {
+        self.state().walks_begun
+    }
+
+    /// Take a deleted file's bytes off the total. `since` is what
+    /// [`MediaTotal::walks_begun`] said before the file was deleted. A walk
+    /// under way now, or one that began since then, may have counted the file
+    /// or left it out. Either way the total is marked stale, and the next
+    /// refresh walks again.
+    pub(crate) fn remove(&self, len: u64, since: u64) {
         let mut state = self.state();
         state.bytes = state.bytes.map(|b| b.saturating_sub(len));
-        if state.walking {
+        if state.walking || state.walks_begun != since {
             state.stale = true;
         }
     }
@@ -134,6 +144,7 @@ impl MediaTotal {
         }
         state.stale = false;
         state.walking = true;
+        state.walks_begun = state.walks_begun.wrapping_add(1);
         state.added_during_walk = 0;
         true
     }
@@ -799,12 +810,34 @@ mod tests {
 
     /// A walk that counted a file must not undo that file's delete for good.
     #[test]
+    fn a_walk_that_ends_before_the_subtraction_leads_to_another_walk() {
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        let before_the_delete = total.walks_begun();
+        assert!(total.begin_walk(now));
+        total.finish_walk(read(60), now);
+        total.remove(40, before_the_delete);
+        assert!(
+            total.begin_walk(now),
+            "the walk may already have left the deleted file out"
+        );
+    }
+
+    #[test]
+    fn a_failed_walk_is_no_longer_under_way() {
+        let total = MediaTotal::default();
+        assert!(total.begin_walk(Instant::now()));
+        total.walk_failed("gone");
+        assert!(!total.state().walking);
+    }
+
+    #[test]
     fn a_delete_during_a_walk_leads_to_another_walk() {
         let total = MediaTotal::default();
         let now = Instant::now();
         assert!(total.begin_walk(now));
         total.finish_walk(read(100), now);
-        total.remove(40);
+        total.remove(40, total.walks_begun());
         assert_eq!(total.bytes(), Some(60));
         assert!(
             !total.begin_walk(now),
@@ -813,7 +846,7 @@ mod tests {
 
         total.mark_stale();
         assert!(total.begin_walk(now));
-        total.remove(10);
+        total.remove(10, total.walks_begun());
         total.finish_walk(read(60), now);
         assert!(
             total.begin_walk(now),

@@ -266,8 +266,7 @@ impl Storage {
     }
 
     /// Add `len` bytes that a video grew by to the disk use. Many rows name one
-    /// video, so its rows add nothing. It has no production caller yet. CHR-317's
-    /// video writer will call it after each append.
+    /// video, so its rows add nothing. It has no production caller yet.
     pub fn add_media_bytes(&self, len: u64) {
         self.media_total.add(len);
     }
@@ -921,6 +920,7 @@ impl Storage {
         // On every outcome, because a run that failed may have deleted files.
         let stale = StaleOnDrop(Arc::clone(&self.media_total));
         let media_total = Arc::clone(&self.media_total);
+        let walks = media_total.walks_begun();
         tokio::task::spawn_blocking(move || {
             let _stale = stale;
             // The block drops `conn` before the reconcile, which takes the
@@ -1007,7 +1007,7 @@ impl Storage {
                 log::warn!("playback cache reconcile failed: {}", e.for_log());
             }
             if let Ok(stats) = &result {
-                media_total.remove(stats.bytes_freed);
+                media_total.remove(stats.bytes_freed, walks);
             }
             result
         })

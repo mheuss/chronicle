@@ -735,14 +735,14 @@ so a walk is rare.
 - **A still row adds the size of its file when it is inserted.** A temporary
   OCR still adds its own size with its row. A row that names a video adds
   nothing, because many rows name one video. A video's growth is counted
-  through `Storage::add_media_bytes`. Nothing calls it yet. The video writer
-  (CHR-317) will, after each append. A file that can't be read adds nothing, and
-  the insert still succeeds.
+  through `Storage::add_media_bytes`. Nothing calls it yet. A file that can't be
+  read adds nothing, and the insert still succeeds.
 - **Some deletes are subtracted.** A cleanup run that succeeds subtracts the
-  bytes it freed. The total is still stale when the daemon starts, and every
-  cleanup run marks it stale again. So does an orphan sweep that deleted
-  something. The next
-  `Storage::refresh_media_total()` walks the folders and replaces it. Cleanup
+  bytes it freed. A walk may have counted a deleted file, or left it out. So a
+  delete marks the total stale when a walk was under way or began since the
+  delete. The total is still stale when the daemon starts, and every cleanup
+  run marks it stale again. So does an orphan sweep that deleted something. The
+  next `Storage::refresh_media_total()` walks the folders and replaces it. Cleanup
   runs every six hours, even with retention off. The daemon calls the refresh
   every 30 seconds. The refresh does nothing when the total isn't stale.
 - **A file stored during a walk is added to the result.** The walk may have
