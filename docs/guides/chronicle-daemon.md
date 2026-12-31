@@ -97,8 +97,9 @@ flowchart TD
    run saved. With none saved, or a saved 0, this step walks the media folders
    once and logs how long that took. The task in step 14 corrects the total and
    refreshes the snapshot every 30 seconds. See "How disk use is counted" in
-   [the storage guide](storage-engine.md). Then it takes cleanup's first clock
-   assessment under any setting and keeps it in memory. With a retention
+   [the storage guide](storage-engine.md). Then it takes a first clock
+   assessment under any setting. It keeps it in memory when the clock read
+   succeeds. With a retention
    period set and no usable clock state saved, it also saves it (ADR-032).
    This runs before capture starts. The newest stored row
    therefore predates any row stamped by this start's clock.

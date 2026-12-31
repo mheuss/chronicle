@@ -502,8 +502,9 @@ Forever and an invalid setting read no clock state and save none.
 - A cleanup run or orphan sweep that finds no usable saved state measures
   from the kept assessment. It treats that assessment as a checkpoint in this
   boot. So a period set within 24 hours of a Keep Forever start still holds a
-  clock that was already ahead at startup. This lasts until the next restart.
-  With no kept assessment, the run measures from the newest row.
+  clock that was already ahead at startup. The kept assessment lasts until
+  the next restart. With no kept assessment, the run measures from the newest
+  row.
 - The run deletes by the wall clock minus the doubt. Once the clock has
   agreed with the monotonic clock for 24 hours, the doubt is dropped. Those
   hours are measured within a boot, at each cleanup run and each agreeing
@@ -513,7 +514,8 @@ Forever and an invalid setting read no clock state and save none.
   once more at an orderly shutdown. It writes only when the clock agrees.
 - The read-log prune and the orphan sweep use the same present. The sweep's
   limit of 20 files still counts by the wall clock. With no retention period,
-  the sweep ignores the saved state and measures from the kept assessment.
+  the sweep ignores the saved state. It measures from the kept assessment,
+  or from the newest row when none is kept.
 
 Known limits:
 
@@ -524,13 +526,13 @@ Known limits:
   restores only what it saw. That is a jump it measured at startup, or one
   since. A hold from an earlier start is lost when rows stamped by the jumped
   clock already existed at startup.
-- Say the daemon starts under Keep Forever with the clock ahead and
-  captures rows. Then it restarts under Keep Forever with the clock still
-  ahead. The second seed measures from those jumped rows and finds no gap. A
-  period set after that deletes by the wall clock.
-- If the startup clock read fails, the daemon keeps no assessment. A period
-  set later then measures from rows this start captured, and deletes by the
-  wall clock.
+- With a period set, a clock already ahead and no usable `trusted_clock` row
+  saved, two cases still delete by the wall clock.
+  - The kept seed measured from rows the jumped clock had already stamped. An
+    earlier start under Keep Forever or an invalid setting can capture such
+    rows, since it saves no row.
+  - No seed was kept, because the startup clock read or the seed failed. The
+    run then measures from rows this start captured.
 - A Mac used only a few hours a week rarely gets 24 hours of agreement
   between power-offs of over a day. At 3 hours once a week, its doubt grows
   by about 141 hours a week. Data then stays well past its period.
