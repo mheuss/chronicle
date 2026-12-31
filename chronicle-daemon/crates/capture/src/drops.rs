@@ -19,8 +19,8 @@ pub struct CaptureDropCounters {
     pub full: AtomicU64,
     /// Channel closed — downstream is gone.
     pub closed: AtomicU64,
-    /// Dropped by the exclusion gate, including frames still queued from a
-    /// stream that was retired.
+    /// Dropped by the exclusion gate, including a retired stream's frames that
+    /// the gate still judges.
     pub excluded: AtomicU64,
     /// The gate queue refused the frame: its stream's slots were full, or the
     /// queue was full or closed.

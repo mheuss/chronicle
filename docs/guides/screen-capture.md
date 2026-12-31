@@ -26,7 +26,8 @@ SCK callback thread   CaptureOutputHandler   gate queue   gate thread       mpsc
    thread. Each stream may have 2 frames waiting. A frame past that is dropped
    and counted as `gate_queue_full`.
 4. The gate thread checks each frame against the user's excluded apps. While
-   the list is empty, every frame passes. A frame that could show an excluded
+   the list is empty, every frame passes, unless the settings file can't be
+   read. A frame that could show an excluded
    app is dropped and counted as `excluded`.
 5. The gate thread calls `try_send` on the bounded frame channel with each
    frame that passed. If the channel is full, the frame is dropped and the
@@ -40,7 +41,11 @@ crates/capture/src/
   lib.rs        Public types: CaptureConfig, CapturedFrame, CaptureStatus.
                 Module declarations and re-exports.
   engine.rs     CaptureEngine: display enumeration, SCStream setup, start/stop/status.
-  handler.rs    FrameHandler: SCStreamOutputTrait impl, try_send, atomic counters.
+  handler.rs    CaptureOutputHandler: the SCStreamOutput impl, try_send to the
+                gate queue, atomic counters.
+  exclusion.rs  ExclusionState: the excluded app list, coverage per stream, the
+                window checker and holds.
+  windows.rs    SystemWindows: the window-list and bundle-id system calls.
   error.rs      CaptureError enum (ScreenCaptureKit, NoDisplays, ChannelClosed).
 ```
 
@@ -49,8 +54,8 @@ crates/capture/src/
   `pub(crate)` so it stays internal.
 - **`engine.rs`** does the heavy lifting. `CaptureEngine::start` calls
   `SCShareableContent::get()` to enumerate displays, builds one `SCStream`
-  per display with a `FrameHandler`, and starts capture. `stop()` tears them
-  all down. `status()` reads the shared atomic counters.
+  per display with a `CaptureOutputHandler`, and starts capture. `stop()`
+  tears them all down. `status()` reads the shared atomic counters.
 - **`handler.rs`** implements the `SCStreamOutputTrait` callback. It extracts
   actual pixel dimensions from the sample buffer when available and falls
   back to the configured dimensions otherwise.
@@ -133,9 +138,11 @@ To add a new field to captured frames:
 
 1. Add the field to the `CapturedFrame` struct in `lib.rs`. Give it a doc
    comment.
-2. Populate it in `FrameHandler::did_output_sample_buffer` in `handler.rs`.
+2. Populate it in `CaptureOutputHandler::stream_did_output_sample_buffer_of_type`
+   in `handler.rs`.
    You can extract data from the `CMSampleBuffer`, or compute it from existing
    fields.
 3. If the value needs to come from display enumeration (like `scale_factor`),
-   pass it through `FrameHandler::new` in `engine.rs`.
+   pass it through `CaptureOutputHandler::for_display`, which `engine.rs`
+   calls.
 4. Run `cargo doc` with `-D missing_docs` to make sure you documented the field.
