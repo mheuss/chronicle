@@ -304,6 +304,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_call_after_a_timed_out_one_takes_its_turn_and_gets_its_own_reply() {
+        let fake = FakeDaemon::start_with_delays(
+            TOKEN,
+            |request| match request["offset"].as_u64() {
+                Some(0) => Duration::from_secs(5),
+                _ => Duration::ZERO,
+            },
+            |request| {
+                let offset = request["offset"].as_i64().unwrap();
+                read_reply(json!([]), (offset, offset + 1), json!({"kind": "search"}))
+            },
+        );
+        let client =
+            Client::new(token(), Some(fake.socket())).with_deadline(Duration::from_millis(200));
+        assert_eq!(
+            client.read(&search(0)).await.unwrap_err(),
+            CallError::TimedOut
+        );
+        let data = client.read(&search(1)).await.unwrap();
+        assert_eq!((data.covered.from_ms, data.covered.to_ms), (1, 2));
+        let offsets: Vec<_> = fake
+            .requests()
+            .iter()
+            .map(|r| r["offset"].clone())
+            .collect();
+        assert_eq!(offsets, [json!(0), json!(1)]);
+    }
+
+    /// An error reply line for `locked` that is `bytes` long, newline included.
+    fn error_line_of(bytes: usize) -> String {
+        let base = error_reply("locked").len() - "stub".len() + 1;
+        let line = json!({"type": "error", "ok": false, "code": "locked", "message": "m".repeat(bytes - base)})
+            .to_string();
+        assert_eq!(line.len() + 1, bytes);
+        line
+    }
+
+    #[tokio::test]
+    async fn a_reply_line_over_the_limit_is_refused() {
+        let limit = usize::try_from(MAX_LINE_BYTES).unwrap();
+        for (bytes, expected) in [
+            (limit, CallError::Daemon(AssistErrorCode::Locked)),
+            (limit + 1, CallError::Failed),
+        ] {
+            let line = error_line_of(bytes);
+            let fake = FakeDaemon::start(TOKEN, Duration::ZERO, move |_| line.clone());
+            let client = Client::new(token(), Some(fake.socket()));
+            assert_eq!(
+                client.read(&search(0)).await.unwrap_err(),
+                expected,
+                "{bytes}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn calls_take_turns_in_order_over_one_connection_each() {
         let fake = FakeDaemon::start(TOKEN, Duration::from_millis(50), |_| empty_read());
         let client = Arc::new(Client::new(token(), Some(fake.socket())));

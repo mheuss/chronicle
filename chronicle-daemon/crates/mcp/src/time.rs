@@ -252,6 +252,24 @@ mod tests {
     }
 
     #[test]
+    fn a_date_alone_resolves_where_the_clocks_fall_back_at_midnight() {
+        // Santiago's clocks go from 00:00 -03:00 back to 23:00 -04:00 on
+        // 2027-04-04, so midnight of the 4th comes only once, at -04:00.
+        let santiago = Zone::Named(chrono_tz::America::Santiago);
+        let fourth = Some(ms("2027-04-04T00:00:00-04:00"));
+        assert_eq!(parse("2027-04-04", santiago, false), fourth);
+        assert_eq!(parse("2027-04-03", santiago, true), fourth);
+        assert_eq!(
+            parse("2027-04-03", santiago, false),
+            Some(ms("2027-04-03T00:00:00-03:00"))
+        );
+        assert_eq!(
+            parse("2027-04-03T23:30", santiago, false),
+            Some(ms("2027-04-03T23:30:00-03:00"))
+        );
+    }
+
+    #[test]
     fn anything_else_is_not_a_time() {
         for text in [
             "",

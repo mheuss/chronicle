@@ -2796,6 +2796,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_max_tokens_floor_is_checked_before_source_off_and_locked() {
+        let setup = Setup::new().await;
+        let screen_off = setup
+            .add(Limits {
+                screen: false,
+                ..ALL
+            })
+            .await;
+        let h = setup.load().await;
+        h.lock.set(LockReading::Locked);
+        let read = |asked| StubRead::asking(asked, SearchFilter::ScreenOnly, answer(vec![]));
+        let reply = h.layer.serve(screen_off, read(Some(MIN_MAX_TOKENS))).await;
+        assert_eq!(code(&reply).as_deref(), Some("source_off"));
+        let all = StubRead::asking(Some(MIN_MAX_TOKENS), SearchFilter::All, answer(vec![]));
+        let reply = h.layer.serve(screen_off, all).await;
+        assert_eq!(code(&reply).as_deref(), Some("locked"));
+        let reply = h
+            .layer
+            .serve(screen_off, read(Some(MIN_MAX_TOKENS - 1)))
+            .await;
+        assert_eq!(code(&reply).as_deref(), Some("bad_request"));
+        let all = StubRead::asking(Some(MIN_MAX_TOKENS - 1), SearchFilter::All, answer(vec![]));
+        let reply = h.layer.serve(screen_off, all).await;
+        assert_eq!(code(&reply).as_deref(), Some("bad_request"));
+    }
+
+    #[tokio::test]
     async fn a_budget_too_small_under_max_tokens_is_internal_not_daily_cap_reached() {
         let setup = Setup::new().await;
         let open = setup.add(ALL).await;
