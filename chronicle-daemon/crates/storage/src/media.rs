@@ -28,12 +28,6 @@ fn date_parts(timestamp_millis: i64) -> (i32, u32, u32) {
 /// unreadable would otherwise cost a full walk on every status refresh.
 const FAILED_WALK_RETRY: Duration = Duration::from_secs(10 * 60);
 
-/// The size of the media folders, kept so that reading it needs no walk.
-///
-/// A still or a temporary still adds its file when its row is inserted. A video
-/// is counted by the growth its writer reports. The files a successful cleanup
-/// freed are subtracted. Every cleanup also marks the total stale. So does an
-/// orphan sweep that deleted something. The next walk replaces a stale total.
 /// The walks as [`MediaTotal::walk_mark`] saw them before a delete.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WalkMark {
@@ -41,6 +35,12 @@ pub(crate) struct WalkMark {
     walking: bool,
 }
 
+/// The size of the media folders, kept so that reading it needs no walk.
+///
+/// A still or a temporary still adds its file when its row is inserted. A video
+/// is counted by the growth its writer reports. The files a successful cleanup
+/// freed are subtracted. Every cleanup also marks the total stale. So does an
+/// orphan sweep that deleted something. The next walk replaces a stale total.
 #[derive(Default)]
 pub(crate) struct MediaTotal {
     state: Mutex<TotalState>,
@@ -105,7 +105,7 @@ impl MediaTotal {
         state.added_during_walk = state.added_during_walk.saturating_add(len);
     }
 
-    /// Note the walks, just before deleting a file. Pass the mark to
+    /// Note the walks, before deleting any file. Pass the mark to
     /// [`MediaTotal::remove`].
     pub(crate) fn walk_mark(&self) -> WalkMark {
         let state = self.state();
@@ -118,13 +118,14 @@ impl MediaTotal {
     /// Take a deleted file's bytes off the total. `mark` is what
     /// [`MediaTotal::walk_mark`] gave before the file was deleted. Any walk that
     /// overlapped the time from the mark to now may have counted the file or
-    /// left it out. That is a walk under way at the mark, one under way now, or
-    /// one that began in between. After any of them the total is marked stale,
-    /// and the next refresh walks again.
+    /// left it out. That is a walk under way at the mark, or one that began
+    /// since. Walks never overlap, so a walk under way now is one of the two.
+    /// After any of them the total is marked stale, and the next refresh walks
+    /// again.
     pub(crate) fn remove(&self, len: u64, mark: WalkMark) {
         let mut state = self.state();
         state.bytes = state.bytes.map(|b| b.saturating_sub(len));
-        if mark.walking || state.walking || state.walks_begun != mark.begun {
+        if mark.walking || state.walks_begun != mark.begun {
             state.stale = true;
         }
     }
@@ -149,7 +150,7 @@ impl MediaTotal {
         self.finish_walk(walked, Instant::now())
     }
 
-    /// The mark is cleared here and not in `finish_walk`, so a cleanup that
+    /// The stale flag is cleared here and not in `finish_walk`, so a cleanup that
     /// ends during the walk leaves the total stale.
     fn begin_walk(&self, now: Instant) -> bool {
         let mut state = self.state();

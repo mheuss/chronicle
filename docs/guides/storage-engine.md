@@ -739,11 +739,11 @@ so a walk is rare.
   read adds nothing, and the insert still succeeds.
 - **Some deletes are subtracted.** A cleanup run that succeeds subtracts the
   bytes it freed. A walk may have counted a deleted file, or left it out. So the
-  subtraction marks the total stale after any walk that overlapped the delete:
-  one under way just before it, one under way at the subtraction, or one that
-  began in between. The total is still stale when the daemon starts, and every cleanup
-  run marks it stale again. So does an orphan sweep that deleted something. The
-  next `Storage::refresh_media_total()` walks the folders and replaces it. Cleanup
+  subtraction marks the total stale after any walk that overlapped the delete.
+  That is one under way just before the delete, or one that began after it. The
+  total is still stale when the daemon starts, and every cleanup run marks it
+  stale again. So does an orphan sweep that deleted something. The next
+  `Storage::refresh_media_total()` walks the folders and replaces it. Cleanup
   runs every six hours, even with retention off. The daemon calls the refresh
   every 30 seconds. The refresh does nothing when the total isn't stale.
 - **A file stored during a walk is added to the result.** The walk may have
