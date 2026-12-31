@@ -982,8 +982,9 @@ mod tests {
 
     #[test]
     fn concat_segment_text_keeps_unclosed_bracket() {
-        // Isolates the closing-bracket condition: nothing else in the test set
-        // fails without it.
+        // Pins the closing-bracket condition.
+        // `concat_segment_text_keeps_marker_followed_by_unclosed_bracket`
+        // also fails without it.
         let segs = ["[unclosed"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "[unclosed");
     }
@@ -1011,6 +1012,55 @@ mod tests {
         // Delete that trim and this is the only assertion that fails.
         let segs = ["hello", " [BLANK_AUDIO]", " world"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "hello world");
+    }
+
+    #[test]
+    fn concat_segment_text_keeps_blank_brackets() {
+        let segs = ["[ ]"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "[ ]");
+    }
+
+    #[test]
+    fn concat_segment_text_keeps_text_after_a_marker() {
+        let segs = ["[a]b"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "[a]b");
+    }
+
+    #[test]
+    fn concat_segment_text_keeps_marker_followed_by_unclosed_bracket() {
+        let segs = ["[a][unclosed"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "[a][unclosed");
+    }
+
+    #[test]
+    fn concat_segment_text_keeps_speech_wrapped_in_markers() {
+        // The shape of live row 1501: markers around real conversation, in
+        // one segment. The text between the groups is what keeps it.
+        let s = "[ Background noise ] words [ Background noise ]";
+        let segs = [s];
+        assert_eq!(concat_segment_text(segs.iter().copied()), s);
+    }
+
+    #[test]
+    fn concat_segment_text_keeps_whitespace_only_segment_between_speech() {
+        // A segment of only whitespace holds no bracket group, so it is not a
+        // marker. It is kept, and its spaces stay in the join.
+        let segs = ["hello", "   ", "world"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "hello   world");
+    }
+
+    #[test]
+    fn concat_segment_text_keeps_a_marker_split_across_segments() {
+        // Neither fragment is a marker alone, so both are kept and the join
+        // rebuilds the marker. Migration 003's header relies on this.
+        let segs = [" [Motor", "]"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "[Motor]");
+    }
+
+    #[test]
+    fn concat_segment_text_drops_two_adjacent_markers() {
+        let segs = ["[a][b]"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "");
     }
 
     #[test]
