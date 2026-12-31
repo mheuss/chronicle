@@ -1020,6 +1020,18 @@ impl Storage {
         .await?
     }
 
+    /// Saves a first clock assessment at `reading` when a retention period is
+    /// set and no usable state is saved. Call it before capture starts. Deletes
+    /// nothing. Returns whether it wrote.
+    pub async fn seed_clock_state(&self, reading: ClockReading) -> Result<bool> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            retention::seed_clock_state(&conn, &reading)
+        })
+        .await?
+    }
+
     /// Moves the clock checkpoint to `reading` when it is in the same boot and
     /// the clock agrees with the monotonic clock, and adds that time to a hold's
     /// confirmation. Returns whether it wrote. It never changes the doubt.
@@ -3050,6 +3062,88 @@ mod tests {
         assert!(
             matches!(saved, crate::trusted_clock::Stored::Valid(s) if s.doubt_ms == 59 * DAY_MS)
         );
+    }
+
+    /// An upgrade start with the clock 60 days ahead. `fresh` stands for a captured row.
+    async fn upgrade_start_with_a_jumped_clock(corrupt: bool) {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        if corrupt {
+            seed_config(&storage, STATE_KEY, "not json");
+        }
+        let now = wall_now();
+        let real = now - 60 * DAY_MS;
+        let due = shot_at(&storage, real - 40 * DAY_MS);
+        let not_due = shot_at(&storage, real - DAY_MS);
+
+        assert!(storage.seed_clock_state(at(now, 50, "b")).await.unwrap());
+        let fresh = shot_at(&storage, now - 1_000);
+        let stats = storage
+            .run_cleanup(at(now + 1_000, 1_050, "b"))
+            .await
+            .unwrap();
+
+        assert_eq!(stats.trusted_now_ms, Some(now + 1_000 - 60 * DAY_MS));
+        assert!(!has_screenshot(&storage, due));
+        assert!(
+            has_screenshot(&storage, not_due),
+            "one day old in real time"
+        );
+        assert!(has_screenshot(&storage, fresh));
+    }
+
+    #[tokio::test]
+    async fn a_seed_before_capture_holds_a_missing_state_upgrade() {
+        upgrade_start_with_a_jumped_clock(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_seed_before_capture_holds_a_corrupt_state_upgrade() {
+        upgrade_start_with_a_jumped_clock(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_seeded_first_run_matches_an_unseeded_one() {
+        let now = wall_now();
+        let reading = at(now, 50, "b");
+        let mut results = Vec::new();
+        for seed in [true, false] {
+            let dir = tempdir().unwrap();
+            let storage = open_in(&dir).await;
+            shot_at(&storage, now - 61 * DAY_MS);
+            if seed {
+                storage.seed_clock_state(reading.clone()).await.unwrap();
+            }
+            let stats = storage.run_cleanup(reading.clone()).await.unwrap();
+            results.push((stats.trusted_now_ms, state_row(&storage)));
+        }
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0].0, Some(now - 60 * DAY_MS));
+    }
+
+    #[tokio::test]
+    async fn a_seed_leaves_a_valid_state_alone() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        jumped_from(&storage, now - 60 * DAY_MS);
+        let before = state_row(&storage);
+
+        assert!(!storage.seed_clock_state(at(now, 50, "b")).await.unwrap());
+        assert_eq!(state_row(&storage), before);
+    }
+
+    #[tokio::test]
+    async fn a_seed_writes_nothing_without_a_period() {
+        for setting in ["0", "abc"] {
+            let dir = tempdir().unwrap();
+            let storage = open_in(&dir).await;
+            seed_config(&storage, "retention_days", setting);
+
+            let wrote = storage.seed_clock_state(at(wall_now(), 50, "b")).await;
+            assert!(!wrote.unwrap(), "{setting}");
+            assert_eq!(state_row(&storage), None, "{setting}");
+        }
     }
 
     #[tokio::test]

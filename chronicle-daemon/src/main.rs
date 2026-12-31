@@ -195,6 +195,16 @@ async fn prime_storage_status(storage: &Storage) -> ipc_handler::StorageStatusSn
     }
 }
 
+/// Saves cleanup's first clock assessment before capture starts, while the
+/// newest stored stamp still predates this start (ADR-032). On failure the
+/// first cleanup run assesses instead.
+#[expect(clippy::disallowed_macros, reason = "once per start")]
+async fn seed_clock_state(storage: &Storage) {
+    if let Err(e) = storage.seed_clock_state(clock_reading::read()).await {
+        log::error!("cleanup: the clock state could not be seeded: {e}");
+    }
+}
+
 /// Correct the disk use if it is stale, then publish a fresh snapshot.
 async fn refresh_storage_status(
     storage: &Storage,
@@ -993,6 +1003,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // refresher task below ticks every 30 s; without this prime, the first
     // `Status` request that lands during boot would see Default zeros.
     storage_status_snapshot.store(Arc::new(prime_storage_status(&storage).await));
+    seed_clock_state(&storage).await;
 
     let cancel = CancellationToken::new();
 

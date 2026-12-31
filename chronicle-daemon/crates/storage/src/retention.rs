@@ -191,6 +191,32 @@ pub(crate) fn begin_run(conn: &Connection, reading: impl ReadClock) -> Result<Ru
     Ok(RunStart::Ready(assessment))
 }
 
+/// Saves a first assessment when a period is set and the saved state is missing
+/// or corrupt. Run before capture starts, while the newest stamp predates this start.
+pub(crate) fn seed_clock_state(conn: &Connection, reading: &ClockReading) -> Result<bool> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if !matches!(
+        Retention::from_stored(stored_setting(&tx)?.as_deref()),
+        Retention::Days { .. }
+    ) {
+        return Ok(false);
+    }
+    let stored = stored_clock_state(&tx)?;
+    let corrupt = match stored {
+        Stored::Valid(_) => return Ok(false),
+        Stored::Missing => false,
+        Stored::Corrupt => true,
+    };
+    let assessment = assess_from(&tx, None, reading)?;
+    crate::write_config(&tx, trusted_clock::STATE_KEY, &assessment.state.to_json()?)?;
+    tx.commit()?;
+    if corrupt {
+        log::warn!("{}", trusted_clock::CORRUPT_STATE_LOG);
+    }
+    log_assessment(&assessment);
+    Ok(true)
+}
+
 /// Moves the saved checkpoint and assess point to `reading` when it is in the
 /// same boot and the clock agrees, adding the time to a hold's confirmation.
 /// Keep Forever and an invalid setting write nothing. Returns whether it wrote.

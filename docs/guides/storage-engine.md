@@ -494,7 +494,10 @@ Forever and an invalid setting read no clock state and save none.
   doubt.
 - After a reboot, a gap over 24 hours from the saved checkpoint is doubted
   past 24 hours. With no saved state, or a corrupt one, the gap is measured
-  from the newest screenshot, audio segment or capture span.
+  from the newest screenshot, audio segment or capture span. The daemon
+  saves that first assessment at startup, before capture starts. The newest
+  row therefore predates any row stamped by this start's clock. The
+  assessment deletes nothing.
 - The run deletes by the wall clock minus the doubt. Once the clock has
   agreed with the monotonic clock for 24 hours, the doubt is dropped. Those
   hours are measured within a boot, at each cleanup run and each agreeing
