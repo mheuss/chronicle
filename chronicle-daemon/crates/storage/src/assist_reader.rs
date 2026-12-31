@@ -1372,10 +1372,9 @@ mod tests {
             .reader
             .read_text_at(&read(T0, T0 + MINUTE, T0), &scope(PLENTY), NOW)
             .unwrap();
-        assert!(
-            read.items
-                .iter()
-                .all(|i| i.app.is_none() && i.window_title.is_none())
-        );
+        assert_eq!(read.items.len(), 1);
+        assert_eq!(read.items[0].text, "kettle");
+        assert_eq!(read.items[0].app, None);
+        assert_eq!(read.items[0].window_title, None);
     }
 }
