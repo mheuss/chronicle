@@ -1034,8 +1034,8 @@ mod tests {
 
     #[test]
     fn concat_segment_text_keeps_speech_wrapped_in_markers() {
-        // The shape of live row 1501: markers around real conversation, in
-        // one segment. The text between the groups is what keeps it.
+        // The shape of live row 1501, markers around real conversation, here
+        // as one segment. It is real speech, so both rules must keep it.
         let s = "[ Background noise ] words [ Background noise ]";
         let segs = [s];
         assert_eq!(concat_segment_text(segs.iter().copied()), s);
