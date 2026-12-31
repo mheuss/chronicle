@@ -10,6 +10,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/005_ocr_completion.sql"),
     include_str!("migrations/006_capture_spans.sql"),
     include_str!("migrations/007_assistants.sql"),
+    include_str!("migrations/008_live_video.sql"),
 ];
 
 /// Configure connection-level PRAGMAs. Call on every new connection that can
@@ -534,7 +535,7 @@ mod tests {
 
         let indexes = index_names(&conn);
         assert!(
-            indexes.contains(&"idx_screenshots_image_path".to_string()),
+            indexes.contains(&"idx_screenshots_path_time".to_string()),
             "missing screenshots path index, got: {indexes:?}"
         );
         assert!(
@@ -563,7 +564,7 @@ mod tests {
             MIGRATIONS.len() as u32,
             "migrate() must advance user_version to the latest migration"
         );
-        assert!(index_names(&conn).contains(&"idx_screenshots_image_path".to_string()));
+        assert!(index_names(&conn).contains(&"idx_screenshots_path_time".to_string()));
     }
 
     /// The same upgrade, but on a real file-backed WAL database — the path that
@@ -603,7 +604,7 @@ mod tests {
 
         let indexes = index_names(&conn);
         assert!(
-            indexes.contains(&"idx_screenshots_image_path".to_string()),
+            indexes.contains(&"idx_screenshots_path_time".to_string()),
             "missing screenshots path index after on-disk upgrade, got: {indexes:?}"
         );
         assert!(
@@ -742,6 +743,142 @@ mod tests {
             conn.execute_batch(MIGRATIONS[6]).is_err(),
             "007 fails on replay, so only migrate's transaction protects it"
         );
+    }
+
+    #[test]
+    fn live_video_is_the_eighth_migration() {
+        assert!(MIGRATIONS[7].contains("CREATE TABLE video_files"));
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate_with(&conn, &MIGRATIONS[..8]).unwrap();
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 8);
+        let indexes = index_names(&conn);
+        assert!(indexes.contains(&"idx_screenshots_path_time".to_string()));
+        assert!(indexes.contains(&"idx_screenshots_ocr_still".to_string()));
+        assert!(!indexes.contains(&"idx_screenshots_image_path".to_string()));
+        assert!(
+            conn.execute_batch(MIGRATIONS[7]).is_err(),
+            "008 fails on replay, so only migrate's transaction protects it"
+        );
+    }
+
+    #[test]
+    fn migration_008_leaves_old_rows_as_stills() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate_with(&conn, &MIGRATIONS[..7]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO screenshots (id, timestamp, display_id, image_path, ocr_text, ocr_attempts)
+             VALUES (1, 1, 'd', '/a.heif', 'old text', 2)",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        type Row = (Option<i64>, Option<String>, i64, Option<String>, i64);
+        let row: Row = conn
+            .query_row(
+                "SELECT media_offset_ms, ocr_still_path, ocr_skipped, ocr_text, ocr_attempts
+                 FROM screenshots WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None, 0, Some("old text".into()), 2));
+        let files: i64 = conn
+            .query_row("SELECT count(*) FROM video_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(files, 0);
+    }
+
+    /// Design section 1.3: the check binds inserts only.
+    #[test]
+    fn a_video_row_is_refused_at_insert_without_a_still_or_the_skip_mark() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let insert = |still: Option<&str>, skipped: i64| {
+            conn.execute(
+                "INSERT INTO screenshots (timestamp, display_id, image_path, media_offset_ms,
+                     ocr_still_path, ocr_skipped)
+                 VALUES (1, 'd', '/v.mov', 0, ?1, ?2)",
+                rusqlite::params![still, skipped],
+            )
+        };
+        let refused = insert(None, 0).unwrap_err();
+        assert!(refused.to_string().contains("temporary still"), "{refused}");
+        insert(Some("/s.heif"), 0).unwrap();
+        insert(None, 1).unwrap();
+        conn.execute(
+            "UPDATE screenshots SET ocr_still_path = NULL WHERE ocr_still_path IS NOT NULL",
+            [],
+        )
+        .unwrap();
+        let mixed: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM screenshots
+                 WHERE media_offset_ms IS NOT NULL AND ocr_still_path IS NULL AND ocr_skipped = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mixed, 1, "an update may leave that shape");
+    }
+
+    /// Non-functional requirement N12 of CHR-309.
+    #[test]
+    fn a_build_without_008_inserts_still_rows_into_a_version_8_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("chronicle.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            setup_connection(&conn).unwrap();
+            migrate(&conn).unwrap();
+        }
+
+        let conn = Connection::open(&db_path).unwrap();
+        setup_connection(&conn).unwrap();
+        migrate_with(&conn, &MIGRATIONS[..7]).unwrap();
+        // The insert of a build from before migration 008, word for word.
+        conn.execute(
+            "INSERT INTO screenshots (timestamp, display_id, app_name, app_bundle_id, window_title, image_path, ocr_text, phash, resolution)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                1_700_000_000_000i64,
+                "1",
+                None::<String>,
+                None::<String>,
+                None::<String>,
+                "/a.heif",
+                Some("kubernetes deployment"),
+                None::<Vec<u8>>,
+                None::<String>,
+            ],
+        )
+        .unwrap();
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 8, "an older build must not move the version back");
+        let row: (Option<i64>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT media_offset_ms, ocr_still_path, ocr_skipped FROM screenshots",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (None, None, 0),
+            "a still row, so the trigger never fires"
+        );
+        let hits =
+            crate::search::search(&conn, "kubernetes", &crate::SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(hits.len(), 1);
     }
 
     /// Business requirement 9 of CHR-261.
@@ -931,13 +1068,13 @@ mod tests {
 
         // Asserting the index exists in sqlite_master proves nothing about
         // whether the planner uses it, and "the planner uses it" is the entire
-        // point of migration 002. Without this, dropping the index or changing
+        // point of migrations 002 and 008. Without this, dropping the index or changing
         // the sweep's query shape can slow the sweep down with every test still
         // green. See CHR-54.
         for (sql, index) in [
             (
                 "SELECT image_path FROM screenshots",
-                "idx_screenshots_image_path",
+                "idx_screenshots_path_time",
             ),
             (
                 "SELECT audio_path FROM audio_segments",

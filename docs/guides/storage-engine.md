@@ -122,7 +122,8 @@ chronicle-daemon/crates/storage/src/
     ├── 004_transcribe_attempts.sql
     ├── 005_ocr_completion.sql
     ├── 006_capture_spans.sql
-    └── 007_assistants.sql
+    ├── 007_assistants.sql
+    └── 008_live_video.sql
 ```
 
 `lib.rs` is the public API surface. Every method that reads or writes the database is
@@ -651,7 +652,7 @@ in the background, while capture runs.
 
 `sweep_orphans` lists the files under `screenshots/` and `audio/`, then reads
 every path in each media table with one query. Covering indexes on the two path
-columns (migration 002) keep the queries off the tables themselves. All of that
+columns (migrations 002 and 008) keep the queries off the tables themselves. All of that
 comes before the first delete. The sweep fails with an error in the log, and
 deletes nothing, in these cases:
 
