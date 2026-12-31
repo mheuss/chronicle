@@ -47,11 +47,11 @@
 -- the four characters whisper actually emits (space, tab, CR, LF). Within
 -- ASCII that leaves exactly vertical tab and form feed unnamed, and non-ASCII
 -- whitespace is already excluded by the ASCII clause. So a transcript that is
--- one bracketed ASCII token whose ONLY internal whitespace is a form feed
--- would be cleared here and spared by that rule. That is the only aggressive
--- divergence from the whitespace clauses. The granularity split above is the
--- other one, from a different cause. No such row exists in the live database
--- and whisper has no path to producing one, so it is only noted.
+-- one bracketed ASCII token whose ONLY internal whitespace is a vertical tab
+-- or form feed would be cleared here and spared by that rule. Those are the
+-- only aggressive divergences from the whitespace clauses. The granularity
+-- split above is another, from a different cause. No such row exists in the
+-- live database and whisper has no path to producing one, so it is noted.
 --
 -- LEADING/TRAILING whitespace: SQLite's `trim(X)` with no second argument
 -- strips U+0020 only -- not tab, CR or LF. So "<TAB>[BLANK_AUDIO]" is spared
