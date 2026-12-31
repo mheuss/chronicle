@@ -358,7 +358,8 @@ pub enum Response {
         needs_confirmation: Option<RetentionLoss>,
     },
     /// The excluded list in effect. `ok: false` with an empty list while the
-    /// settings file can't be read, since the stored list is unknown then.
+    /// settings file is flagged unreadable, including when its default seed
+    /// couldn't be saved, since the list in memory isn't the stored one then.
     GetExcludedApps {
         ok: bool,
         bundle_ids: Vec<String>,
