@@ -69,6 +69,18 @@ struct SearchPopoverView: View {
                 HeldBanner(onDismiss: { connection.dismissHeldBanner() })
                 Divider()
             }
+            // Rechecked each second, since a hold's text shows only once it is
+            // 10 s old.
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                if let text = CaptureAvailabilityCopy.exclusionBanner(
+                    connection.currentStatus?.data.exclusionHold,
+                    nowMs: Int64(context.date.timeIntervalSince1970 * 1000),
+                    appName: ExcludedAppsModel.displayName(for:)
+                ) {
+                    ExclusionBanner(text: text)
+                    Divider()
+                }
+            }
 
             if transcriptionAlert.shouldShow,
                let transcription = connection.currentStatus?.data.transcription {
@@ -327,6 +339,26 @@ private struct WindowObserver: NSViewRepresentable {
 
     func updateNSView(_ nsView: ObservingView, context: Context) {
         nsView.onOpen = onOpen
+    }
+}
+
+/// Capture is held so an excluded app stays out. It names the app, and the
+/// icon is hidden from VoiceOver, so the text carries the whole notice.
+private struct ExclusionBanner: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Color.orange.opacity(0.12))
+        .accessibilityElement(children: .combine)
     }
 }
 

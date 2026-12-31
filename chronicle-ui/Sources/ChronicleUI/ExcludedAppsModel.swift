@@ -128,6 +128,11 @@ final class ExcludedAppsModel {
         await send(rest)
     }
 
+    /// The hold kind in a Status reply, such as "settings_unreadable".
+    static func holdKind(_ status: StatusResponse?) -> String? {
+        status?.data.exclusionHold?.kind
+    }
+
     /// The name to show for `id`, looked up from the installed app.
     static func displayName(for id: String) -> String {
         let installed = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)

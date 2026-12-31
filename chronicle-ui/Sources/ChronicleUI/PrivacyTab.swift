@@ -9,7 +9,7 @@ struct PrivacyTab: View {
     @State private var model: ExcludedAppsModel?
 
     private var holdKind: String? {
-        connection.currentStatus?.data.exclusionHold?.kind
+        ExcludedAppsModel.holdKind(connection.currentStatus)
     }
 
     var body: some View {
@@ -31,7 +31,7 @@ struct PrivacyTab: View {
         .task {
             let model = model ?? ExcludedAppsModel(daemon: connection)
             model.currentHoldKind = { [connection] in
-                connection.currentStatus?.data.exclusionHold?.kind
+                ExcludedAppsModel.holdKind(connection.currentStatus)
             }
             self.model = model
             await model.holdChanged(to: holdKind)

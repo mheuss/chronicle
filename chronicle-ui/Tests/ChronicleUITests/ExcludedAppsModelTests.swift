@@ -237,4 +237,13 @@ struct ExcludedAppsModelTests {
         #expect(model.ids == ["com.example.a", "com.example.b", "com.example.c"])
         #expect(model.canEdit)
     }
+
+    @Test func excludedAppsModelReadsTheHoldKindFromStatus() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let json = #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"v","exclusion_hold":{"kind":"settings_unreadable","since_ms":1}}}"#
+        let status = try decoder.decode(StatusResponse.self, from: Data(json.utf8))
+        #expect(ExcludedAppsModel.holdKind(status) == "settings_unreadable")
+        #expect(ExcludedAppsModel.holdKind(nil) == nil)
+    }
 }

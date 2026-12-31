@@ -45,6 +45,28 @@ enum CaptureAvailabilityCopy {
     static let heldHint = "Pause, then resume to try again."
     static let heldBanner = "Capture stopped after repeated failures. In Settings, pause, then resume to try again."
 
+    /// Shown for `check_slow`, `lookup_failed`, an app kind with no app, and
+    /// any kind this UI doesn't know.
+    static let exclusionChecking =
+        "Recording paused on all displays while Chronicle checks for excluded apps."
+
+    /// The popover's text for an exclusion hold, once it is 10 s old (design
+    /// section 3.3). `appName` turns a bundle id into the name to show.
+    nonisolated static func exclusionBanner(
+        _ hold: ExclusionHold?, nowMs: Int64, appName: (String) -> String
+    ) -> String? {
+        guard let hold, nowMs - hold.sinceMs >= 10_000 else { return nil }
+        switch hold.kind {
+        case "launching", "not_listed", "filter_failed":
+            guard let id = hold.bundleId else { return exclusionChecking }
+            return "Recording paused on all displays: \(appName(id)) is on screen and Chronicle can't hide it yet. Close it, or remove it in Settings › Privacy."
+        case "settings_unreadable":
+            return "Recording paused on all displays: Chronicle can't read its settings file at ~/Library/Group Containers/7TJEE2YF4G.chronicle/settings. Fix the file's permissions, or move the file away to start over. Recording resumes once Chronicle can read it."
+        default:
+            return exclusionChecking
+        }
+    }
+
     static let fixButton = "Fix…"
     /// What VoiceOver says for the Fix… button, which reads alone out of context.
     static let fixButtonAccessibilityLabel = "Fix Screen Recording"
