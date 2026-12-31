@@ -62,8 +62,8 @@ pub(crate) fn migrate_with(conn: &Connection, migrations: &[&str]) -> Result<()>
             // predicate NULL (asserted by
             // `migration_003_nulls_marker_transcripts_only`). 004 and 005 use
             // `ALTER TABLE ADD COLUMN`, which has no idempotent form. 006 and 007
-            // create their tables without `IF NOT EXISTS`. All four fail on
-            // replay, so only this transaction protects them.
+            // create their tables without `IF NOT EXISTS`, and 008 does both.
+            // All five fail on replay, so only this transaction protects them.
             //
             // Announce before running. 003 is the first migration that mutates
             // existing user data rather than only shaping the schema, and it
