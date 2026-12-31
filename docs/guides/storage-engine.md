@@ -495,9 +495,16 @@ Forever and an invalid setting read no clock state and save none.
 - After a reboot, a gap over 24 hours from the saved checkpoint is doubted
   past 24 hours. With no saved state, or a corrupt one, the gap is measured
   from the newest screenshot, audio segment or capture span. The daemon
-  saves that first assessment at startup, before capture starts. The newest
-  row therefore predates any row stamped by this start's clock. The
-  assessment deletes nothing.
+  takes that first assessment at startup, before capture starts, under any
+  setting. The newest row therefore predates any row stamped by this start's
+  clock. The daemon keeps the assessment in memory when its clock read
+  succeeds. It saves it when a period is set. The assessment deletes nothing.
+- A cleanup run or orphan sweep that finds no usable saved state measures
+  from the kept assessment. It treats that assessment as a checkpoint in this
+  boot. A cleanup run that measures from the kept assessment holds a jump
+  that the seed measured at startup, until 24 hours of agreement accept it.
+  The kept assessment lasts until the next restart. With no kept assessment,
+  the run measures from the newest row.
 - The run deletes by the wall clock minus the doubt. Once the clock has
   agreed with the monotonic clock for 24 hours, the doubt is dropped. Those
   hours are measured within a boot, at each cleanup run and each agreeing
@@ -507,18 +514,22 @@ Forever and an invalid setting read no clock state and save none.
   once more at an orderly shutdown. It writes only when the clock agrees.
 - The read-log prune and the orphan sweep use the same present. The sweep's
   limit of 20 files still counts by the wall clock. With no retention period,
-  the sweep ignores the saved state.
+  the sweep ignores the saved state. It measures from the kept assessment,
+  or from the newest row when none is kept.
 
 Known limits:
 
 - A jump of up to 24 hours across a reboot is not caught. It can delete up to
   a day early at the retention edge.
-- The startup seed saves nothing under Keep Forever or an invalid setting.
-  Say the daemon starts that way with the clock already ahead by more than the
-  period. A period is then set before the next restart. The first cleanup run
-  measures from rows this start captured, so it deletes by the wall clock.
 - A clock that stays wrong is accepted after 24 hours.
-- If the `trusted_clock` row is corrupt during a hold, the hold is lost.
+- If the `trusted_clock` row is corrupt during a hold, the startup seed
+  restores only what it saw. That is a jump it measured at startup, or one
+  since. A hold from an earlier start is lost when rows stamped by the jumped
+  clock already existed at startup.
+- With a period set, a clock already ahead and no usable `trusted_clock` row
+  saved, a cleanup run can still delete by the wall clock when the row it
+  measures from already carries the jumped clock. `retention::begin_run` and
+  `retention::seed_clock_state` decide which row that is.
 - A Mac used only a few hours a week rarely gets 24 hours of agreement
   between power-offs of over a day. At 3 hours once a week, its doubt grows
   by about 141 hours a week. Data then stays well past its period.

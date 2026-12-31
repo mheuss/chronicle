@@ -97,9 +97,11 @@ flowchart TD
    run saved. With none saved, or a saved 0, this step walks the media folders
    once and logs how long that took. The task in step 14 corrects the total and
    refreshes the snapshot every 30 seconds. See "How disk use is counted" in
-   [the storage guide](storage-engine.md). Then, with a retention period set
-   and no usable clock state saved, it saves cleanup's first clock assessment
-   (ADR-032). This runs before capture starts. The newest stored row
+   [the storage guide](storage-engine.md). Then it takes a first clock
+   assessment under any setting. It keeps it in memory when the clock read
+   succeeds. With a retention
+   period set and no usable clock state saved, it also saves it (ADR-032).
+   This runs before capture starts. The newest stored row
    therefore predates any row stamped by this start's clock.
 9. `IpcServer::start()` — starts the Unix-socket request server. After the
    bind and before it accepts connections, it writes `ipc.secret` next to the
@@ -469,11 +471,14 @@ and `read_around`. Its code is in `crates/mcp`.
   `time_zone`. The helper reads the zone's name from macOS. A named zone's
   offsets come from `chrono-tz` 0.10.4's own tz data until CHR-273 replaces
   it.
-- **Results.** Each result is one text block of compact JSON. Captured text,
-  app names and window titles sit under `recorded`. The helper asks for
-  `max_tokens` 4,500. With that, the largest reply fits in the 48,000
-  characters Claude Code keeps inline. That count includes the escaping inside
-  its JSON-RPC response.
+- **Results.** Each result is one text block of compact JSON. Captured text sits
+  under `recorded`. An item's `time` is when Chronicle saw the text on screen or
+  heard it, not when a message in it was sent. For a screen item, `recorded`
+  also has `frontmost_app` and `window_title` when they're known. They name the
+  app that was in front and its window. The item's text covers the whole
+  display. It can include text from other apps. The helper asks for `max_tokens`
+  4,500. With that, the largest reply fits in the 48,000 characters Claude Code
+  keeps inline. That count includes the escaping inside its JSON-RPC response.
 - **Recent speech.** A sound segment is stored only once it ends, about 30
   seconds in. So a `read_around` result that includes sound and ends within a
   minute of the call carries `recent_speech`. It says the last 30 seconds of
