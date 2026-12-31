@@ -235,8 +235,8 @@ impl TranscriptionError {
     }
 }
 
-/// True when the trimmed `s` is made only of bracket groups with whitespace
-/// between them: `[BLANK_AUDIO]`, `[ Inaudible ]`, `[報告 ]`,
+/// True when the trimmed `s` is made only of bracket groups, with optional
+/// whitespace between them: `[BLANK_AUDIO]`, `[ Inaudible ]`, `[報告 ]`,
 /// `[silence] [silence]`. whisper.cpp emits these markers as ordinary segment
 /// text. Without this check they land in `audio_fts` as searchable words.
 ///
@@ -1003,7 +1003,7 @@ mod tests {
 
     #[test]
     fn concat_segment_text_keeps_unclosed_bracket() {
-        // Pins the closing-bracket condition. Several other tests also fail
+        // Pins the closing-bracket condition. Two other tests also fail
         // without it.
         let segs = ["[unclosed"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "[unclosed");
@@ -1019,8 +1019,9 @@ mod tests {
 
     #[test]
     fn concat_segment_text_keeps_trailing_bracket_alone() {
-        // Isolates the opening-bracket condition. Without this, dropping
-        // `strip_prefix('[')` changes nothing in the suite.
+        // Pins the opening-bracket condition. Letting a group start without `[`
+        // also fails `concat_segment_text_keeps_a_closing_bracket_after_a_group`,
+        // and no other test.
         let segs = ["sic]"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "sic]");
     }
@@ -1029,7 +1030,9 @@ mod tests {
     fn concat_segment_text_drops_a_marker_carrying_a_leading_space() {
         // Pins the `trim()` inside `is_whisper_marker`. whisper emits a leading
         // space per segment, so the marker arrives as `" [BLANK_AUDIO]"`.
-        // Delete that trim and this is the only assertion that fails.
+        // Delete that trim and only this test and
+        // `concat_segment_text_drops_markers_with_outer_unicode_or_trailing_whitespace`
+        // fail.
         let segs = ["hello", " [BLANK_AUDIO]", " world"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "hello world");
     }
@@ -1129,6 +1132,22 @@ mod tests {
     fn concat_segment_text_keeps_text_between_markers() {
         let segs = ["[a]words[b]"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "[a]words[b]");
+    }
+
+    #[test]
+    fn concat_segment_text_keeps_a_closing_bracket_after_a_group() {
+        // Isolates the rule that inner text holds no `]`: the first `]` closes
+        // the group. The rule that no text may follow a group also spares it.
+        let segs = ["[a]b]"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "[a]b]");
+    }
+
+    #[test]
+    fn concat_segment_text_drops_markers_with_outer_unicode_or_trailing_whitespace() {
+        for s in ["\u{3000}[BLANK_AUDIO]", "[BLANK_AUDIO] "] {
+            let segs = [s];
+            assert_eq!(concat_segment_text(segs.iter().copied()), "", "{s:?}");
+        }
     }
 
     #[test]
