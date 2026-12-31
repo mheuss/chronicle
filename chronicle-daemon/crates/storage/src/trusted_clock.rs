@@ -161,6 +161,22 @@ pub fn assess(
     })
 }
 
+/// `prev` with its checkpoint moved to `r`, or `None` when `r` is in another
+/// boot or the clock moved. The doubt and the confirmation never change here.
+pub fn refresh(prev: &ClockState, r: &ClockReading) -> Option<ClockState> {
+    let elapsed = same_boot(prev, r)?;
+    let moved = r.wall_ms.checked_sub(prev.wall_ms.checked_add(elapsed)?)?;
+    if !agrees(moved, elapsed).ok()? {
+        return None;
+    }
+    Some(ClockState {
+        boot: r.boot.clone(),
+        mono_ms: r.mono_ms,
+        wall_ms: r.wall_ms,
+        ..prev.clone()
+    })
+}
+
 /// The monotonic time since `p`'s checkpoint, when `r` is in the same boot.
 fn same_boot(p: &ClockState, r: &ClockReading) -> Option<i64> {
     let (Some(saved), Some(now), Some(then), Some(mono)) = (&p.boot, &r.boot, p.mono_ms, r.mono_ms)
@@ -520,5 +536,63 @@ mod tests {
         let r = reading(NOW, 1_000, "a");
         let state = assess(None, &r, None).unwrap().state;
         assert_eq!(state, ClockState::checkpoint(&r));
+    }
+
+    #[test]
+    fn a_same_boot_agreeing_refresh_moves_only_the_checkpoint() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        let r = reading(NOW + HOUR, 1_000 + HOUR, "a");
+        let next = refresh(&prev, &r).unwrap();
+        assert_eq!((next.wall_ms, next.mono_ms), (r.wall_ms, r.mono_ms));
+        assert_eq!(
+            (next.assess_boot, next.assess_mono_ms),
+            (prev.assess_boot, prev.assess_mono_ms)
+        );
+    }
+
+    #[test]
+    fn a_refresh_never_changes_doubt_or_confirmation() {
+        let prev = held(NOW, 1_000, "a", 5 * HOUR, 3 * HOUR);
+        let next = refresh(&prev, &reading(NOW + HOUR, 1_000 + HOUR, "a")).unwrap();
+        assert_eq!((next.doubt_ms, next.confirmed_ms), (5 * HOUR, 3 * HOUR));
+    }
+
+    #[test]
+    fn a_refresh_that_sees_a_step_returns_nothing() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        assert_eq!(
+            refresh(&prev, &reading(NOW + HOUR + 10 * DAY, 1_000 + HOUR, "a")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_refresh_on_a_new_boot_returns_nothing() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        assert_eq!(refresh(&prev, &reading(NOW + HOUR, 50, "b")), None);
+    }
+
+    #[test]
+    fn a_refresh_after_a_failed_read_returns_nothing() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        let r = ClockReading {
+            wall_ms: NOW + HOUR,
+            mono_ms: None,
+            boot: Some("a".into()),
+        };
+        assert_eq!(refresh(&prev, &r), None);
+    }
+
+    #[test]
+    fn confirmation_counts_from_the_last_assessment_not_the_last_refresh() {
+        let prev = held(NOW, 1_000, "a", 5 * HOUR, 0);
+        let moved = refresh(&prev, &reading(NOW + HOUR, 1_000 + HOUR, "a")).unwrap();
+        let a = assess(
+            Some(&moved),
+            &reading(NOW + 6 * HOUR, 1_000 + 6 * HOUR, "a"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(a.state.confirmed_ms, 6 * HOUR);
     }
 }
