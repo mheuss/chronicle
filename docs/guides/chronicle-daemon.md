@@ -467,8 +467,10 @@ and `read_around`. Its code is in `crates/mcp`.
   `time_zone`. The helper reads the zone's name from macOS. A named zone's
   offsets come from `chrono-tz` 0.10.4's own tz data until CHR-273 replaces
   it.
-- **Results.** Each result is one text block of compact JSON. Captured text,
-  app names and window titles sit under `recorded`. The helper asks for
+- **Results.** Each result is one text block of compact JSON. Captured text
+  sits under `recorded`. A screen item there also has `frontmost_app` and
+  `window_title`, which name the app that was in front. Its text covers the
+  whole display, so it can come from other apps. The helper asks for
   `max_tokens` 4,500. With that, the largest reply fits in the 48,000
   characters Claude Code keeps inline. That count includes the escaping inside
   its JSON-RPC response.
