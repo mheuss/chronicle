@@ -1359,12 +1359,9 @@ impl ExclusionState {
         self.lock().excluded.iter().cloned().collect()
     }
 
-    /// The target set for ChronicleUI's pids `ui_pids` and the running apps
-    /// `apps`. Each app is a pid and its ScreenCaptureKit bundle id. An app is
-    /// listed when the ids on its path or its SCK id name a listed app. The
-    /// SCK id never matches as ChronicleUI's. A process whose own id is
-    /// ChronicleUI's isn't listed by its path. The lookups run without the
-    /// lock held.
+    /// Targets for `ui_pids` and `apps`, given as (pid, SCK bundle id). An app is
+    /// listed by its path's bundle ids or by its SCK id, and ChronicleUI by
+    /// neither. No lock held.
     pub fn target_for(&self, ui_pids: &[i32], apps: &[(i32, &str)]) -> Targets {
         let excluded = self.lock().excluded.clone();
         let mut targets = Targets::default();

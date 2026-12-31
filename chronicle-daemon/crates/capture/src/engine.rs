@@ -650,8 +650,6 @@ fn refresh_settled(book_settled: bool, targets: &crate::exclusion::Targets) -> b
     book_settled && !targets.ui_unresolved
 }
 
-/// Runs a refresh's filter updates through `updater` and says whether it
-/// settled.
 pub(crate) fn settle_refresh(
     state: &Arc<ExclusionState>,
     targets: &crate::exclusion::Targets,
@@ -1788,7 +1786,6 @@ mod tests {
         }
     }
 
-    /// An exclusion state over the exclusion tests' fake apps, with `list`.
     fn listing(list: &[&str]) -> ExclusionState {
         let state = ExclusionState::new(Arc::new(crate::exclusion::tests::apps_sys()));
         state.set_excluded(list.iter().map(|s| s.to_string()));
