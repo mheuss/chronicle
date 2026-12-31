@@ -115,7 +115,7 @@ pub fn assess(
     r: &ClockReading,
     newest_stamp: Option<i64>,
 ) -> Result<Assessment> {
-    let mut doubt = prev.map_or(0, |p| p.doubt_ms);
+    let mut doubt = prev.map_or(0, |p| p.doubt_ms.max(0));
     let mut confirmed = prev.map_or(0, |p| p.confirmed_ms);
     let mut step_ms = None;
     match prev.and_then(|p| same_boot(p, r).map(|elapsed| (p, elapsed))) {
@@ -499,6 +499,14 @@ mod tests {
         let r = reading(NOW, 1_000, "a");
         let a = assess(None, &r, None).unwrap();
         assert_eq!((a.trusted_ms, a.doubt_ms), (NOW, 0));
+    }
+
+    #[test]
+    fn a_negative_saved_doubt_never_puts_trusted_time_ahead_of_the_wall_clock() {
+        let prev = held(NOW, 1_000, "a", -5 * HOUR, 0);
+        let r = reading(NOW + HOUR, 50, "b");
+        let a = assess(Some(&prev), &r, None).unwrap();
+        assert_eq!((a.trusted_ms, a.doubt_ms), (r.wall_ms, 0));
     }
 
     #[test]
