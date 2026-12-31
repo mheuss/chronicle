@@ -382,9 +382,15 @@ done"#;
 
     /// Stores one image per item, oldest first. Returns the row ids.
     async fn store_all(storage: &Storage, contents: &[&[u8]]) -> Vec<i64> {
+        store_all_from(storage, 1_700_000_000_000, contents).await
+    }
+
+    /// Like `store_all`, from `start`. Each call needs its own times, since a
+    /// path is never given out twice.
+    async fn store_all_from(storage: &Storage, start: i64, contents: &[&[u8]]) -> Vec<i64> {
         let mut rows = Vec::new();
         for (i, bytes) in contents.iter().enumerate() {
-            let (row, _) = store_image(storage, 1_700_000_000_000 + i as i64, bytes).await;
+            let (row, _) = store_image(storage, start + i as i64, bytes).await;
             rows.push(row);
         }
         rows
@@ -670,7 +676,7 @@ done"#;
         let (storage, _dir) = temp_storage().await;
         let old = store_all(&storage, &[b"a", b"bad"]).await;
         let (done, path) = store_image(&storage, 1_800_000_000_000, b"b").await;
-        store_all(&storage, &[b"bad", b"bad"]).await;
+        store_all_from(&storage, 1_900_000_000_000, &[b"bad", b"bad"]).await;
         let live = Arc::new(LiveOcr::new());
         let mut backfill = OcrBackfill {
             live: Arc::clone(&live),
@@ -734,7 +740,7 @@ done"#;
         let (_, gone) = store_image(&storage, 1_800_000_000_000, b"b").await;
         std::fs::remove_file(gone).unwrap();
         insert_test_screenshot(&storage, "/outside.heif", 1).await;
-        store_all(&storage, &[b"bad", b"bad"]).await;
+        store_all_from(&storage, 1_900_000_000_000, &[b"bad", b"bad"]).await;
         let report = backfill(&storage, SCRIPT).pass().await;
         assert_eq!(
             report,

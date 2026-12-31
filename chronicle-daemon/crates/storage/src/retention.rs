@@ -1503,6 +1503,8 @@ mod tests {
         let today = media_mgr
             .allocate_path("screenshots", now_millis(), "1", "heif")
             .unwrap();
+        // Only the folder counts here, not the empty file the call creates.
+        std::fs::remove_file(&today).unwrap();
         let today = today.parent().unwrap();
         add_orphans(today, MAX_ORPHANS);
         add_orphans(&folder, 1);

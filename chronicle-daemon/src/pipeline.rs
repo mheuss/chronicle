@@ -130,11 +130,15 @@ where
 
     // encode_heif takes references that aren't Send, so we call it directly.
     // The capture loop is the only consumer and frames arrive at ~0.5 fps,
-    // so blocking the task is acceptable.
-    crate::qos::at_utility(|| encode_heif(frame.sample_buffer.inner(), &image_path, HEIF_QUALITY))?;
-
-    // Harden file permissions (encode_heif writes directly, bypassing MediaManager)
-    if let Err(e) = storage.media_manager().harden_file(&image_path) {
+    // so blocking the task is acceptable. The allocated path already holds an
+    // empty file, so a failed write deletes it, as a failed harden does.
+    let written = crate::qos::at_utility(|| {
+        encode_heif(frame.sample_buffer.inner(), &image_path, HEIF_QUALITY)
+    })
+    .map_err(anyhow::Error::from)
+    // encode_heif writes directly, bypassing MediaManager.
+    .and_then(|()| Ok(storage.media_manager().harden_file(&image_path)?));
+    if let Err(e) = written {
         match storage.media_manager().delete_file(&image_path) {
             Ok(_) => counters
                 .logs
@@ -143,12 +147,12 @@ where
             Err(del_err) => counters.logs.staged_delete.failed(
                 log::Level::Error,
                 format_args!(
-                    "failed to harden a new screenshot, and failed to delete it: {}",
+                    "failed to write a new screenshot, and failed to delete it: {}",
                     del_err.for_log()
                 ),
             ),
         }
-        return Err(e.into());
+        return Err(e);
     }
 
     let record = screenshot_record(
@@ -1043,9 +1047,12 @@ async fn process_audio_segment(
     // 2. Move from staging to permanent location (atomic rename, same filesystem).
     //    rename(2) on the same filesystem is a metadata-only operation (microseconds).
     //    Both directories are under the Chronicle data dir, so no cross-mount copy.
-    storage
-        .media_manager()
-        .move_file(&segment.path, &dest_path)?;
+    //    The rename replaces the empty file the allocation created. A failed
+    //    move deletes that file.
+    if let Err(e) = storage.media_manager().move_file(&segment.path, &dest_path) {
+        let _ = storage.media_manager().delete_file(&dest_path);
+        return Err(e.into());
+    }
 
     // 3. Insert DB record — clean up dest file if insert fails
     match storage
@@ -1082,6 +1089,23 @@ mod tests {
     use chronicle_storage::{MAX_OCR_ATTEMPTS, StorageConfig};
     use std::time::{Duration, Instant};
     use tempfile::tempdir;
+
+    /// Every file under `dir`, in any folder.
+    fn walkdir_files(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for entry in std::fs::read_dir(&d).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_lasting_audio_store_failure_logs_once_without_a_path() {
@@ -1130,6 +1154,12 @@ mod tests {
             "audio segments are stored again after 200 failures"
         );
         crate::test_log::assert_no_path(&lines);
+        let stored: Vec<_> = walkdir_files(&dir.path().join("audio"));
+        assert_eq!(
+            stored.len(),
+            1,
+            "a failed move leaves no empty file: {stored:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

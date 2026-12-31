@@ -502,7 +502,10 @@ impl MediaManager {
 
     /// Allocate a canonical file path under base_dir/subdir/YYYY/MM/DD/.
     /// Creates parent directories with mode 0o700. From here on, the orphan
-    /// sweep deletes nothing in that folder.
+    /// sweep deletes nothing in that folder. Creates the file itself, empty and
+    /// owner-only, and refuses a path where anything exists. So no two calls
+    /// get one path, and a path is never written twice. The caller writes over
+    /// the empty file.
     pub fn allocate_path(
         &self,
         subdir: &str,
@@ -531,6 +534,11 @@ impl MediaManager {
         }
         let path = canonical_parent.join(format!("{}_{}.{}", timestamp, id, ext));
         self.write_folders().insert(canonical_parent);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE)
+            .open(&path)?;
         Ok(path)
     }
 }
@@ -736,6 +744,36 @@ mod tests {
         let path = result.unwrap();
         let canonical_base = std::fs::canonicalize(dir.path()).unwrap();
         assert!(path.starts_with(&canonical_base));
+    }
+
+    /// Design section 1.9: a path and an offset always name one picture. The
+    /// file is created with the path, so two calls can never share it.
+    #[test]
+    fn allocate_path_never_gives_out_one_path_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let ts: i64 = 1774094400000;
+        let path = mgr.allocate_path("screenshots", ts, "d", "mov").unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.len(), 0);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        for _ in 0..2 {
+            let refused = mgr
+                .allocate_path("screenshots", ts, "d", "mov")
+                .unwrap_err();
+            assert!(
+                matches!(&refused, crate::error::StorageError::Io(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists),
+                "{refused}"
+            );
+            assert!(!refused.for_log().contains('/'));
+            std::fs::write(&path, b"x").unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+        let other = mgr.allocate_path("screenshots", ts, "e", "mov").unwrap();
+        assert_ne!(other, path);
     }
 
     #[test]

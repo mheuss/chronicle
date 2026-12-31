@@ -28,9 +28,11 @@ writes.
 1. **Allocate path.** The caller asks for a file path via
    `allocate_screenshot_path()` or `allocate_audio_path()`. The crate builds a
    date-bucketed path (`screenshots/2026/03/21/1774094400000_display1.heif`) and
-   creates the parent directories.
+   creates the parent directories. It also creates the file, empty and
+   owner-only, and refuses a path where anything exists. So no two callers get
+   one path, and a path is never written twice.
 2. **Caller writes the file.** The capture or audio crate writes the actual
-   image or audio data to the path it received.
+   image or audio data over the empty file. A write that fails deletes it.
 3. **Insert metadata.** The caller calls `insert_screenshot()` or
    `insert_audio_segment()` with a metadata struct. This runs an INSERT into the
    main table.
