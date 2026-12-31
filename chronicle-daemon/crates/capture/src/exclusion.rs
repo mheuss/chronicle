@@ -372,7 +372,7 @@ pub(crate) fn host_ns(valid: bool, value: i64, timescale: i32) -> Option<HostNs>
 }
 
 /// What a stream's filter excludes: the indexes of listed apps among those
-/// passed, and the process identities of those apps and of ChronicleUI.
+/// passed, and the process identities read for those apps and for ChronicleUI.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Targets {
     pub listed: Vec<usize>,
@@ -1359,9 +1359,13 @@ impl ExclusionState {
         self.lock().excluded.iter().cloned().collect()
     }
 
-    /// The target set for running apps with pids `app_pids`, and ChronicleUI's
-    /// pids `ui_pids`. The lookups run without the lock held.
-    pub fn target_for(&self, ui_pids: &[i32], app_pids: &[i32]) -> Targets {
+    /// The target set for ChronicleUI's pids `ui_pids` and the running apps
+    /// `apps`. Each app is a pid and its ScreenCaptureKit bundle id. An app is
+    /// listed when the ids on its path or its SCK id name a listed app. The
+    /// SCK id never matches as ChronicleUI's. A process whose own id is
+    /// ChronicleUI's isn't listed by its path. The lookups run without the
+    /// lock held.
+    pub fn target_for(&self, ui_pids: &[i32], apps: &[(i32, &str)]) -> Targets {
         let excluded = self.lock().excluded.clone();
         let mut targets = Targets::default();
         #[cfg(debug_assertions)]
@@ -1370,13 +1374,16 @@ impl ExclusionState {
         let hidden = false;
         if !excluded.is_empty() && !hidden {
             let mut cache = BundleCache::default();
-            for (i, pid) in app_pids.iter().enumerate() {
-                if let (Some(id), bundle) = cache.lookup(&*self.sys, *pid)
-                    && bundle.listed_in(&excluded).is_some()
-                    && bundle.own_id() != Some(crate::engine::UI_BUNDLE_ID)
-                {
+            for (i, (pid, sck_id)) in apps.iter().enumerate() {
+                let (id, bundle) = cache.lookup(&*self.sys, *pid);
+                let by_path = bundle.listed_in(&excluded).is_some()
+                    && bundle.own_id() != Some(crate::engine::UI_BUNDLE_ID);
+                let by_sck = *sck_id != crate::engine::UI_BUNDLE_ID && excluded.contains(*sck_id);
+                if by_path || by_sck {
                     targets.listed.push(i);
-                    targets.set.insert(id);
+                    if let Some(id) = id {
+                        targets.set.insert(id);
+                    }
                 }
             }
         }
@@ -2253,7 +2260,7 @@ pub(crate) mod tests {
     #[test]
     fn target_set_holds_listed_apps_and_their_helpers() {
         let state = state_with(&["com.foo"]);
-        let t = state.target_for(&[], &[10, 11, 12]);
+        let t = state.target_for(&[], &[(10, ""), (11, ""), (12, "")]);
         assert_eq!(t.listed, vec![0, 1]);
         assert_eq!(t.set, BTreeSet::from([ident(10), ident(11)]));
     }
@@ -2261,7 +2268,7 @@ pub(crate) mod tests {
     #[test]
     fn target_set_holds_chronicle_ui_processes() {
         let state = state_with(&[]);
-        let t = state.target_for(&[20], &[10, 12, 20]);
+        let t = state.target_for(&[20], &[(10, ""), (12, ""), (20, "")]);
         assert!(t.listed.is_empty());
         assert_eq!(t.set, BTreeSet::from([ident(20)]));
     }
@@ -2269,7 +2276,7 @@ pub(crate) mod tests {
     #[test]
     fn target_set_never_holds_unlisted_apps() {
         let state = state_with(&["com.bar"]);
-        let t = state.target_for(&[], &[10, 11]);
+        let t = state.target_for(&[], &[(10, ""), (11, "")]);
         assert!(t.listed.is_empty());
         assert!(t.set.is_empty());
     }
@@ -2319,7 +2326,7 @@ pub(crate) mod tests {
             .insert(13, "/Applications/Foo.app/Contents/MacOS/Foo2".into());
         let state = ExclusionState::new(Arc::new(sys));
         state.set_excluded(["com.foo".to_string()]);
-        let targets = state.target_for(&[20], &[10, 12]);
+        let targets = state.target_for(&[20], &[(10, ""), (12, "")]);
         let mut run = StartRun::new(&state, 0);
         let s = run.register();
         assert!(run.record(&[(s, 1)], &targets.set));
@@ -2399,9 +2406,79 @@ pub(crate) mod tests {
     #[test]
     fn target_set_never_holds_chronicle_ui_through_the_list() {
         let state = state_with(&["dev.heuss.chronicle.ui"]);
-        let t = state.target_for(&[], &[20]);
+        let t = state.target_for(&[], &[(20, "")]);
         assert!(t.listed.is_empty());
         assert!(t.set.is_empty());
+    }
+
+    /// `apps_sys` plus pid 30, whose path can't be read. Pid 31 has no
+    /// identity.
+    fn failing_state(list: &[&str]) -> ExclusionState {
+        let sys = apps_sys();
+        sys.starts.lock().unwrap().insert(30, [5].into());
+        let state = ExclusionState::new(Arc::new(sys));
+        state.set_excluded(list.iter().map(|s| s.to_string()));
+        state
+    }
+
+    #[test]
+    fn a_lookup_failed_app_with_a_listed_sck_id_is_in_both_outputs() {
+        let state = failing_state(&["com.qt"]);
+        let t = state.target_for(&[], &[(12, "com.bar"), (30, "com.qt")]);
+        assert_eq!(t.listed, vec![1]);
+        assert_eq!(t.set, BTreeSet::from([ident(30)]));
+    }
+
+    #[test]
+    fn an_incomplete_app_with_a_listed_sck_id_is_listed() {
+        // Pid 11 runs from H.app inside Foo.app. H.app's id can't be read, so
+        // its lookup is incomplete and names only com.foo.
+        let state = failing_state(&["com.h"]);
+        let t = state.target_for(&[], &[(11, "com.h")]);
+        assert_eq!(t.listed, vec![0]);
+        assert_eq!(t.set, BTreeSet::from([ident(11)]));
+    }
+
+    #[test]
+    fn an_unreadable_identity_with_a_listed_sck_id_goes_in_listed_only() {
+        let state = failing_state(&["com.qt"]);
+        let t = state.target_for(&[], &[(31, "com.qt")]);
+        assert_eq!(t.listed, vec![0]);
+        assert!(t.set.is_empty());
+    }
+
+    #[test]
+    fn an_empty_or_unlisted_sck_id_leaves_a_failed_app_out() {
+        let state = failing_state(&["com.qt"]);
+        for sck_id in ["", "com.other"] {
+            let t = state.target_for(&[], &[(30, sck_id), (31, sck_id)]);
+            assert!(t.listed.is_empty() && t.set.is_empty(), "{sck_id:?}");
+        }
+    }
+
+    #[test]
+    fn the_ui_id_never_lists_through_the_sck_source() {
+        let ui = crate::engine::UI_BUNDLE_ID;
+        let state = failing_state(&[ui]);
+        let t = state.target_for(&[], &[(30, ui), (12, ui)]);
+        assert!(t.listed.is_empty() && t.set.is_empty());
+    }
+
+    #[test]
+    fn a_listed_path_with_a_ui_sck_id_is_still_listed() {
+        let state = failing_state(&["com.foo"]);
+        let t = state.target_for(&[], &[(10, crate::engine::UI_BUNDLE_ID)]);
+        assert_eq!(t.listed, vec![0]);
+        assert_eq!(t.set, BTreeSet::from([ident(10)]));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_hide_from_lookup_hides_the_sck_source_too() {
+        let state = failing_state(&["com.qt"]);
+        state.debug_hide_from_lookup();
+        let t = state.target_for(&[], &[(30, "com.qt")]);
+        assert!(t.listed.is_empty() && t.set.is_empty());
     }
 
     fn checking(delay_ms: u64) -> (Arc<ExclusionState>, Arc<FakeSys>) {
@@ -3761,7 +3838,7 @@ pub(crate) mod tests {
         let state = ExclusionState::new(Arc::new(sys));
         state.set_excluded(["com.example.game".to_string()]);
         assert!(state.hides_process(60));
-        assert_eq!(state.target_for(&[], &[60]).listed, vec![0]);
+        assert_eq!(state.target_for(&[], &[(60, "")]).listed, vec![0]);
     }
 
     #[test]
@@ -3828,7 +3905,7 @@ pub(crate) mod tests {
         state.set_excluded(["com.foo.sim".to_string()]);
         assert!(state.hides_process(50));
         assert!(!state.hides_process(10), "its outer app isn't listed");
-        let t = state.target_for(&[], &[10, 50]);
+        let t = state.target_for(&[], &[(10, ""), (50, "")]);
         assert_eq!(t.listed, vec![1]);
         let excluded = BTreeSet::from(["com.foo.sim".to_string()]);
         let owner = BundleCache::default().lookup(&nested_sys(), 50);
@@ -3847,7 +3924,12 @@ pub(crate) mod tests {
         state.set_excluded(["com.foo".to_string()]);
         assert!(state.hides_process(11));
         assert!(state.hides_process(50));
-        assert_eq!(state.target_for(&[], &[11, 50, 12]).listed, vec![0, 1]);
+        assert_eq!(
+            state
+                .target_for(&[], &[(11, ""), (50, ""), (12, "")])
+                .listed,
+            vec![0, 1]
+        );
         let excluded = BTreeSet::from(["com.foo".to_string()]);
         let owner = BundleCache::default().lookup(&nested_sys(), 50);
         assert_eq!(
@@ -4000,7 +4082,7 @@ pub(crate) mod tests {
         );
         let state = ExclusionState::new(Arc::new(sys));
         state.set_excluded(["com.foo".to_string()]);
-        assert_eq!(state.target_for(&[], &[50]).listed, vec![0]);
+        assert_eq!(state.target_for(&[], &[(50, "")]).listed, vec![0]);
     }
 
     #[test]
@@ -4021,7 +4103,7 @@ pub(crate) mod tests {
         let state = ExclusionState::new(Arc::new(nested_sys()));
         state.set_excluded(["com.foo".to_string()]);
         assert!(!state.hides_process(51));
-        assert!(state.target_for(&[], &[51]).listed.is_empty());
+        assert!(state.target_for(&[], &[(51, "")]).listed.is_empty());
     }
 
     #[test]
@@ -4088,7 +4170,7 @@ pub(crate) mod tests {
     fn debug_hide_from_lookup_gives_not_listed() {
         let (state, _sys, _rx) = held_with(Duration::from_secs(60));
         state.debug_hide_from_lookup();
-        let t = state.target_for(&[], &[10]);
+        let t = state.target_for(&[], &[(10, "")]);
         assert!(t.listed.is_empty() && t.set.is_empty());
         let a = stream_on(&state, 1, 3);
         state.check_frame(a, 1, host_now());

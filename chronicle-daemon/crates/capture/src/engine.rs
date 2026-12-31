@@ -962,8 +962,12 @@ pub(crate) fn plan_filter<A: Clone>(
 ) -> FilterPlan<A> {
     let mut ui_pids: Vec<i32> = shareable.ui_apps.iter().map(|e| e.pid).collect();
     ui_pids.sort_unstable();
-    let pids: Vec<i32> = shareable.apps.iter().map(|e| e.pid).collect();
-    let targets = exclusion.target_for(&ui_pids, &pids);
+    let keys: Vec<(i32, &str)> = shareable
+        .apps
+        .iter()
+        .map(|e| (e.pid, e.sck_id.as_str()))
+        .collect();
+    let targets = exclusion.target_for(&ui_pids, &keys);
     let ui: Vec<A> = shareable.ui_apps.iter().map(|e| e.object.clone()).collect();
     let all: Vec<A> = shareable.apps.iter().map(|e| e.object.clone()).collect();
     let apps = filter_apps(&ui, &all, &targets.listed);
@@ -1783,6 +1787,36 @@ mod tests {
         let state = ExclusionState::new(Arc::new(crate::exclusion::tests::apps_sys()));
         state.set_excluded(list.iter().map(|s| s.to_string()));
         state
+    }
+
+    #[test]
+    fn plan_filter_includes_an_app_matched_by_sck_id() {
+        use crate::exclusion::tests::{apps_sys, ident};
+        let sys = apps_sys();
+        sys.starts.lock().unwrap().insert(30, [5].into());
+        let state = ExclusionState::new(Arc::new(sys));
+        state.set_excluded(["com.qt".to_string()]);
+        // Apps out of pid order, with ChronicleUI not last, so a pid paired
+        // with the wrong object would pick the wrong one.
+        let ui = entry("ui", 20, UI_BUNDLE_ID);
+        let ui_low = entry("ui-low", 15, UI_BUNDLE_ID);
+        let sh = plain(
+            vec![ui.clone(), ui_low],
+            vec![
+                entry("bar", 12, "com.bar"),
+                ui,
+                entry("qt", 30, "com.qt"),
+                entry("foo", 10, "com.foo"),
+            ],
+        );
+        let plan = plan_filter(&state, &sh);
+        assert_eq!(plan.apps, vec!["ui", "ui-low", "qt"]);
+        assert_eq!(plan.targets.listed, vec![2]);
+        assert_eq!(plan.ui_pids, vec![15, 20]);
+        assert_eq!(
+            plan.targets.set,
+            std::collections::BTreeSet::from([ident(20), ident(30)])
+        );
     }
 
     #[test]
