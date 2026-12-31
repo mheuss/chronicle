@@ -171,6 +171,9 @@ pub fn assess(
         confirmed = 0;
     }
     accepted |= accepted_now;
+    // Saturates, so a hold past the bound stays readable and can still be
+    // accepted. A larger doubt only deletes less.
+    let doubt = doubt.min(MAX_STATE_MS);
     let state = ClockState {
         doubt_ms: doubt,
         confirmed_ms: confirmed,
@@ -608,10 +611,15 @@ mod tests {
     }
 
     #[test]
-    fn a_doubt_past_the_state_bound_is_an_error() {
+    fn a_doubt_past_the_state_bound_saturates_and_can_still_be_accepted() {
         let prev = held(NOW, 1_000, "a", MAX_STATE_MS - HOUR, 0);
         let r = reading(NOW + HOUR + 2 * HOUR, 1_000 + HOUR, "a");
-        assert!(assess(Some(&prev), &r, None).is_err());
+        let held = assess(Some(&prev), &r, None).unwrap();
+        assert_eq!(held.doubt_ms, MAX_STATE_MS);
+        let later = reading(r.wall_ms + CONFIRM_MS, 1_000 + HOUR + CONFIRM_MS, "a");
+        let a = assess(Some(&held.state), &later, None).unwrap();
+        assert!(a.accepted, "24 h of agreement still drops a saturated hold");
+        assert_eq!(a.trusted_ms, later.wall_ms);
     }
 
     #[test]
