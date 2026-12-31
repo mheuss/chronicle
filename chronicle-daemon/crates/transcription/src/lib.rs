@@ -292,8 +292,13 @@ fn is_whisper_marker(s: &str) -> bool {
 /// markers, so a segment whisper filled with `[BLANK_AUDIO]` reads as empty.
 /// An empty result means "no usable speech".
 ///
-/// whisper-rs 0.14.4 exposes no per-segment `no_speech_prob`, so this filter
-/// plus `suppress_blank` is the whole guard against music and noise (CHR-74).
+/// This filter is not the only guard against music and noise. whisper.cpp
+/// already skips a decode window's segments when `no_speech_prob` is above
+/// `no_speech_thold` (default 0.6) and `avg_logprob` is below `logprob_thold`
+/// (default -1.0). The engine keeps both defaults, so the skip is on.
+/// `suppress_blank` is set too. whisper-rs 0.14.4 does not expose the
+/// per-segment `no_speech_prob` for a state made by `create_state`, so
+/// nothing here can filter on it (CHR-74).
 pub fn concat_segment_text<'a>(segments: impl IntoIterator<Item = &'a str>) -> String {
     let mut out = String::new();
     for text in segments {
@@ -1137,7 +1142,8 @@ mod tests {
     #[test]
     fn concat_segment_text_keeps_a_closing_bracket_after_a_group() {
         // Isolates the rule that inner text holds no `]`: the first `]` closes
-        // the group. The rule that no text may follow a group also spares it.
+        // the group. It also needs the rule that only another group may follow
+        // a group: dropping that check fails it too.
         let segs = ["[a]b]"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "[a]b]");
     }
