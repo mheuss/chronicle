@@ -314,7 +314,7 @@ struct TimelineStoreTests {
         #expect(source.timelineAsks == [.init(from: Self.base + Self.day, to: Self.base + 2 * Self.day)])
     }
 
-    /// A nearby load skips the day, whichever of the two reaches it first.
+    /// A nearby load beside a result's load neither drops nor adds an ask.
     @Test func aResultLoadedWithANearbyLoadStillAsksForItsDay() async throws {
         let store = store(nowMs: Self.base + 5)
         try await store.load(around: Self.base, opening: false)

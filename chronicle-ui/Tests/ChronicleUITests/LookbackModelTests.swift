@@ -2508,6 +2508,33 @@ struct LookbackModelClockSetBackTests {
         #expect(await w.shows(LookbackWorld.day + 4_000))
     }
 
+    @Test func withNothingAheadPlayNearMidnightAsksForNoLaterDay() async {
+        recordUntilJustBeforeMidnight()
+        await w.openAudio(midnight - 60_000)
+        for _ in 0..<5 { await w.advance(5_000) }
+        #expect(!w.source.timelineAsks.contains { $0.from >= B + midnight })
+    }
+
+    /// The last picture has no held neighbor, so the step searches on past midnight.
+    @Test func withNothingAheadAStepNearMidnightAsksForNoLaterDay() async {
+        recordUntilJustBeforeMidnight()
+        await w.openScreen(midnight - 12_000)
+        #expect(await w.shows(midnight - 12_000))
+        w.model.step(by: 1)
+        await w.settle()
+        #expect(!w.source.timelineAsks.contains { $0.from >= B + midnight })
+    }
+
+    private let midnight = 14 * Int64(3_600_000)
+
+    private func recordUntilJustBeforeMidnight() {
+        w.clockSetBack = false
+        w.runs = [range(midnight - 120_000, midnight - 10_000)]
+        w.displays = ["1": w.runs]
+        w.sounds = w.runs
+        w.nowMs = B + midnight - 10_000
+    }
+
     @Test func withNothingAheadAMoveStopsAtThePresent() async {
         w.clockSetBack = false
         w.nowMs = B + 3_600_000

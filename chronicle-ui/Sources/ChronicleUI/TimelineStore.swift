@@ -49,9 +49,9 @@ final class TimelineStore {
     // MARK: Loading
 
     /// Loads the block that holds `ms`, unless it is held already. With `opening`
-    /// it always asks, so the daemon gets to leave the player out of captures.
-    /// With `anyDay` it asks for a day after `latestMs` too, since a result can come
-    /// from there. Without it, nothing is asked for such a day.
+    /// it asks even for a held block, so the daemon gets to leave the player out of
+    /// captures. Nothing is asked for a day after `latestMs`, unless `anyDay` is set.
+    /// The player sets it when it opens at a time, since a result can come from there.
     func load(around ms: Int64, opening: Bool, anyDay: Bool = false) async throws {
         let n = Self.block(ms)
         center = n
