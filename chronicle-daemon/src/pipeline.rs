@@ -185,6 +185,9 @@ pub(crate) fn screenshot_record(
         ocr_text: None,
         phash: None,
         resolution: Some(resolution),
+        media_offset_ms: None,
+        ocr_still_path: None,
+        ocr_skipped: false,
     }
 }
 
@@ -1227,6 +1230,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap()
@@ -2179,6 +2185,9 @@ done"#,
             ocr_text: None,
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
         let id: i64 = storage.as_ref().insert(record).await.unwrap();
         assert!(id > 0);
@@ -2270,6 +2279,9 @@ done"#,
             ocr_text: None,
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         }
     }
 

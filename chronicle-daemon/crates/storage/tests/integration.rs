@@ -62,6 +62,9 @@ async fn full_workflow() {
             ocr_text: None,
             phash: None,
             resolution: Some("2560x1440".into()),
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         })
         .await
         .unwrap();

@@ -534,6 +534,9 @@ async fn insert_times(storage: &Storage, from: i64) -> Fallible<Vec<Duration>> {
             ocr_text: Some(text.join("\n")),
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
         let started = Instant::now();
         storage.insert_screenshot(picture).await?;

@@ -2897,6 +2897,9 @@ mod tests {
                 ocr_text: Some("findable marker text".into()),
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap()
@@ -4020,6 +4023,9 @@ mod tests {
                 ocr_text: Some("kettle".into()),
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap();

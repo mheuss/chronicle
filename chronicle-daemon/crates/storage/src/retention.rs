@@ -1049,6 +1049,9 @@ mod tests {
             ocr_text: None,
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
         let new_meta = ScreenshotMetadata {
             timestamp: new_ts,
@@ -1060,6 +1063,9 @@ mod tests {
             ocr_text: None,
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
 
         screenshots::insert(&conn, &old_meta).unwrap();
@@ -1143,6 +1149,9 @@ mod tests {
             ocr_text: None,
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
         screenshots::insert(&conn, &meta).unwrap();
 
@@ -1169,6 +1178,9 @@ mod tests {
             ocr_text: None,
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
         screenshots::insert(&conn, &meta).unwrap();
 
@@ -1199,6 +1211,9 @@ mod tests {
             ocr_text: None,
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
         screenshots::insert(&conn, &meta).unwrap();
 
@@ -1247,6 +1262,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             },
         )
         .unwrap();
@@ -1761,6 +1779,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             },
         )
         .unwrap();
@@ -1808,6 +1829,9 @@ mod tests {
             ocr_text: None,
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
         screenshots::insert(conn, &meta).unwrap();
     }
@@ -2500,6 +2524,9 @@ mod tests {
             ocr_text: None,
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
         screenshots::insert(conn, &meta).unwrap();
     }
@@ -3163,6 +3190,9 @@ mod tests {
                 ocr_text: Some("lorem ipsum dolor sit amet ".repeat(40)),
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             };
             screenshots::insert(&conn, &meta).unwrap();
         }

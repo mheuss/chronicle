@@ -890,19 +890,10 @@ mod tests {
             let conn = Connection::open(&db_path).unwrap();
             setup_connection(&conn).unwrap();
             migrate_with(&conn, &MIGRATIONS[..7]).unwrap();
-            crate::screenshots::insert(
-                &conn,
-                &crate::models::ScreenshotMetadata {
-                    timestamp: 1_700_000_000_000,
-                    display_id: "1".into(),
-                    app_name: None,
-                    app_bundle_id: None,
-                    window_title: None,
-                    image_path: "/a.heif".into(),
-                    ocr_text: Some("kubernetes deployment".into()),
-                    phash: None,
-                    resolution: None,
-                },
+            conn.execute(
+                "INSERT INTO screenshots (timestamp, display_id, image_path, ocr_text)
+                 VALUES (1700000000000, '1', '/a.heif', 'kubernetes deployment')",
+                [],
             )
             .unwrap();
             conn.execute(

@@ -45,7 +45,7 @@ pub struct ScreenshotMetadata {
     pub app_bundle_id: Option<String>,
     /// Title of the frontmost window.
     pub window_title: Option<String>,
-    /// Path to the HEIF image file on disk.
+    /// The still's HEIF file, or the video file when `media_offset_ms` is set.
     pub image_path: String,
     /// OCR-extracted text from the screenshot.
     pub ocr_text: Option<String>,
@@ -53,6 +53,12 @@ pub struct ScreenshotMetadata {
     pub phash: Option<Vec<u8>>,
     /// Display resolution as a string, e.g. "2560x1440".
     pub resolution: Option<String>,
+    /// The picture's place in its video, in ms. `None` for a still row.
+    pub media_offset_ms: Option<i64>,
+    /// A temporary HEIF still that OCR reads instead of `image_path`.
+    pub ocr_still_path: Option<String>,
+    /// True for a row that gets no OCR on purpose.
+    pub ocr_skipped: bool,
 }
 
 /// A screenshot record as stored in the database.
@@ -70,7 +76,7 @@ pub struct Screenshot {
     pub app_bundle_id: Option<String>,
     /// Title of the frontmost window.
     pub window_title: Option<String>,
-    /// Path to the HEIF image file on disk.
+    /// The still's HEIF file, or the video file of a video row.
     pub image_path: String,
     /// OCR-extracted text from the screenshot.
     pub ocr_text: Option<String>,

@@ -713,6 +713,9 @@ mod tests {
             ocr_text: Some("deployment pipeline kubernetes cluster".into()),
             phash: None,
             resolution: Some("2560x1440".into()),
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
         screenshots::insert(conn, &meta).unwrap()
     }
@@ -745,6 +748,9 @@ mod tests {
             ocr_text: Some(ocr.into()),
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
         screenshots::insert(conn, &meta).unwrap()
     }
@@ -911,6 +917,9 @@ mod tests {
                 ocr_text: Some("kubernetes".into()),
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             };
             screenshots::insert(&conn, &meta).unwrap()
         };
@@ -1786,6 +1795,9 @@ mod tests {
                 ocr_text: Some(rng.text(&words, 6)),
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             };
             screenshots::insert(&conn, &meta).unwrap();
             if i % 2 == 0 {
@@ -1986,6 +1998,9 @@ mod tests {
                 ocr_text: Some("kettle".into()),
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             };
             screenshots::insert(&conn, &meta).unwrap()
         };

@@ -23,8 +23,9 @@ fn row_to_screenshot(row: &Row<'_>) -> rusqlite::Result<Screenshot> {
 
 pub(crate) fn insert(conn: &Connection, meta: &ScreenshotMetadata) -> Result<i64> {
     conn.execute(
-        "INSERT INTO screenshots (timestamp, display_id, app_name, app_bundle_id, window_title, image_path, ocr_text, phash, resolution)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO screenshots (timestamp, display_id, app_name, app_bundle_id, window_title,
+             image_path, ocr_text, phash, resolution, media_offset_ms, ocr_still_path, ocr_skipped)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             meta.timestamp,
             meta.display_id,
@@ -35,6 +36,9 @@ pub(crate) fn insert(conn: &Connection, meta: &ScreenshotMetadata) -> Result<i64
             meta.ocr_text,
             meta.phash,
             meta.resolution,
+            meta.media_offset_ms,
+            meta.ocr_still_path,
+            meta.ocr_skipped,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -183,6 +187,9 @@ mod tests {
             ocr_text: Some("Hello world login button".into()),
             phash: None,
             resolution: Some("2560x1440".into()),
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         }
     }
 
@@ -256,6 +263,30 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn insert_stores_a_video_row_and_a_still_row_with_defaults() {
+        let conn = setup_db();
+        let video = ScreenshotMetadata {
+            image_path: "/v.mov".into(),
+            ocr_text: None,
+            media_offset_ms: Some(1_500),
+            ocr_still_path: Some("/s.heif".into()),
+            ..sample_meta()
+        };
+        let id = insert(&conn, &video).unwrap();
+        let still = insert(&conn, &sample_meta()).unwrap();
+        let media = |id: i64| -> (Option<i64>, Option<String>, bool) {
+            conn.query_row(
+                "SELECT media_offset_ms, ocr_still_path, ocr_skipped FROM screenshots WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(media(id), (Some(1_500), Some("/s.heif".into()), false));
+        assert_eq!(media(still), (None, None, false));
     }
 
     #[test]

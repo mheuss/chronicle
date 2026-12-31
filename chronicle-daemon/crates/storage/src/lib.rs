@@ -1368,6 +1368,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap();
@@ -1758,6 +1761,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap();
@@ -2119,6 +2125,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap();
@@ -2174,6 +2183,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap();
@@ -2515,6 +2527,9 @@ mod tests {
             ocr_text: None,
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
         storage.insert_screenshot(screenshot_meta).await.unwrap();
 
@@ -2604,6 +2619,9 @@ mod tests {
                     ocr_text: None,
                     phash: None,
                     resolution: None,
+                    media_offset_ms: None,
+                    ocr_still_path: None,
+                    ocr_skipped: false,
                 })
                 .await
                 .unwrap();
@@ -2792,6 +2810,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap();
