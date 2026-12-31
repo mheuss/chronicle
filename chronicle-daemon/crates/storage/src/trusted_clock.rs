@@ -388,6 +388,14 @@ mod tests {
     }
 
     #[test]
+    fn a_new_boot_id_takes_the_new_boot_rule_even_with_a_later_monotonic_value() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        let r = reading(NOW + 2 * DAY, 1_000 + HOUR, "b");
+        let a = assess(Some(&prev), &r, None).unwrap();
+        assert_eq!((a.doubt_ms, a.step_ms), (DAY, None));
+    }
+
+    #[test]
     fn new_boot_gap_under_24h_passes() {
         let prev = held(NOW, 1_000, "a", 0, 0);
         let r = reading(NOW + 20 * HOUR, 50, "b");
@@ -569,18 +577,29 @@ mod tests {
     #[test]
     fn a_refresh_on_a_new_boot_returns_nothing() {
         let prev = held(NOW, 1_000, "a", 0, 0);
-        assert_eq!(refresh(&prev, &reading(NOW + HOUR, 50, "b")), None);
+        assert_eq!(
+            refresh(&prev, &reading(NOW + HOUR, 1_000 + HOUR, "b")),
+            None
+        );
     }
 
     #[test]
     fn a_refresh_after_a_failed_read_returns_nothing() {
         let prev = held(NOW, 1_000, "a", 0, 0);
-        let r = ClockReading {
-            wall_ms: NOW + HOUR,
-            mono_ms: None,
-            boot: Some("a".into()),
-        };
-        assert_eq!(refresh(&prev, &r), None);
+        for r in [
+            ClockReading {
+                wall_ms: NOW + HOUR,
+                mono_ms: None,
+                boot: Some("a".into()),
+            },
+            ClockReading {
+                wall_ms: NOW + HOUR,
+                mono_ms: Some(1_000 + HOUR),
+                boot: None,
+            },
+        ] {
+            assert_eq!(refresh(&prev, &r), None, "{r:?}");
+        }
     }
 
     #[test]
