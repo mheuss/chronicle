@@ -57,7 +57,8 @@ pub struct ScreenshotMetadata {
     pub media_offset_ms: Option<i64>,
     /// A temporary HEIF still for OCR. `None` for a still row.
     pub ocr_still_path: Option<String>,
-    /// The mark for a row that is meant to get no OCR.
+    /// True for a row that gets no OCR on purpose. Its insert also sets the
+    /// OCR completion time, so no OCR query or count sees it as waiting.
     pub ocr_skipped: bool,
 }
 

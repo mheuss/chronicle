@@ -66,6 +66,10 @@ updates correctly once the real text arrives.
 | Given up | NULL | NULL | 3 or more |
 | Completed, no text found | Set | NULL | Any |
 | Completed, with text | Set, or NULL on a row from before migration 005 | Set | Any |
+| Skipped on purpose (`ocr_skipped` = 1) | Set at insert | NULL | 0 |
+
+A skipped row is a video picture that gets no OCR. Its app and window title
+stay in `screenshots_fts`, so a search on them finds it.
 
 `pending_ocr` returns the pending rows. The daemon's OCR backfill runs them.
 Only a failed attempt adds to `ocr_attempts`. A job that was dropped or cancelled

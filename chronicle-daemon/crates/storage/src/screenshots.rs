@@ -24,8 +24,10 @@ fn row_to_screenshot(row: &Row<'_>) -> rusqlite::Result<Screenshot> {
 pub(crate) fn insert(conn: &Connection, meta: &ScreenshotMetadata) -> Result<i64> {
     conn.execute(
         "INSERT INTO screenshots (timestamp, display_id, app_name, app_bundle_id, window_title,
-             image_path, ocr_text, phash, resolution, media_offset_ms, ocr_still_path, ocr_skipped)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             image_path, ocr_text, phash, resolution, media_offset_ms, ocr_still_path, ocr_skipped,
+             ocr_completed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+             iif(?12, unixepoch('subsec') * 1000, NULL))",
         params![
             meta.timestamp,
             meta.display_id,

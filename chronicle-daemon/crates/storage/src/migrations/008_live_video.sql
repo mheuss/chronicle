@@ -3,7 +3,7 @@
 --
 -- `media_offset_ms` is NULL for a still row and the picture's place in its
 -- video, in ms, otherwise. `ocr_still_path` names a temporary HEIF still for
--- OCR. `ocr_skipped` is 1 for a row that is meant to get no OCR.
+-- OCR. `ocr_skipped` is 1 for a row that gets no OCR on purpose.
 ALTER TABLE screenshots ADD COLUMN media_offset_ms INTEGER;
 ALTER TABLE screenshots ADD COLUMN ocr_still_path TEXT;
 ALTER TABLE screenshots ADD COLUMN ocr_skipped INTEGER NOT NULL DEFAULT 0
