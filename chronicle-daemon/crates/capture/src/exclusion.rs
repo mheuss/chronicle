@@ -645,9 +645,24 @@ pub struct ExclusionState {
     pub refresh_wanted: Arc<tokio::sync::Notify>,
     /// Notified after each hold event sent.
     pub hold_events_ready: Arc<tokio::sync::Notify>,
+    /// Debug fault hooks: until when the checker reads no windows, and until
+    /// when `target_for` lists no app.
+    #[cfg(debug_assertions)]
+    debug_faults: Mutex<DebugFaults>,
     #[cfg(test)]
     refresh_notified: AtomicU64,
 }
+
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct DebugFaults {
+    checker_parked_until: Option<Instant>,
+    lookup_hidden_until: Option<Instant>,
+}
+
+/// How long a debug fault hook lasts.
+#[cfg(debug_assertions)]
+const DEBUG_FAULT_FOR: Duration = Duration::from_secs(60);
 
 impl ExclusionState {
     pub fn new(sys: Arc<dyn SystemWindows>) -> Self {
@@ -677,6 +692,8 @@ impl ExclusionState {
             new_blocker: AtomicBool::new(false),
             refresh_wanted: Arc::new(tokio::sync::Notify::new()),
             hold_events_ready: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(debug_assertions)]
+            debug_faults: Mutex::new(DebugFaults::default()),
             #[cfg(test)]
             refresh_notified: AtomicU64::new(0),
         }
@@ -1270,6 +1287,41 @@ impl ExclusionState {
         }
     }
 
+    /// Debug fault hook: for a minute the checker reads no windows, so every
+    /// checked frame waits out its budget and drops as `check_slow`.
+    #[cfg(debug_assertions)]
+    pub fn debug_park_checker(&self) {
+        self.debug_faults.lock().unwrap().checker_parked_until =
+            Some(Instant::now() + DEBUG_FAULT_FOR);
+    }
+
+    /// Debug fault hook: for a minute `target_for` lists no app, so the
+    /// filters leave listed apps in and a settled refresh marks a hold for one
+    /// `not_listed`.
+    #[cfg(debug_assertions)]
+    pub fn debug_hide_from_lookup(&self) {
+        self.debug_faults.lock().unwrap().lookup_hidden_until =
+            Some(Instant::now() + DEBUG_FAULT_FOR);
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_checker_parked(&self) -> bool {
+        self.debug_faults
+            .lock()
+            .unwrap()
+            .checker_parked_until
+            .is_some_and(|t| Instant::now() < t)
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_lookup_hidden(&self) -> bool {
+        self.debug_faults
+            .lock()
+            .unwrap()
+            .lookup_hidden_until
+            .is_some_and(|t| Instant::now() < t)
+    }
+
     /// Whether the settings file is flagged unreadable.
     pub fn settings_unreadable(&self) -> bool {
         self.lock().settings_unreadable
@@ -1284,7 +1336,11 @@ impl ExclusionState {
     pub fn target_for(&self, ui_pids: &[i32], app_pids: &[i32]) -> Targets {
         let excluded = self.lock().excluded.clone();
         let mut targets = Targets::default();
-        if !excluded.is_empty() {
+        #[cfg(debug_assertions)]
+        let hidden = self.debug_lookup_hidden();
+        #[cfg(not(debug_assertions))]
+        let hidden = false;
+        if !excluded.is_empty() && !hidden {
             let mut cache = BundleCache::default();
             for (i, pid) in app_pids.iter().enumerate() {
                 if let (Some(id), bundle) = cache.lookup(&*self.sys, *pid)
@@ -1402,6 +1458,12 @@ fn run_checker(state: Weak<ExclusionState>) {
         let Some(state) = state.upgrade() else {
             return;
         };
+        #[cfg(debug_assertions)]
+        if state.debug_checker_parked() {
+            drop(state);
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         {
             let check = state.check_lock();
             if !check.read_due(state.recheck) {
@@ -3711,5 +3773,35 @@ mod tests {
         };
         state.check_frame_at(a, 1, None, at);
         assert_eq!(state.hold().unwrap().since_ms, 1_357);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_park_checker_gives_check_slow() {
+        let (state, sys, _rx) = held_with(Duration::from_secs(60));
+        let a = stream_on(&state, 1, 3);
+        state.debug_park_checker();
+        assert_eq!(
+            state.check_frame(a, 1, host_now()),
+            Verdict::Drop {
+                kind: HoldKind::CheckSlow,
+                bundle_id: None,
+            }
+        );
+        assert_eq!(sys.reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_hide_from_lookup_gives_not_listed() {
+        let (state, _sys, _rx) = held_with(Duration::from_secs(60));
+        state.debug_hide_from_lookup();
+        let t = state.target_for(&[], &[10]);
+        assert!(t.listed.is_empty() && t.set.is_empty());
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        assert_eq!(kind(&state), Some(HoldKind::Launching));
+        state.after_refresh(true);
+        assert_eq!(kind(&state), Some(HoldKind::NotListed));
     }
 }

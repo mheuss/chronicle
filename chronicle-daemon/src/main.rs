@@ -1825,6 +1825,15 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 if fault_hook::take(fault_hook::HANG_ARM) {
                     std::future::pending::<()>().await;
                 }
+                #[cfg(debug_assertions)]
+                if fault_hook::take(fault_hook::HANG_CHECKER) {
+                    exclusion.debug_park_checker();
+                }
+                #[cfg(debug_assertions)]
+                if fault_hook::take(fault_hook::EXCLUSION_UNLISTED) {
+                    exclusion.debug_hide_from_lookup();
+                    supervisor.on_exclusion_list_change(tokio::time::Instant::now());
+                }
                 if !excluded_loaded {
                     excluded_loaded = load_excluded_apps(storage.base_dir(), &exclusion);
                     if excluded_loaded {
