@@ -205,7 +205,8 @@ pub(crate) struct Seed {
     /// It saved its assessment.
     pub wrote: bool,
     /// Its assessment from the newest stamp, under any setting. `None` when the
-    /// clock arithmetic failed and nothing was saved.
+    /// clock read or its arithmetic failed. A seed without a boot or monotonic
+    /// reading never counts as this boot, so later runs would read uptime as doubt.
     pub startup: Option<ClockState>,
 }
 
@@ -215,6 +216,7 @@ pub(crate) struct Seed {
 pub(crate) fn seed_clock_state(conn: &Connection, reading: &ClockReading) -> Result<Seed> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let assessment = trusted_clock::assess(None, reading, newest_stamp(&tx)?);
+    let read_ok = reading.boot.is_some() && reading.mono_ms.is_some();
     let has_period = matches!(
         Retention::from_stored(stored_setting(&tx)?.as_deref()),
         Retention::Days { .. }
@@ -227,7 +229,7 @@ pub(crate) fn seed_clock_state(conn: &Connection, reading: &ClockReading) -> Res
     let Some(corrupt) = corrupt.filter(|_| has_period) else {
         return Ok(Seed {
             wrote: false,
-            startup: assessment.ok().map(|a| a.state),
+            startup: assessment.ok().map(|a| a.state).filter(|_| read_ok),
         });
     };
     let assessment = assessment?;
@@ -239,7 +241,7 @@ pub(crate) fn seed_clock_state(conn: &Connection, reading: &ClockReading) -> Res
     log_assessment(&assessment);
     Ok(Seed {
         wrote: true,
-        startup: Some(assessment.state),
+        startup: read_ok.then_some(assessment.state),
     })
 }
 

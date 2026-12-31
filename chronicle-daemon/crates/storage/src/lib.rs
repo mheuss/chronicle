@@ -3208,6 +3208,105 @@ mod tests {
         );
     }
 
+    /// An orphan an hour old in the screenshots folder.
+    fn hour_old_orphan(storage: &Storage) -> std::path::PathBuf {
+        let shots = storage.base_dir().join("screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let orphan = shots.join("orphan.heif");
+        std::fs::write(&orphan, b"x").unwrap();
+        backdate(&orphan);
+        orphan
+    }
+
+    #[tokio::test]
+    async fn a_seed_from_a_failed_clock_read_is_not_kept() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        seed_config(&storage, "retention_days", "0");
+        let now = wall_now();
+        let start = now - 3 * DAY_MS;
+        shot_at(&storage, start - 1_000);
+        let failed = ClockReading {
+            wall_ms: start,
+            mono_ms: None,
+            boot: None,
+        };
+        storage.seed_clock_state(failed).await.unwrap();
+        shot_at(&storage, now - 1_000);
+        let orphan = hour_old_orphan(&storage);
+
+        storage
+            .sweep_orphans(Arc::new(|| false), at(now, 50 + 3 * DAY_MS, "b"))
+            .await
+            .unwrap();
+
+        assert!(!orphan.exists(), "uptime is not read as doubt");
+    }
+
+    #[tokio::test]
+    async fn the_seed_restores_a_hold_when_the_row_goes_corrupt() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        let not_due = shot_at(&storage, now - 61 * DAY_MS);
+        assert!(storage.seed_clock_state(at(now, 50, "b")).await.unwrap());
+        seed_config(&storage, STATE_KEY, "not json");
+        let fresh = shot_at(&storage, now - 1_000);
+
+        let stats = storage
+            .run_cleanup(at(now + 1_000, 1_050, "b"))
+            .await
+            .unwrap();
+
+        assert_eq!(stats.trusted_now_ms, Some(now + 1_000 - 60 * DAY_MS));
+        assert!(has_screenshot(&storage, not_due));
+        assert!(has_screenshot(&storage, fresh));
+    }
+
+    #[tokio::test]
+    async fn a_keep_forever_sweep_measures_from_the_seed_not_a_frozen_state() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        seed_config(&storage, "retention_days", "0");
+        let now = wall_now();
+        let start = now - 3 * DAY_MS;
+        jumped_from(&storage, start - 10 * DAY_MS);
+        shot_at(&storage, start - 1_000);
+        storage.seed_clock_state(at(start, 50, "b")).await.unwrap();
+        let orphan = hour_old_orphan(&storage);
+
+        storage
+            .sweep_orphans(Arc::new(|| false), at(now, 50 + 3 * DAY_MS, "b"))
+            .await
+            .unwrap();
+
+        assert!(!orphan.exists(), "measured from the seed in this boot");
+    }
+
+    #[tokio::test]
+    async fn the_first_seed_of_a_start_is_the_one_kept() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        seed_config(&storage, "retention_days", "0");
+        let now = wall_now();
+        let not_due = shot_at(&storage, now - 61 * DAY_MS);
+        storage.seed_clock_state(at(now, 50, "b")).await.unwrap();
+        shot_at(&storage, now - 1_000);
+        storage
+            .seed_clock_state(at(now + 1_000, 1_050, "b"))
+            .await
+            .unwrap();
+        seed_config(&storage, "retention_days", "30");
+
+        let stats = storage
+            .run_cleanup(at(now + 1_000, 1_050, "b"))
+            .await
+            .unwrap();
+
+        assert_eq!(stats.trusted_now_ms, Some(now + 1_000 - 60 * DAY_MS));
+        assert!(has_screenshot(&storage, not_due));
+    }
+
     #[tokio::test]
     async fn cleanup_reads_the_clock_under_its_write_lock() {
         let dir = tempdir().unwrap();

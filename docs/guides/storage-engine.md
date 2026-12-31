@@ -512,7 +512,7 @@ Forever and an invalid setting read no clock state and save none.
   once more at an orderly shutdown. It writes only when the clock agrees.
 - The read-log prune and the orphan sweep use the same present. The sweep's
   limit of 20 files still counts by the wall clock. With no retention period,
-  the sweep ignores the saved state.
+  the sweep ignores the saved state and measures from the kept assessment.
 
 Known limits:
 
@@ -521,14 +521,12 @@ Known limits:
 - A clock that stays wrong is accepted after 24 hours.
 - If the `trusted_clock` row is corrupt during a hold, the startup seed
   restores only what it saw. That is a jump it measured at startup, or one
-  since. A
-  hold from an earlier start is lost when rows stamped by the jumped clock
-  already existed at startup.
+  since. A hold from an earlier start is lost when rows stamped by the jumped
+  clock already existed at startup.
 - Say the daemon starts under Keep Forever with the clock ahead and
   captures rows. Then it restarts under Keep Forever with the clock still
-  ahead. The
-  second seed measures from those jumped rows and finds no gap. A period set
-  after that deletes by the wall clock.
+  ahead. The second seed measures from those jumped rows and finds no gap. A
+  period set after that deletes by the wall clock.
 - A Mac used only a few hours a week rarely gets 24 hours of agreement
   between power-offs of over a day. At 3 hours once a week, its doubt grows
   by about 141 hours a week. Data then stays well past its period.

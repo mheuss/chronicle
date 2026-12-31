@@ -195,9 +195,9 @@ async fn prime_storage_status(storage: &Storage) -> ipc_handler::StorageStatusSn
     }
 }
 
-/// Saves cleanup's first clock assessment before capture starts, while the
-/// newest stored stamp still predates this start (ADR-032). On failure the
-/// first cleanup run assesses instead.
+/// Takes cleanup's first clock assessment before capture starts, while the
+/// newest stored stamp still predates this start, and keeps it. Saves it when a
+/// period is set (ADR-032). On failure the first cleanup run assesses instead.
 #[expect(clippy::disallowed_macros, reason = "once per start")]
 async fn seed_clock_state(storage: &Storage) {
     if let Err(e) = storage.seed_clock_state(clock_reading::read()).await {
