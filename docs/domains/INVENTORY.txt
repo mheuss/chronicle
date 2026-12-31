@@ -57,6 +57,7 @@ chronicle-daemon/crates/storage/src/screen_rows.rs
 chronicle-daemon/crates/storage/src/screen_timeline.rs
 chronicle-daemon/crates/storage/src/screenshots.rs
 chronicle-daemon/crates/storage/src/search.rs
+chronicle-daemon/crates/storage/src/trusted_clock.rs
 chronicle-daemon/crates/transcription/src/lib.rs
 chronicle-daemon/crates/transcription/src/test_log.rs
 chronicle-daemon/crates/transcription/src/whisper_log.rs

@@ -37,6 +37,7 @@ pub(crate) mod screen_rows;
 pub mod screen_timeline;
 pub(crate) mod screenshots;
 pub(crate) mod search;
+pub mod trusted_clock;
 
 pub use assist_reader::{
     AssistError, AssistItem, AssistOutput, AssistReader, AssistScope, AssistSearch, AssistSource,
