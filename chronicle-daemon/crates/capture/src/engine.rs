@@ -474,10 +474,7 @@ impl<'a> CaptureEngine<'a> {
             displays: &shareable.displays,
             apps: &apps,
         };
-        let settled = refresh_settled(
-            run_refresh(&self.exclusion, &targets.set, &updater, FILTER_UPDATE_WAIT),
-            &targets,
-        );
+        let settled = settle_refresh(&self.exclusion, &targets, &updater, FILTER_UPDATE_WAIT);
         if settled {
             if self.excluded_pids.as_ref() != Some(&pids) {
                 log::info!(
@@ -649,6 +646,17 @@ pub(crate) fn run_refresh(
 /// so no update covers it. The refresh stays unsettled and runs again.
 fn refresh_settled(book_settled: bool, targets: &crate::exclusion::Targets) -> bool {
     book_settled && !targets.ui_unresolved
+}
+
+/// Runs a refresh's filter updates through `updater` and says whether it
+/// settled.
+pub(crate) fn settle_refresh(
+    state: &Arc<ExclusionState>,
+    targets: &crate::exclusion::Targets,
+    updater: &dyn crate::exclusion::FilterUpdater,
+    wait: Duration,
+) -> bool {
+    refresh_settled(run_refresh(state, &targets.set, updater, wait), targets)
 }
 
 /// Sends a stream's filter update to SCK, built from one refresh's lookup when
@@ -2251,6 +2259,21 @@ mod tests {
         targets.ui_unresolved = true;
         assert!(!refresh_settled(true, &targets));
         assert!(!refresh_settled(false, &targets));
+    }
+
+    #[test]
+    fn settle_refresh_is_unsettled_for_an_unresolved_ui() {
+        let (state, _ids) = book_state(&[&[20]]);
+        let fake = FakeUpdater::new(Reply::Complete);
+        let resolved = crate::exclusion::Targets {
+            set: set(&[20]),
+            ..Default::default()
+        };
+        assert!(settle_refresh(&state, &resolved, &fake, WAIT));
+        // Pid 99 has no identity, so its ChronicleUI entry is unresolved.
+        let unresolved = state.target_for(&[99], &[]);
+        assert!(unresolved.ui_unresolved);
+        assert!(!settle_refresh(&state, &unresolved, &fake, WAIT));
     }
 
     #[test]
