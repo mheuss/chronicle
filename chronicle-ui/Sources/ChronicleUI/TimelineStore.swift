@@ -80,15 +80,17 @@ final class TimelineStore {
     }
 
     /// Asks again for the present's block and each held one that was not over when its
-    /// reply came, if near enough to keep. With none, it asks for the last block loaded
-    /// around, so a request always goes out. A failure keeps the old blocks.
+    /// reply came, if near enough to keep and not a day after `latestMs`. With none, it
+    /// asks for the last block loaded around, or for the present's block when that one is
+    /// a day after `latestMs`, so a request always goes out. A failure keeps the old blocks.
     func refreshLive() async {
         let live = Self.block(nowMs)
         let unfinished = blocks.filter { $0.value.timeline.completeToMs < Self.start($0.key + 1) }.keys
         let nearest = Set(blocks.keys).union([live]).sorted(by: isNearer).prefix(Self.maxBlocks)
-        let wanted = Set(unfinished).union([live]).intersection(nearest)
-        for n in wanted.isEmpty ? [center] : wanted.sorted() {
-            try? await fetch(n, opening: false, anyDay: false)
+        let wanted = Set(unfinished).union([live]).intersection(nearest).filter { isAskable($0, anyDay: false) }
+        let fallback = isAskable(center, anyDay: false) ? center : live
+        for n in wanted.isEmpty ? [fallback] : wanted.sorted() {
+            try? await fetch(n, opening: false, anyDay: n == live)
         }
     }
 

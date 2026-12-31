@@ -314,6 +314,15 @@ struct TimelineStoreTests {
         #expect(source.timelineAsks == [.init(from: Self.base + Self.day, to: Self.base + 2 * Self.day)])
     }
 
+    /// Five held days after `latestMs` leave out the present's day, and none of them can be asked for.
+    @Test func aLiveRefreshAsksEvenWhenEveryHeldDayIsAfterTheLatest() async throws {
+        let store = store(nowMs: Self.base + 5)
+        for day in 1...5 { try await store.load(around: Self.base + Int64(day) * Self.day, opening: false, anyDay: true) }
+        source.timelineAsks = []
+        await store.refreshLive()
+        #expect(source.timelineAsks.map(\.from) == [Self.base])
+    }
+
     /// A nearby load beside a result's load neither drops nor adds an ask.
     @Test func aResultLoadedWithANearbyLoadStillAsksForItsDay() async throws {
         let store = store(nowMs: Self.base + 5)
