@@ -1003,6 +1003,14 @@ mod tests {
             assert_eq!(r.not_ready, NotReady::default());
         }
         assert_eq!(text.items, [], "no text read and no waiting picture");
+        // A read that starts after the row, while it still stands on screen,
+        // reaches the waiting flag of read_text.
+        let later = T0 + SECOND;
+        let standing = s
+            .reader
+            .read_text_at(&read(later, to, later), &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!(standing.not_ready, NotReady::default());
         let hits = crate::search::search(&s.db, "kettle", &SearchFilter::All, 10, 0).unwrap();
         assert_eq!(hits.len(), 1);
     }
