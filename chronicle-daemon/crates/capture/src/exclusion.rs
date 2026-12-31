@@ -2465,6 +2465,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_listed_sck_id_lists_an_app_whose_path_names_other_ids() {
+        let sys = apps_sys();
+        sys.starts.lock().unwrap().insert(40, [5].into());
+        sys.paths.lock().unwrap().insert(40, "/usr/bin/say".into());
+        let state = ExclusionState::new(Arc::new(sys));
+        state.set_excluded(["com.foo".to_string()]);
+        // Pid 12's path names only com.bar. Pid 40 runs from no bundle.
+        let t = state.target_for(&[], &[(12, "com.foo"), (40, "com.foo")]);
+        assert_eq!(t.listed, vec![0, 1]);
+        assert_eq!(t.set, BTreeSet::from([ident(12), ident(40)]));
+    }
+
+    #[test]
+    fn chronicle_ui_inside_a_listed_bundle_is_not_listed() {
+        let sys = apps_sys();
+        sys.starts.lock().unwrap().insert(41, [5].into());
+        sys.paths.lock().unwrap().insert(
+            41,
+            "/Applications/Outer.app/Contents/Apps/Chronicle.app/Contents/MacOS/ChronicleUI".into(),
+        );
+        for (app, id) in [
+            ("/Applications/Outer.app", "com.outer"),
+            (
+                "/Applications/Outer.app/Contents/Apps/Chronicle.app",
+                crate::engine::UI_BUNDLE_ID,
+            ),
+        ] {
+            sys.bundles
+                .lock()
+                .unwrap()
+                .insert(app.into(), [Some(id.to_string())].into());
+        }
+        let state = ExclusionState::new(Arc::new(sys));
+        state.set_excluded(["com.outer".to_string()]);
+        let t = state.target_for(&[], &[(41, crate::engine::UI_BUNDLE_ID)]);
+        assert!(t.listed.is_empty() && t.set.is_empty());
+    }
+
+    #[test]
     fn a_listed_path_with_a_ui_sck_id_is_still_listed() {
         let state = failing_state(&["com.foo"]);
         let t = state.target_for(&[], &[(10, crate::engine::UI_BUNDLE_ID)]);
