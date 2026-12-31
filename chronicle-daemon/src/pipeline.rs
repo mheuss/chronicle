@@ -306,11 +306,12 @@ impl Default for OcrLogs {
 
 /// Turn one OCR result into a change to the row at `row_id`. An attempt is
 /// counted after it fails, so a job that shutdown cancels costs none.
+/// `ocr_path` is the file OCR read: the row's temporary still, or its image.
 pub(crate) async fn record_ocr(
     storage: &Storage,
     logs: &OcrLogs,
     row_id: i64,
-    image_path: &Path,
+    ocr_path: &Path,
     result: Result<Reply, OcrFailure>,
 ) -> OcrOutcome {
     let media = storage.media_manager();
@@ -322,14 +323,17 @@ pub(crate) async fn record_ocr(
     };
     let (written, outcome) = match result {
         Ok(Reply::Text(text)) => (
-            storage.complete_ocr(row_id, image_path, text).await,
+            storage
+                .complete_ocr(row_id, ocr_path, text)
+                .await
+                .map(|w| w.changed()),
             OcrOutcome::Completed,
         ),
         Err(e @ OcrFailure::Launch(_)) => {
             failed(&e);
             return OcrOutcome::Stop;
         }
-        _ if !media.is_screenshot_path(image_path) => {
+        _ if !media.is_screenshot_path(ocr_path) => {
             log::debug!("screenshot {row_id} is outside the screenshots folder");
             return OcrOutcome::Skipped;
         }
@@ -340,7 +344,10 @@ pub(crate) async fn record_ocr(
             }
             log::debug!("screenshot {row_id} has no image file; giving up on its text");
             (
-                storage.give_up_ocr(row_id, image_path).await,
+                storage
+                    .give_up_ocr(row_id, ocr_path)
+                    .await
+                    .map(|w| w.changed()),
                 OcrOutcome::GaveUp,
             )
         }
@@ -352,7 +359,10 @@ pub(crate) async fn record_ocr(
             };
             failed(&why);
             (
-                storage.record_failed_ocr(row_id, image_path).await,
+                storage
+                    .record_failed_ocr(row_id, ocr_path)
+                    .await
+                    .map(|f| f.changed()),
                 OcrOutcome::Failed,
             )
         }

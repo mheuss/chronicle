@@ -77,7 +77,7 @@ async fn full_workflow() {
         )
         .await
         .unwrap();
-    assert!(stored);
+    assert!(stored.changed());
 
     // 5. Insert audio segment metadata with transcript
     let audio_id = storage
@@ -122,7 +122,7 @@ async fn full_workflow() {
         )
         .await
         .unwrap();
-    assert!(!stored);
+    assert!(!stored.changed());
 
     // 9. Verify the first text is still the one search finds
     for (word, hits) in [("pipeline", 1), ("grafana", 0)] {

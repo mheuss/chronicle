@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::error::Result;
-use crate::models::{PendingOcr, Screenshot, ScreenshotMetadata};
+use crate::models::{FailedOcr, OcrWrite, PendingOcr, Screenshot, ScreenshotMetadata};
 
 fn row_to_screenshot(row: &Row<'_>) -> rusqlite::Result<Screenshot> {
     Ok(Screenshot {
@@ -88,51 +88,101 @@ pub(crate) fn get_timeline(
     Ok(results)
 }
 
-/// Text applies only to a row without text, and an empty result only to a row
-/// that has not completed. False when nothing changed.
+/// Reads the temporary still and attempt count of the row at `id` that reads
+/// `ocr_path`. `condition` has to hold for the row. Runs inside the caller's
+/// write transaction. `None` when no row matches. `?3` in `condition` is
+/// `extra`.
+fn still_of_matching(
+    tx: &Transaction<'_>,
+    id: i64,
+    ocr_path: &Path,
+    condition: &str,
+    extra: &dyn rusqlite::ToSql,
+) -> Result<Option<(Option<String>, u32)>> {
+    Ok(tx
+        .query_row(
+            &format!(
+                "SELECT ocr_still_path, ocr_attempts FROM screenshots
+                 WHERE id = ?1 AND COALESCE(ocr_still_path, image_path) = ?2 AND {condition}"
+            ),
+            params![id, ocr_path.to_string_lossy(), extra],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Text applies only to a row without text. An empty result applies only to a
+/// row that has not completed. `ocr_path` is the file OCR read.
 pub(crate) fn complete_ocr(
     conn: &Connection,
     id: i64,
-    image_path: &Path,
+    ocr_path: &Path,
     text: &str,
-) -> Result<bool> {
+) -> Result<OcrWrite> {
     let text = Some(text).filter(|t| !t.trim().is_empty());
-    let changed = conn.execute(
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let condition = "ocr_text IS NULL AND (?3 IS NOT NULL OR ocr_completed_at IS NULL)";
+    let Some((still, _)) = still_of_matching(&tx, id, ocr_path, condition, &text)? else {
+        return Ok(OcrWrite::Unchanged);
+    };
+    tx.execute(
         "UPDATE screenshots
-         SET ocr_text = ?1, ocr_completed_at = unixepoch('subsec') * 1000
-         WHERE id = ?2 AND image_path = ?3 AND ocr_text IS NULL
-           AND (?1 IS NOT NULL OR ocr_completed_at IS NULL)",
-        params![text, id, image_path.to_string_lossy()],
+         SET ocr_text = ?2, ocr_completed_at = unixepoch('subsec') * 1000, ocr_still_path = NULL
+         WHERE id = ?1",
+        params![id, text],
     )?;
-    Ok(changed > 0)
+    tx.commit()?;
+    Ok(OcrWrite::Changed {
+        cleared_still: still.map(PathBuf::from),
+    })
 }
 
 /// Failed OCR attempts after which a screenshot is given up.
 pub const MAX_OCR_ATTEMPTS: u32 = 3;
 
 /// `?1` is the attempt count, `?2` the id to stay below.
-const PENDING_QUERY: &str = "SELECT id, image_path FROM screenshots
+const PENDING_QUERY: &str = "SELECT id, COALESCE(ocr_still_path, image_path) FROM screenshots
      WHERE ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts = ?1 AND id < ?2
      ORDER BY id DESC LIMIT ?3";
 
-/// False when nothing changed.
-pub(crate) fn record_failed_ocr(conn: &Connection, id: i64, image_path: &Path) -> Result<bool> {
-    let changed = conn.execute(
-        "UPDATE screenshots SET ocr_attempts = ocr_attempts + 1
-         WHERE id = ?1 AND image_path = ?2 AND ocr_completed_at IS NULL AND ocr_text IS NULL",
-        params![id, image_path.to_string_lossy()],
+const WAITING: &str = "ocr_completed_at IS NULL AND ocr_text IS NULL AND ?3 IS NULL";
+
+pub(crate) fn record_failed_ocr(conn: &Connection, id: i64, ocr_path: &Path) -> Result<FailedOcr> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let Some((still, attempts)) = still_of_matching(&tx, id, ocr_path, WAITING, &None::<i64>)?
+    else {
+        return Ok(FailedOcr::Unchanged);
+    };
+    let gave_up = attempts + 1 >= MAX_OCR_ATTEMPTS;
+    tx.execute(
+        "UPDATE screenshots SET ocr_attempts = ocr_attempts + 1,
+             ocr_still_path = iif(?2, NULL, ocr_still_path)
+         WHERE id = ?1",
+        params![id, gave_up],
     )?;
-    Ok(changed > 0)
+    tx.commit()?;
+    Ok(if gave_up {
+        FailedOcr::GaveUp {
+            cleared_still: still.map(PathBuf::from),
+        }
+    } else {
+        FailedOcr::Counted
+    })
 }
 
-/// False when nothing changed.
-pub(crate) fn give_up_ocr(conn: &Connection, id: i64, image_path: &Path) -> Result<bool> {
-    let changed = conn.execute(
-        "UPDATE screenshots SET ocr_attempts = ?3
-         WHERE id = ?1 AND image_path = ?2 AND ocr_completed_at IS NULL AND ocr_text IS NULL",
-        params![id, image_path.to_string_lossy(), MAX_OCR_ATTEMPTS],
+pub(crate) fn give_up_ocr(conn: &Connection, id: i64, ocr_path: &Path) -> Result<OcrWrite> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let Some((still, _)) = still_of_matching(&tx, id, ocr_path, WAITING, &None::<i64>)? else {
+        return Ok(OcrWrite::Unchanged);
+    };
+    tx.execute(
+        "UPDATE screenshots SET ocr_attempts = ?2, ocr_still_path = NULL WHERE id = ?1",
+        params![id, MAX_OCR_ATTEMPTS],
     )?;
-    Ok(changed > 0)
+    tx.commit()?;
+    Ok(OcrWrite::Changed {
+        cleared_still: still.map(PathBuf::from),
+    })
 }
 
 pub(crate) fn pending_ocr(
@@ -145,7 +195,7 @@ pub(crate) fn pending_ocr(
     let rows = stmt.query_map(params![attempts, below_id, limit], |row| {
         Ok(PendingOcr {
             id: row.get(0)?,
-            image_path: PathBuf::from(row.get::<_, String>(1)?),
+            ocr_path: PathBuf::from(row.get::<_, String>(1)?),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -154,14 +204,14 @@ pub(crate) fn pending_ocr(
 pub(crate) fn needs_ocr(
     conn: &Connection,
     id: i64,
-    image_path: &Path,
+    ocr_path: &Path,
     attempts: u32,
 ) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM screenshots
-         WHERE id = ?1 AND image_path = ?2 AND ocr_completed_at IS NULL
-           AND ocr_text IS NULL AND ocr_attempts = ?3)",
-        params![id, image_path.to_string_lossy(), attempts],
+         WHERE id = ?1 AND COALESCE(ocr_still_path, image_path) = ?2
+           AND ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts = ?3)",
+        params![id, ocr_path.to_string_lossy(), attempts],
         |row| row.get(0),
     )?)
 }
@@ -362,7 +412,11 @@ mod tests {
         assert_eq!(matches(&conn, "dashboard"), 0);
 
         let before = now_ms();
-        assert!(complete_ocr(&conn, id, path, "Dashboard settings").unwrap());
+        assert!(
+            complete_ocr(&conn, id, path, "Dashboard settings")
+                .unwrap()
+                .changed()
+        );
         let after = now_ms();
 
         assert_eq!(
@@ -382,7 +436,11 @@ mod tests {
         let conn = setup_db();
         for (path, text) in [("/a.heif", ""), ("/b.heif", " \n\t")] {
             let id = insert_textless(&conn, path);
-            assert!(complete_ocr(&conn, id, Path::new(path), text).unwrap());
+            assert!(
+                complete_ocr(&conn, id, Path::new(path), text)
+                    .unwrap()
+                    .changed()
+            );
             assert_eq!(ocr_state(&conn, id), (true, None, 0), "{text:?}");
         }
     }
@@ -392,13 +450,13 @@ mod tests {
         let conn = setup_db();
         let path = Path::new("/a.heif");
         let id = insert_textless(&conn, "/a.heif");
-        assert!(complete_ocr(&conn, id, path, "").unwrap());
-        assert!(!complete_ocr(&conn, id, path, "").unwrap());
+        assert!(complete_ocr(&conn, id, path, "").unwrap().changed());
+        assert!(!complete_ocr(&conn, id, path, "").unwrap().changed());
         assert_eq!(matches(&conn, "google"), 1, "the window title stays");
         assert_index_matches_table(&conn);
-        assert!(complete_ocr(&conn, id, path, "first").unwrap());
-        assert!(!complete_ocr(&conn, id, path, "second").unwrap());
-        assert!(!complete_ocr(&conn, id, path, "").unwrap());
+        assert!(complete_ocr(&conn, id, path, "first").unwrap().changed());
+        assert!(!complete_ocr(&conn, id, path, "second").unwrap().changed());
+        assert!(!complete_ocr(&conn, id, path, "").unwrap().changed());
         assert_eq!(ocr_state(&conn, id), (true, Some("first".into()), 0));
         assert_eq!(matches(&conn, "first"), 1);
         assert_index_matches_table(&conn);
@@ -410,7 +468,11 @@ mod tests {
         let meta = sample_meta();
         let id = insert(&conn, &meta).unwrap();
         for text in ["new", ""] {
-            assert!(!complete_ocr(&conn, id, Path::new(&meta.image_path), text).unwrap());
+            assert!(
+                !complete_ocr(&conn, id, Path::new(&meta.image_path), text)
+                    .unwrap()
+                    .changed()
+            );
         }
         assert_eq!(ocr_state(&conn, id), (false, meta.ocr_text, 0));
     }
@@ -420,9 +482,9 @@ mod tests {
         let conn = setup_db();
         let old = Path::new("/old.heif");
         let id = insert_textless(&conn, "/old.heif");
-        assert!(!complete_ocr(&conn, id + 1, old, "text").unwrap());
+        assert!(!complete_ocr(&conn, id + 1, old, "text").unwrap().changed());
         replace_row(&conn, id, "/new.heif");
-        assert!(!complete_ocr(&conn, id, old, "text").unwrap());
+        assert!(!complete_ocr(&conn, id, old, "text").unwrap().changed());
         assert_eq!(ocr_state(&conn, id), (false, None, 0));
     }
 
@@ -438,6 +500,134 @@ mod tests {
         }
     }
 
+    /// A video row whose temporary still is `still`.
+    fn insert_video_row(conn: &Connection, still: &str) -> i64 {
+        let meta = ScreenshotMetadata {
+            image_path: "/v.mov".into(),
+            ocr_text: None,
+            media_offset_ms: Some(0),
+            ocr_still_path: Some(still.into()),
+            ..sample_meta()
+        };
+        insert(conn, &meta).unwrap()
+    }
+
+    fn still_of(conn: &Connection, id: i64) -> Option<String> {
+        conn.query_row(
+            "SELECT ocr_still_path FROM screenshots WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ocr_reads_a_video_row_through_its_still() {
+        let conn = setup_db();
+        let still = Path::new("/s.heif");
+        let id = insert_video_row(&conn, "/s.heif");
+        let page = pending_ocr(&conn, 0, i64::MAX, 10).unwrap();
+        assert_eq!(
+            page,
+            [PendingOcr {
+                id,
+                ocr_path: still.into(),
+            }]
+        );
+        assert!(needs_ocr(&conn, id, still, 0).unwrap());
+        assert!(!needs_ocr(&conn, id, Path::new("/v.mov"), 0).unwrap());
+        assert_eq!(
+            complete_ocr(&conn, id, Path::new("/v.mov"), "x").unwrap(),
+            OcrWrite::Unchanged
+        );
+
+        assert_eq!(
+            complete_ocr(&conn, id, still, "kettle").unwrap(),
+            OcrWrite::Changed {
+                cleared_still: Some(still.into())
+            }
+        );
+        assert_eq!(still_of(&conn, id), None);
+        assert_eq!(ocr_state(&conn, id), (true, Some("kettle".into()), 0));
+        assert_eq!(matches(&conn, "kettle"), 1);
+    }
+
+    #[test]
+    fn giving_up_on_a_video_row_clears_its_still() {
+        let conn = setup_db();
+        let still = Path::new("/s.heif");
+        let id = insert_video_row(&conn, "/s.heif");
+        assert_eq!(
+            give_up_ocr(&conn, id, still).unwrap(),
+            OcrWrite::Changed {
+                cleared_still: Some(still.into())
+            }
+        );
+        assert_eq!(still_of(&conn, id), None);
+        assert_eq!(ocr_state(&conn, id), (false, None, 3));
+    }
+
+    #[test]
+    fn the_last_failed_attempt_clears_the_still_and_returns_it() {
+        let conn = setup_db();
+        let still = Path::new("/s.heif");
+        let id = insert_video_row(&conn, "/s.heif");
+        for _ in 1..MAX_OCR_ATTEMPTS {
+            assert_eq!(
+                record_failed_ocr(&conn, id, still).unwrap(),
+                FailedOcr::Counted
+            );
+            assert_eq!(still_of(&conn, id).as_deref(), Some("/s.heif"));
+        }
+        assert_eq!(
+            record_failed_ocr(&conn, id, still).unwrap(),
+            FailedOcr::GaveUp {
+                cleared_still: Some(still.into())
+            }
+        );
+        assert_eq!(still_of(&conn, id), None);
+        assert_eq!(ocr_state(&conn, id), (false, None, 3));
+    }
+
+    /// Design section 1.3: a completed or given-up video row has no temporary
+    /// still and no skip mark. It never comes back as pending.
+    #[test]
+    fn pending_ocr_never_returns_a_completed_or_given_up_video_row() {
+        let conn = setup_db();
+        let done = insert_video_row(&conn, "/done.heif");
+        complete_ocr(&conn, done, Path::new("/done.heif"), "").unwrap();
+        let gone = insert_video_row(&conn, "/gone.heif");
+        give_up_ocr(&conn, gone, Path::new("/gone.heif")).unwrap();
+        for id in [done, gone] {
+            assert_eq!(still_of(&conn, id), None);
+            assert_not_pending(&conn, id, Path::new("/v.mov"));
+        }
+    }
+
+    #[test]
+    fn writes_on_a_still_row_clear_no_still() {
+        let conn = setup_db();
+        let path = Path::new("/a.heif");
+        let id = insert_textless(&conn, "/a.heif");
+        assert_eq!(
+            complete_ocr(&conn, id, path, "t").unwrap(),
+            OcrWrite::Changed {
+                cleared_still: None
+            }
+        );
+        let other = insert_textless(&conn, "/b.heif");
+        let path = Path::new("/b.heif");
+        for _ in 1..MAX_OCR_ATTEMPTS {
+            record_failed_ocr(&conn, other, path).unwrap();
+        }
+        assert_eq!(
+            record_failed_ocr(&conn, other, path).unwrap(),
+            FailedOcr::GaveUp {
+                cleared_still: None
+            }
+        );
+    }
+
     #[test]
     fn three_failed_attempts_give_a_row_up() {
         let conn = setup_db();
@@ -446,12 +636,12 @@ mod tests {
         for attempts in 0..MAX_OCR_ATTEMPTS {
             assert_eq!(pending_ids(&conn, attempts), [id]);
             assert!(needs_ocr(&conn, id, path, attempts).unwrap());
-            assert!(record_failed_ocr(&conn, id, path).unwrap());
+            assert!(record_failed_ocr(&conn, id, path).unwrap().changed());
         }
         assert_not_pending(&conn, id, path);
         assert_eq!(ocr_state(&conn, id), (false, None, 3));
 
-        assert!(complete_ocr(&conn, id, path, "late").unwrap());
+        assert!(complete_ocr(&conn, id, path, "late").unwrap().changed());
         assert_eq!(ocr_state(&conn, id), (true, Some("late".into()), 3));
     }
 
@@ -460,7 +650,7 @@ mod tests {
         let conn = setup_db();
         let path = Path::new("/a.heif");
         let id = insert_textless(&conn, "/a.heif");
-        assert!(give_up_ocr(&conn, id, path).unwrap());
+        assert!(give_up_ocr(&conn, id, path).unwrap().changed());
         assert_not_pending(&conn, id, path);
         assert_eq!(ocr_state(&conn, id), (false, None, 3));
     }
@@ -480,8 +670,12 @@ mod tests {
             (old, "/data/screenshots/shot.heif"),
         ] {
             let before = ocr_state(&conn, id);
-            assert!(!record_failed_ocr(&conn, id, Path::new(path)).unwrap());
-            assert!(!give_up_ocr(&conn, id, Path::new(path)).unwrap());
+            assert!(
+                !record_failed_ocr(&conn, id, Path::new(path))
+                    .unwrap()
+                    .changed()
+            );
+            assert!(!give_up_ocr(&conn, id, Path::new(path)).unwrap().changed());
             assert_not_pending(&conn, id, Path::new(path));
             assert_eq!(ocr_state(&conn, id), before, "{path}");
         }
@@ -493,12 +687,12 @@ mod tests {
         let conn = setup_db();
         let old = Path::new("/old.heif");
         let id = insert_textless(&conn, "/old.heif");
-        assert!(!record_failed_ocr(&conn, id + 1, old).unwrap());
-        assert!(!give_up_ocr(&conn, id + 1, old).unwrap());
+        assert!(!record_failed_ocr(&conn, id + 1, old).unwrap().changed());
+        assert!(!give_up_ocr(&conn, id + 1, old).unwrap().changed());
         assert!(!needs_ocr(&conn, id + 1, old, 0).unwrap());
         replace_row(&conn, id, "/new.heif");
-        assert!(!record_failed_ocr(&conn, id, old).unwrap());
-        assert!(!give_up_ocr(&conn, id, old).unwrap());
+        assert!(!record_failed_ocr(&conn, id, old).unwrap().changed());
+        assert!(!give_up_ocr(&conn, id, old).unwrap().changed());
         assert!(!needs_ocr(&conn, id, old, 0).unwrap());
         assert_eq!(ocr_state(&conn, id), (false, None, 0));
         assert!(needs_ocr(&conn, id, Path::new("/new.heif"), 0).unwrap());
@@ -522,7 +716,7 @@ mod tests {
             page,
             [PendingOcr {
                 id: ids[2],
-                image_path: "/2.heif".into(),
+                ocr_path: "/2.heif".into(),
             }]
         );
     }

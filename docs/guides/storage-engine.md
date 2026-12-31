@@ -43,8 +43,12 @@ writes.
 Screenshots are often inserted before OCR finishes. Audio segments are inserted
 before transcription completes. The crate handles this with update methods:
 
-1. `complete_ocr(id, image_path, text)` stores the text and the completion time
-   on the `screenshots` table.
+1. `complete_ocr(id, ocr_path, text)` stores the text and the completion time
+   on the `screenshots` table. `ocr_path` is the file OCR read. That is
+   `COALESCE(ocr_still_path, image_path)`, which `pending_ocr` returns too. The
+   same write clears `ocr_still_path` and returns the still it cleared.
+   `give_up_ocr` and the last failed attempt in `record_failed_ocr` clear it
+   the same way.
 2. The `screenshots_au` trigger fires, deletes the old FTS entry, and inserts
    the new one.
 3. The same pattern applies for

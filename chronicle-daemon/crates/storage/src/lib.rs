@@ -51,9 +51,9 @@ pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
 pub use models::{
     APP_GROUP_ID, AudioSegment, AudioSegmentMetadata, CleanupOutcome, CleanupStats, DataRootError,
-    PendingAudio, PendingOcr, PendingTranscription, RetentionChange, Screenshot,
-    ScreenshotMetadata, SearchFilter, SearchResult, SearchSource, StorageConfig, StorageStatus,
-    data_root,
+    FailedOcr, OcrWrite, PendingAudio, PendingOcr, PendingTranscription, RetentionChange,
+    Screenshot, ScreenshotMetadata, SearchFilter, SearchResult, SearchSource, StorageConfig,
+    StorageStatus, data_root,
 };
 pub use playback_cache::{PreparedPlayback, PreparedRange, RangeFile};
 /// Largest accepted `retention_days`. Exposed so a caller can validate or
@@ -273,40 +273,39 @@ impl Storage {
         .await?
     }
 
-    /// Record that OCR finished for the row at `id` holding `image_path`.
-    /// Blank text means OCR found none. Returns false when nothing changed: the
-    /// row is gone, holds another image, or already has a result that stays.
-    pub async fn complete_ocr(&self, id: i64, image_path: &Path, text: String) -> Result<bool> {
+    /// Record that OCR finished for the row at `id` that reads `ocr_path`.
+    /// Blank text means OCR found none. [`OcrWrite::Unchanged`] when the row is
+    /// gone, reads another file, or already has a result that stays.
+    pub async fn complete_ocr(&self, id: i64, ocr_path: &Path, text: String) -> Result<OcrWrite> {
         let pool = self.pool.clone();
-        let image_path = image_path.to_path_buf();
+        let ocr_path = ocr_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            screenshots::complete_ocr(&conn, id, &image_path, &text)
+            screenshots::complete_ocr(&conn, id, &ocr_path, &text)
         })
         .await?
     }
 
-    /// Count one failed OCR attempt against the row at `id` holding
-    /// `image_path`. Returns false when nothing changed: the row is gone, holds
-    /// another image, or already has a result.
-    pub async fn record_failed_ocr(&self, id: i64, image_path: &Path) -> Result<bool> {
+    /// Count one failed OCR attempt against the row at `id` that reads
+    /// `ocr_path`. The last attempt gives the row up and clears its still.
+    pub async fn record_failed_ocr(&self, id: i64, ocr_path: &Path) -> Result<FailedOcr> {
         let pool = self.pool.clone();
-        let image_path = image_path.to_path_buf();
+        let ocr_path = ocr_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            screenshots::record_failed_ocr(&conn, id, &image_path)
+            screenshots::record_failed_ocr(&conn, id, &ocr_path)
         })
         .await?
     }
 
-    /// Stop trying OCR on the row at `id` holding `image_path`. Returns false
-    /// in the same cases as [`Storage::record_failed_ocr`].
-    pub async fn give_up_ocr(&self, id: i64, image_path: &Path) -> Result<bool> {
+    /// Stop trying OCR on the row at `id` that reads `ocr_path`, and clear its
+    /// still. Unchanged in the same cases as [`Storage::record_failed_ocr`].
+    pub async fn give_up_ocr(&self, id: i64, ocr_path: &Path) -> Result<OcrWrite> {
         let pool = self.pool.clone();
-        let image_path = image_path.to_path_buf();
+        let ocr_path = ocr_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            screenshots::give_up_ocr(&conn, id, &image_path)
+            screenshots::give_up_ocr(&conn, id, &ocr_path)
         })
         .await?
     }
@@ -329,13 +328,13 @@ impl Storage {
     }
 
     /// Whether `pending_ocr` would still return the row at `id` for `attempts`,
-    /// with the same `image_path`.
-    pub async fn needs_ocr(&self, id: i64, image_path: &Path, attempts: u32) -> Result<bool> {
+    /// with the same `ocr_path`.
+    pub async fn needs_ocr(&self, id: i64, ocr_path: &Path, attempts: u32) -> Result<bool> {
         let pool = self.pool.clone();
-        let image_path = image_path.to_path_buf();
+        let ocr_path = ocr_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            screenshots::needs_ocr(&conn, id, &image_path, attempts)
+            screenshots::needs_ocr(&conn, id, &ocr_path, attempts)
         })
         .await?
     }

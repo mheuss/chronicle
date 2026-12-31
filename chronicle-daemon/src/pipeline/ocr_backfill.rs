@@ -258,7 +258,7 @@ impl OcrBackfill {
         if !self
             .storage
             .media_manager()
-            .is_screenshot_path(&row.image_path)
+            .is_screenshot_path(&row.ocr_path)
         {
             return Some(OcrOutcome::Skipped);
         }
@@ -276,7 +276,7 @@ impl OcrBackfill {
             }
             match self
                 .storage
-                .needs_ocr(row.id, &row.image_path, attempts)
+                .needs_ocr(row.id, &row.ocr_path, attempts)
                 .await
             {
                 Ok(true) => {}
@@ -306,8 +306,8 @@ impl OcrBackfill {
             }
             return Some(OcrOutcome::Stop);
         }
-        let result = self.ocr.extract(&row.image_path).await;
-        Some(record_ocr(&self.storage, &self.logs, row.id, &row.image_path, result).await)
+        let result = self.ocr.extract(&row.ocr_path).await;
+        Some(record_ocr(&self.storage, &self.logs, row.id, &row.ocr_path, result).await)
     }
 }
 
