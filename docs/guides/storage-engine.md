@@ -494,7 +494,9 @@ clock state and save none.
   past 24 hours. With no saved state, or a corrupt one, the gap is measured
   from the newest screenshot, audio segment or capture span.
 - The run deletes by the wall clock minus the doubt. Once the clock has
-  agreed with the monotonic clock for 24 hours, the doubt is dropped.
+  agreed with the monotonic clock for 24 hours, the doubt is dropped. Those
+  hours count only between cleanup runs within one boot, so a Mac that reboots
+  often takes longer to get there.
 - The daemon refreshes the checkpoint every hour of running time, and tries
   once more at an orderly shutdown. It writes only when the clock agrees.
 - The read-log prune and the orphan sweep use the same present. The sweep's
@@ -512,11 +514,15 @@ Known limits:
   every hour and a run every 6 hours, that is at most about 7 minutes a day.
   Each extra refresh or run adds its own allowance.
 
-These make a reboot gap read long, which can only start a hold:
+The hourly refresh counts running time, so the checkpoint can be more than
+an hour old. Three things cause this:
 
-- The hourly refresh counts running time, so the checkpoint can be older than
-  an hour. Sleep does this, and so does a refused refresh. So does a new boot
-  before its first cleanup run.
+- Sleep during that hour.
+- A refused refresh.
+- A new boot that hasn't had its first cleanup run yet.
+
+A later reboot gap then reads long. That can only start or extend a hold, so
+cleanup deletes less.
 
 ### Changing the period (`Storage::set_retention`)
 
@@ -584,8 +590,8 @@ The exceptions are settings where cleanup never re-selects the row:
   production.
 - **Raising `retention_days` after a row is stranded.** This is the one you are
   most likely to hit. The cutoff is the trusted present minus
-  `retention_days * 86_400 * 1000`. So a larger window moves it *earlier*: a row stranded at 31 days old under a 30-day
-  policy is newer than a 365-day cutoff, and is not re-selected until it is 365
+  `retention_days * 86_400 * 1000`. So a larger window moves it *earlier*:
+  a row stranded at 31 days old under a 30-day policy is newer than a 365-day cutoff, and is not re-selected until it is 365
   days old.
 
 This is why CHR-34 ships a counter rather than a repair. On the one database
