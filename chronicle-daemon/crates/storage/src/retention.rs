@@ -130,15 +130,20 @@ fn newest_stamp(conn: &Connection) -> Result<Option<i64>> {
 }
 
 /// The trusted present for `reading`, saving and logging nothing. Without a retention period
-/// it ignores the saved state, which would otherwise hold back newer orphans.
-pub(crate) fn assess_read_only(conn: &Connection, reading: &ClockReading) -> Result<Assessment> {
+/// it ignores the saved state, which would otherwise hold back newer orphans. With no usable
+/// saved state it measures from `startup`, the seed's assessment.
+pub(crate) fn assess_read_only(
+    conn: &Connection,
+    reading: &ClockReading,
+    startup: Option<&ClockState>,
+) -> Result<Assessment> {
     let has_period = matches!(
         Retention::from_stored(stored_setting(conn)?.as_deref()),
         Retention::Days { .. }
     );
     let prev = match stored_clock_state(conn)? {
         Stored::Valid(state) if has_period => Some(state),
-        Stored::Valid(_) | Stored::Missing | Stored::Corrupt => None,
+        Stored::Valid(_) | Stored::Missing | Stored::Corrupt => startup.cloned(),
     };
     assess_from(conn, prev, reading)
 }
@@ -166,8 +171,12 @@ pub(crate) enum RunStart {
 
 /// One write lock covers the clock reading, the setting read, the assessment
 /// and the save. It commits before the first batch, so no delete can happen
-/// without the hold saved.
-pub(crate) fn begin_run(conn: &Connection, reading: impl ReadClock) -> Result<RunStart> {
+/// without the hold saved. With no usable saved state it measures from `startup`.
+pub(crate) fn begin_run(
+    conn: &Connection,
+    reading: impl ReadClock,
+    startup: Option<&ClockState>,
+) -> Result<RunStart> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let reading = &reading.read_clock();
     let setting = Retention::from_stored(stored_setting(&tx)?.as_deref());
@@ -178,7 +187,7 @@ pub(crate) fn begin_run(conn: &Connection, reading: impl ReadClock) -> Result<Ru
     let corrupt = matches!(stored, Stored::Corrupt);
     let prev = match stored {
         Stored::Valid(state) => Some(state),
-        Stored::Missing | Stored::Corrupt => None,
+        Stored::Missing | Stored::Corrupt => startup.cloned(),
     };
     let assessment = assess_from(&tx, prev, reading)?;
     crate::write_config(&tx, trusted_clock::STATE_KEY, &assessment.state.to_json()?)?;
@@ -191,30 +200,47 @@ pub(crate) fn begin_run(conn: &Connection, reading: impl ReadClock) -> Result<Ru
     Ok(RunStart::Ready(assessment))
 }
 
-/// Saves a first assessment when a period is set and the saved state is missing
-/// or corrupt. Run before capture starts, while the newest stamp predates this start.
-pub(crate) fn seed_clock_state(conn: &Connection, reading: &ClockReading) -> Result<bool> {
+/// What the startup seed did.
+pub(crate) struct Seed {
+    /// It saved its assessment.
+    pub wrote: bool,
+    /// Its assessment from the newest stamp, under any setting. `None` when the
+    /// clock arithmetic failed and nothing was saved.
+    pub startup: Option<ClockState>,
+}
+
+/// Assesses from the newest stamp under any setting, and saves that when a
+/// period is set and the saved state is missing or corrupt. Run before capture
+/// starts, while the newest stamp predates this start.
+pub(crate) fn seed_clock_state(conn: &Connection, reading: &ClockReading) -> Result<Seed> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if !matches!(
+    let assessment = trusted_clock::assess(None, reading, newest_stamp(&tx)?);
+    let has_period = matches!(
         Retention::from_stored(stored_setting(&tx)?.as_deref()),
         Retention::Days { .. }
-    ) {
-        return Ok(false);
-    }
-    let stored = stored_clock_state(&tx)?;
-    let corrupt = match stored {
-        Stored::Valid(_) => return Ok(false),
-        Stored::Missing => false,
-        Stored::Corrupt => true,
+    );
+    let corrupt = match stored_clock_state(&tx)? {
+        Stored::Valid(_) => None,
+        Stored::Missing => Some(false),
+        Stored::Corrupt => Some(true),
     };
-    let assessment = assess_from(&tx, None, reading)?;
+    let Some(corrupt) = corrupt.filter(|_| has_period) else {
+        return Ok(Seed {
+            wrote: false,
+            startup: assessment.ok().map(|a| a.state),
+        });
+    };
+    let assessment = assessment?;
     crate::write_config(&tx, trusted_clock::STATE_KEY, &assessment.state.to_json()?)?;
     tx.commit()?;
     if corrupt {
         log::warn!("{}", trusted_clock::CORRUPT_STATE_LOG);
     }
     log_assessment(&assessment);
-    Ok(true)
+    Ok(Seed {
+        wrote: true,
+        startup: Some(assessment.state),
+    })
 }
 
 /// Moves the saved checkpoint and assess point to `reading` when it is in the
@@ -3355,7 +3381,7 @@ mod tests {
         for (stored, ended) in [("0", Retention::Disabled), ("abc", Retention::Invalid)] {
             let conn = setup_db();
             crate::write_config(&conn, "retention_days", stored).unwrap();
-            let start = begin_run(&conn, reading.clone()).unwrap();
+            let start = begin_run(&conn, reading.clone(), None).unwrap();
             assert!(
                 matches!(start, RunStart::Ended(r) if r == ended),
                 "{stored}"
@@ -3368,7 +3394,7 @@ mod tests {
         }
         let conn = setup_db();
         assert!(matches!(
-            begin_run(&conn, reading).unwrap(),
+            begin_run(&conn, reading, None).unwrap(),
             RunStart::Ready(_)
         ));
         assert!(stored_clock_row(&conn).is_some());

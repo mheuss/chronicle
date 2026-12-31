@@ -93,6 +93,9 @@ pub struct Storage {
     /// A db, WAL or SHM metadata failure was logged, and no `status` call has
     /// read all three since.
     metadata_failure_logged: Arc<std::sync::atomic::AtomicBool>,
+    /// The first startup seed's assessment, taken before capture. Cleanup and
+    /// the orphan sweep measure from it when no usable state is saved.
+    startup_clock: std::sync::OnceLock<trusted_clock::ClockState>,
 }
 
 /// The database file's size and its WAL and SHM sidecars' sizes, with the
@@ -213,6 +216,7 @@ impl Storage {
             open_spans,
             assist,
             metadata_failure_logged: Arc::default(),
+            startup_clock: std::sync::OnceLock::new(),
         })
     }
 
@@ -899,6 +903,7 @@ impl Storage {
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
         let cache = Arc::clone(&self.playback);
+        let startup = self.startup_clock.get().cloned();
         // On every outcome, because a run that failed may have deleted files.
         let stale = StaleOnDrop(Arc::clone(&self.media_total));
         tokio::task::spawn_blocking(move || {
@@ -911,7 +916,7 @@ impl Storage {
 
                 match chronicle_ipc::Retention::from_stored(stored.as_deref()) {
                     chronicle_ipc::Retention::Days { value } => {
-                        match retention::begin_run(&conn, reading) {
+                        match retention::begin_run(&conn, reading, startup.as_ref()) {
                             Err(e) => (Err(e), None),
                             // The setting changed to keep everything after the read
                             // above. Nothing was saved or deleted, so it reports like
@@ -1005,9 +1010,11 @@ impl Storage {
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
         let media_total = Arc::clone(&self.media_total);
+        let startup = self.startup_clock.get().cloned();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            let trusted_ms = retention::assess_read_only(&conn, &reading)?.trusted_ms;
+            let trusted_ms =
+                retention::assess_read_only(&conn, &reading, startup.as_ref())?.trusted_ms;
             let bytes_freed = retention::sweep_orphans(&conn, &media_mgr, &stop, trusted_ms)?;
             if bytes_freed > 0 {
                 media_total.mark_stale();
@@ -1020,16 +1027,22 @@ impl Storage {
         .await?
     }
 
-    /// Saves a first clock assessment at `reading` when a retention period is
-    /// set and no usable state is saved. Call it before capture starts. Deletes
-    /// nothing. Returns whether it wrote.
+    /// Takes a first clock assessment at `reading` from the newest stored stamp,
+    /// and keeps the first one in memory under any setting. Saves it when a
+    /// retention period is set and no usable state is saved. Call it before
+    /// capture starts. Deletes nothing. Returns whether it wrote.
     pub async fn seed_clock_state(&self, reading: ClockReading) -> Result<bool> {
         let pool = self.pool.clone();
-        tokio::task::spawn_blocking(move || {
+        let seed = tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
             retention::seed_clock_state(&conn, &reading)
         })
-        .await?
+        .await??;
+        if let Some(state) = seed.startup {
+            // A later seed would see rows this start captured, so the first stays.
+            let _ = self.startup_clock.set(state);
+        }
+        Ok(seed.wrote)
     }
 
     /// Moves the clock checkpoint to `reading` when it is in the same boot and
@@ -3144,6 +3157,55 @@ mod tests {
             assert!(!wrote.unwrap(), "{setting}");
             assert_eq!(state_row(&storage), None, "{setting}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_period_set_after_a_keep_forever_start_holds_from_the_seed() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        seed_config(&storage, "retention_days", "0");
+        let now = wall_now();
+        let old_newest = now - 61 * DAY_MS;
+        let not_due = shot_at(&storage, old_newest);
+
+        assert!(!storage.seed_clock_state(at(now, 50, "b")).await.unwrap());
+        assert_eq!(state_row(&storage), None, "Keep Forever writes nothing");
+        let fresh = shot_at(&storage, now - 1_000);
+        seed_config(&storage, "retention_days", "30");
+        let stats = storage.run_cleanup(at(now, 50, "b")).await.unwrap();
+
+        assert_eq!(stats.trusted_now_ms, Some(old_newest + DAY_MS));
+        assert!(
+            has_screenshot(&storage, not_due),
+            "one day old in real time"
+        );
+        assert!(has_screenshot(&storage, fresh));
+    }
+
+    #[tokio::test]
+    async fn a_long_keep_forever_uptime_reads_no_doubt_in_the_sweep() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        seed_config(&storage, "retention_days", "0");
+        let now = wall_now();
+        let start = now - 3 * DAY_MS;
+        shot_at(&storage, start - 1_000);
+        storage.seed_clock_state(at(start, 50, "b")).await.unwrap();
+        let shots = storage.base_dir().join("screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let orphan = shots.join("after-the-start.heif");
+        std::fs::write(&orphan, b"x").unwrap();
+        backdate(&orphan);
+
+        storage
+            .sweep_orphans(Arc::new(|| false), at(now, 50 + 3 * DAY_MS, "b"))
+            .await
+            .unwrap();
+
+        assert!(
+            !orphan.exists(),
+            "three days of agreeing uptime add no doubt"
+        );
     }
 
     #[tokio::test]
