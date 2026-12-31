@@ -1,6 +1,6 @@
 //! Debug-only faults that a VM run triggers on purpose (CHR-198), such as a
-//! hang. Each one fires once: `take` deletes its trigger file before the hang starts, and
-//! never reads the file or follows a symlink.
+//! hang. Each one fires once: `take` deletes its trigger file before the fault
+//! starts, and never reads the file or follows a symlink.
 
 #![allow(
     clippy::disallowed_macros,
