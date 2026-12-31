@@ -1887,6 +1887,15 @@ impl RequestHandler for DaemonHandler {
             // While the settings file can't be read, the list in memory isn't
             // the stored one, and a client editing it would replace the stored
             // list once the file is fixed.
+            // The socket opens before the boot load. An empty list read then
+            // would let an edit replace the stored one.
+            Request::GetExcludedApps if !self.capture_ready.load(Ordering::Acquire) => {
+                Response::Error {
+                    ok: false,
+                    code: ErrorCode::InvalidRequest,
+                    message: "excluded app list not loaded yet".to_string(),
+                }
+            }
             Request::GetExcludedApps if self.exclusion.settings_unreadable() => {
                 Response::GetExcludedApps {
                     ok: false,
@@ -6867,6 +6876,17 @@ mod tests {
         Request::SetExcludedApps {
             bundle_ids: ids.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_excluded_apps_is_refused_before_the_boot_load() {
+        let (handler, _model_rx, _tcell, _dir) = handler_with_model_channel(8, false).await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let handler = handler.with_exclusion(exclusion_with(&[]), tx);
+        assert_eq!(
+            refused(handler.handle(Request::GetExcludedApps)),
+            ErrorCode::InvalidRequest
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
