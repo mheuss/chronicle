@@ -321,7 +321,8 @@ final class LookbackModel {
         positionMs = ms
         do {
             let isFresh = needsOpening
-            try await timeline.load(around: ms, opening: needsOpening)
+            // A result can be dated after the clock, if it was set back after recording.
+            try await timeline.load(around: ms, opening: needsOpening, anyDay: true)
             // A held day can be from before the result was recorded.
             if !isFresh, !timeline.isKnown(at: ms) { try? await timeline.refresh(around: ms) }
             guard mine == generation else { return }

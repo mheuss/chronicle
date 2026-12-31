@@ -50,28 +50,25 @@ final class TimelineStore {
 
     /// Loads the block that holds `ms`, unless it is held already. With `opening`
     /// it always asks, so the daemon gets to leave the player out of captures.
-    /// It asks even for a day after `latestMs`, since a result can come from there.
-    func load(around ms: Int64, opening: Bool) async throws {
+    /// With `anyDay` it asks for a day after `latestMs` too, since a result can come
+    /// from there. Without it, nothing is asked for such a day.
+    func load(around ms: Int64, opening: Bool, anyDay: Bool = false) async throws {
         let n = Self.block(ms)
         center = n
-        if opening { return try await fetch(n, opening: true, asked: true) }
-        try await hold(n, asked: true)
+        if opening { return try await fetch(n, opening: true, anyDay: anyDay) }
+        try await hold(n, anyDay: anyDay)
     }
 
     /// Loads what `isNearbyLoaded` needs. The blocks to keep stay the same.
     func loadNearby(around ms: Int64) async throws {
-        for n in Self.nearbyBlocks(ms) { try await hold(n, asked: false) }
+        for n in Self.nearbyBlocks(ms) { try await hold(n, anyDay: false) }
     }
 
-    private func hold(_ n: Int64, asked: Bool) async throws {
-        if blocks[n] != nil { return }
-        if let task = loading[n] {
-            try await task.value
-            // A nearby load skips a day after `latestMs`, which a result can still need.
-            guard asked, blocks[n] == nil else { return }
-            return try await fetch(n, opening: false, asked: true)
-        }
-        let task = Task { try await fetch(n, opening: false, asked: asked) }
+    /// A task in `loading` always asks, so a load that joins it gets its day.
+    private func hold(_ n: Int64, anyDay: Bool) async throws {
+        if blocks[n] != nil || !isAskable(n, anyDay: anyDay) { return }
+        if let task = loading[n] { return try await task.value }
+        let task = Task { try await fetch(n, opening: false, anyDay: true) }
         loading[n] = task
         defer { loading[n] = nil }
         try await task.value
@@ -79,7 +76,7 @@ final class TimelineStore {
 
     /// Asks again for the block that holds `ms`, though it is held.
     func refresh(around ms: Int64) async throws {
-        try await fetch(Self.block(ms), opening: false)
+        try await fetch(Self.block(ms), opening: false, anyDay: false)
     }
 
     /// Asks again for the present's block and each held one that was not over when its
@@ -91,15 +88,14 @@ final class TimelineStore {
         let nearest = Set(blocks.keys).union([live]).sorted(by: isNearer).prefix(Self.maxBlocks)
         let wanted = Set(unfinished).union([live]).intersection(nearest)
         for n in wanted.isEmpty ? [center] : wanted.sorted() {
-            try? await fetch(n, opening: false)
+            try? await fetch(n, opening: false, anyDay: false)
         }
     }
 
-    private func fetch(_ n: Int64, opening: Bool, asked: Bool = false) async throws {
+    private func fetch(_ n: Int64, opening: Bool, anyDay: Bool) async throws {
         let end = Self.start(n + 1)
         var from = Self.start(n)
-        // Nothing is recorded in a day that has not started, unless the clock was set back.
-        guard asked || from < latestMs else { return }
+        guard isAskable(n, anyDay: anyDay) else { return }
         lastRequest += 1
         let request = lastRequest
         var whole: ScreenTimeline?
@@ -118,6 +114,9 @@ final class TimelineStore {
             blocks[farthest] = nil
         }
     }
+
+    /// Nothing is recorded in a day that has not started, unless the clock was set back.
+    private func isAskable(_ n: Int64, anyDay: Bool) -> Bool { anyDay || Self.start(n) < latestMs }
 
     /// The earlier block goes first when two are as far away.
     private func isNearer(_ a: Int64, than b: Int64) -> Bool {

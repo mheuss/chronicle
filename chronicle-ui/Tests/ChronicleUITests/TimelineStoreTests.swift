@@ -302,9 +302,26 @@ struct TimelineStoreTests {
         #expect(store.latestMs == Self.base + Self.day + 100)
     }
 
-    @Test func aResultOnADayThatHasNotStartedIsAskedFor() async throws {
+    @Test func aDayThatHasNotStartedIsNotAskedFor() async throws {
         let store = store(nowMs: Self.base + 5)
         try await store.load(around: Self.base + Self.day, opening: false)
+        #expect(source.timelineAsks.isEmpty)
+    }
+
+    @Test func aResultOnADayThatHasNotStartedIsAskedFor() async throws {
+        let store = store(nowMs: Self.base + 5)
+        try await store.load(around: Self.base + Self.day, opening: false, anyDay: true)
         #expect(source.timelineAsks == [.init(from: Self.base + Self.day, to: Self.base + 2 * Self.day)])
+    }
+
+    /// A nearby load skips the day, whichever of the two reaches it first.
+    @Test func aResultLoadedWithANearbyLoadStillAsksForItsDay() async throws {
+        let store = store(nowMs: Self.base + 5)
+        try await store.load(around: Self.base, opening: false)
+        async let nearby: Void = store.loadNearby(around: Self.base + Self.day - 1)
+        await Task.yield()
+        try await store.load(around: Self.base + Self.day, opening: false, anyDay: true)
+        try await nearby
+        #expect(source.timelineAsks.map(\.from) == [Self.base, Self.base + Self.day])
     }
 }

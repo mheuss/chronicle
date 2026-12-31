@@ -2486,6 +2486,20 @@ struct LookbackModelClockSetBackTests {
         #expect(w.at == 600_000)
     }
 
+    @Test func aStepLoadsPastTheClockToTheNextPicture() async {
+        w.unsaved = [range(6_000, 200_000)]
+        await w.openScreen(4_000)
+        w.model.step(by: 1)
+        #expect(await w.shows(200_000))
+    }
+
+    @Test func aTypedTimeAheadOfTheClockOpensThere() async {
+        await w.openScreen(4_000)
+        w.model.goTo(B + 500_000)
+        #expect(await waitUntil { w.at == 500_000 })
+        #expect(await w.shows(500_000))
+    }
+
     @Test func aResultOnADayAheadOfTheClockShowsItsPicture() async {
         w.runs = [range(LookbackWorld.day, LookbackWorld.day + 600_000)]
         w.displays = ["1": w.runs]
