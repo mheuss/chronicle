@@ -240,13 +240,17 @@ impl SpanRecorder {
 
     /// An exclusion hold started on `display_id`: its span ends at `at`. A
     /// display with no open span is ignored, as after a failed start. A clock
-    /// jump since the last check splits the spans first, so the held one ends
-    /// on the new clock.
+    /// jump between the last check and `at` splits the spans first, so the
+    /// held one ends on the new clock.
     pub fn held(&mut self, display_id: u32, at: Moment, counts: impl Iterator<Item = (u32, u64)>) {
         if !self.live.iter().any(|l| l.display_id == display_id) {
             return;
         }
-        self.split_if_stepped(at, counts);
+        // An event older than the last check can't show a jump: its time
+        // came before the check's.
+        if self.checked.is_none_or(|c| at.uptime >= c.uptime) {
+            self.split_if_stepped(at, counts);
+        }
         let Some(i) = self.live.iter().position(|l| l.display_id == display_id) else {
             return;
         };
@@ -539,6 +543,39 @@ mod tests {
         rig.take();
         rig.hold(1);
         assert_eq!(rig.take(), [(1, 1, 0, 6, EXCLUDED)]);
+    }
+
+    #[test]
+    fn a_hold_handled_late_ends_at_its_own_time_with_no_clock_split() {
+        let (tx, mut sent) = mpsc::unbounded_channel();
+        let mut r = SpanRecorder::new(tx, HEARTBEAT);
+        let t0 = Instant::now();
+        let began = Moment {
+            wall_ms: WALL,
+            uptime: t0,
+        };
+        let at = Moment {
+            wall_ms: WALL + 1_000,
+            uptime: t0 + Duration::from_secs(1),
+        };
+        let now = Moment {
+            wall_ms: WALL + 4_000,
+            uptime: t0 + Duration::from_secs(4),
+        };
+        r.started(began, now, [(1, 0)].into_iter());
+        r.held(1, at, [(1, 0)].into_iter());
+        let mut last = None;
+        while let Ok(batch) = sent.try_recv() {
+            for u in batch {
+                assert_ne!(u.reason, Some(EndReason::ClockChanged));
+                last = Some(u);
+            }
+        }
+        let last = last.unwrap();
+        assert_eq!(
+            (last.key, last.end, last.reason),
+            (1, WALL + 1_000, Some(EndReason::ExcludedApp))
+        );
     }
 
     #[test]

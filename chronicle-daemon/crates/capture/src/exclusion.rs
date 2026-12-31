@@ -1237,6 +1237,12 @@ impl ExclusionState {
         {
             return;
         }
+        // A frame judged while the list emptied can start a hold no frame
+        // clears on a still screen.
+        if inner.excluded.is_empty() {
+            self.clear_hold(&mut inner);
+            return;
+        }
         match judge_owners(snapshot.read_at, owners, &inner.excluded, &inner.book).0 {
             Verdict::Safe => {
                 self.clear_hold(&mut inner);
@@ -3038,6 +3044,22 @@ mod tests {
         state.check_frame(a, 1, host_now());
         assert_eq!(kind(&state), Some(HoldKind::LookupFailed));
         state.set_excluded(Vec::new());
+        assert_eq!(state.hold(), None);
+    }
+
+    #[test]
+    fn the_recheck_clears_a_hold_once_the_list_is_empty() {
+        let (state, sys, _rx) = held_with(Duration::from_secs(60));
+        sys.starts.lock().unwrap().insert(30, [5].into());
+        *sys.owners.lock().unwrap() = vec![30];
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        state.lock().excluded.clear();
+        assert_eq!(kind(&state), Some(HoldKind::LookupFailed));
+        state.recheck(&Snapshot {
+            read_at: host_now().unwrap(),
+            owners: Some(vec![(None, BundleOf::LookupFailed)]),
+        });
         assert_eq!(state.hold(), None);
     }
 

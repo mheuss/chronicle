@@ -1884,9 +1884,6 @@ impl RequestHandler for DaemonHandler {
                 }
             }
             Request::SetWhisperModel { variant } => self.set_whisper_model(&variant),
-            // While the settings file can't be read, the list in memory isn't
-            // the stored one, and a client editing it would replace the stored
-            // list once the file is fixed.
             // The socket opens before the boot load. An empty list read then
             // would let an edit replace the stored one.
             Request::GetExcludedApps if !self.capture_ready.load(Ordering::Acquire) => {
@@ -1896,6 +1893,9 @@ impl RequestHandler for DaemonHandler {
                     message: "excluded app list not loaded yet".to_string(),
                 }
             }
+            // While the settings file can't be read, the list in memory isn't
+            // the stored one, and a client editing it would replace the stored
+            // list once the file is fixed.
             Request::GetExcludedApps if self.exclusion.settings_unreadable() => {
                 Response::GetExcludedApps {
                     ok: false,

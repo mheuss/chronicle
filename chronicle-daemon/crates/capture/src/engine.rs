@@ -598,7 +598,8 @@ impl Drop for CaptureEngine<'_> {
 /// What one exclusion refresh left behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefreshResult {
-    /// No update is pending and every stream's filter is its target.
+    /// No update is pending, every stream's filter is its target, and every
+    /// ChronicleUI process's identity was read.
     pub settled: bool,
 }
 
