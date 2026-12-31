@@ -33,7 +33,13 @@ enum ExcludedAppsCopy {
         "Chronicle can't read its settings file right now. It keeps trying, and you can change this list once it can read the file."
     static let notSaved = "Chronicle couldn't save the list. The saved list is shown."
     static let unusableId = "This app has no bundle ID Chronicle can use, so it can't be added."
-    static let tooMany = "The list holds more than 64 apps. Remove some, then try again."
+    /// Removes wait in the tab until the list fits, since the daemon refuses
+    /// any list over 64.
+    static func tooMany(over: Int) -> String {
+        over == 1
+            ? "The list holds more than 64 apps. Remove 1 more to save it."
+            : "The list holds more than 64 apps. Remove \(over) more to save it."
+    }
     static let refused = "Chronicle refused this list. The saved list is shown."
 }
 
@@ -64,6 +70,9 @@ final class ExcludedAppsModel {
 
     private let daemon: any ExcludedAppsDaemonClient
     private var lastHoldKind: String?
+    /// The hold left `settings_unreadable` while a request was out. The list
+    /// is read again once it ends.
+    private var needsRead = false
 
     init(daemon: any ExcludedAppsDaemonClient) {
         self.daemon = daemon
@@ -73,16 +82,23 @@ final class ExcludedAppsModel {
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
+        needsRead = false
         await read()
+        await readIfNeeded()
     }
 
     /// Status's hold changed. Leaving `settings_unreadable` reads the list
-    /// again, and editing waits for that read.
+    /// again, and editing waits for that read. With a request out, the read
+    /// runs once it ends.
     func holdChanged(to kind: String?) async {
         let was = lastHoldKind
         lastHoldKind = kind
         guard was == "settings_unreadable", kind != "settings_unreadable" else { return }
         canEdit = false
+        guard !isBusy else {
+            needsRead = true
+            return
+        }
         await load()
     }
 
@@ -92,11 +108,32 @@ final class ExcludedAppsModel {
             return
         }
         guard !ids.contains(id) else { return }
+        guard ids.count < Self.maxApps else {
+            error = ExcludedAppsCopy.tooMany(over: ids.count + 1 - Self.maxApps)
+            return
+        }
         await send(ids + [id])
     }
 
+    /// Over 64, a remove only shrinks the list shown, and the list is sent
+    /// once it fits.
     func remove(_ id: String) async {
-        await send(ids.filter { $0 != id })
+        guard canEdit, !isBusy else { return }
+        let rest = ids.filter { $0 != id }
+        if rest.count > Self.maxApps {
+            ids = rest
+            error = ExcludedAppsCopy.tooMany(over: rest.count - Self.maxApps)
+            return
+        }
+        await send(rest)
+    }
+
+    /// The name to show for `id`, looked up from the installed app.
+    static func displayName(for id: String) -> String {
+        let installed = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+            .map { FileManager.default.displayName(atPath: $0.path) }
+            .map { $0.hasSuffix(".app") ? String($0.dropLast(4)) : $0 }
+        return name(for: id, installed: installed)
     }
 
     func addChosenApp(at url: URL) async {
@@ -157,23 +194,32 @@ final class ExcludedAppsModel {
         isBusy = true
         error = nil
         defer { isBusy = false }
+        let message: String
         do {
             let reply = try await daemon.setExcludedApps(list)
             if reply.ok {
                 ids = reply.bundleIds
+                await readIfNeeded()
                 return
             }
-            let message =
+            message =
                 currentHoldKind() == "settings_unreadable"
                 ? ExcludedAppsCopy.settingsUnreadable : ExcludedAppsCopy.notSaved
-            // A reply that came too late can be a refusal for a list the
-            // daemon did store, so show what it holds now.
-            await read()
-            error = message
         } catch IPCError.daemonError(_, code: .invalidRequest) {
-            error = list.count > Self.maxApps ? ExcludedAppsCopy.tooMany : ExcludedAppsCopy.refused
+            message = ExcludedAppsCopy.refused
         } catch {
-            self.error = ExcludedAppsCopy.notSaved
+            message = ExcludedAppsCopy.notSaved
         }
+        // Any failure may hide a list the daemon did store, such as a reply
+        // that came too late, so show what it holds now.
+        needsRead = false
+        await read()
+        error = message
+    }
+
+    private func readIfNeeded() async {
+        guard needsRead else { return }
+        needsRead = false
+        await read()
     }
 }

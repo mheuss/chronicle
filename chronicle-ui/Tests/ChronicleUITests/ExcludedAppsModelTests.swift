@@ -168,4 +168,73 @@ struct ExcludedAppsModelTests {
         await model.add("com.example.b")
         #expect(daemon.calls == [.get, .get, .set(["com.example.a", "com.example.b"])])
     }
+
+    @Test func aRefusedSetReadsTheStoredListAgain() async {
+        let model = await loaded(["com.example.a"])
+        daemon.setReplies = [refused]
+        daemon.getReplies = [list(["com.example.a", "com.example.c"])]
+        await model.add("com.example.b")
+        #expect(model.error == ExcludedAppsCopy.refused)
+        #expect(model.ids == ["com.example.a", "com.example.c"])
+    }
+
+    @Test func aLostReplyReadsTheStoredListAgain() async {
+        let model = await loaded(["com.example.a"])
+        daemon.setReplies = [.failure(IPCError.connectionClosed)]
+        daemon.getReplies = [list(["com.example.a", "com.example.b"])]
+        await model.add("com.example.b")
+        #expect(model.error == ExcludedAppsCopy.notSaved)
+        #expect(model.ids == ["com.example.a", "com.example.b"])
+    }
+
+    @Test func addingAListedAppSendsNothing() async {
+        let model = await loaded(["com.example.a"])
+        await model.add("com.example.a")
+        #expect(daemon.calls == [.get])
+    }
+
+    @Test func aChosenAppIsAddedByItsBundleId() async throws {
+        let app = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent("Zephyrly.app")
+        let contents = app.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: app.deletingLastPathComponent()) }
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "com.example.zephyrly", "CFBundlePackageType": "APPL",
+        ]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        let model = await loaded([])
+        daemon.setReplies = [list(["com.example.zephyrly"])]
+        await model.addChosenApp(at: app)
+        #expect(daemon.calls.last == .set(["com.example.zephyrly"]))
+    }
+
+    @Test func aListOver64ShrinksInTheTabUntilItFits() async {
+        let many = (0..<66).map { "com.example.app\($0)" }
+        let model = await loaded(many)
+        await model.remove(many[0])
+        #expect(model.ids.count == 65)
+        #expect(model.error == ExcludedAppsCopy.tooMany(over: 1))
+        #expect(daemon.calls == [.get], "nothing sent while it doesn't fit")
+        daemon.setReplies = [list(Array(many.dropFirst(2)))]
+        await model.remove(many[1])
+        #expect(daemon.calls.last == .set(Array(many.dropFirst(2))))
+        #expect(model.ids.count == 64)
+    }
+
+    @Test func aHoldClearingWhileARequestIsOutReadsTheListAfterIt() async {
+        daemon.getReplies = [list(["com.example.a"])]
+        let model = model
+        await model.load()
+        await model.holdChanged(to: "settings_unreadable")
+        daemon.setReplies = [list(["com.example.a", "com.example.b"])]
+        daemon.getReplies = [list(["com.example.a", "com.example.b", "com.example.c"])]
+        daemon.whileOut = { await model.holdChanged(to: nil) }
+        await model.add("com.example.b")
+        #expect(daemon.calls.last == .get, "read again once the set ended")
+        #expect(model.ids == ["com.example.a", "com.example.b", "com.example.c"])
+        #expect(model.canEdit)
+    }
 }

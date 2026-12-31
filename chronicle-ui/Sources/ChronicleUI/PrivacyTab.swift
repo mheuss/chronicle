@@ -81,9 +81,7 @@ struct PrivacyTab: View {
 
     private func row(_ id: String, model: ExcludedAppsModel) -> some View {
         let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
-        let installed = url.flatMap { FileManager.default.displayName(atPath: $0.path) }
-            .map { $0.hasSuffix(".app") ? String($0.dropLast(4)) : $0 }
-        let name = ExcludedAppsModel.name(for: id, installed: installed)
+        let name = ExcludedAppsModel.displayName(for: id)
         let icon = url.map { NSWorkspace.shared.icon(forFile: $0.path) }
             ?? NSWorkspace.shared.icon(for: .application)
         return HStack {
