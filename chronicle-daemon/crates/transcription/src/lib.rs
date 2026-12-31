@@ -235,37 +235,57 @@ impl TranscriptionError {
     }
 }
 
-/// True when `s` is entirely one bracketed whisper marker: `[BLANK_AUDIO]`,
-/// `[Motor]`, `[_BEG_]`. whisper.cpp emits these as ordinary segment text, and
-/// without this check they land in `audio_fts` as searchable words.
+/// True when the trimmed `s` is made only of bracket groups with whitespace
+/// between them: `[BLANK_AUDIO]`, `[ Inaudible ]`, `[報告 ]`,
+/// `[silence] [silence]`. whisper.cpp emits these markers as ordinary segment
+/// text. Without this check they land in `audio_fts` as searchable words.
 ///
-/// A heuristic biased toward keeping text, not a definition of a marker. It is
-/// structural rather than an allow-list because the marker vocabulary is not
-/// stable across models. It knowingly errs both ways:
+/// A bracket group is `[`, then inner text with no `[` or `]` that is not
+/// blank after trimming, then `]`. Any other text keeps the segment. So
+/// `the [sic] answer` survives. So does live row 1501's shape, which is
+/// markers wrapped around ordinary conversation. CHR-35 brought in this rule.
+/// The rule before it checked only the outer brackets, and it required ASCII
+/// inner text with no whitespace. It missed markers with spaces or non-ASCII
+/// text, such as `[ Inaudible ]` and `[silence] [silence]`.
 ///
-/// - **Misses** markers with internal whitespace or non-ASCII content, such as
-///   `[ Inaudible ]` and `[報告 ]` from live rows. Widening the rule would put
-///   real speech at risk: live row 1501 is `[ Background noise ]` wrapped
-///   around ordinary conversation.
-/// - **Over-matches** a bracketed ASCII token like `[sic]` when whisper puts it
-///   in its own segment. Pinned as a known loss by
-///   `concat_segment_text_drops_bracketed_token_split_into_own_segment`
-///   (CHR-35).
+/// This is a heuristic, not a definition of a marker. It is structural rather
+/// than an allow-list because the marker vocabulary is not stable across
+/// models. It knowingly drops real speech in two shapes. CHR-35 accepted this
+/// trade:
 ///
-/// Each condition rules out a different false positive. Non-empty: `[]` is
-/// punctuation. ASCII: `set_language(None)` means any language can come back,
-/// and a bracketed CJK or Thai phrase has no whitespace, so this is the only
-/// check that keeps it. Whitespace-free: a bracketed aside inside a segment of
-/// speech survives.
+/// - Bracketed text alone in its segment, in any script: `[hello world]`,
+///   `[这是一个完整的句子]`. Pinned by
+///   `concat_segment_text_trade_drops_multiword_bracketed_text`,
+///   `concat_segment_text_trade_drops_bracketed_text_in_spaceless_scripts` and
+///   `concat_segment_text_trade_drops_bracketed_phrase_between_speech`.
+/// - A bracketed token like `[sic]` that whisper splits into its own segment.
+///   Pinned by `concat_segment_text_drops_bracketed_token_split_into_own_segment`.
+///
+/// `suppress_nst` would stop markers at decode time, but it is rejected. It
+/// bans `[`, `]`, `(`, `)`, `"`, `:`, `#`, `>>` and `♪` tokens. That strips
+/// quotes, times like `3:30` and `>>` speaker marks from real speech. It may
+/// also push whisper to write words on silence.
 fn is_whisper_marker(s: &str) -> bool {
-    let Some(inner) = s
-        .trim()
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-    else {
-        return false;
-    };
-    !inner.is_empty() && inner.is_ascii() && !inner.contains(char::is_whitespace)
+    let mut rest = s.trim();
+    loop {
+        let Some(after_open) = rest.strip_prefix('[') else {
+            return false;
+        };
+        let Some(close) = after_open.find(['[', ']']) else {
+            return false;
+        };
+        let (inner, tail) = after_open.split_at(close);
+        let Some(after_close) = tail.strip_prefix(']') else {
+            return false;
+        };
+        if inner.trim().is_empty() {
+            return false;
+        }
+        rest = after_close.trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+    }
 }
 
 /// Concatenate whisper sub-segment texts and trim, dropping whisper's own
@@ -934,9 +954,10 @@ mod tests {
     }
 
     /// Pins a KNOWN LOSS, not a guarantee. If this ever returns
-    /// `"the [sic] answer"`, that is an improvement: update the test and close
-    /// CHR-35. But the expected value has a DOUBLE space, so a change to how
-    /// the join handles whitespace also fails this test. Check which moved.
+    /// `"the [sic] answer"`, that is an improvement: update the test and the
+    /// `is_whisper_marker` doc comment. CHR-35 accepted the loss. The
+    /// expected value has a DOUBLE space, so a change to how the join handles
+    /// whitespace also fails this test. Check which moved.
     #[test]
     fn concat_segment_text_drops_bracketed_token_split_into_own_segment() {
         let segs = ["the ", "[sic]", " answer"];
@@ -958,41 +979,40 @@ mod tests {
         );
     }
 
+    /// Pins the trade CHR-35 accepted: bracketed text alone in its segment is
+    /// dropped, even when it was speech.
     #[test]
-    fn concat_segment_text_keeps_multiword_bracketed_text() {
-        // Isolates the whitespace condition: only that check can spare this.
+    fn concat_segment_text_trade_drops_multiword_bracketed_text() {
         let segs = ["[hello world]"];
-        assert_eq!(concat_segment_text(segs.iter().copied()), "[hello world]");
+        assert_eq!(concat_segment_text(segs.iter().copied()), "");
     }
 
+    /// The same trade in scripts with no spaces between words.
     #[test]
-    fn concat_segment_text_keeps_bracketed_text_in_spaceless_scripts() {
-        // Isolates the ASCII condition. CJK and Thai have no inter-word spaces,
-        // so only that check can spare these.
+    fn concat_segment_text_trade_drops_bracketed_text_in_spaceless_scripts() {
         for s in ["[这是一个完整的句子]", "[こんにちは世界]", "[สวัสดีชาวโลก]"]
         {
             let segs = [s];
             assert_eq!(
                 concat_segment_text(segs.iter().copied()),
-                s,
-                "spaceless-script speech must survive the marker filter"
+                "",
+                "bracketed text alone in its segment is dropped in any script"
             );
         }
     }
 
     #[test]
     fn concat_segment_text_keeps_unclosed_bracket() {
-        // Pins the closing-bracket condition.
-        // `concat_segment_text_keeps_marker_followed_by_unclosed_bracket`
-        // also fails without it.
+        // Pins the closing-bracket condition. Several other tests also fail
+        // without it.
         let segs = ["[unclosed"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "[unclosed");
     }
 
     #[test]
     fn concat_segment_text_keeps_empty_brackets() {
-        // Isolates the non-empty condition. `[]` carries no marker name, so it
-        // is punctuation, not a whisper emission.
+        // Pins the non-empty condition. `[]` carries no marker name, so it is
+        // punctuation, not a whisper emission.
         let segs = ["[]"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "[]");
     }
@@ -1035,7 +1055,7 @@ mod tests {
     #[test]
     fn concat_segment_text_keeps_speech_wrapped_in_markers() {
         // The shape of live row 1501, markers around real conversation, here
-        // as one segment. It is real speech, so both rules must keep it.
+        // as one segment. The text between the groups is what keeps it.
         let s = "[ Background noise ] words [ Background noise ]";
         let segs = [s];
         assert_eq!(concat_segment_text(segs.iter().copied()), s);
@@ -1061,6 +1081,79 @@ mod tests {
     fn concat_segment_text_drops_two_adjacent_markers() {
         let segs = ["[a][b]"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "");
+    }
+
+    #[test]
+    fn concat_segment_text_drops_markers_with_inner_spaces() {
+        for s in ["[ Inaudible ]", "[sad music]", "[Distant by the wind]"] {
+            let segs = [s];
+            assert_eq!(concat_segment_text(segs.iter().copied()), "", "{s}");
+        }
+    }
+
+    #[test]
+    fn concat_segment_text_drops_non_ascii_marker() {
+        let segs = ["[報告 ]"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "");
+    }
+
+    #[test]
+    fn concat_segment_text_drops_several_markers_in_one_segment() {
+        for s in ["[silence] [silence]", "[Music] [Music] [Music]"] {
+            let segs = [s];
+            assert_eq!(concat_segment_text(segs.iter().copied()), "", "{s}");
+        }
+    }
+
+    #[test]
+    fn concat_segment_text_keeps_nested_brackets() {
+        let segs = ["[[x]]"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "[[x]]");
+    }
+
+    #[test]
+    fn concat_segment_text_keeps_bracket_opened_inside_a_group() {
+        // Isolates the rule that inner text holds no `[`. `[[x]]` above is
+        // also spared by its trailing `]`, which opens no group.
+        let segs = ["[[x]"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "[[x]");
+    }
+
+    #[test]
+    fn concat_segment_text_keeps_marker_followed_by_empty_brackets() {
+        let segs = ["[a][]"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "[a][]");
+    }
+
+    #[test]
+    fn concat_segment_text_keeps_text_between_markers() {
+        let segs = ["[a]words[b]"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "[a]words[b]");
+    }
+
+    #[test]
+    fn concat_segment_text_treats_unicode_whitespace_as_whitespace() {
+        // `trim` and `trim_start` use `char::is_whitespace`, so no-break and
+        // ideographic spaces count as whitespace. An ASCII-only trim would
+        // fail this test.
+        for s in ["[\u{00A0}]", "[\u{3000}]"] {
+            let segs = [s];
+            assert_eq!(
+                concat_segment_text(segs.iter().copied()),
+                s,
+                "a group of only Unicode whitespace is blank"
+            );
+        }
+        let segs = ["[a]\u{00A0}[b]"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "");
+    }
+
+    /// Pins the trade inside speech. A bracketed phrase that whisper puts alone
+    /// between two speech segments is lost. The join leaves a double space.
+    #[test]
+    fn concat_segment_text_trade_drops_bracketed_phrase_between_speech() {
+        let segs = ["we said ", "[hello world]", " today"];
+        assert_eq!(concat_segment_text(segs.iter().copied()), "we said  today");
     }
 
     #[test]
