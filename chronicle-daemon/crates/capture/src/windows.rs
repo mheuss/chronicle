@@ -95,10 +95,7 @@ impl SystemWindows for MacWindows {
         if contents == Some(true) {
             return Some(true);
         }
-        let named_app = dir
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("app"));
-        if !named_app {
+        if !crate::exclusion::named_app(&dir.to_string_lossy()) {
             return contents;
         }
         let checks = [

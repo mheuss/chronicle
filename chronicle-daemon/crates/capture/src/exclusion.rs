@@ -18,15 +18,16 @@ pub struct ProcessId {
 /// The app a process belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BundleOf {
-    /// The process runs outside any bundle, so it is never excluded.
+    /// No bundle the daemon could check is on the process's path, so it is
+    /// never excluded.
     NoApp,
     LookupFailed,
     /// The id of every bundle on the path, outermost first. The
     /// outermost one always has an id.
     App(Vec<String>),
-    /// Like `App`, but an inner bundle couldn't be checked or its id couldn't
-    /// be read, so the process may belong to a listed app this list doesn't
-    /// show.
+    /// Like `App`, but a folder inside the outermost bundle couldn't be
+    /// checked, or an inner bundle's id couldn't be read. So the process may
+    /// belong to a listed app this list doesn't show.
     Incomplete(Vec<String>),
 }
 
@@ -78,7 +79,7 @@ pub fn bundle_dirs(path: &str, is_bundle: impl Fn(&str) -> Option<bool>) -> Vec<
 }
 
 /// Whether the last part of `dir` ends in `.app`, in any case.
-fn named_app(dir: &str) -> bool {
+pub(crate) fn named_app(dir: &str) -> bool {
     std::path::Path::new(dir)
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("app"))
@@ -3887,6 +3888,13 @@ mod tests {
             BundleOf::App(vec!["com.foo".into()]),
             "not cached"
         );
+    }
+
+    #[test]
+    fn an_upper_case_app_in_a_folder_that_cannot_be_checked_fails_the_lookup() {
+        let sys = denied_sys(62, "/Users/me/Documents/Foo.APP/Contents/MacOS/Foo");
+        let mut cache = BundleCache::default();
+        assert_eq!(cache.lookup(&sys, 62).1, BundleOf::LookupFailed);
     }
 
     #[test]
