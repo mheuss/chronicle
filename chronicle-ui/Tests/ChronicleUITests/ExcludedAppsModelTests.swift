@@ -265,4 +265,11 @@ struct ExcludedAppsModelTests {
         #expect(model.ids.count == 66)
         #expect(model.error == nil, "no text left over from the dropped remove")
     }
+
+    @Test func addingOverSixtyFourSaysHowManyToRemove() async {
+        let model = await loaded((0..<66).map { "com.example.app\($0)" })
+        await model.add("com.example.more")
+        #expect(model.error == ExcludedAppsCopy.tooMany(over: 2))
+        #expect(daemon.calls == [.get])
+    }
 }

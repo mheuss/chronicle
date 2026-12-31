@@ -110,7 +110,8 @@ struct PrivacyTab: View {
                     .resizable()
                     .frame(width: 20, height: 20)
                     .accessibilityLabel(name)
-                Text(name)
+                // The icon carries the name, so VoiceOver reads it once.
+                Text(name).accessibilityHidden(true)
             }
             .accessibilityElement(children: .combine)
             Spacer()

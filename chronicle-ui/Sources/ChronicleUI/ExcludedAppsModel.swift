@@ -117,7 +117,9 @@ final class ExcludedAppsModel {
             return
         }
         guard ids.count < Self.maxApps else {
-            error = ExcludedAppsCopy.full
+            error =
+                ids.count == Self.maxApps
+                ? ExcludedAppsCopy.full : ExcludedAppsCopy.tooMany(over: ids.count - Self.maxApps)
             return
         }
         await send(ids + [id])
