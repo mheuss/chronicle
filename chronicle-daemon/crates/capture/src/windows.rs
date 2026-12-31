@@ -89,15 +89,42 @@ impl SystemWindows for MacWindows {
         value.downcast::<CFString>().map(|s| s.to_string())
     }
 
-    fn is_bundle(&self, dir: &str) -> bool {
+    fn is_bundle(&self, dir: &str) -> Option<bool> {
         let dir = std::path::Path::new(dir);
-        if dir.join("Contents/Info.plist").is_file() {
-            return true;
+        let contents = holds(&dir.join("Contents/Info.plist"), true);
+        if contents == Some(true) {
+            return Some(true);
         }
         let named_app = dir
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("app"));
-        named_app && (dir.join("Info.plist").is_file() || dir.join("WrappedBundle").exists())
+        if !named_app {
+            return contents;
+        }
+        let checks = [
+            contents,
+            holds(&dir.join("Info.plist"), true),
+            holds(&dir.join("WrappedBundle"), false),
+        ];
+        if checks.contains(&Some(true)) {
+            Some(true)
+        } else if checks.contains(&None) {
+            None
+        } else {
+            Some(false)
+        }
+    }
+}
+
+/// Whether `path` exists, as a regular file when `file` is set. `None` when
+/// the check failed for a reason other than the path being absent, such as a
+/// folder the daemon may not read.
+fn holds(path: &std::path::Path, file: bool) -> Option<bool> {
+    match std::fs::metadata(path) {
+        Ok(m) => Some(!file || m.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => Some(false),
+        Err(_) => None,
     }
 }
 
@@ -219,10 +246,24 @@ mod tests {
         std::fs::create_dir_all(dir("plain.app")).unwrap();
         std::fs::create_dir_all(dir("x.application")).unwrap();
         let is = |name: &str| MacWindows.is_bundle(dir(name).to_str().unwrap());
-        assert!(is("Game.AppBundle"));
-        assert!(is("Phone.APP"));
-        assert!(is("Wrapped.app"));
-        assert!(!is("plain.app"));
-        assert!(!is("x.application"));
+        assert_eq!(is("Game.AppBundle"), Some(true));
+        assert_eq!(is("Phone.APP"), Some(true));
+        assert_eq!(is("Wrapped.app"), Some(true));
+        assert_eq!(is("plain.app"), Some(false));
+        assert_eq!(is("x.application"), Some(false));
+    }
+
+    #[test]
+    fn is_bundle_cannot_tell_inside_a_folder_it_may_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("Locked");
+        let app = locked.join("Sim.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        std::fs::write(app.join("Contents/Info.plist"), "").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let answer = MacWindows.is_bundle(app.to_str().unwrap());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(answer, None);
     }
 }

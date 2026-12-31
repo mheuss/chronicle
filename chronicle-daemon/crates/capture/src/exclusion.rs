@@ -24,8 +24,9 @@ pub enum BundleOf {
     /// The id of every bundle on the path, outermost first. The
     /// outermost one always has an id.
     App(Vec<String>),
-    /// Like `App`, but an inner bundle's id couldn't be read, so the process
-    /// may belong to a listed app this list doesn't show.
+    /// Like `App`, but an inner bundle couldn't be checked or its id couldn't
+    /// be read, so the process may belong to a listed app this list doesn't
+    /// show.
     Incomplete(Vec<String>),
 }
 
@@ -55,11 +56,16 @@ impl BundleOf {
 
 /// Every bundle directory in an executable path, outermost first, as
 /// `is_bundle` judges each. A helper matches its outer app's id and a nested
-/// app its own.
-pub fn bundle_dirs(path: &str, is_bundle: impl Fn(&str) -> bool) -> Vec<&str> {
+/// app its own. A directory `is_bundle` couldn't judge is `None` in its place.
+pub fn bundle_dirs(path: &str, is_bundle: impl Fn(&str) -> Option<bool>) -> Vec<Option<&str>> {
     path.match_indices('/')
         .map(|(i, _)| &path[..i])
-        .filter(|dir| !dir.is_empty() && is_bundle(dir))
+        .filter(|dir| !dir.is_empty())
+        .filter_map(|dir| match is_bundle(dir) {
+            Some(true) => Some(Some(dir)),
+            Some(false) => None,
+            None => Some(None),
+        })
         .collect()
 }
 
@@ -71,8 +77,9 @@ pub trait SystemWindows: Send + Sync {
     fn executable_path(&self, pid: i32) -> Option<String>;
     fn bundle_id(&self, app_path: &str) -> Option<String>;
     /// Whether `dir` is a bundle: it holds `Contents/Info.plist`, or it is
-    /// named `.app` and holds `Info.plist` or `WrappedBundle`.
-    fn is_bundle(&self, dir: &str) -> bool;
+    /// named `.app` and holds `Info.plist` or `WrappedBundle`. `None` when a
+    /// check failed for a reason other than the file being absent.
+    fn is_bundle(&self, dir: &str) -> Option<bool>;
 }
 
 /// Bundle lookups by process. A failed lookup is not cached, so the next one
@@ -101,12 +108,13 @@ impl BundleCache {
                 let apps = bundle_dirs(&path, |dir| sys.is_bundle(dir));
                 match apps.split_first() {
                     None => BundleOf::NoApp,
-                    Some((outer, inner)) => match sys.bundle_id(outer) {
+                    Some((None, _)) => BundleOf::LookupFailed,
+                    Some((Some(outer), inner)) => match sys.bundle_id(outer) {
                         None => BundleOf::LookupFailed,
                         Some(id) => {
                             let mut ids = vec![id];
                             for app in inner {
-                                match sys.bundle_id(app) {
+                                match app.and_then(|app| sys.bundle_id(app)) {
                                     Some(id) => ids.push(id),
                                     None => inner_missing = true,
                                 }
@@ -1609,15 +1617,15 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    fn dot_app(dir: &str) -> bool {
-        dir.to_ascii_lowercase().ends_with(".app")
+    fn dot_app(dir: &str) -> Option<bool> {
+        Some(dir.to_ascii_lowercase().ends_with(".app"))
     }
 
     #[test]
     fn bundle_dirs_of_a_main_binary() {
         assert_eq!(
             bundle_dirs("/Applications/Foo.app/Contents/MacOS/Foo", dot_app),
-            vec!["/Applications/Foo.app"]
+            vec![Some("/Applications/Foo.app")]
         );
     }
 
@@ -1628,19 +1636,19 @@ mod tests {
                 "/Applications/Foo.app/Contents/Frameworks/Foo Helper.app/Contents/MacOS/Foo Helper",
                 dot_app
             )[0],
-            "/Applications/Foo.app"
+            Some("/Applications/Foo.app")
         );
     }
 
     #[test]
     fn bundle_dirs_skip_a_folder_that_is_not_a_bundle() {
-        let not_plain = |dir: &str| dot_app(dir) && dir != "/Users/me/web.app";
+        let not_plain = |dir: &str| dot_app(dir).map(|b| b && dir != "/Users/me/web.app");
         assert_eq!(
             bundle_dirs(
                 "/Users/me/web.app/build/Foo.app/Contents/MacOS/Foo",
                 not_plain
             ),
-            vec!["/Users/me/web.app/build/Foo.app"]
+            vec![Some("/Users/me/web.app/build/Foo.app")]
         );
     }
 
@@ -1652,9 +1660,9 @@ mod tests {
     #[test]
     fn bundle_dirs_never_judge_the_executable_itself() {
         assert!(
-            bundle_dirs("/opt/tools/x.app", |_| true)
+            bundle_dirs("/opt/tools/x.app", |_| Some(true))
                 .iter()
-                .all(|d| *d != "/opt/tools/x.app")
+                .all(|d| *d != Some("/opt/tools/x.app"))
         );
     }
 
@@ -1665,6 +1673,8 @@ mod tests {
         bundle_dirs: Mutex<HashSet<String>>,
         /// Directories named `.app` that aren't bundles.
         plain_dirs: Mutex<HashSet<String>>,
+        /// Directories whose bundle check fails.
+        unknown_dirs: Mutex<HashSet<String>>,
         starts: Mutex<HashMap<i32, VecDeque<u64>>>,
         paths: Mutex<HashMap<i32, String>>,
         bundles: Mutex<HashMap<String, VecDeque<Option<String>>>>,
@@ -1678,9 +1688,15 @@ mod tests {
     }
 
     impl SystemWindows for FakeSys {
-        fn is_bundle(&self, dir: &str) -> bool {
-            self.bundle_dirs.lock().unwrap().contains(dir)
-                || (dot_app(dir) && !self.plain_dirs.lock().unwrap().contains(dir))
+        fn is_bundle(&self, dir: &str) -> Option<bool> {
+            if self.unknown_dirs.lock().unwrap().contains(dir) {
+                return None;
+            }
+            Some(
+                self.bundle_dirs.lock().unwrap().contains(dir)
+                    || (dot_app(dir) == Some(true)
+                        && !self.plain_dirs.lock().unwrap().contains(dir)),
+            )
         }
 
         fn on_screen_owners(&self) -> Option<Vec<i32>> {
@@ -3656,8 +3672,8 @@ mod tests {
                 dot_app
             ),
             vec![
-                "/Applications/Foo.app",
-                "/Applications/Foo.app/Contents/Developer/Sim.app"
+                Some("/Applications/Foo.app"),
+                Some("/Applications/Foo.app/Contents/Developer/Sim.app")
             ]
         );
     }
@@ -3802,6 +3818,43 @@ mod tests {
         assert_eq!(
             cache.lookup(&sys, 50).1,
             BundleOf::App(vec!["com.foo".into(), "com.foo.sim".into()])
+        );
+    }
+
+    #[test]
+    fn an_inner_bundle_that_cannot_be_checked_is_incomplete() {
+        let sys = nested_sys();
+        sys.unknown_dirs
+            .lock()
+            .unwrap()
+            .insert("/Applications/Foo.app/Contents/Developer/Sim.app".into());
+        let mut cache = BundleCache::default();
+        assert_eq!(
+            cache.lookup(&sys, 50).1,
+            BundleOf::Incomplete(vec!["com.foo".into()])
+        );
+        sys.unknown_dirs.lock().unwrap().clear();
+        assert_eq!(
+            cache.lookup(&sys, 50).1,
+            BundleOf::App(vec!["com.foo".into(), "com.foo.sim".into()]),
+            "not cached"
+        );
+    }
+
+    #[test]
+    fn a_directory_above_the_outer_bundle_that_cannot_be_checked_fails_the_lookup() {
+        let sys = nested_sys();
+        sys.unknown_dirs
+            .lock()
+            .unwrap()
+            .insert("/Applications".into());
+        let mut cache = BundleCache::default();
+        assert_eq!(cache.lookup(&sys, 50).1, BundleOf::LookupFailed);
+        sys.unknown_dirs.lock().unwrap().clear();
+        assert_eq!(
+            cache.lookup(&sys, 50).1,
+            BundleOf::App(vec!["com.foo".into(), "com.foo.sim".into()]),
+            "not cached"
         );
     }
 
