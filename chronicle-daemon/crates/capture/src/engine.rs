@@ -92,8 +92,8 @@ pub struct CaptureEngine<'a> {
     active_displays_atom: Arc<AtomicUsize>,
     deps: EngineDeps,
     /// Sorted pids of the ChronicleUI processes every stream's filter
-    /// excludes. `None` after a refresh failed to update a stream's filter, so
-    /// the filters are unknown. A failed lookup leaves it as it was.
+    /// excludes. `None` after a refresh that didn't settle, so the filters are
+    /// unknown. A failed lookup leaves it as it was.
     excluded_pids: Option<Vec<i32>>,
     /// True when the filters are known to exclude a running ChronicleUI. That
     /// needs a non-empty `excluded_pids`, a successful last lookup and every
@@ -652,8 +652,8 @@ pub(crate) fn settle_refresh(
     refresh_settled(run_refresh(state, &targets.set, updater, wait), targets)
 }
 
-/// Settles a refresh, then records ChronicleUI's pids and flag only if it
-/// settled.
+/// Settles a refresh. Records ChronicleUI's pids and flag when it settles,
+/// and clears them when it doesn't.
 fn finish_refresh(
     state: &Arc<ExclusionState>,
     known: &AtomicBool,
@@ -2343,7 +2343,7 @@ mod tests {
     }
 
     #[test]
-    fn finish_refresh_records_nothing_for_an_unresolved_ui() {
+    fn finish_refresh_clears_the_record_for_an_unresolved_ui() {
         let (state, _ids) = book_state(&[&[20]]);
         let fake = FakeUpdater::new(Reply::Complete);
         let known = AtomicBool::new(true);
