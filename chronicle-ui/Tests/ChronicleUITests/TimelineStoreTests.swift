@@ -315,8 +315,10 @@ struct TimelineStoreTests {
     }
 
     /// Five held days after `latestMs` leave out the present's day, and none of them can be asked for.
-    @Test func aLiveRefreshAsksEvenWhenEveryHeldDayIsAfterTheLatest() async throws {
+    @Test(arguments: [true, false]) func aLiveRefreshAsksEvenWhenEveryHeldDayIsAfterTheLatest(asTheDaemon: Bool) async throws {
         let store = store(nowMs: Self.base + 5)
+        // The daemon ends a reply for a day that has not started where it starts, so the day stays unfinished.
+        if asTheDaemon { source.timeline = { .recorded(to: min($0.to, max($0.from, Self.base + 5))) } }
         for day in 1...5 { try await store.load(around: Self.base + Int64(day) * Self.day, opening: false, anyDay: true) }
         source.timelineAsks = []
         await store.refreshLive()
