@@ -8,21 +8,31 @@ SCK threading details.
 ## How frames flow
 
 ```
-SCK callback thread          FrameHandler           mpsc channel           daemon
-     |                            |                      |                   |
-     |-- did_output_sample_buffer |                      |                   |
-     |                            |-- try_send(frame) -->|                   |
-     |                            |                      |-- recv() -------->|
+SCK callback thread   CaptureOutputHandler   gate queue   gate thread       mpsc channel   daemon
+     |                        |                   |             |                  |          |
+     |-- stream:didOutput.. ->|                   |             |                  |          |
+     |                        |-- try_send ------>|             |                  |          |
+     |                        |                   |-- recv ---->|                  |          |
+     |                        |                   |             |-- try_send ----->|          |
+     |                        |                   |             |                  |-- recv ->|
 ```
 
-1. ScreenCaptureKit fires `did_output_sample_buffer` on its own thread,
-   once per frame interval per display.
-2. `FrameHandler` wraps the raw `CMSampleBuffer` into a `CapturedFrame`
-   with metadata (display ID, dimensions, scale factor, timestamp).
-3. The handler calls `try_send` on a bounded `mpsc::Sender`. This never
-   blocks the SCK thread. If the channel is full, the frame is dropped and
-   the drop counter increments.
-4. The daemon reads frames from the `mpsc::Receiver` at its own pace.
+1. ScreenCaptureKit calls the handler on its own thread, once per frame
+   interval per display.
+2. `CaptureOutputHandler` wraps the raw `CMSampleBuffer` into a
+   `CapturedFrame` with metadata (display ID, dimensions, scale factor,
+   timestamp). It also puts the frame's presentation time on the host clock.
+3. The handler calls `try_send` on the gate queue. This never blocks the SCK
+   thread. Each stream may have 2 frames waiting. A frame past that is dropped
+   and counted as `gate_queue_full`.
+4. The gate thread checks each frame against the user's excluded apps. While
+   the list is empty, every frame passes. The exception is a settings file
+   that can't be read. A frame that could show an excluded
+   app is dropped and counted as `excluded`.
+5. The gate thread calls `try_send` on the bounded frame channel with each
+   frame that passed. If the channel is full, the frame is dropped and the
+   drop counter increments.
+6. The daemon reads frames from the `mpsc::Receiver` at its own pace.
 
 ## Module structure
 
@@ -31,7 +41,11 @@ crates/capture/src/
   lib.rs        Public types: CaptureConfig, CapturedFrame, CaptureStatus.
                 Module declarations and re-exports.
   engine.rs     CaptureEngine: display enumeration, SCStream setup, start/stop/status.
-  handler.rs    FrameHandler: SCStreamOutputTrait impl, try_send, atomic counters.
+  handler.rs    CaptureOutputHandler: the SCStreamOutput impl, try_send to the
+                gate queue, atomic counters.
+  exclusion.rs  ExclusionState: the excluded app list, coverage per stream, the
+                window checker and holds.
+  windows.rs    SystemWindows: the window-list and bundle-id system calls.
   error.rs      CaptureError enum (ScreenCaptureKit, NoDisplays, ChannelClosed).
 ```
 
@@ -40,8 +54,8 @@ crates/capture/src/
   `pub(crate)` so it stays internal.
 - **`engine.rs`** does the heavy lifting. `CaptureEngine::start` calls
   `SCShareableContent::get()` to enumerate displays, builds one `SCStream`
-  per display with a `FrameHandler`, and starts capture. `stop()` tears them
-  all down. `status()` reads the shared atomic counters.
+  per display with a `CaptureOutputHandler`, and starts capture. `stop()`
+  tears them all down. `status()` reads the shared atomic counters.
 - **`handler.rs`** implements the `SCStreamOutputTrait` callback. It extracts
   actual pixel dimensions from the sample buffer when available and falls
   back to the configured dimensions otherwise.
@@ -81,7 +95,7 @@ version. If the library isn't found, check what's available under
 The frame channel is bounded. The default buffer size is 32 frames (set in
 `CaptureConfig::default()`). When the consumer can't keep up:
 
-1. `FrameHandler::try_send` returns `TrySendError::Full`.
+1. The gate thread's `try_send` returns `TrySendError::Full`.
 2. The frame is silently discarded. No retry, no blocking.
 3. The `frames_dropped` atomic counter increments — that one is per-engine and
    is what `CaptureStats` reports over IPC.
@@ -95,7 +109,8 @@ The frame channel is bounded. The default buffer size is 32 frames (set in
 
 You can check drop rates at any time with `engine.status()`, which returns a
 `CaptureStatus` snapshot containing `total_frames_captured` and
-`total_frames_dropped`.
+`total_frames_dropped`. Frames the exclusion gate drops are not in either.
+The drop reporter logs them as `frames_excluded`.
 
 This design keeps the SCK callback thread non-blocking. If you see high drop
 rates, increase `channel_buffer_size` or make the consumer faster.
@@ -123,9 +138,11 @@ To add a new field to captured frames:
 
 1. Add the field to the `CapturedFrame` struct in `lib.rs`. Give it a doc
    comment.
-2. Populate it in `FrameHandler::did_output_sample_buffer` in `handler.rs`.
+2. Populate it in `CaptureOutputHandler::stream_did_output_sample_buffer_of_type`
+   in `handler.rs`.
    You can extract data from the `CMSampleBuffer`, or compute it from existing
    fields.
 3. If the value needs to come from display enumeration (like `scale_factor`),
-   pass it through `FrameHandler::new` in `engine.rs`.
+   pass it through `CaptureOutputHandler::for_display`, which `engine.rs`
+   calls.
 4. Run `cargo doc` with `-D missing_docs` to make sure you documented the field.

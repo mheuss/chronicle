@@ -1,12 +1,14 @@
-//! Counters for frames the ScreenCaptureKit delivery callback discarded.
+//! Counters for frames capture discarded between the ScreenCaptureKit callback
+//! and the frame channel.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Frames the SCK screen callback discarded, split by cause.
+/// Frames capture discarded, split by cause.
 ///
 /// Separate from — and in addition to — the engine's own `frames_dropped`,
-/// which stays per-engine because `CaptureStats` reports it over IPC and that
-/// behaviour is unchanged. The handler bumps both.
+/// which stays per-engine because `CaptureStats` reports it over IPC. A full
+/// gate queue (the handler) or a full or closed channel (the gate thread)
+/// bumps both. An exclusion drop counts only here.
 ///
 /// Owned by the daemon's `run` and passed in through `CaptureConfig`, because
 /// `CaptureEngine` is rebuilt on every resume. An engine-owned counter would
@@ -17,6 +19,12 @@ pub struct CaptureDropCounters {
     pub full: AtomicU64,
     /// Channel closed — downstream is gone.
     pub closed: AtomicU64,
+    /// Dropped by the exclusion gate, including a retired stream's frames that
+    /// the gate still judges.
+    pub excluded: AtomicU64,
+    /// The gate queue refused the frame: its stream's slots were full, or the
+    /// queue was full or closed.
+    pub gate_queue_full: AtomicU64,
 }
 
 /// Point-in-time copy.
@@ -24,6 +32,8 @@ pub struct CaptureDropCounters {
 pub struct CaptureDropSnapshot {
     pub full: u64,
     pub closed: u64,
+    pub excluded: u64,
+    pub gate_queue_full: u64,
 }
 
 impl CaptureDropCounters {
@@ -31,15 +41,17 @@ impl CaptureDropCounters {
         CaptureDropSnapshot {
             full: self.full.load(Ordering::Relaxed),
             closed: self.closed.load(Ordering::Relaxed),
+            excluded: self.excluded.load(Ordering::Relaxed),
+            gate_queue_full: self.gate_queue_full.load(Ordering::Relaxed),
         }
     }
 }
 
 /// Record one discarded frame.
 ///
-/// Takes the error rather than a pre-classified cause so the callback carries
-/// no logic at all: every step from `TrySendError` to counter field sits
-/// inside something a test can call without a real `CMSampleBuffer`.
+/// Takes the error rather than a pre-classified cause so the gate thread's path
+/// carries no untested logic: every step from `TrySendError` to counter field
+/// sits inside something a test can call without a real `CMSampleBuffer`.
 pub(crate) fn count_frame_drop<T>(
     counters: &CaptureDropCounters,
     err: &tokio::sync::mpsc::error::TrySendError<T>,
@@ -57,10 +69,8 @@ pub(crate) fn count_frame_drop<T>(
 /// Send one frame and account for the outcome.
 ///
 /// The whole "try_send, then classify, then count" path in one place, so a test
-/// can drive it with a real channel. The callback body reduces to a call, which
-/// is the point: deleting a counter increment *inside* an ObjC delivery
-/// callback is invisible to every test, because the callback needs a real
-/// `CMSampleBuffer` to invoke. Here it is not invisible.
+/// can drive it with a real channel. The gate thread calls it for each frame it
+/// passes.
 ///
 /// `captured`/`dropped` are the engine's per-engine counters (`CaptureStats`
 /// reports `dropped` over IPC, unchanged); `drops` is the process-lifetime set
@@ -167,5 +177,23 @@ mod tests {
             0,
             "each Default config must get a fresh set, or tests would share state"
         );
+    }
+
+    #[test]
+    fn exclusion_drops_count_apart_from_channel_drops() {
+        let c = CaptureDropCounters::default();
+        c.excluded.fetch_add(3, Ordering::Relaxed);
+        let s = c.snapshot();
+        assert_eq!(s.excluded, 3);
+        assert_eq!((s.full, s.closed, s.gate_queue_full), (0, 0, 0));
+    }
+
+    #[test]
+    fn gate_queue_drops_count_apart_from_channel_drops() {
+        let c = CaptureDropCounters::default();
+        c.gate_queue_full.fetch_add(5, Ordering::Relaxed);
+        let s = c.snapshot();
+        assert_eq!(s.gate_queue_full, 5);
+        assert_eq!((s.full, s.closed, s.excluded), (0, 0, 0));
     }
 }

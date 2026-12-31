@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -21,8 +23,10 @@ use tokio::sync::mpsc;
 
 use crate::delegate::StreamDelegate;
 use crate::deps::EngineDeps;
+use crate::drops::send_frame;
 use crate::error::{CaptureError, Result};
-use crate::handler::CaptureOutputHandler;
+use crate::exclusion::{ExclusionState, StartRun, StartStep, StreamId, Verdict, start_steps};
+use crate::handler::{CaptureOutputHandler, GATE_SLOTS_PER_STREAM, GateItem, GateSender};
 use crate::{CaptureConfig, CaptureStatus, CapturedFrame};
 
 // ---------------------------------------------------------------------------
@@ -70,7 +74,8 @@ impl EngineState {
 /// receiver. Use [`stop`](CaptureEngine::stop) to tear down all streams and
 /// [`status`](CaptureEngine::status) to read health counters.
 pub struct CaptureEngine<'a> {
-    streams: Vec<Retained<SCStream>>,
+    /// Each started stream with the id it is registered under in `exclusion`.
+    streams: Vec<(StreamId, Retained<SCStream>)>,
     handlers: Vec<Retained<CaptureOutputHandler>>,
     /// One per stream when `CaptureConfig::stop_notices` is set, otherwise
     /// empty. The SDK header doesn't say whether SCStream retains its
@@ -99,6 +104,11 @@ pub struct CaptureEngine<'a> {
     /// until the engine is dropped. Not read in the body — the field's
     /// only job is to keep the borrow alive.
     _audio_token: Option<chronicle_audio::AudioHandlerToken<'a>>,
+    /// Every stream in `streams` is retired from it at stop and on drop.
+    exclusion: Arc<ExclusionState>,
+    /// Checks each frame before it reaches the frame channel. Stopped at stop
+    /// and on drop.
+    gate: GateThread,
 }
 
 /// A start's progress lines. A loud start logs each line at once. A quiet start
@@ -192,7 +202,11 @@ impl<'a> CaptureEngine<'a> {
 
         let (sender, receiver) = mpsc::channel(config.channel_buffer_size);
 
-        let Shareable { displays, ui_apps } = (deps.enumerate_shareable)()?;
+        let Shareable {
+            displays,
+            ui_apps,
+            listed,
+        } = (deps.enumerate_shareable)()?;
         if displays.is_empty() {
             return Err(CaptureError::NoDisplays);
         }
@@ -234,175 +248,115 @@ impl<'a> CaptureEngine<'a> {
             first_display_id
         };
 
+        let ui_pids = sorted_pids(&ui_apps);
+        let app_pids: Vec<i32> = listed.iter().map(|a| unsafe { a.processID() }).collect();
+        let targets = config.exclusion.target_for(&ui_pids, &app_pids);
+        let filter_apps = filter_apps(&ui_apps, &listed, &targets.listed);
+
         let mut delegates: Vec<Retained<StreamDelegate>> = Vec::with_capacity(displays.len());
-        let mut streams: Vec<Retained<SCStream>> = Vec::with_capacity(displays.len());
+        let mut streams: Vec<(StreamId, Retained<SCStream>)> = Vec::with_capacity(displays.len());
         let mut handlers: Vec<Retained<CaptureOutputHandler>> = Vec::with_capacity(displays.len());
         let mut started_display_ids: Vec<u32> = Vec::with_capacity(displays.len());
         let mut display_buffers: Vec<DisplayBuffers> = Vec::with_capacity(displays.len());
 
-        for display in &displays {
-            let display_id = unsafe { display.displayID() };
-            let width = unsafe { display.width() } as u32;
-            let height = unsafe { display.height() } as u32;
-
-            // TODO: Detect actual retina scale factor per display. External
-            // non-retina monitors (common with Mac mini/Studio/Pro) use 1.0x.
-            // The screencapturekit wrapper used SCShareableContentInfo::for_filter
-            // for this. We need an objc2 equivalent or a CoreGraphics query
-            // (CGDisplayScreenSize + pixel dimensions). For now, default to 2.0
-            // which is correct for built-in Apple Silicon displays.
-            let scale_factor = 2.0;
-            let is_primary = display_id == primary_display_id;
-
-            // Build the content filter and stream configuration.
-            let (filter, stream_config) = autoreleasepool(|_| {
-                let filter = content_filter(display, &ui_apps);
-
-                let sc_config = unsafe { SCStreamConfiguration::new() };
-                unsafe {
-                    sc_config.setWidth(width as usize);
-                    sc_config.setHeight(height as usize);
-                    sc_config.setShowsCursor(true);
-                    sc_config.setMinimumFrameInterval(frame_interval);
-                    // BGRA = 'BGRA' as FourCC
-                    sc_config.setPixelFormat(u32::from_be_bytes(*b"BGRA"));
-                }
-
-                // Configure audio capture on the primary display.
-                if is_primary && let Some(ref audio) = config.audio {
-                    unsafe {
-                        sc_config.setCapturesAudio(true);
-                        sc_config.setSampleRate(audio.sample_rate as isize);
-                        sc_config.setChannelCount(audio.channel_count as isize);
-                        sc_config.setExcludesCurrentProcessAudio(true);
+        let (gate_tx, gate_rx) =
+            std::sync::mpsc::sync_channel(GATE_SLOTS_PER_STREAM * displays.len());
+        let gate = GateThread::for_engine(
+            &config,
+            gate_rx,
+            sender.clone(),
+            &frames_captured,
+            &frames_dropped,
+        )
+        .map_err(|e| CaptureError::ScreenCaptureKit(format!("gate thread failed to start: {e}")))?;
+        let mut run = StartRun::new(&config.exclusion, config.run);
+        let mut built: Vec<Option<Building>> = Vec::with_capacity(displays.len());
+        for step in start_steps(displays.len()) {
+            match step {
+                StartStep::Register(i) => {
+                    let stream_id = run.register();
+                    match build_stream(
+                        stream_id,
+                        &config,
+                        &displays[i],
+                        &filter_apps,
+                        &gate_tx,
+                        primary_display_id,
+                        frame_interval,
+                        &frames_dropped,
+                        &state_atom,
+                        &mut start_log,
+                    ) {
+                        Ok(b) => built.push(Some(b)),
+                        Err(e) => {
+                            run.abort();
+                            return Err(e);
+                        }
                     }
                 }
-
-                (filter, sc_config)
-            });
-
-            // Create the handler wired to our frame channel.
-            let buffers = Arc::new(AtomicU64::new(0));
-            let handler = CaptureOutputHandler::for_display(
-                &config,
-                sender.clone(),
-                display_id,
-                scale_factor,
-                Arc::clone(&frames_captured),
-                Arc::clone(&frames_dropped),
-                Arc::clone(&buffers),
-            );
-            let delegate = StreamDelegate::for_config(&config, display_id, &state_atom);
-
-            // Create the SCStream.
-            let stream = autoreleasepool(|_| unsafe {
-                SCStream::initWithFilter_configuration_delegate(
-                    SCStream::alloc(),
-                    &filter,
-                    &stream_config,
-                    delegate.as_deref().map(StreamDelegate::as_protocol_object),
-                )
-            });
-
-            // Register the output handler.
-            let queue =
-                DispatchQueue::new(&format!("com.chronicle.capture.display-{display_id}"), None);
-
-            if let Err(e) = autoreleasepool(|_| unsafe {
-                stream
-                    .addStreamOutput_type_sampleHandlerQueue_error(
-                        handler.as_protocol_object(),
-                        SCStreamOutputType::Screen,
-                        Some(&queue),
-                    )
-                    .map_err(|e| {
-                        CaptureError::ScreenCaptureKit(format!(
-                            "failed to add output handler for display {display_id}: {}",
-                            e.localizedDescription()
-                        ))
-                    })
-            }) {
-                return Err(rollback_started(
-                    &streams,
-                    &started_display_ids,
-                    |s: &Retained<SCStream>| (deps.stop_stream)(s),
-                    e,
-                ));
-            }
-
-            // Register audio handler on the primary display's stream.
-            if is_primary && let Some(ref audio) = config.audio {
-                // System audio — hard error. Core functionality.
-                let system_handler = audio.handler_clone();
-                if let Err(e) = autoreleasepool(|_| unsafe {
-                    stream
-                        .addStreamOutput_type_sampleHandlerQueue_error(
-                            &system_handler,
-                            SCStreamOutputType::Audio,
-                            Some(audio.queue()),
-                        )
-                        .map_err(|e| {
-                            CaptureError::ScreenCaptureKit(format!(
-                                "failed to register audio handler on primary display: {}",
-                                e.localizedDescription()
-                            ))
-                        })
-                }) {
-                    return Err(rollback_started(
-                        &streams,
-                        &started_display_ids,
-                        |s: &Retained<SCStream>| (deps.stop_stream)(s),
-                        e,
-                    ));
+                StartStep::RecordCoverage => {
+                    let ids: Vec<(StreamId, u32)> = built
+                        .iter()
+                        .flatten()
+                        .map(|b| (b.stream_id, b.display_id))
+                        .collect();
+                    if !run.record(&ids, &targets.set) {
+                        run.abort();
+                        return Err(CaptureError::ScreenCaptureKit(
+                            "host clock unreadable".into(),
+                        ));
+                    }
                 }
+                StartStep::StartCapture(i) => {
+                    let b = built[i].take().expect("every stream is built first");
+                    let display_id = b.display_id;
+                    if let Err(start_err) = (deps.start_stream)(&b.stream) {
+                        run.abort();
+                        let (reason, unconfirmed) = match start_err {
+                            StartStreamError::Failed(m) => (m, false),
+                            StartStreamError::Unconfirmed(m) => (m, true),
+                        };
+                        let original = CaptureError::ScreenCaptureKit(format!(
+                            "failed to start capture on display {display_id}: {reason}"
+                        ));
+                        let err = rollback_started(
+                            &streams,
+                            &started_display_ids,
+                            |(_, s): &(StreamId, Retained<SCStream>)| (deps.stop_stream)(s),
+                            original,
+                        );
+                        return Err(if unconfirmed {
+                            log::error!("start on display {display_id} unconfirmed: {reason}");
+                            mark_unconfirmed(err, display_id, reason)
+                        } else {
+                            err
+                        });
+                    }
 
-                start_log.line(
-                    log::Level::Info,
-                    format!("Registered audio handler on primary display {display_id}"),
-                );
-            }
-
-            // Start capture.
-            if let Err(start_err) = (deps.start_stream)(&stream) {
-                let (reason, unconfirmed) = match start_err {
-                    StartStreamError::Failed(m) => (m, false),
-                    StartStreamError::Unconfirmed(m) => (m, true),
-                };
-                let original = CaptureError::ScreenCaptureKit(format!(
-                    "failed to start capture on display {display_id}: {reason}"
-                ));
-                let err = rollback_started(
-                    &streams,
-                    &started_display_ids,
-                    |s: &Retained<SCStream>| (deps.stop_stream)(s),
-                    original,
-                );
-                return Err(if unconfirmed {
-                    log::error!("start on display {display_id} unconfirmed: {reason}");
-                    mark_unconfirmed(err, display_id, reason)
-                } else {
-                    err
-                });
-            }
-
-            start_log.line(
-                log::Level::Info,
-                format!(
-                    "Started capture on display {display_id} ({width}x{height}, scale {scale_factor}{})",
-                    if is_primary { ", primary" } else { "" }
-                ),
-            );
-            streams.push(stream);
-            started_display_ids.push(display_id);
-            handlers.push(handler);
-            display_buffers.push(DisplayBuffers {
-                display_id,
-                count: buffers,
-            });
-            if let Some(delegate) = delegate {
-                delegates.push(delegate);
+                    start_log.line(
+                        log::Level::Info,
+                        format!(
+                            "Started capture on display {display_id} ({}x{}, scale {}{})",
+                            b.width,
+                            b.height,
+                            b.scale_factor,
+                            if b.is_primary { ", primary" } else { "" }
+                        ),
+                    );
+                    streams.push((b.stream_id, b.stream));
+                    started_display_ids.push(display_id);
+                    handlers.push(b.handler);
+                    display_buffers.push(DisplayBuffers {
+                        display_id,
+                        count: b.buffers,
+                    });
+                    if let Some(delegate) = b.delegate {
+                        delegates.push(delegate);
+                    }
+                }
             }
         }
+        run.finish();
 
         let active_displays_atom = Arc::new(AtomicUsize::new(streams.len()));
         let engine = Self {
@@ -419,6 +373,8 @@ impl<'a> CaptureEngine<'a> {
             deps,
             excluded_pids: Some(sorted_pids(&ui_apps)),
             ui_exclusion_known: Arc::new(AtomicBool::new(!ui_apps.is_empty())),
+            exclusion: Arc::clone(&config.exclusion),
+            gate,
             _audio_token: config.audio,
         };
 
@@ -442,13 +398,14 @@ impl<'a> CaptureEngine<'a> {
         self.set_state(EngineState::Stopping);
 
         let mut errors: Vec<(u32, String)> = Vec::new();
-        for (stream, display_id) in self.streams.iter().zip(self.display_ids.iter()) {
+        for ((_, stream), display_id) in self.streams.iter().zip(self.display_ids.iter()) {
             if let Err(e) = (self.deps.stop_stream)(stream) {
                 log::error!("stop_stream failed for display {display_id}: {e}");
                 errors.push((*display_id, e));
             }
         }
-        self.streams.clear();
+        self.retire_streams();
+        self.gate.stop();
         self.handlers.clear();
         self.delegates.clear();
         self.display_ids.clear();
@@ -470,6 +427,12 @@ impl<'a> CaptureEngine<'a> {
         }
     }
 
+    /// Clear `streams` and retire every one of them from `exclusion`.
+    fn retire_streams(&mut self) {
+        let ids: Vec<StreamId> = self.streams.drain(..).map(|(id, _)| id).collect();
+        self.exclusion.retire_all(&ids);
+    }
+
     fn set_state(&mut self, next: EngineState) {
         self.state_atom.store(next as u8, Ordering::Release);
     }
@@ -483,15 +446,16 @@ impl<'a> CaptureEngine<'a> {
         }
     }
 
-    /// Points every running stream's filter at the ChronicleUI processes
-    /// running now. Skips the update when they are the ones already excluded.
-    /// Blocks for at most 1 s for the lookup plus 1 s per stream. Returns
-    /// `Ok(false)` when the engine isn't running, so nothing ran. Returns
-    /// `Ok(true)` when the lookup ran and every filter is current. Otherwise
-    /// returns the first failure, for the caller to log.
-    pub fn refresh_ui_exclusion(&mut self) -> std::result::Result<bool, String> {
+    /// Points every stream's filter at the ChronicleUI processes and listed
+    /// apps running now, through the coverage book (design section 2.4).
+    /// Blocks for at most 1 s for ScreenCaptureKit's app list, then for each
+    /// app's bundle lookup with no time bound, then up to `FILTER_UPDATE_WAIT`
+    /// for the updates. A stopped engine returns `None`, since nothing ran. A failed
+    /// app-list lookup changes no filter. It clears `ui_exclusion_known` and comes back
+    /// as an error for the caller to log.
+    pub fn refresh_exclusion(&mut self) -> std::result::Result<Option<RefreshResult>, String> {
         if self.state() != EngineState::Running {
-            return Ok(false);
+            return Ok(None);
         }
         let shareable = match (self.deps.refresh_shareable)() {
             Ok(shareable) => shareable,
@@ -502,43 +466,38 @@ impl<'a> CaptureEngine<'a> {
             }
         };
         let pids = sorted_pids(&shareable.ui_apps);
-        if self.excluded_pids.as_ref() == Some(&pids) {
-            self.ui_exclusion_known
-                .store(!pids.is_empty(), Ordering::Release);
-            return Ok(true);
-        }
-        let mut failure = None;
-        for (stream, display_id) in self.streams.iter().zip(&self.display_ids) {
-            let Some(display) = shareable
-                .displays
-                .iter()
-                .find(|d| unsafe { d.displayID() } == *display_id)
-            else {
-                failure.get_or_insert_with(|| format!("display {display_id} not listed"));
-                continue;
-            };
-            let filter = content_filter(display, &shareable.ui_apps);
-            if let Err(e) = update_filter(stream, &filter) {
-                failure.get_or_insert_with(|| format!("display {display_id}: {e}"));
-            }
-        }
-        match failure {
-            None => {
+        let app_pids: Vec<i32> = shareable
+            .listed
+            .iter()
+            .map(|a| unsafe { a.processID() })
+            .collect();
+        let targets = self.exclusion.target_for(&pids, &app_pids);
+        let apps = filter_apps(&shareable.ui_apps, &shareable.listed, &targets.listed);
+        let updater = SckUpdater {
+            streams: &self.streams,
+            display_ids: &self.display_ids,
+            displays: &shareable.displays,
+            apps: &apps,
+        };
+        let settled = refresh_settled(
+            run_refresh(&self.exclusion, &targets.set, &updater, FILTER_UPDATE_WAIT),
+            &targets,
+        );
+        if settled {
+            if self.excluded_pids.as_ref() != Some(&pids) {
                 log::info!(
                     "Capture filter excludes ChronicleUI: {}",
                     !shareable.ui_apps.is_empty()
                 );
-                self.ui_exclusion_known
-                    .store(!pids.is_empty(), Ordering::Release);
-                self.excluded_pids = Some(pids);
-                Ok(true)
             }
-            Some(why) => {
-                self.ui_exclusion_known.store(false, Ordering::Release);
-                self.excluded_pids = None;
-                Err(why)
-            }
+            self.ui_exclusion_known
+                .store(!pids.is_empty(), Ordering::Release);
+            self.excluded_pids = Some(pids);
+        } else {
+            self.ui_exclusion_known.store(false, Ordering::Release);
+            self.excluded_pids = None;
         }
+        Ok(Some(RefreshResult { settled }))
     }
 
     /// Return the current post-construction state.
@@ -621,12 +580,12 @@ impl EngineStatusProbe {
 
 impl Drop for CaptureEngine<'_> {
     fn drop(&mut self) {
-        for stream in &self.streams {
+        for (_, stream) in &self.streams {
             if let Err(e) = (self.deps.stop_stream)(stream) {
                 log::warn!("Failed to stop stream on drop: {e}");
             }
         }
-        self.streams.clear();
+        self.retire_streams();
         self.handlers.clear();
         self.delegates.clear();
         self.display_ids.clear();
@@ -636,6 +595,321 @@ impl Drop for CaptureEngine<'_> {
 // ---------------------------------------------------------------------------
 // SCK helpers
 // ---------------------------------------------------------------------------
+
+/// What one exclusion refresh left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshResult {
+    /// No update is pending, every stream's filter is its target, and every
+    /// ChronicleUI process's identity was read.
+    pub settled: bool,
+}
+
+/// How long a refresh waits for its updates before timing them out (design
+/// section 2.4, step 7).
+const FILTER_UPDATE_WAIT: Duration = Duration::from_secs(1);
+
+/// Submit an update to every stream whose filter differs from `set` and has
+/// none outstanding, and wait
+/// up to `wait` for them. An update with no answer by then is timed out and
+/// stays pending. A late answer still lands in the book. Returns whether the
+/// book is settled.
+pub(crate) fn run_refresh(
+    state: &Arc<ExclusionState>,
+    set: &std::collections::BTreeSet<crate::exclusion::ProcessId>,
+    updater: &dyn crate::exclusion::FilterUpdater,
+    wait: Duration,
+) -> bool {
+    let plan = state.plan_refresh(set, std::time::Instant::now());
+    let (tx, rx) = std::sync::mpsc::channel::<StreamId>();
+    for (stream, generation, sent) in &plan {
+        let (stream, generation) = (*stream, *generation);
+        let answered = Arc::clone(state);
+        let tx = tx.clone();
+        updater.update(
+            stream,
+            sent,
+            Box::new(move |error| {
+                answered.finish_update(stream, generation, error, crate::exclusion::host_now());
+                let _ = tx.send(stream);
+            }),
+        );
+    }
+    drop(tx);
+    let deadline = std::time::Instant::now() + wait;
+    let mut open: Vec<(StreamId, u64)> = plan.iter().map(|(s, g, _)| (*s, *g)).collect();
+    while !open.is_empty() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(stream) => open.retain(|(s, _)| *s != stream),
+            Err(_) => break,
+        }
+    }
+    for (stream, generation) in open {
+        state.time_out(stream, generation);
+    }
+    state.settled()
+}
+
+/// A ChronicleUI process whose identity read failed is missing from the set,
+/// so no update covers it. The refresh stays unsettled and runs again.
+fn refresh_settled(book_settled: bool, targets: &crate::exclusion::Targets) -> bool {
+    book_settled && !targets.ui_unresolved
+}
+
+/// Sends a stream's filter update to SCK, built from one refresh's lookup when
+/// the update is sent.
+struct SckUpdater<'r> {
+    streams: &'r [(StreamId, Retained<SCStream>)],
+    display_ids: &'r [u32],
+    displays: &'r [Retained<SCDisplay>],
+    apps: &'r [Retained<SCRunningApplication>],
+}
+
+impl SckUpdater<'_> {
+    fn stream_and_filter(
+        &self,
+        stream: StreamId,
+    ) -> Option<(&Retained<SCStream>, Retained<SCContentFilter>)> {
+        let ((_, sc_stream), display_id) = self
+            .streams
+            .iter()
+            .zip(self.display_ids)
+            .find(|((id, _), _)| *id == stream)?;
+        let display = self
+            .displays
+            .iter()
+            .find(|d| unsafe { d.displayID() } == *display_id)?;
+        Some((sc_stream, content_filter(display, self.apps)))
+    }
+}
+
+impl crate::exclusion::FilterUpdater for SckUpdater<'_> {
+    fn update(
+        &self,
+        stream: StreamId,
+        _set: &std::collections::BTreeSet<crate::exclusion::ProcessId>,
+        done: Box<dyn FnOnce(Option<String>) + Send>,
+    ) {
+        #[cfg(debug_assertions)]
+        if debug_stick::take() {
+            // Never answered, as a stuck SCK update holds its block.
+            std::mem::forget(done);
+            return;
+        }
+        let Some((sc_stream, filter)) = self.stream_and_filter(stream) else {
+            done(Some("no stream or display for this update".into()));
+            return;
+        };
+        let done = std::sync::Mutex::new(Some(done));
+        let block = RcBlock::new(move |error: *mut NSError| {
+            let message =
+                (!error.is_null()).then(|| unsafe { (*error).localizedDescription() }.to_string());
+            if let Some(done) = done.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                done(message);
+            }
+        });
+        unsafe {
+            sc_stream.updateContentFilter_completionHandler(&filter, Some(&block));
+        }
+    }
+}
+
+/// Debug fault hooks: filter updates that SCK is never asked for and that
+/// never complete, as a stuck update does.
+#[cfg(debug_assertions)]
+pub mod debug_stick {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct Stick {
+        next: bool,
+        until: Option<Instant>,
+    }
+
+    impl Stick {
+        /// Whether the update being sent now sticks. Uses up `next`.
+        fn take(&mut self, now: Instant) -> bool {
+            let next = std::mem::take(&mut self.next);
+            next || self.until.is_some_and(|t| now < t)
+        }
+    }
+
+    static STICK: Mutex<Stick> = Mutex::new(Stick {
+        next: false,
+        until: None,
+    });
+
+    /// The next filter update never completes.
+    pub fn stick_next() {
+        STICK.lock().unwrap_or_else(|p| p.into_inner()).next = true;
+    }
+
+    /// Every filter update sent in the next `for_` never completes.
+    pub fn stick_for(for_: Duration) {
+        STICK.lock().unwrap_or_else(|p| p.into_inner()).until = Some(Instant::now() + for_);
+    }
+
+    pub(super) fn take() -> bool {
+        STICK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take(Instant::now())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn unstuck() -> Stick {
+            Stick {
+                next: false,
+                until: None,
+            }
+        }
+
+        #[test]
+        fn stick_next_sticks_one_update() {
+            let now = Instant::now();
+            let mut stick = unstuck();
+            stick.next = true;
+            assert!(stick.take(now));
+            assert!(!stick.take(now));
+        }
+
+        #[test]
+        fn stick_for_sticks_every_update_until_it_ends() {
+            let now = Instant::now();
+            let mut stick = unstuck();
+            stick.until = Some(now + Duration::from_secs(300));
+            assert!(stick.take(now));
+            assert!(stick.take(now + Duration::from_secs(299)));
+            assert!(!stick.take(now + Duration::from_secs(300)));
+        }
+    }
+}
+
+/// How often an idle gate thread checks for stop. Stop waits at most this long
+/// plus one frame check.
+const GATE_STOP_POLL: Duration = Duration::from_millis(250);
+
+/// The thread between the capture handlers and the frame channel. It checks
+/// each frame and forwards only safe ones (design section 1.1).
+pub(crate) struct GateThread {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    /// The counters the thread writes, kept so a test can check they are the
+    /// engine's and the config's.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read only by a test"))]
+    counters: Option<GateCounters>,
+}
+
+#[derive(Clone)]
+struct GateCounters {
+    captured: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
+    drops: Arc<crate::CaptureDropCounters>,
+}
+
+impl GateThread {
+    /// The gate for one engine start: the engine's per-engine counters and the
+    /// config's exclusion state and process-lifetime drop counters.
+    pub(crate) fn for_engine<T: Send + 'static>(
+        config: &CaptureConfig<'_>,
+        rx: Receiver<GateItem<T>>,
+        out: mpsc::Sender<T>,
+        captured: &Arc<AtomicU64>,
+        dropped: &Arc<AtomicU64>,
+    ) -> std::io::Result<Self> {
+        Self::spawn(
+            rx,
+            Arc::clone(&config.exclusion),
+            out,
+            Arc::clone(captured),
+            Arc::clone(dropped),
+            Arc::clone(&config.drop_counters),
+        )
+    }
+
+    pub(crate) fn spawn<T: Send + 'static>(
+        rx: Receiver<GateItem<T>>,
+        state: Arc<ExclusionState>,
+        out: mpsc::Sender<T>,
+        captured: Arc<AtomicU64>,
+        dropped: Arc<AtomicU64>,
+        drops: Arc<crate::CaptureDropCounters>,
+    ) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let counters = GateCounters {
+            captured,
+            dropped,
+            drops,
+        };
+        let c = counters.clone();
+        let handle = std::thread::Builder::new()
+            .name("capture-gate".into())
+            .spawn(move || {
+                while !stopping.load(Ordering::Acquire) {
+                    match rx.recv_timeout(GATE_STOP_POLL) {
+                        Ok(item) => {
+                            pass_gate(item, &state, &out, &c.captured, &c.dropped, &c.drops)
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+            counters: Some(counters),
+        })
+    }
+
+    #[cfg(test)]
+    fn stopped() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(true)),
+            handle: None,
+            counters: None,
+        }
+    }
+
+    /// Stop the thread and wait for it. Frames still queued are released
+    /// without reaching the channel.
+    pub(crate) fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for GateThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Check one queued frame, forward it if safe, and free its stream's slot.
+pub(crate) fn pass_gate<T>(
+    item: GateItem<T>,
+    state: &Arc<ExclusionState>,
+    out: &mpsc::Sender<T>,
+    captured: &AtomicU64,
+    dropped: &AtomicU64,
+    drops: &crate::CaptureDropCounters,
+) {
+    let verdict = state.check_frame_at(item.stream_id, item.display_id, item.host_ns, item.at);
+    let GateItem { frame, slot, .. } = item;
+    if verdict == Verdict::Safe {
+        send_frame(out, frame, captured, dropped, drops);
+    } else {
+        drops.excluded.fetch_add(1, Ordering::Relaxed);
+        drop(frame);
+    }
+    GateItem::<()>::release_slot(&slot);
+}
 
 /// Bundle id of the menu bar app, whose audio and windows capture leaves out.
 pub const UI_BUNDLE_ID: &str = "dev.heuss.chronicle.ui";
@@ -655,18 +929,177 @@ pub(crate) struct Shareable {
     pub displays: Vec<Retained<SCDisplay>>,
     /// Every running ChronicleUI process.
     pub ui_apps: Vec<Retained<SCRunningApplication>>,
+    pub listed: Vec<Retained<SCRunningApplication>>,
 }
 
-/// The filter for one display: the windows and audio of every ChronicleUI
-/// process left out, and nothing left out when none is running.
+/// The apps every stream's first filter leaves out: each ChronicleUI process,
+/// then each listed app the exclusion list names.
+fn filter_apps<T: Clone>(ui_apps: &[T], listed: &[T], picked: &[usize]) -> Vec<T> {
+    ui_apps
+        .iter()
+        .cloned()
+        .chain(picked.iter().filter_map(|&i| listed.get(i).cloned()))
+        .collect()
+}
+
+/// One display's stream, built and not yet started.
+struct Building {
+    stream_id: StreamId,
+    display_id: u32,
+    width: u32,
+    height: u32,
+    scale_factor: f64,
+    is_primary: bool,
+    stream: Retained<SCStream>,
+    handler: Retained<CaptureOutputHandler>,
+    buffers: Arc<AtomicU64>,
+    delegate: Option<Retained<StreamDelegate>>,
+}
+
+/// Build one display's stream with its filter, configuration, outputs and
+/// delegate.
+#[allow(clippy::too_many_arguments)]
+fn build_stream(
+    stream_id: StreamId,
+    config: &CaptureConfig<'_>,
+    display: &SCDisplay,
+    excluded_apps: &[Retained<SCRunningApplication>],
+    gate_tx: &SyncSender<GateItem<CapturedFrame>>,
+    primary_display_id: u32,
+    frame_interval: CMTime,
+    frames_dropped: &Arc<AtomicU64>,
+    state_atom: &Arc<AtomicU8>,
+    start_log: &mut StartLog,
+) -> Result<Building> {
+    let display_id = unsafe { display.displayID() };
+    let width = unsafe { display.width() } as u32;
+    let height = unsafe { display.height() } as u32;
+
+    // TODO: Detect actual retina scale factor per display. External
+    // non-retina monitors (common with Mac mini/Studio/Pro) use 1.0x.
+    // The screencapturekit wrapper used SCShareableContentInfo::for_filter
+    // for this. We need an objc2 equivalent or a CoreGraphics query
+    // (CGDisplayScreenSize + pixel dimensions). For now, default to 2.0
+    // which is correct for built-in Apple Silicon displays.
+    let scale_factor = 2.0;
+    let is_primary = display_id == primary_display_id;
+
+    // Build the content filter and stream configuration.
+    let (filter, stream_config) = autoreleasepool(|_| {
+        let filter = content_filter(display, excluded_apps);
+
+        let sc_config = unsafe { SCStreamConfiguration::new() };
+        unsafe {
+            sc_config.setWidth(width as usize);
+            sc_config.setHeight(height as usize);
+            sc_config.setShowsCursor(true);
+            sc_config.setMinimumFrameInterval(frame_interval);
+            // BGRA = 'BGRA' as FourCC
+            sc_config.setPixelFormat(u32::from_be_bytes(*b"BGRA"));
+        }
+
+        // Configure audio capture on the primary display.
+        if is_primary && let Some(ref audio) = config.audio {
+            unsafe {
+                sc_config.setCapturesAudio(true);
+                sc_config.setSampleRate(audio.sample_rate as isize);
+                sc_config.setChannelCount(audio.channel_count as isize);
+                sc_config.setExcludesCurrentProcessAudio(true);
+            }
+        }
+
+        (filter, sc_config)
+    });
+
+    let buffers = Arc::new(AtomicU64::new(0));
+    let handler = CaptureOutputHandler::for_display(
+        config,
+        GateSender::new(gate_tx.clone(), stream_id, display_id),
+        display_id,
+        scale_factor,
+        Arc::clone(frames_dropped),
+        Arc::clone(&buffers),
+    );
+    let delegate = StreamDelegate::for_config(config, display_id, state_atom);
+
+    // Create the SCStream.
+    let stream = autoreleasepool(|_| unsafe {
+        SCStream::initWithFilter_configuration_delegate(
+            SCStream::alloc(),
+            &filter,
+            &stream_config,
+            delegate.as_deref().map(StreamDelegate::as_protocol_object),
+        )
+    });
+
+    // Register the output handler.
+    let queue = DispatchQueue::new(&format!("com.chronicle.capture.display-{display_id}"), None);
+
+    autoreleasepool(|_| unsafe {
+        stream
+            .addStreamOutput_type_sampleHandlerQueue_error(
+                handler.as_protocol_object(),
+                SCStreamOutputType::Screen,
+                Some(&queue),
+            )
+            .map_err(|e| {
+                CaptureError::ScreenCaptureKit(format!(
+                    "failed to add output handler for display {display_id}: {}",
+                    e.localizedDescription()
+                ))
+            })
+    })?;
+
+    // Register audio handler on the primary display's stream.
+    if is_primary && let Some(ref audio) = config.audio {
+        // System audio — hard error. Core functionality.
+        let system_handler = audio.handler_clone();
+        autoreleasepool(|_| unsafe {
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    &system_handler,
+                    SCStreamOutputType::Audio,
+                    Some(audio.queue()),
+                )
+                .map_err(|e| {
+                    CaptureError::ScreenCaptureKit(format!(
+                        "failed to register audio handler on primary display: {}",
+                        e.localizedDescription()
+                    ))
+                })
+        })?;
+
+        start_log.line(
+            log::Level::Info,
+            format!("Registered audio handler on primary display {display_id}"),
+        );
+    }
+
+    Ok(Building {
+        stream_id,
+        display_id,
+        width,
+        height,
+        scale_factor,
+        is_primary,
+        stream,
+        handler,
+        buffers,
+        delegate,
+    })
+}
+
+/// The filter for one display, leaving out the windows and audio of `apps`,
+/// or nothing when `apps` is empty. A start passes ChronicleUI and the listed
+/// apps, and so does the exclusion refresh.
 fn content_filter(
     display: &SCDisplay,
-    ui_apps: &[Retained<SCRunningApplication>],
+    apps: &[Retained<SCRunningApplication>],
 ) -> Retained<SCContentFilter> {
     let no_windows = NSArray::new();
-    match ui_apps {
+    match apps {
         [_, ..] => {
-            let apps = NSArray::from_retained_slice(ui_apps);
+            let apps = NSArray::from_retained_slice(apps);
             unsafe {
                 SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
                     SCContentFilter::alloc(),
@@ -691,30 +1124,6 @@ fn sorted_pids(apps: &[Retained<SCRunningApplication>]) -> Vec<i32> {
     let mut pids: Vec<i32> = apps.iter().map(|a| unsafe { a.processID() }).collect();
     pids.sort_unstable();
     pids
-}
-
-/// Swaps `stream`'s filter, waiting up to 1 s for SCK to confirm.
-fn update_filter(stream: &SCStream, filter: &SCContentFilter) -> std::result::Result<(), String> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
-    let block = RcBlock::new(move |error: *mut NSError| {
-        if error.is_null() {
-            let _ = tx.send(None);
-        } else {
-            let desc = unsafe { (*error).localizedDescription() };
-            let _ = tx.send(Some(desc.to_string()));
-        }
-    });
-    unsafe {
-        stream.updateContentFilter_completionHandler(filter, Some(&block));
-    }
-    match rx.recv_timeout(Duration::from_secs(1)) {
-        Ok(None) => Ok(()),
-        Ok(Some(err)) => Err(err),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("filter update timed out".into()),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("filter update completion handler channel closed".into())
-        }
-    }
 }
 
 /// Enumerate connected displays and find ChronicleUI via SCShareableContent.
@@ -761,9 +1170,11 @@ fn enumerate_shareable_within(timeout: Duration) -> Result<Shareable> {
                 .into_iter()
                 .map(|i| apps.objectAtIndex(i))
                 .collect();
+            let listed = (0..apps.len()).map(|i| apps.objectAtIndex(i)).collect();
             let _ = tx.send(Ok(Shareable {
                 displays: result,
                 ui_apps,
+                listed,
             }));
         },
     );
@@ -1037,6 +1448,274 @@ mod tests {
         assert_ne!(EngineState::Stopping, EngineState::Poisoned);
     }
 
+    use crate::handler::queue_frame;
+
+    struct NoWindows;
+
+    impl crate::exclusion::SystemWindows for NoWindows {
+        fn on_screen_owners(&self) -> Option<Vec<i32>> {
+            Some(Vec::new())
+        }
+        fn process_identity(&self, _pid: i32) -> Option<crate::exclusion::ProcessId> {
+            None
+        }
+        fn executable_path(&self, _pid: i32) -> Option<String> {
+            None
+        }
+        fn is_bundle(&self, dir: &str) -> Option<bool> {
+            Some(dir.ends_with(".app"))
+        }
+
+        fn bundle_id(&self, _app_path: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_gate_counts_into_the_engine_and_config_counters() {
+        let config = crate::CaptureConfig::default();
+        let (_tx, rx) = std::sync::mpsc::sync_channel::<GateItem<u8>>(1);
+        let (out, _out_rx) = mpsc::channel(1);
+        let captured = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let gate = GateThread::for_engine(&config, rx, out, &captured, &dropped).unwrap();
+        let c = gate.counters.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&c.captured, &captured));
+        assert!(Arc::ptr_eq(&c.dropped, &dropped));
+        assert!(Arc::ptr_eq(&c.drops, &config.drop_counters));
+    }
+
+    /// One window on screen, owned by pid 10 in Foo.app.
+    struct OneApp;
+
+    impl crate::exclusion::SystemWindows for OneApp {
+        fn on_screen_owners(&self) -> Option<Vec<i32>> {
+            Some(vec![10])
+        }
+        fn process_identity(&self, pid: i32) -> Option<crate::exclusion::ProcessId> {
+            Some(crate::exclusion::ProcessId { pid, started_us: 1 })
+        }
+        fn executable_path(&self, _pid: i32) -> Option<String> {
+            Some("/Applications/Foo.app/Contents/MacOS/Foo".into())
+        }
+        fn is_bundle(&self, dir: &str) -> Option<bool> {
+            Some(dir.ends_with(".app"))
+        }
+
+        fn bundle_id(&self, _app_path: &str) -> Option<String> {
+            Some("com.example.foo".into())
+        }
+    }
+
+    #[test]
+    fn the_gate_thread_keeps_an_uncovered_excluded_window_out() {
+        let state = Arc::new(ExclusionState::new(Arc::new(OneApp)));
+        state.set_excluded(["com.example.foo".to_string()]);
+        let mut run = crate::exclusion::StartRun::new(&state, 0);
+        let live = run.register();
+        assert!(run.record(&[(live, 1)], &std::collections::BTreeSet::new()));
+        run.finish();
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let a = GateSender::new(tx, live, 1);
+        let (out, mut out_rx) = mpsc::channel(4);
+        let drops = Arc::new(crate::CaptureDropCounters::default());
+        let gate = GateThread::spawn(
+            rx,
+            Arc::clone(&state),
+            out,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&drops),
+        )
+        .unwrap();
+        queue_frame(
+            &a,
+            1u8,
+            crate::exclusion::host_now(),
+            crate::exclusion::FrameTime::now(),
+            &AtomicU64::new(0),
+            &drops,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while a.queued() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(gate);
+        assert!(out_rx.try_recv().is_err());
+        assert_eq!(drops.snapshot().excluded, 1);
+        assert!(state.hold().is_some());
+    }
+
+    #[test]
+    fn gate_queue_holds_at_most_two_frames_per_stream() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(16);
+        let a = GateSender::new(tx.clone(), 1, 1);
+        let b = GateSender::new(tx, 2, 2);
+        let drops = crate::CaptureDropCounters::default();
+        let dropped = AtomicU64::new(0);
+        assert!(queue_frame(
+            &a,
+            1u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
+        assert!(queue_frame(
+            &a,
+            2u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
+        assert!(!queue_frame(
+            &a,
+            3u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
+        assert!(queue_frame(
+            &b,
+            4u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
+        assert_eq!(drops.snapshot().gate_queue_full, 1);
+    }
+
+    #[test]
+    fn a_full_gate_slot_drops_and_counts_the_frame() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let a = GateSender::new(tx.clone(), 1, 1);
+        let b = GateSender::new(tx, 2, 2);
+        let drops = crate::CaptureDropCounters::default();
+        let dropped = AtomicU64::new(0);
+        assert!(queue_frame(
+            &a,
+            1u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
+        assert!(!queue_frame(
+            &b,
+            2u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops
+        ));
+        assert_eq!(drops.snapshot().gate_queue_full, 1);
+        assert_eq!(b.queued(), 0, "a refused frame gives its slot back");
+    }
+
+    #[test]
+    fn a_stream_slot_is_freed_only_after_forward_or_drop() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let a = GateSender::new(tx, 1, 1);
+        let drops = crate::CaptureDropCounters::default();
+        let dropped = AtomicU64::new(0);
+        queue_frame(
+            &a,
+            1u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops,
+        );
+        queue_frame(
+            &a,
+            2u8,
+            Some(1),
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops,
+        );
+        let item = rx.try_recv().unwrap();
+        assert_eq!(a.queued(), 2, "a taken frame still holds its slot");
+        let state = Arc::new(ExclusionState::new(Arc::new(NoWindows)));
+        let (out, _out_rx) = mpsc::channel(4);
+        let captured = AtomicU64::new(0);
+        pass_gate(item, &state, &out, &captured, &dropped, &drops);
+        assert_eq!(a.queued(), 1);
+    }
+
+    #[test]
+    fn the_gate_thread_forwards_only_safe_frames_to_the_channel() {
+        let state = Arc::new(ExclusionState::new(Arc::new(NoWindows)));
+        state.set_excluded(["com.example.foo".to_string()]);
+        let mut run = crate::exclusion::StartRun::new(&state, 0);
+        let live = run.register();
+        assert!(run.record(&[(live, 1)], &std::collections::BTreeSet::new()));
+        run.finish();
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let a = GateSender::new(tx.clone(), live, 1);
+        let gone = GateSender::new(tx, live + 100, 2);
+        let (out, mut out_rx) = mpsc::channel(8);
+        let drops = Arc::new(crate::CaptureDropCounters::default());
+        let gate = GateThread::spawn(
+            rx,
+            Arc::clone(&state),
+            out,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&drops),
+        )
+        .unwrap();
+        let dropped = AtomicU64::new(0);
+        let now = crate::exclusion::host_now();
+        queue_frame(
+            &a,
+            1u8,
+            now,
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops,
+        );
+        queue_frame(
+            &gone,
+            2u8,
+            now,
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops,
+        );
+        queue_frame(
+            &a,
+            3u8,
+            now,
+            crate::exclusion::FrameTime::now(),
+            &dropped,
+            &drops,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (a.queued() > 0 || gone.queued() > 0) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(gate);
+        let mut got = Vec::new();
+        while let Ok(f) = out_rx.try_recv() {
+            got.push(f);
+        }
+        assert_eq!(got, vec![1, 3]);
+        assert_eq!(drops.snapshot().excluded, 1);
+    }
+
+    #[test]
+    fn content_filter_excludes_ui_and_listed_apps() {
+        let ui = ["ui"];
+        let listed = ["finder", "foo", "ui", "bar"];
+        assert_eq!(filter_apps(&ui, &listed, &[1, 3]), vec!["ui", "foo", "bar"]);
+        assert_eq!(filter_apps(&ui, &listed, &[]), vec!["ui"]);
+        assert_eq!(filter_apps::<&str>(&[], &listed, &[1]), vec!["foo"]);
+    }
+
     #[test]
     fn ui_app_indices_picks_every_chronicle_ui_bundle_id() {
         let ids = [
@@ -1062,6 +1741,7 @@ mod tests {
             Ok(Shareable {
                 displays: Vec::new(),
                 ui_apps: Vec::new(),
+                listed: Vec::new(),
             })
         }
         fn unreachable_start(_: &SCStream) -> std::result::Result<(), StartStreamError> {
@@ -1264,6 +1944,8 @@ mod tests {
             deps: EngineDeps::default(),
             excluded_pids: Some(vec![42]),
             ui_exclusion_known: Arc::new(AtomicBool::new(true)),
+            exclusion: Arc::new(ExclusionState::new(Arc::new(crate::windows::MacWindows))),
+            gate: GateThread::stopped(),
             _audio_token: None,
         }
     }
@@ -1272,6 +1954,7 @@ mod tests {
         Ok(Shareable {
             displays: Vec::new(),
             ui_apps: Vec::new(),
+            listed: Vec::new(),
         })
     }
 
@@ -1292,17 +1975,19 @@ mod tests {
         engine
     }
 
+    const SETTLED: RefreshResult = RefreshResult { settled: true };
+
     #[test]
-    fn refresh_ui_exclusion_on_a_stopped_engine_does_nothing() {
+    fn refresh_exclusion_on_a_stopped_engine_does_nothing() {
         let mut engine = engine_with_refresh_lookup(EngineState::Idle, lookup_must_not_run);
-        assert_eq!(engine.refresh_ui_exclusion(), Ok(false));
+        assert_eq!(engine.refresh_exclusion(), Ok(None));
         assert_eq!(engine.excluded_pids, Some(vec![42]));
     }
 
     #[test]
-    fn refresh_ui_exclusion_records_the_processes_it_now_excludes() {
+    fn refresh_exclusion_records_the_processes_it_now_excludes() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
-        assert_eq!(engine.refresh_ui_exclusion(), Ok(true));
+        assert_eq!(engine.refresh_exclusion(), Ok(Some(SETTLED)));
         assert_eq!(engine.excluded_pids, Some(Vec::new()));
         assert!(!engine.status_probe().ui_exclusion_known());
     }
@@ -1311,7 +1996,7 @@ mod tests {
     fn a_failed_refresh_lookup_keeps_the_processes_but_not_the_known_flag() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, lookup_fails);
         assert_eq!(
-            engine.refresh_ui_exclusion(),
+            engine.refresh_exclusion(),
             Err("lookup failed: screen capture kit error: lookup failed".to_string())
         );
         assert_eq!(engine.excluded_pids, Some(vec![42]));
@@ -1322,9 +2007,178 @@ mod tests {
     fn an_unchanged_refresh_sets_the_known_flag_from_the_processes() {
         let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
         engine.excluded_pids = Some(Vec::new());
-        assert_eq!(engine.refresh_ui_exclusion(), Ok(true));
+        let result = engine.refresh_exclusion().unwrap().unwrap();
+        assert_eq!(result.settled, engine.exclusion.settled());
         assert_eq!(engine.excluded_pids, Some(Vec::new()));
         assert!(!engine.status_probe().ui_exclusion_known());
+    }
+
+    #[test]
+    fn refresh_keeps_ui_exclusion_known_semantics() {
+        let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
+        engine.excluded_pids = None;
+        assert_eq!(engine.refresh_exclusion(), Ok(Some(SETTLED)));
+        assert_eq!(engine.excluded_pids, Some(Vec::new()));
+        assert!(!engine.status_probe().ui_exclusion_known());
+    }
+
+    #[test]
+    fn a_failed_update_clears_ui_exclusion_known() {
+        let mut engine = engine_with_refresh_lookup(EngineState::Running, no_ui_running);
+        engine.ui_exclusion_known.store(true, Ordering::Release);
+        let mut run = crate::exclusion::StartRun::new(&engine.exclusion, 0);
+        let s = run.register();
+        let held = std::collections::BTreeSet::from([pid(20)]);
+        assert!(run.record(&[(s, 4)], &held));
+        run.finish();
+        // The book's stream has no SCStream in this engine, so its update fails.
+        assert_eq!(
+            engine.refresh_exclusion(),
+            Ok(Some(RefreshResult { settled: false }))
+        );
+        assert!(!engine.status_probe().ui_exclusion_known());
+        assert_eq!(engine.excluded_pids, None);
+    }
+
+    fn pid(n: i32) -> crate::exclusion::ProcessId {
+        crate::exclusion::ProcessId {
+            pid: n,
+            started_us: 1,
+        }
+    }
+
+    type Done = Box<dyn FnOnce(Option<String>) + Send>;
+    type PidSet = std::collections::BTreeSet<crate::exclusion::ProcessId>;
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Complete,
+        Fail,
+        Hang,
+    }
+
+    /// Records each update, and answers it as `reply` says.
+    struct FakeUpdater {
+        reply: Reply,
+        calls: std::sync::Mutex<Vec<(StreamId, PidSet)>>,
+        hung: std::sync::Mutex<Vec<Done>>,
+    }
+
+    impl FakeUpdater {
+        fn new(reply: Reply) -> Self {
+            Self {
+                reply,
+                calls: std::sync::Mutex::new(Vec::new()),
+                hung: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn streams(&self) -> Vec<StreamId> {
+            self.calls.lock().unwrap().iter().map(|(s, _)| *s).collect()
+        }
+    }
+
+    impl crate::exclusion::FilterUpdater for FakeUpdater {
+        fn update(&self, stream: StreamId, set: &PidSet, done: Done) {
+            self.calls.lock().unwrap().extend([(stream, set.clone())]);
+            match self.reply {
+                Reply::Complete => done(None),
+                Reply::Fail => done(Some("refused".into())),
+                Reply::Hang => self.hung.lock().unwrap().extend([done]),
+            }
+        }
+    }
+
+    /// A state with one stream per entry, each started with its own set.
+    fn book_state(sets: &[&[i32]]) -> (Arc<ExclusionState>, Vec<StreamId>) {
+        let state = Arc::new(ExclusionState::new(Arc::new(NoWindows)));
+        let mut run = crate::exclusion::StartRun::new(&state, 0);
+        let mut ids = Vec::new();
+        for (i, one) in sets.iter().enumerate() {
+            let s = run.register();
+            assert!(run.record(&[(s, i as u32 + 1)], &set(one)));
+            ids.extend([s]);
+        }
+        run.finish();
+        (state, ids)
+    }
+
+    fn set(ids: &[i32]) -> PidSet {
+        ids.iter().map(|&n| pid(n)).collect()
+    }
+
+    const WAIT: Duration = Duration::from_millis(30);
+
+    #[test]
+    fn refresh_submits_only_changed_streams() {
+        let (state, ids) = book_state(&[&[10], &[]]);
+        let fake = FakeUpdater::new(Reply::Complete);
+        assert!(run_refresh(&state, &set(&[10]), &fake, WAIT));
+        assert_eq!(fake.streams(), vec![ids[1]]);
+    }
+
+    #[test]
+    fn refresh_skips_a_stream_with_a_pending_update() {
+        let (state, _ids) = book_state(&[&[]]);
+        let hang = FakeUpdater::new(Reply::Hang);
+        assert!(!run_refresh(&state, &set(&[10]), &hang, WAIT));
+        let fake = FakeUpdater::new(Reply::Complete);
+        assert!(!run_refresh(&state, &set(&[10, 12]), &fake, WAIT));
+        assert!(fake.streams().is_empty());
+        assert!(state.pending_since().is_some());
+    }
+
+    #[test]
+    fn a_failed_update_clears_coverage() {
+        let (state, ids) = book_state(&[&[10]]);
+        let fake = FakeUpdater::new(Reply::Fail);
+        assert!(!run_refresh(&state, &set(&[10, 12]), &fake, WAIT));
+        assert_eq!(state.covered_from(ids[0], pid(10)), None);
+        assert_eq!(state.pending_since(), None);
+    }
+
+    #[test]
+    fn a_timed_out_update_stays_pending() {
+        let (state, ids) = book_state(&[&[10]]);
+        let hang = FakeUpdater::new(Reply::Hang);
+        let began = std::time::Instant::now();
+        assert!(!run_refresh(&state, &set(&[10, 12]), &hang, WAIT));
+        assert!(began.elapsed() >= WAIT);
+        assert_eq!(state.covered_from(ids[0], pid(10)), None);
+        assert!(state.pending_since().is_some());
+        // A late completion still lands.
+        let done = hang.hung.lock().unwrap().pop().unwrap();
+        done(None);
+        assert!(state.covered_from(ids[0], pid(12)).is_some());
+        assert!(state.settled());
+    }
+
+    #[test]
+    fn refresh_updates_when_only_the_ui_pids_change() {
+        let (state, ids) = book_state(&[&[20]]);
+        let fake = FakeUpdater::new(Reply::Complete);
+        assert!(run_refresh(&state, &set(&[21]), &fake, WAIT));
+        assert_eq!(
+            fake.calls.lock().unwrap().clone(),
+            vec![(ids[0], set(&[21]))]
+        );
+    }
+
+    #[test]
+    fn an_unresolved_ui_process_keeps_the_refresh_unsettled() {
+        let mut targets = crate::exclusion::Targets::default();
+        assert!(refresh_settled(true, &targets));
+        targets.ui_unresolved = true;
+        assert!(!refresh_settled(true, &targets));
+        assert!(!refresh_settled(false, &targets));
+    }
+
+    #[test]
+    fn refresh_skips_when_ui_pids_unchanged() {
+        let (state, _ids) = book_state(&[&[20]]);
+        let fake = FakeUpdater::new(Reply::Complete);
+        assert!(run_refresh(&state, &set(&[20]), &fake, WAIT));
+        assert!(fake.streams().is_empty());
     }
 
     #[test]

@@ -503,6 +503,37 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_turn_on_with_an_unreadable_settings_file_still_turns_the_mic_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings");
+        std::fs::write(&file, "mic_enabled=false\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let atom = AtomicU8::new(MicState::Off as u8);
+        let (reply, stored, saved) = toggle(
+            &FakeMic::new(),
+            &dir,
+            true,
+            &atom,
+            PermissionRead::Authorized,
+        );
+        let tick_drops_it = crate::permission_gate::mic_tick_calls_gate(
+            PermissionRead::Authorized,
+            stored,
+            saved,
+            true,
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!((reply, stored), (MicState::On, MicState::On));
+        assert!(!saved, "the unreadable file reads as off");
+        assert!(!tick_drops_it, "the permission tick leaves an on mic alone");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "mic_enabled=false\n"
+        );
+    }
+
     fn no_device_mic() -> FakeMic {
         let mut mic = FakeMic::new();
         mic.start = MicToggleOutcome::NoDevice;

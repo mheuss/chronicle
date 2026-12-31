@@ -1351,4 +1351,30 @@ mod tests {
         let next = s.reader.read_text_at(&around, &scope(PLENTY), NOW);
         assert_eq!(next.unwrap().items.len(), 3);
     }
+
+    #[test]
+    fn an_assistant_read_of_a_row_with_no_app_fields_has_no_app_or_title() {
+        let s = Store::new();
+        s.db.execute(
+            "INSERT INTO screenshots (timestamp, display_id, image_path, ocr_text)
+             VALUES (?1, '1', '/p', 'kettle')",
+            rusqlite::params![T0],
+        )
+        .unwrap();
+        let found = s
+            .reader
+            .search_at(&find("kettle", T0, T0 + MINUTE), &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!(found.items.len(), 1);
+        assert_eq!(found.items[0].app, None);
+        assert_eq!(found.items[0].window_title, None);
+        let read = s
+            .reader
+            .read_text_at(&read(T0, T0 + MINUTE, T0), &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!(read.items.len(), 1);
+        assert_eq!(read.items[0].text, "kettle");
+        assert_eq!(read.items[0].app, None);
+        assert_eq!(read.items[0].window_title, None);
+    }
 }

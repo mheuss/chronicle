@@ -23,6 +23,7 @@ objc2-core-media = { version = "0.3", features = [
     "CMSampleBuffer",
     "CMTime",
     "CMBase",
+    "CMSync",
 ] }
 objc2-core-foundation = "0.3"
 block2 = "0.6"
@@ -33,6 +34,7 @@ log = "0.4"
 core-foundation = "0.10"
 core-graphics = "0.24"
 foreign-types = "0.5"
+libc = "0.2"
 
 [dev-dependencies]
 objc2-foundation = { version = "0.3", features = ["NSDictionary"] }

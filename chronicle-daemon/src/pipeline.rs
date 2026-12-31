@@ -75,6 +75,7 @@ pub async fn capture_store_loop<M>(
     ocr: Arc<dyn crate::pipeline::sinks::OcrSink>,
     meta: Arc<M>,
     counters: Arc<crate::pipeline::counters::PipelineCounters>,
+    hides: Arc<dyn Fn(i32) -> bool + Send + Sync>,
 ) where
     M: crate::pipeline::sinks::AppMetadataProvider + ?Sized + 'static,
 {
@@ -87,6 +88,7 @@ pub async fn capture_store_loop<M>(
             ocr.as_ref(),
             meta.as_ref(),
             counters.as_ref(),
+            hides.as_ref(),
         )
         .await;
         if result.is_err() {
@@ -113,6 +115,7 @@ async fn process_frame<M>(
     ocr: &dyn crate::pipeline::sinks::OcrSink,
     meta: &M,
     counters: &crate::pipeline::counters::PipelineCounters,
+    hides: &(dyn Fn(i32) -> bool + Send + Sync),
 ) -> anyhow::Result<()>
 where
     M: crate::pipeline::sinks::AppMetadataProvider + ?Sized,
@@ -148,19 +151,56 @@ where
         return Err(e.into());
     }
 
-    let record = ScreenshotMetadata {
-        timestamp: frame.timestamp,
+    let record = screenshot_record(
+        frame.timestamp,
+        display_id,
+        image_path.to_string_lossy().into_owned(),
+        resolution,
+        metadata,
+        hides,
+    );
+
+    insert_and_enqueue(record, image_path, storage.as_ref(), ocr, counters).await
+}
+
+/// The row to store for one frame. The app fields are judged here, at store
+/// time, so metadata cached before a list change is judged against the list
+/// as it is now.
+pub(crate) fn screenshot_record(
+    timestamp: i64,
+    display_id: String,
+    image_path: String,
+    resolution: String,
+    metadata: chronicle_capture::metadata::AppMetadata,
+    hides: impl Fn(i32) -> bool,
+) -> ScreenshotMetadata {
+    let metadata = without_excluded(metadata, hides);
+    ScreenshotMetadata {
+        timestamp,
         display_id,
         app_name: metadata.app_name,
         app_bundle_id: metadata.app_bundle_id,
         window_title: metadata.window_title,
-        image_path: image_path.to_string_lossy().into_owned(),
+        image_path,
         ocr_text: None,
         phash: None,
         resolution: Some(resolution),
-    };
+    }
+}
 
-    insert_and_enqueue(record, image_path, storage.as_ref(), ocr, counters).await
+/// The frontmost app's fields, or none of them when `hides` says its process
+/// is excluded or unknown, or when there is no pid to judge.
+pub(crate) fn without_excluded(
+    meta: chronicle_capture::metadata::AppMetadata,
+    hides: impl Fn(i32) -> bool,
+) -> chronicle_capture::metadata::AppMetadata {
+    match meta.pid {
+        Some(pid) if !hides(pid) => meta,
+        _ => chronicle_capture::metadata::AppMetadata {
+            pid: meta.pid,
+            ..Default::default()
+        },
+    }
 }
 
 /// Insert a screenshot record, enqueue an OCR job, and update counters.
@@ -5928,5 +5968,95 @@ done"#,
             abandoned.whisper_model.is_none(),
             "jobs past the stop point stay untranscribed, so backfill still picks them up"
         );
+    }
+
+    fn front(pid: Option<i32>) -> chronicle_capture::metadata::AppMetadata {
+        chronicle_capture::metadata::AppMetadata {
+            pid,
+            app_name: Some("Zephyrly".into()),
+            app_bundle_id: Some("com.example.zephyrly".into()),
+            window_title: Some("draft".into()),
+        }
+    }
+
+    fn has_no_app_fields(meta: &chronicle_capture::metadata::AppMetadata) -> bool {
+        meta.app_name.is_none() && meta.app_bundle_id.is_none() && meta.window_title.is_none()
+    }
+
+    #[test]
+    fn excluded_frontmost_app_stores_no_app_fields() {
+        let meta = without_excluded(front(Some(42)), |pid| pid == 42);
+        assert!(has_no_app_fields(&meta));
+        assert_eq!(meta.pid, Some(42));
+    }
+
+    #[test]
+    fn lookup_failed_frontmost_app_stores_no_app_fields() {
+        // `hides_process` hides a process whose bundle lookup failed.
+        let meta = without_excluded(front(Some(7)), |_| true);
+        assert!(has_no_app_fields(&meta));
+    }
+
+    #[test]
+    fn metadata_cached_before_an_add_is_cleared_at_store() {
+        use crate::pipeline::metadata::CachingAppMetadataProvider;
+        use crate::pipeline::sinks::AppMetadataProvider;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let provider = CachingAppMetadataProvider::new(
+            || front(Some(42)),
+            std::time::Duration::from_secs(60),
+            crate::pipeline::metadata::SystemClock,
+        );
+        let listed = AtomicBool::new(false);
+        let hides = |pid| pid == 42 && listed.load(Ordering::SeqCst);
+        let before = without_excluded(provider.frontmost(), hides);
+        assert_eq!(before.app_name.as_deref(), Some("Zephyrly"));
+        // The add comes after the lookup. The cached metadata is judged again
+        // at the next store.
+        listed.store(true, Ordering::SeqCst);
+        assert!(has_no_app_fields(&without_excluded(
+            provider.frontmost(),
+            hides
+        )));
+    }
+
+    #[test]
+    fn an_unlisted_frontmost_app_keeps_its_fields() {
+        let meta = without_excluded(front(Some(42)), |_| false);
+        assert_eq!(meta.app_name.as_deref(), Some("Zephyrly"));
+        assert_eq!(meta.window_title.as_deref(), Some("draft"));
+    }
+
+    #[test]
+    fn a_stored_row_for_an_excluded_front_app_has_no_app_fields() {
+        let row = |hides: bool| {
+            screenshot_record(
+                1_700_000_000_000,
+                "1".into(),
+                "/p".into(),
+                "10x10".into(),
+                front(Some(42)),
+                move |_| hides,
+            )
+        };
+        let hidden = row(true);
+        assert_eq!(
+            (hidden.app_name, hidden.app_bundle_id, hidden.window_title),
+            (None, None, None)
+        );
+        let kept = row(false);
+        assert_eq!(kept.app_name.as_deref(), Some("Zephyrly"));
+        assert_eq!(kept.app_bundle_id.as_deref(), Some("com.example.zephyrly"));
+        assert_eq!(kept.window_title.as_deref(), Some("draft"));
+        assert_eq!(
+            (kept.timestamp, kept.resolution.as_deref()),
+            (1_700_000_000_000, Some("10x10"))
+        );
+    }
+
+    #[test]
+    fn no_front_pid_stores_no_app_fields() {
+        let meta = without_excluded(front(None), |_| false);
+        assert!(has_no_app_fields(&meta));
     }
 }

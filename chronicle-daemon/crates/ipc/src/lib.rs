@@ -97,6 +97,13 @@ pub enum Request {
         days: i64,
         confirmed: bool,
     },
+    /// The bundle ids whose windows capture leaves out.
+    GetExcludedApps,
+    /// Replace the excluded list. One invalid id, ChronicleUI's id, or more
+    /// than 64 ids refuses the whole request with `Error`, and nothing changes.
+    SetExcludedApps {
+        bundle_ids: Vec<String>,
+    },
     /// Add an assistant. Only this request's reply carries the token. The
     /// daemon alone decides whether a name is allowed and whether it is
     /// taken. The app needs no name rule of its own. It should send the name
@@ -350,6 +357,20 @@ pub enum Response {
         /// Set when the period is shorter and was not confirmed.
         needs_confirmation: Option<RetentionLoss>,
     },
+    /// The excluded list in effect. `ok: false` with an empty list while the
+    /// settings file is flagged unreadable, including when its default seed
+    /// couldn't be saved, since the list in memory isn't the stored one then.
+    GetExcludedApps {
+        ok: bool,
+        bundle_ids: Vec<String>,
+    },
+    /// Result of `SetExcludedApps`. `ok: false` means the list was not stored,
+    /// or the daemon took too long to say. `bundle_ids` is the list in effect
+    /// when it replied.
+    SetExcludedApps {
+        ok: bool,
+        bundle_ids: Vec<String>,
+    },
     /// The new assistant's id and token. No other reply carries a token.
     #[serde(rename = "assistant_add")]
     AssistantAdded {
@@ -423,6 +444,34 @@ pub struct StatusData {
     /// Additive. Left out until an assistant read has taken the read slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_reading: Option<AssistantReading>,
+    /// Additive. Capture is held for app exclusion: an excluded app may be on
+    /// screen, a check is slow or failed, or the settings can't be read.
+    /// Left out when there is no hold, and while the stream-failure budget
+    /// holds capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusion_hold: Option<ExclusionHold>,
+}
+
+/// Why capture is held for app exclusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExclusionHoldKind {
+    Launching,
+    NotListed,
+    FilterFailed,
+    CheckSlow,
+    LookupFailed,
+    SettingsUnreadable,
+}
+
+/// An exclusion hold. `bundle_id` names the app for `launching`, `not_listed`
+/// and `filter_failed`, and is left out otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExclusionHold {
+    pub kind: ExclusionHoldKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    pub since_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,7 +483,8 @@ pub struct CaptureStats {
     /// A client shows any value it doesn't know as not capturing.
     pub state: String,
     pub active_displays: usize,
-    /// Total frames delivered by SCK (from CaptureEngine::status()).
+    /// Frames that passed the exclusion gate and reached the frame channel.
+    /// It stays flat while an exclusion hold drops every frame.
     pub frames_captured: u64,
     /// Frames dropped at the capture boundary.
     pub frames_dropped: u64,
@@ -765,6 +815,9 @@ pub enum BreakReason {
     ClockChanged,
     /// Another display was recorded during the break, and this one was not.
     DisplayNotRecorded,
+    /// An exclusion hold paused capture on this display. Any hold kind
+    /// counts, so no excluded app need have been on screen.
+    ExcludedApp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1038,6 +1091,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn break_reason_excluded_app_serializes_snake_case() {
+        assert_eq!(
+            serde_json::to_value(BreakReason::ExcludedApp).unwrap(),
+            "excluded_app"
+        );
+    }
+
+    #[test]
     fn hello_round_trips_through_json() {
         let json = r#"{"type":"hello","secret":"abc123"}"#;
         let hello: Hello = serde_json::from_str(json).unwrap();
@@ -1125,6 +1186,7 @@ mod tests {
                     microphone_checked_at_ms: Some(6),
                 },
                 assistant_reading: None,
+                exclusion_hold: None,
             },
         };
         let json = serde_json::to_string(&resp).unwrap();
@@ -1174,6 +1236,7 @@ mod tests {
                 transcription: TranscriptionStats::default(),
                 permissions: PermissionsStats::default(),
                 assistant_reading: None,
+                exclusion_hold: None,
             },
         };
         let json = serde_json::to_string(&resp).unwrap();
@@ -2052,6 +2115,7 @@ mod tests {
                 transcription: TranscriptionStats::default(),
                 permissions: PermissionsStats::default(),
                 assistant_reading: None,
+                exclusion_hold: None,
             },
         };
         let json = serde_json::to_string(&resp).unwrap();
@@ -2270,6 +2334,7 @@ mod tests {
                 transcription: TranscriptionStats::default(),
                 permissions: PermissionsStats::default(),
                 assistant_reading: None,
+                exclusion_hold: None,
             },
         };
         let value: serde_json::Value =
@@ -2311,6 +2376,7 @@ mod tests {
             transcription: TranscriptionStats::default(),
             permissions: PermissionsStats::default(),
             assistant_reading: None,
+            exclusion_hold: None,
         }
     }
 
@@ -2611,5 +2677,65 @@ mod tests {
         let json = r#"{"uptime_secs":1,"version":"v","capture":{"state":"running","active_displays":1,"frames_captured":0,"frames_dropped":0,"frames_processed":0,"frames_failed":0,"paused":false},"ocr":{"enqueued":0,"dropped":0},"audio":{"segments_persisted":0,"transcription_enqueued":0,"transcription_dropped":0,"mic_state":"off"},"storage":{"db_size_bytes":0,"total_disk_usage_bytes":0,"screenshot_count":0,"audio_segment_count":0,"oldest_entry_ms":null,"retention":null,"media_served":0,"media_absent":0},"transcription":{"state":"missing","variant":"base","loaded_variant":null,"error":null,"download_bytes":null,"download_total_bytes":null,"models":[]}}"#;
         let data: StatusData = serde_json::from_str(json).unwrap();
         assert_eq!(data.assistant_reading, None);
+    }
+
+    #[test]
+    fn get_and_set_excluded_apps_round_trip() {
+        for (req, json) in [
+            (Request::GetExcludedApps, r#"{"type":"get_excluded_apps"}"#),
+            (
+                Request::SetExcludedApps {
+                    bundle_ids: vec!["com.example.notes".into()],
+                },
+                r#"{"type":"set_excluded_apps","bundle_ids":["com.example.notes"]}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&req).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Request>(json).unwrap(), req);
+        }
+        for resp in [
+            Response::GetExcludedApps {
+                ok: true,
+                bundle_ids: vec!["com.example.notes".into()],
+            },
+            Response::SetExcludedApps {
+                ok: false,
+                bundle_ids: vec![],
+            },
+        ] {
+            let json = serde_json::to_string(&resp).unwrap();
+            assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), resp);
+        }
+    }
+
+    #[test]
+    fn status_without_exclusion_hold_omits_the_key() {
+        let json = serde_json::to_value(bare_status()).unwrap();
+        assert!(json.get("exclusion_hold").is_none());
+        let back: StatusData = serde_json::from_value(json).unwrap();
+        assert_eq!(back.exclusion_hold, None);
+    }
+
+    #[test]
+    fn status_exclusion_hold_serializes_kind_snake_case() {
+        let mut status = bare_status();
+        status.exclusion_hold = Some(ExclusionHold {
+            kind: ExclusionHoldKind::NotListed,
+            bundle_id: Some("com.example.notes".into()),
+            since_ms: 1_700_000_000_000,
+        });
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["exclusion_hold"]["kind"], "not_listed");
+        assert_eq!(json["exclusion_hold"]["bundle_id"], "com.example.notes");
+        let back: StatusData = serde_json::from_value(json).unwrap();
+        assert_eq!(back, status);
+        let slow = ExclusionHold {
+            kind: ExclusionHoldKind::CheckSlow,
+            bundle_id: None,
+            since_ms: 1,
+        };
+        let json = serde_json::to_value(&slow).unwrap();
+        assert_eq!(json["kind"], "check_slow");
+        assert!(json.get("bundle_id").is_none());
     }
 }

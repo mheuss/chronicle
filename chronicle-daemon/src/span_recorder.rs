@@ -8,7 +8,7 @@
     reason = "one line per clock jump, capture stop or writer exit; a write failure run logs its first line and its recovery"
 )]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -81,6 +81,8 @@ pub struct SpanRecorder {
     /// A display quiet for this long at a stop is frozen.
     frozen_after: Duration,
     live: Vec<Live>,
+    /// Displays whose span an exclusion hold ended. A release reopens them.
+    held: BTreeSet<u32>,
     checked: Option<Moment>,
     extended: Option<Instant>,
     next_key: u64,
@@ -95,6 +97,7 @@ impl SpanRecorder {
             // quiet. It is under one heartbeat, so one quiet check is enough.
             frozen_after: heartbeat * 4 / 5,
             live: Vec::new(),
+            held: BTreeSet::new(),
             checked: None,
             extended: None,
             next_key: 0,
@@ -112,6 +115,7 @@ impl SpanRecorder {
         counts: impl Iterator<Item = (u32, u64)>,
     ) {
         debug_assert!(self.live.is_empty(), "spans left open by the last stop");
+        self.held.clear();
         let took = now.uptime.saturating_duration_since(began.uptime);
         let start = now.wall_ms - took.as_millis() as i64;
         self.open(now, counts.map(|(d, count)| (d, count, start, now.uptime)));
@@ -141,16 +145,20 @@ impl SpanRecorder {
     /// One stall check while capture runs.
     pub fn observe(&mut self, now: Moment, counts: impl Iterator<Item = (u32, u64)>) {
         if self.live.is_empty() {
+            if !self.held.is_empty() {
+                // Every display is held. Keep the last check current, so a
+                // clock change before this check isn't charged to the span a
+                // release opens.
+                self.checked = Some(now);
+            }
             return;
         }
-        if self.clock_stepped(now) {
-            log::info!("the wall clock jumped; starting new capture spans");
-            self.split_at_last_check(now, EndReason::ClockChanged, counts);
-            self.send(self.live.iter().map(|l| l.update(l.end, None)).collect());
+        let counts: Vec<(u32, u64)> = counts.collect();
+        if self.split_if_stepped(now, counts.iter().copied()) {
             return;
         }
         self.checked = Some(now);
-        self.note_counts(now, counts);
+        self.note_counts(now, counts.into_iter());
         if self
             .extended
             .is_some_and(|t| now.uptime.saturating_duration_since(t) < EXTEND_AFTER)
@@ -178,6 +186,7 @@ impl SpanRecorder {
         reason: EndReason,
         counts: impl Iterator<Item = (u32, u64)>,
     ) {
+        self.held.clear();
         if self.live.is_empty() {
             return;
         }
@@ -217,10 +226,65 @@ impl SpanRecorder {
         })
     }
 
+    /// After a wall clock jump, closes every live span with `ClockChanged` and
+    /// opens the next, as `observe` does. Returns whether it did.
+    fn split_if_stepped(&mut self, now: Moment, counts: impl Iterator<Item = (u32, u64)>) -> bool {
+        if !self.clock_stepped(now) {
+            return false;
+        }
+        log::info!("the wall clock jumped; starting new capture spans");
+        self.split_at_last_check(now, EndReason::ClockChanged, counts);
+        self.send(self.live.iter().map(|l| l.update(l.end, None)).collect());
+        true
+    }
+
+    /// An exclusion hold started on `display_id`: its span ends at `at`. A
+    /// display with no open span is ignored, as after a failed start. A clock
+    /// jump between the last check and `at` splits the spans first, so the
+    /// held one ends on the new clock.
+    pub fn held(&mut self, display_id: u32, at: Moment, counts: impl Iterator<Item = (u32, u64)>) {
+        if !self.live.iter().any(|l| l.display_id == display_id) {
+            return;
+        }
+        // An event older than the last check can't show a jump: its time
+        // came before the check's.
+        if self.checked.is_none_or(|c| at.uptime >= c.uptime) {
+            self.split_if_stepped(at, counts);
+        }
+        let Some(i) = self.live.iter().position(|l| l.display_id == display_id) else {
+            return;
+        };
+        let l = self.live.remove(i);
+        self.held.insert(display_id);
+        self.send(vec![l.update(at.wall_ms, Some(EndReason::ExcludedApp))]);
+    }
+
+    /// The hold on `display_id` ended: a new span opens there at `at`, if a
+    /// hold ended its last one. `count` is the display's buffer count at
+    /// `now`, when the release is handled, so the display last moved then.
+    pub fn released(&mut self, display_id: u32, at: Moment, now: Moment, count: u64) {
+        if !self.held.remove(&display_id) {
+            return;
+        }
+        self.next_key += 1;
+        let l = Live {
+            key: self.next_key,
+            display_id,
+            start: at.wall_ms,
+            end: at.wall_ms,
+            count,
+            moved: now,
+        };
+        self.send(vec![l.update(l.end, None)]);
+        self.live.push(l);
+    }
+
     fn note_counts(&mut self, now: Moment, counts: impl Iterator<Item = (u32, u64)>) {
-        for (l, (display_id, count)) in self.live.iter_mut().zip(counts) {
-            debug_assert_eq!(l.display_id, display_id, "counts out of start order");
-            if count != l.count {
+        let counts: HashMap<u32, u64> = counts.collect();
+        for l in &mut self.live {
+            if let Some(&count) = counts.get(&l.display_id)
+                && count != l.count
+            {
                 l.count = count;
                 l.moved = now;
             }
@@ -241,11 +305,13 @@ impl SpanRecorder {
             now.uptime.saturating_duration_since(then.uptime)
         });
         let back = now.wall_ms - since.as_millis() as i64;
+        let counts: HashMap<u32, u64> = counts.collect();
         let (closed, next): (Vec<_>, Vec<_>) = self
             .live
             .iter()
-            .zip(counts)
-            .map(|(l, (display_id, count))| {
+            .map(|l| {
+                let display_id = l.display_id;
+                let count = counts.get(&display_id).copied().unwrap_or(l.count);
                 let (start, moved) = if count == l.count {
                     (now.wall_ms, l.moved.uptime)
                 } else {
@@ -386,6 +452,16 @@ mod tests {
                 .stopped(self.now, reason, self.counts.clone().into_iter());
         }
 
+        fn hold(&mut self, display: u32) {
+            self.recorder
+                .held(display, self.now, self.counts.clone().into_iter());
+        }
+
+        fn release(&mut self, display: u32) {
+            let count = self.counts.iter().find(|(d, _)| *d == display).unwrap().1;
+            self.recorder.released(display, self.now, self.now, count);
+        }
+
         /// Everything sent so far, as (key, display, start, end, reason). Times
         /// are seconds after `WALL`.
         fn take(&mut self) -> Vec<(u64, u32, i64, i64, Option<EndReason>)> {
@@ -404,6 +480,255 @@ mod tests {
     fn a_start_opens_one_span_for_each_display() {
         let mut rig = Rig::started(&[1, 2]);
         assert_eq!(rig.take(), [(1, 1, 0, 0, None), (2, 2, 0, 0, None)]);
+    }
+
+    #[test]
+    fn pin_start_opens_every_display_in_start_order() {
+        let mut rig = Rig::started(&[3, 1]);
+        assert_eq!(rig.take(), [(1, 3, 0, 0, None), (2, 1, 0, 0, None)]);
+    }
+
+    #[test]
+    fn pin_stop_closes_every_display_with_the_reason() {
+        let mut rig = Rig::started(&[3, 1]);
+        rig.tick(&[3, 1]);
+        rig.pass(3);
+        rig.take();
+        rig.stop(EndReason::Quit);
+        let quit = Some(EndReason::Quit);
+        assert_eq!(rig.take(), [(1, 3, 0, 8, quit), (2, 1, 0, 8, quit)]);
+    }
+
+    #[test]
+    fn pin_clock_change_splits_every_display_at_the_last_check() {
+        let mut rig = Rig::started(&[3, 1]);
+        for _ in 0..7 {
+            rig.tick(&[3, 1]);
+        }
+        rig.take();
+        rig.now.wall_ms += 3_600_000;
+        rig.tick(&[3, 1]);
+        let at = 40 + 3_600;
+        let changed = Some(EndReason::ClockChanged);
+        assert_eq!(
+            rig.take(),
+            [
+                (1, 3, 0, 35, changed),
+                (2, 1, 0, 35, changed),
+                (3, 3, at - 5, at, None),
+                (4, 1, at - 5, at, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn pin_quiet_display_ends_where_it_last_moved() {
+        let mut rig = Rig::started(&[3, 1]);
+        rig.tick(&[3, 1]);
+        rig.tick(&[3]);
+        rig.pass(3);
+        rig.take();
+        rig.stop(EndReason::Paused);
+        let paused = Some(EndReason::Paused);
+        assert_eq!(rig.take(), [(1, 3, 0, 13, paused), (2, 1, 0, 5, paused)]);
+    }
+
+    const EXCLUDED: Option<EndReason> = Some(EndReason::ExcludedApp);
+
+    #[test]
+    fn a_hold_ends_one_display_span_with_excluded_app() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.pass(1);
+        rig.take();
+        rig.hold(1);
+        assert_eq!(rig.take(), [(1, 1, 0, 6, EXCLUDED)]);
+    }
+
+    #[test]
+    fn a_hold_handled_late_ends_at_its_own_time_with_no_clock_split() {
+        let (tx, mut sent) = mpsc::unbounded_channel();
+        let mut r = SpanRecorder::new(tx, HEARTBEAT);
+        let t0 = Instant::now();
+        let began = Moment {
+            wall_ms: WALL,
+            uptime: t0,
+        };
+        let at = Moment {
+            wall_ms: WALL + 1_000,
+            uptime: t0 + Duration::from_secs(1),
+        };
+        let now = Moment {
+            wall_ms: WALL + 4_000,
+            uptime: t0 + Duration::from_secs(4),
+        };
+        r.started(began, now, [(1, 0)].into_iter());
+        r.held(1, at, [(1, 0)].into_iter());
+        let mut last = None;
+        while let Ok(batch) = sent.try_recv() {
+            for u in batch {
+                assert_ne!(u.reason, Some(EndReason::ClockChanged));
+                last = Some(u);
+            }
+        }
+        let last = last.unwrap();
+        assert_eq!(
+            (last.key, last.end, last.reason),
+            (1, WALL + 1_000, Some(EndReason::ExcludedApp))
+        );
+    }
+
+    #[test]
+    fn a_hold_after_a_clock_jump_splits_the_span_first() {
+        let mut rig = Rig::started(&[1]);
+        rig.tick(&[1]);
+        rig.take();
+        rig.now.wall_ms += 3_600_000;
+        rig.pass(1);
+        rig.hold(1);
+        let sent = rig.take();
+        assert_eq!(sent[0], (1, 1, 0, 5, Some(EndReason::ClockChanged)));
+        assert_eq!(sent.last().unwrap().4, EXCLUDED);
+        assert!(
+            sent.last().unwrap().3 >= 3_600,
+            "the hold ends on the new clock"
+        );
+    }
+
+    #[test]
+    fn a_release_opens_a_new_span_for_that_display() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.hold(1);
+        rig.pass(2);
+        rig.take();
+        rig.release(1);
+        assert_eq!(rig.take(), [(3, 1, 7, 7, None)]);
+    }
+
+    #[test]
+    fn a_short_hold_is_recorded() {
+        let mut rig = Rig::started(&[1]);
+        rig.tick(&[1]);
+        rig.take();
+        rig.hold(1);
+        rig.release(1);
+        assert_eq!(rig.take(), [(1, 1, 0, 5, EXCLUDED), (2, 1, 5, 5, None)]);
+    }
+
+    #[test]
+    fn displays_released_at_different_times_each_reopen() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.hold(1);
+        rig.hold(2);
+        rig.pass(2);
+        rig.take();
+        rig.release(2);
+        rig.pass(2);
+        rig.release(1);
+        assert_eq!(rig.take(), [(3, 2, 7, 7, None), (4, 1, 9, 9, None)]);
+    }
+
+    #[test]
+    fn a_stop_during_a_hold_closes_only_live_spans() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.hold(1);
+        rig.pass(2);
+        rig.take();
+        rig.stop(EndReason::Paused);
+        assert_eq!(rig.take(), [(2, 2, 0, 7, Some(EndReason::Paused))]);
+    }
+
+    #[test]
+    fn counts_match_by_display_after_a_hold() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.hold(1);
+        rig.release(1);
+        rig.tick(&[1]);
+        rig.tick(&[1]);
+        rig.pass(1);
+        rig.take();
+        rig.stop(EndReason::Paused);
+        let paused = Some(EndReason::Paused);
+        assert_eq!(rig.take(), [(2, 2, 0, 5, paused), (3, 1, 5, 16, paused)]);
+    }
+
+    #[test]
+    fn a_release_after_a_stop_opens_no_span() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.hold(1);
+        rig.hold(2);
+        rig.stop(EndReason::Quit);
+        rig.take();
+        rig.release(1);
+        rig.release(2);
+        assert_eq!(rig.take(), []);
+    }
+
+    #[test]
+    fn a_clock_change_while_every_display_is_held_reaches_no_reopened_span() {
+        let mut rig = Rig::started(&[1, 2]);
+        rig.tick(&[1, 2]);
+        rig.hold(1);
+        rig.hold(2);
+        rig.tick(&[]);
+        rig.now.wall_ms += 3_600_000;
+        rig.tick(&[]);
+        rig.take();
+        rig.release(1);
+        rig.tick(&[1]);
+        assert_eq!(rig.take(), [(3, 1, 3_615, 3_615, None)]);
+    }
+
+    #[test]
+    fn a_hold_on_a_display_with_no_span_is_ignored_and_its_release_opens_nothing() {
+        let mut rig = Rig::started(&[1]);
+        rig.take();
+        rig.hold(2);
+        rig.counts.push((2, 0));
+        rig.release(2);
+        assert_eq!(rig.take(), []);
+    }
+
+    #[test]
+    fn a_picture_at_the_release_keeps_a_short_hold_a_break() {
+        use chronicle_storage::screen_timeline::{BreakReason, merge_spans};
+        use chronicle_storage::screen_timeline::{Picture, Rules, Span, breaks, coverage};
+        let mut rig = Rig::started(&[1]);
+        rig.tick(&[1]);
+        rig.hold(1);
+        rig.pass(2);
+        rig.release(1);
+        let mut spans = std::collections::BTreeMap::new();
+        while let Ok(batch) = rig.sent.try_recv() {
+            for u in batch {
+                let (start, end, reason) = (u.start, u.end, u.reason);
+                spans.insert(u.key, Span { start, end, reason });
+            }
+        }
+        let spans: Vec<Span> = spans.into_values().collect();
+        // The release carries the first accepted picture's own stamp.
+        let picture = Picture {
+            id: 1,
+            at: rig.now.wall_ms,
+        };
+        let rules = Rules {
+            spans_since: 0,
+            capture_interval_ms: 2_000,
+        };
+        let own = coverage(&merge_spans(&spans), &[picture], rules, 0);
+        let found = breaks(&own, &merge_spans(&spans), &[], &[], WALL, rig.now.wall_ms);
+        assert_eq!(found.len(), 1, "{own:?}");
+        assert_eq!(
+            (found[0].start, found[0].end),
+            (Some(WALL + 5_000), Some(WALL + 7_000))
+        );
+        let reason = Some(BreakReason::Ended(EndReason::ExcludedApp));
+        assert!(found[0].parts.iter().all(|p| p.reason == reason));
     }
 
     #[test]

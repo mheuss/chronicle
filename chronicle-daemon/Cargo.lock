@@ -260,6 +260,7 @@ dependencies = [
  "core-graphics",
  "dispatch2",
  "foreign-types",
+ "libc",
  "log",
  "objc2",
  "objc2-app-kit",

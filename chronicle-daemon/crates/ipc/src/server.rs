@@ -928,6 +928,7 @@ mod tests {
                         transcription: TranscriptionStats::default(),
                         permissions: crate::PermissionsStats::default(),
                         assistant_reading: None,
+                        exclusion_hold: None,
                     },
                 },
                 Request::SetMicEnabled { .. } => Response::SetMicEnabled {
@@ -985,6 +986,14 @@ mod tests {
                 Request::SetWhisperModel { .. } => Response::SetWhisperModel {
                     ok: true,
                     status: TranscriptionStats::default(),
+                },
+                Request::GetExcludedApps => Response::GetExcludedApps {
+                    ok: true,
+                    bundle_ids: vec![],
+                },
+                Request::SetExcludedApps { bundle_ids } => Response::SetExcludedApps {
+                    ok: true,
+                    bundle_ids,
                 },
                 Request::SetRetention { .. } => Response::SetRetention {
                     ok: true,

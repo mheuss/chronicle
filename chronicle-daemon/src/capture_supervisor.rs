@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chronicle_audio::{AudioPipeline, CHANNEL_COUNT, SAMPLE_RATE};
+use chronicle_capture::engine::RefreshResult;
 use chronicle_capture::{CaptureConfig, CaptureError, EngineStatusProbe, StopCause, StreamStopped};
 use chronicle_storage::Storage;
 use chronicle_storage::screen_timeline::EndReason;
@@ -334,6 +335,9 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// reset each cycle, making the reporter's deltas lossy and its totals
     /// non-monotonic.
     capture_drops: Arc<chronicle_capture::CaptureDropCounters>,
+    /// The excluded list and filter coverage that every engine this builds
+    /// shares.
+    exclusion: Arc<chronicle_capture::exclusion::ExclusionState>,
     on_stop_poisoned: fn(),
     /// Adds 1 on every start attempt. Every stop notice carries the run it
     /// came from.
@@ -352,8 +356,14 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// Reset on every successful start and cleared when the runtime stops.
     stall: StallWatch,
     spans: SpanRecorder,
+    /// Each display's exclusion hold starts and ends, from `exclusion`.
+    hold_events: mpsc::UnboundedReceiver<chronicle_capture::exclusion::HoldEvent>,
     /// Limits the exclusion refresh's failure line (ADR-029).
     exclusion_log: crate::limited_log::LimitedLog,
+    exclusion_schedule: ExclusionSchedule,
+    hold_log: crate::limited_log::LimitedLog,
+    hold_end_log: crate::limited_log::LimitedLog,
+    hold_dropped_log: crate::limited_log::LimitedLog,
 }
 
 impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
@@ -375,6 +385,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     ) -> Self {
         let frame_interval_secs = chronicle_capture::DEFAULT_FRAME_INTERVAL_SECS;
         let (stall_after, heartbeat) = stall_watch::stall_timing(frame_interval_secs);
+        let (hold_tx, hold_events) = mpsc::unbounded_channel();
         Self {
             user_paused,
             system_asleep: false,
@@ -396,6 +407,12 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             mic_state_atom,
             base_dir,
             capture_drops,
+            exclusion: Arc::new(
+                chronicle_capture::exclusion::ExclusionState::new(Arc::new(
+                    chronicle_capture::windows::MacWindows,
+                ))
+                .with_hold_events(hold_tx),
+            ),
             on_stop_poisoned: || {},
             run: 0,
             // Closed until `with_stop_notices`, so a notice sent here is dropped.
@@ -407,7 +424,12 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             stall: StallWatch::new(stall_after),
             // Closed until `with_span_updates`, so an update sent here is dropped.
             spans: SpanRecorder::new(mpsc::unbounded_channel().0, heartbeat),
+            hold_events,
             exclusion_log: crate::limited_log::LimitedLog::new(module_path!()),
+            exclusion_schedule: ExclusionSchedule::default(),
+            hold_log: crate::limited_log::LimitedLog::new(module_path!()),
+            hold_end_log: crate::limited_log::LimitedLog::new(module_path!()),
+            hold_dropped_log: crate::limited_log::LimitedLog::new(module_path!()),
         }
     }
 
@@ -436,6 +458,18 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self
     }
 
+    /// Use `exclusion`, shared with the IPC handler, in place of the
+    /// supervisor's own, with `hold_events` from its hold-event sender.
+    pub fn with_exclusion(
+        mut self,
+        exclusion: Arc<chronicle_capture::exclusion::ExclusionState>,
+        hold_events: mpsc::UnboundedReceiver<chronicle_capture::exclusion::HoldEvent>,
+    ) -> Self {
+        self.exclusion = exclusion;
+        self.hold_events = hold_events;
+        self
+    }
+
     pub fn with_span_updates(mut self, tx: mpsc::UnboundedSender<Vec<SpanUpdate>>) -> Self {
         let heartbeat = stall_watch::stall_timing(self.frame_interval_secs).1;
         self.spans = SpanRecorder::new(tx, heartbeat);
@@ -453,10 +487,36 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// Close the open capture spans. Call it before any teardown await, so a
     /// stop that hangs still has its end and reason.
     fn note_stopping(&mut self, reason: EndReason) {
+        self.on_hold_events();
         let probe = self.runtime.as_ref().map(|rt| rt.status_probe());
         let counts = probe.iter().flat_map(stall_watch::buffer_counts);
         self.spans
             .stopped(Moment::at(Instant::now()), reason, counts);
+    }
+
+    /// Apply the queued exclusion hold events to the spans. An event from an
+    /// earlier run is dropped.
+    pub fn on_hold_events(&mut self) {
+        let probe = self.runtime.as_ref().map(|rt| rt.status_probe());
+        let counts: std::collections::HashMap<u32, u64> =
+            probe.iter().flat_map(stall_watch::buffer_counts).collect();
+        while let Ok(event) = self.hold_events.try_recv() {
+            if event.run != self.run {
+                continue;
+            }
+            let at = Moment {
+                wall_ms: event.wall_ms,
+                uptime: event.uptime,
+            };
+            if event.started {
+                self.spans
+                    .held(event.display_id, at, counts.iter().map(|(&d, &c)| (d, c)));
+            } else {
+                let count = counts.get(&event.display_id).copied().unwrap_or(0);
+                self.spans
+                    .released(event.display_id, at, Moment::at(Instant::now()), count);
+            }
+        }
     }
 
     /// Set the lock reader and take the boot lock state from it. Unavailable
@@ -539,6 +599,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             run: self.run,
             stop_notices: Some(self.stop_notices.clone()),
             quiet: false,
+            exclusion: Arc::clone(&self.exclusion),
         }
     }
 
@@ -597,27 +658,123 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         runtime
     }
 
-    /// Refreshes the running engine's ChronicleUI exclusion. Returns at once
-    /// when no capture runtime exists.
-    pub async fn refresh_ui_exclusion(&mut self) {
+    /// The exclusion state every engine this builds shares.
+    pub fn exclusion(&self) -> Arc<chronicle_capture::exclusion::ExclusionState> {
+        Arc::clone(&self.exclusion)
+    }
+
+    /// When the next exclusion refresh is due, if one is.
+    pub fn next_exclusion_refresh(&self) -> Option<tokio::time::Instant> {
+        self.exclusion_schedule.next()
+    }
+
+    /// A dropped frame asked for a refresh. It gets the earliest one the
+    /// backoff allows, or one at once when a new process caused the drop.
+    pub fn on_exclusion_drop(&mut self, now: tokio::time::Instant) {
+        self.log_holds();
+        if self.exclusion.take_new_blocker() {
+            self.exclusion_schedule.on_new_blocker(now);
+        }
+        self.exclusion_schedule.on_drop(now);
+    }
+
+    /// A UI trigger (connect, search, play) wants a refresh at once.
+    pub fn on_exclusion_ui_trigger(&mut self, now: tokio::time::Instant) {
+        self.exclusion_schedule.on_ui_trigger(now);
+    }
+
+    /// Refreshes the running engine's exclusion filters, then schedules a
+    /// retry unless they settled. Returns at once when no capture runtime
+    /// exists.
+    pub async fn refresh_exclusion(&mut self) {
         let result = match self.runtime.as_mut() {
-            Some(runtime) => runtime.refresh_ui_exclusion(),
-            None => return,
+            Some(runtime) => runtime.refresh_exclusion(),
+            None => {
+                self.exclusion_schedule = ExclusionSchedule::default();
+                return;
+            }
         };
+        // Read after the refresh, which can block for 2 s.
+        self.apply_refresh_result(result, tokio::time::Instant::now());
+    }
+
+    /// Schedule the next refresh, update the hold's kind, and log.
+    fn apply_refresh_result(
+        &mut self,
+        result: std::result::Result<Option<RefreshResult>, String>,
+        now: tokio::time::Instant,
+    ) {
+        // A refresh that never ran, with no running engine, says nothing.
+        let result = match result {
+            Ok(None) => {
+                self.exclusion_schedule = ExclusionSchedule::default();
+                return;
+            }
+            Ok(Some(r)) => Ok(r),
+            Err(e) => Err(e),
+        };
+        self.exclusion_schedule.after_result(&result, now);
+        if let Ok(r) = &result {
+            self.exclusion.after_refresh(r.settled);
+        }
         self.note_exclusion_refresh(result);
     }
 
-    /// Logs one exclusion refresh through its limiter. A refresh that didn't
-    /// run is not a recovery.
-    fn note_exclusion_refresh(&self, result: std::result::Result<bool, String>) {
+    /// The excluded list changed: refresh at once.
+    pub fn on_exclusion_list_change(&mut self, now: tokio::time::Instant) {
+        self.exclusion_schedule.on_list_change(now);
+    }
+
+    /// Log each queued exclusion hold start and end, with its kind and
+    /// duration only. Starts and ends each have a limiter: past one line a
+    /// minute, the rest go out at debug. A full queue's losses get a line.
+    fn log_holds(&self) {
+        let (entries, dropped) = self.exclusion.take_hold_log();
+        if dropped > 0 {
+            self.hold_dropped_log
+                .failed(log::Level::Info, format_args!("hold log dropped {dropped}"));
+        }
+        for entry in entries {
+            if entry.started {
+                self.hold_log.failed(
+                    log::Level::Info,
+                    format_args!(
+                        "capture held for app exclusion: kind={}",
+                        entry.kind.as_str()
+                    ),
+                );
+            } else {
+                self.hold_end_log.failed(
+                    log::Level::Info,
+                    format_args!(
+                        "capture hold for app exclusion ended: kind={} held_ms={}",
+                        entry.kind.as_str(),
+                        entry.held_ms
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Logs one exclusion refresh through its limiter.
+    fn note_exclusion_refresh(&self, result: std::result::Result<RefreshResult, String>) {
         match result {
-            Ok(false) => {}
-            Ok(true) => self
+            Ok(RefreshResult { settled: true }) => self
                 .exclusion_log
-                .recovered(format_args!("ChronicleUI exclusion refresh works again")),
+                .recovered(format_args!("exclusion refresh works again")),
+            Ok(RefreshResult { settled: false }) => {
+                let why = self
+                    .exclusion
+                    .take_update_error()
+                    .unwrap_or_else(|| "no answer in time".into());
+                self.exclusion_log.failed(
+                    log::Level::Warn,
+                    format_args!("exclusion refresh left a capture filter unsettled: {why}"),
+                )
+            }
             Err(why) => self.exclusion_log.failed(
                 log::Level::Warn,
-                format_args!("ChronicleUI exclusion refresh failed: {why}"),
+                format_args!("exclusion refresh failed: {why}"),
             ),
         }
     }
@@ -712,6 +869,9 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
                 ReconcileOutcome::Started
             }
             Err(e) => {
+                // A stream that started before the failure may have started a
+                // hold. Its streams are retired, so clear it as any stop does.
+                self.exclusion.on_capture_stopped();
                 let CaptureRuntimeError::Engine(engine_err) = &e;
                 let partial_teardown = engine_poisoned(engine_err);
                 log::log!(
@@ -815,13 +975,26 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
 
     /// One heartbeat. With no runtime there is nothing to stall.
     pub fn check_stall(&mut self, now: Instant) -> StallCheck {
+        // Before `observe`, so a clock change splits a span a queued release
+        // opens.
+        self.on_hold_events();
+        self.log_holds();
         let Some(rt) = self.runtime.as_ref() else {
             return StallCheck::Quiet;
         };
         let probe = rt.status_probe();
         self.spans
             .observe(Moment::at(now), stall_watch::buffer_counts(&probe));
-        stall_watch::decide_stall(&probe, &mut self.stall, self.run, now)
+        match stall_watch::decide_stall(&probe, &mut self.stall, self.run, now) {
+            StallCheck::Quiet => decide_stuck(
+                &probe,
+                &mut self.stall,
+                self.run,
+                self.exclusion.pending_since(),
+                now,
+            ),
+            check => check,
+        }
     }
 
     /// Book one stream failure. A user stop is a pause. Any other stop
@@ -931,6 +1104,9 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             poisoned = engine_poisoned(engine_err);
         }
         *self.probe_holder.lock().unwrap() = None;
+        // After the stop retired every stream, so no frame can start a new
+        // exclusion hold behind it.
+        self.exclusion.on_capture_stopped();
 
         // Best-effort: finalize the system accumulator's partial segment so a
         // later restart does not produce one segment spanning the off-period.
@@ -946,9 +1122,311 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     }
 }
 
+/// How long a filter update may stay pending before its stream is treated as
+/// stalled and restarted (design section 2.5).
+pub(crate) const STUCK_UPDATE_LIMIT: Duration = Duration::from_secs(30);
+
+/// A stream whose filter update has been pending for `STUCK_UPDATE_LIMIT`
+/// takes the stall path, with the update's submit time as the run's end.
+pub(crate) fn decide_stuck(
+    probe: &EngineStatusProbe,
+    watch: &mut StallWatch,
+    run: u64,
+    pending: Option<(u32, Instant)>,
+    now: Instant,
+) -> StallCheck {
+    let Some((display_id, since)) = pending else {
+        return StallCheck::Quiet;
+    };
+    let quiet_for = now.saturating_duration_since(since);
+    if quiet_for < STUCK_UPDATE_LIMIT {
+        return StallCheck::Quiet;
+    }
+    watch.clear();
+    let stall = stall_watch::Stall {
+        display_id,
+        quiet_for,
+    };
+    if probe.fail_if_running() {
+        StallCheck::Stalled {
+            run,
+            stall,
+            ended_at: since,
+        }
+    } else {
+        StallCheck::Lost(stall)
+    }
+}
+
+const EXCLUSION_BACKOFF_FIRST: Duration = Duration::from_secs(2);
+const EXCLUSION_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// When the next exclusion refresh runs. Every trigger goes through it.
+#[derive(Debug)]
+pub(crate) struct ExclusionSchedule {
+    backoff: Duration,
+    next: Option<tokio::time::Instant>,
+    /// The earliest a dropped frame may bring the next refresh, after any
+    /// refresh.
+    not_before: Option<tokio::time::Instant>,
+}
+
+impl Default for ExclusionSchedule {
+    fn default() -> Self {
+        Self {
+            backoff: EXCLUSION_BACKOFF_FIRST,
+            next: None,
+            not_before: None,
+        }
+    }
+}
+
+impl ExclusionSchedule {
+    pub(crate) fn next(&self) -> Option<tokio::time::Instant> {
+        self.next
+    }
+
+    /// Every refresh keeps a drop from bringing the next one before the
+    /// backoff, which then doubles up to 30 s. So a hold that a refresh can't
+    /// fix refreshes at most every 30 s (design section 2.6). An unsettled
+    /// refresh also schedules a retry at that time.
+    pub(crate) fn after_refresh(&mut self, settled: bool, now: tokio::time::Instant) {
+        let at = now + self.backoff;
+        self.not_before = Some(at);
+        self.next = (!settled).then_some(at);
+        self.backoff = (self.backoff * 2).min(EXCLUSION_BACKOFF_MAX);
+    }
+
+    /// A lookup error counts as unsettled.
+    pub(crate) fn after_result(
+        &mut self,
+        result: &std::result::Result<RefreshResult, String>,
+        now: tokio::time::Instant,
+    ) {
+        self.after_refresh(matches!(result, Ok(r) if r.settled), now);
+    }
+
+    /// A dropped frame never brings a refresh before the backoff allows. After
+    /// 30 s with no refresh due, the backoff starts over.
+    pub(crate) fn on_drop(&mut self, now: tokio::time::Instant) {
+        if self
+            .not_before
+            .is_some_and(|t| now >= t + EXCLUSION_BACKOFF_MAX)
+        {
+            *self = Self::default();
+        }
+        let earliest = self.not_before.map_or(now, |t| t.max(now));
+        self.next = Some(self.next.map_or(earliest, |n| n.min(earliest)));
+    }
+
+    pub(crate) fn on_list_change(&mut self, now: tokio::time::Instant) {
+        *self = Self::default();
+        self.next = Some(now);
+    }
+
+    pub(crate) fn on_new_blocker(&mut self, now: tokio::time::Instant) {
+        *self = Self::default();
+        self.next = Some(now);
+    }
+
+    pub(crate) fn on_ui_trigger(&mut self, now: tokio::time::Instant) {
+        *self = Self::default();
+        self.next = Some(now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod exclusion_schedule {
+        use super::super::*;
+        use tokio::time::Instant as TInstant;
+
+        fn gap(s: &ExclusionSchedule, now: TInstant) -> Duration {
+            s.next().unwrap() - now
+        }
+
+        #[test]
+        fn retry_backoff_doubles_to_thirty_seconds() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            let mut gaps = Vec::new();
+            for _ in 0..6 {
+                s.after_refresh(false, now);
+                gaps.extend([gap(&s, now).as_secs()]);
+            }
+            assert_eq!(gaps, vec![2, 4, 8, 16, 30, 30]);
+            s.after_refresh(true, now);
+            assert_eq!(s.next(), None);
+        }
+
+        #[test]
+        fn a_list_change_resets_the_backoff() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            for _ in 0..3 {
+                s.after_refresh(false, now);
+            }
+            s.on_list_change(now);
+            assert_eq!(s.next(), Some(now));
+            s.after_refresh(false, now);
+            assert_eq!(gap(&s, now), Duration::from_secs(2));
+        }
+
+        #[test]
+        fn a_new_excluded_process_resets_the_backoff() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            for _ in 0..3 {
+                s.after_refresh(false, now);
+            }
+            s.on_new_blocker(now);
+            assert_eq!(s.next(), Some(now));
+            s.after_refresh(false, now);
+            assert_eq!(gap(&s, now), Duration::from_secs(2));
+        }
+
+        #[test]
+        fn a_removal_that_failed_is_retried() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            s.on_list_change(now);
+            s.after_refresh(false, now);
+            assert_eq!(s.next(), Some(now + Duration::from_secs(2)));
+        }
+
+        #[test]
+        fn repeated_drops_wait_for_the_backoff_deadline() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            s.after_refresh(false, now);
+            let due = s.next().unwrap();
+            for ms in [10, 500, 1_900] {
+                s.on_drop(now + Duration::from_millis(ms));
+                assert_eq!(s.next(), Some(due));
+            }
+        }
+
+        /// Each drop asks for a refresh, and each refresh settles without
+        /// clearing the hold.
+        #[test]
+        fn a_hold_a_refresh_cannot_fix_refreshes_at_2_4_8_16_30_30() {
+            let mut s = ExclusionSchedule::default();
+            let mut t = TInstant::now();
+            s.on_drop(t);
+            assert_eq!(s.next(), Some(t), "the first refresh is at once");
+            let mut gaps = Vec::new();
+            for _ in 0..6 {
+                s.after_refresh(true, t);
+                s.on_drop(t + Duration::from_millis(100));
+                let due = s.next().unwrap();
+                gaps.extend([(due - t).as_secs()]);
+                t = due;
+            }
+            assert_eq!(gaps, vec![2, 4, 8, 16, 30, 30]);
+        }
+
+        #[test]
+        fn a_list_change_new_blocker_or_ui_trigger_refreshes_at_once() {
+            type Reset = fn(&mut ExclusionSchedule, TInstant);
+            let resets: [(&str, Reset); 3] = [
+                ("list change", ExclusionSchedule::on_list_change),
+                ("new blocker", ExclusionSchedule::on_new_blocker),
+                ("ui trigger", ExclusionSchedule::on_ui_trigger),
+            ];
+            for (name, reset) in resets {
+                let mut s = ExclusionSchedule::default();
+                let now = TInstant::now();
+                for _ in 0..4 {
+                    s.after_refresh(true, now);
+                }
+                reset(&mut s, now);
+                assert_eq!(s.next(), Some(now), "{name}");
+                s.after_refresh(true, now);
+                s.on_drop(now);
+                assert_eq!(
+                    gap(&s, now),
+                    Duration::from_secs(2),
+                    "{name} resets the backoff"
+                );
+            }
+        }
+
+        #[test]
+        fn thirty_quiet_seconds_reset_the_backoff() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            for _ in 0..4 {
+                s.after_refresh(true, now);
+            }
+            let quiet = s.not_before.unwrap() + Duration::from_secs(30);
+            s.on_drop(quiet);
+            assert_eq!(s.next(), Some(quiet));
+            s.after_refresh(true, quiet);
+            s.on_drop(quiet);
+            assert_eq!(gap(&s, quiet), Duration::from_secs(2));
+        }
+
+        #[test]
+        fn a_lookup_error_schedules_a_retry_with_no_frames() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            s.after_result(&Err("lookup failed".to_string()), now);
+            assert_eq!(s.next(), Some(now + Duration::from_secs(2)));
+        }
+
+        #[test]
+        fn a_ui_trigger_refreshes_at_once_during_a_backoff() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            s.after_refresh(false, now);
+            s.after_refresh(false, now);
+            let later = now + Duration::from_millis(100);
+            s.on_ui_trigger(later);
+            assert_eq!(s.next(), Some(later));
+        }
+
+        #[test]
+        fn an_update_pending_thirty_seconds_restarts_the_stream() {
+            use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
+            let probe = chronicle_capture::EngineStatusProbe {
+                frames_captured: Arc::new(AtomicU64::new(0)),
+                frames_dropped: Arc::new(AtomicU64::new(0)),
+                state: Arc::new(AtomicU8::new(chronicle_capture::EngineState::Running as u8)),
+                active_displays: Arc::new(AtomicUsize::new(1)),
+                display_buffers: Arc::from(Vec::<chronicle_capture::DisplayBuffers>::new()),
+                ui_exclusion_known: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            let now = Instant::now();
+            let mut watch = StallWatch::new(Duration::from_secs(10));
+            let since = now - Duration::from_secs(29);
+            assert_eq!(
+                decide_stuck(&probe, &mut watch, 3, Some((7, since)), now),
+                StallCheck::Quiet
+            );
+            let since = now - STUCK_UPDATE_LIMIT;
+            assert_eq!(
+                decide_stuck(&probe, &mut watch, 3, Some((7, since)), now),
+                StallCheck::Stalled {
+                    run: 3,
+                    stall: crate::stall_watch::Stall {
+                        display_id: 7,
+                        quiet_for: STUCK_UPDATE_LIMIT,
+                    },
+                    ended_at: since,
+                }
+            );
+            assert_eq!(
+                probe.snapshot().state,
+                chronicle_capture::EngineState::Failed
+            );
+            assert_eq!(
+                decide_stuck(&probe, &mut watch, 3, None, now),
+                StallCheck::Quiet
+            );
+        }
+    }
     use std::sync::atomic::{AtomicBool, AtomicU8};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -981,27 +1459,27 @@ mod tests {
         for _ in 0..200 {
             supervisor.note_exclusion_refresh(Err("display 2 not listed".into()));
         }
-        supervisor.note_exclusion_refresh(Ok(false));
+        supervisor.note_exclusion_refresh(Ok(RefreshResult { settled: false }));
         let skipped = log.take();
         assert!(
             crate::test_log::matching(&skipped, log::Level::Info, "works again").is_empty(),
             "{skipped:#?}"
         );
-        supervisor.note_exclusion_refresh(Ok(true));
+        supervisor.note_exclusion_refresh(Ok(RefreshResult { settled: true }));
         let mut lines = skipped;
         lines.extend(log.take());
         let warns = crate::test_log::matching(&lines, log::Level::Warn, "exclusion refresh failed");
         assert_eq!(warns.len(), 1, "{lines:#?}");
         assert_eq!(
             warns[0].text,
-            "ChronicleUI exclusion refresh failed: display 2 not listed"
+            "exclusion refresh failed: display 2 not listed"
         );
         let infos =
             crate::test_log::matching(&lines, log::Level::Info, "exclusion refresh works again");
         assert_eq!(infos.len(), 1, "{lines:#?}");
         assert_eq!(
             infos[0].text,
-            "ChronicleUI exclusion refresh works again after 200 failures"
+            "exclusion refresh works again after 201 failures"
         );
         crate::test_log::assert_no_path(&lines);
     }
@@ -1270,6 +1748,28 @@ mod tests {
         assert_eq!(drops.snapshot().closed, 4);
         assert!(Arc::ptr_eq(&drops, &first.drop_counters));
         assert!(Arc::ptr_eq(&drops, &second.drop_counters));
+    }
+
+    #[tokio::test]
+    async fn every_engine_config_shares_the_supervisor_exclusion_state() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let supervisor = CaptureSupervisor::new(
+            true,
+            storage,
+            metadata,
+            counters,
+            no_ocr(),
+            probe_holder,
+            capture_paused,
+            mic_atom,
+            dir.path().to_path_buf(),
+            Arc::new(chronicle_capture::CaptureDropCounters::default()),
+        );
+        let first = supervisor.capture_config(None);
+        let second = supervisor.capture_config(None);
+        assert!(Arc::ptr_eq(&supervisor.exclusion, &first.exclusion));
+        assert!(Arc::ptr_eq(&supervisor.exclusion, &second.exclusion));
     }
 
     #[tokio::test]
@@ -1747,6 +2247,45 @@ mod tests {
         assert!(
             !capture_paused.load(Ordering::Acquire),
             "capture_paused atom must mirror user_paused=false"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pause_with_an_unreadable_settings_file_still_pauses() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut supervisor = CaptureSupervisor::new(
+            false,
+            storage,
+            metadata,
+            counters,
+            no_ocr(),
+            probe_holder,
+            Arc::clone(&capture_paused),
+            mic_atom,
+            dir.path().to_path_buf(),
+            Arc::new(chronicle_capture::CaptureDropCounters::default()),
+        );
+        let _ = {
+            supervisor.mark_system_asleep(true);
+            supervisor.reconcile(&audio).await
+        };
+        let file = dir.path().join("settings");
+        std::fs::write(&file, "capture_paused=false\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _ = {
+            supervisor.mark_user_paused(true);
+            supervisor.reconcile(&audio).await
+        };
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            capture_paused.load(Ordering::Acquire),
+            "the pause takes effect though it can't be saved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "capture_paused=false\n"
         );
     }
 
@@ -2715,6 +3254,118 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn each_refresh_calls_after_refresh_with_settled() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        let now = tokio::time::Instant::now();
+        supervisor.apply_refresh_result(Ok(Some(RefreshResult { settled: false })), now);
+        assert_eq!(supervisor.exclusion.last_refresh_settled(), Some(false));
+        supervisor.apply_refresh_result(Ok(Some(RefreshResult { settled: true })), now);
+        assert_eq!(supervisor.exclusion.last_refresh_settled(), Some(true));
+        // A refresh that never ran changes nothing.
+        supervisor.apply_refresh_result(Ok(None), now);
+        assert_eq!(supervisor.exclusion.last_refresh_settled(), Some(true));
+        assert_eq!(supervisor.next_exclusion_refresh(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hold_log_line_has_kind_and_duration_only() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        let log = crate::test_log::start();
+        supervisor.exclusion.set_settings_unreadable(true);
+        supervisor.exclusion.set_settings_unreadable(false);
+        supervisor.log_holds();
+        let lines = log.take();
+        let held: Vec<_> = lines
+            .iter()
+            .filter(|l| l.text.contains("app exclusion"))
+            .collect();
+        assert_eq!(held.len(), 2, "{lines:#?}");
+        assert_eq!(
+            held[0].text,
+            "capture held for app exclusion: kind=settings_unreadable"
+        );
+        assert!(
+            held[1].text.starts_with(
+                "capture hold for app exclusion ended: kind=settings_unreadable held_ms="
+            ),
+            "{lines:#?}"
+        );
+        assert!(lines.iter().all(|l| !l.text.contains("com.")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stuck_updates_restart_until_the_budget_holds() {
+        // Hops 1-4 of the stuck-update restart: decide_stuck marks the engine
+        // Failed, and the failure it reports restarts capture through the
+        // death budget, until the budget holds. The stop, the new start and
+        // its coverage need ScreenCaptureKit (checked in the CHR-287 VM run).
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        );
+        let mut watch = StallWatch::new(Duration::from_secs(10));
+        let mut t = Instant::now();
+        for death in 1..=DeathBudget::MAX_DEATHS {
+            let probe = EngineStatusProbe {
+                frames_captured: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                frames_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                state: Arc::new(AtomicU8::new(chronicle_capture::EngineState::Running as u8)),
+                active_displays: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                display_buffers: Arc::from(Vec::<chronicle_capture::DisplayBuffers>::new()),
+                ui_exclusion_known: Arc::new(AtomicBool::new(false)),
+            };
+            supervisor.note_started(t);
+            let submitted = t + Duration::from_millis(500);
+            let now = submitted + STUCK_UPDATE_LIMIT;
+            let StallCheck::Stalled { ended_at, .. } =
+                decide_stuck(&probe, &mut watch, death.into(), Some((1, submitted)), now)
+            else {
+                panic!("death {death}: an update pending 30 s stalls");
+            };
+            assert_eq!(
+                probe.snapshot().state,
+                chronicle_capture::EngineState::Failed
+            );
+            supervisor.record_failure(StopCause::Stalled, ended_at);
+            let last = death == DeathBudget::MAX_DEATHS;
+            assert_eq!(supervisor.gates().hold, last, "death {death}");
+            assert_eq!(
+                supervisor.sr_stale, !last,
+                "death {death} restarts after a fresh read"
+            );
+            supervisor.apply_sr_read(false);
+            t = now + Duration::from_secs(1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn no_runtime_means_no_stall() {
         let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
             supervisor_fixtures().await;
@@ -3297,5 +3948,108 @@ mod tests {
             assert_eq!(rx.try_recv().unwrap()[0].reason, Some(reason));
             assert!(!s.gates().screen_locked, "the stop leaves the gate alone");
         }
+    }
+
+    use chronicle_capture::exclusion::HoldEvent;
+
+    fn hold_event(run: u64, display_id: u32, started: bool) -> HoldEvent {
+        HoldEvent {
+            run,
+            display_id,
+            started,
+            wall_ms: chrono::Utc::now().timestamp_millis(),
+            uptime: Instant::now(),
+        }
+    }
+
+    /// A supervisor with spans open on displays 1 and 2 in run 2, and the
+    /// sending end of its hold events.
+    async fn held_spans<'a>() -> (
+        AudioPipeline,
+        CaptureSupervisor<'a, dyn AppMetadataProvider>,
+        Updates,
+        mpsc::UnboundedSender<HoldEvent>,
+        tempfile::TempDir,
+    ) {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut s = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_span_updates(tx);
+        let (events, received) = mpsc::unbounded_channel();
+        s.hold_events = received;
+        s.run = 2;
+        let now = Moment::at(Instant::now());
+        s.spans.started(now, now, [(1, 0), (2, 0)].into_iter());
+        rx.try_recv().unwrap();
+        (audio, s, rx, events, dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_from_an_old_run_is_dropped() {
+        let (_audio, mut s, mut rx, events, _dir) = held_spans().await;
+        events.send(hold_event(2, 1, true)).unwrap();
+        s.on_hold_events();
+        let closed = rx.try_recv().unwrap();
+        assert_eq!(closed[0].reason, Some(EndReason::ExcludedApp));
+        events.send(hold_event(1, 1, false)).unwrap();
+        s.on_hold_events();
+        assert!(rx.try_recv().is_err(), "no span from an old run's release");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queued_hold_events_are_handled_before_a_pause_closes_spans() {
+        let (audio, mut s, mut rx, events, _dir) = held_spans().await;
+        events.send(hold_event(2, 1, true)).unwrap();
+        s.mark_user_paused(true);
+        assert_eq!(s.stop_capture(&audio).await, ReconcileOutcome::Stopped);
+        let mut closed: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .flatten()
+            .collect();
+        closed.sort_by_key(|u| u.display_id);
+        let reasons: Vec<_> = closed.iter().map(|u| (u.display_id, u.reason)).collect();
+        assert_eq!(
+            reasons,
+            [
+                (1, Some(EndReason::ExcludedApp)),
+                (2, Some(EndReason::Paused))
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queued_hold_events_are_handled_before_a_quit_closes_spans() {
+        let (_audio, s, mut rx, events, _dir) = held_spans().await;
+        events.send(hold_event(2, 2, true)).unwrap();
+        assert!(!s.shutdown().await);
+        let mut closed: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .flatten()
+            .collect();
+        closed.sort_by_key(|u| u.display_id);
+        let reasons: Vec<_> = closed.iter().map(|u| (u.display_id, u.reason)).collect();
+        assert_eq!(
+            reasons,
+            [
+                (1, Some(EndReason::Quit)),
+                (2, Some(EndReason::ExcludedApp))
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stall_check_handles_queued_hold_events_first() {
+        let (_audio, mut s, mut rx, events, _dir) = held_spans().await;
+        events.send(hold_event(2, 1, true)).unwrap();
+        s.check_stall(Instant::now());
+        let closed = rx.try_recv().unwrap();
+        assert_eq!(closed[0].reason, Some(EndReason::ExcludedApp));
     }
 }

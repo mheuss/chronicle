@@ -14,6 +14,8 @@ use objc2::rc::autoreleasepool;
 /// Metadata about the currently focused application.
 #[derive(Debug, Clone, Default)]
 pub struct AppMetadata {
+    /// The frontmost process, or `None` when the front lookup failed.
+    pub pid: Option<i32>,
     /// Display name of the frontmost app (e.g., "Safari").
     pub app_name: Option<String>,
     /// Bundle identifier (e.g., "com.apple.Safari").
@@ -109,9 +111,13 @@ fn metadata_for_pid(pid: i32) -> AppMetadata {
 
     autoreleasepool(|_| {
         let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
-            return AppMetadata::default();
+            return AppMetadata {
+                pid: Some(pid),
+                ..AppMetadata::default()
+            };
         };
         AppMetadata {
+            pid: Some(pid),
             app_name: app.localizedName().map(|s| s.to_string()),
             app_bundle_id: app.bundleIdentifier().map(|s| s.to_string()),
             window_title: get_window_title_for_pid(pid),

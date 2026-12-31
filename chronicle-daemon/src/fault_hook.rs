@@ -1,6 +1,6 @@
-//! Debug-only hangs that a VM run triggers on purpose (CHR-198). Each one
-//! fires once: `take` deletes its trigger file before the hang starts, and
-//! never reads the file or follows a symlink.
+//! Debug-only faults that a VM run triggers on purpose (CHR-198), such as a
+//! hang. Each one fires once: `take` deletes its trigger file before the fault
+//! starts, and never reads the file or follows a symlink.
 
 #![allow(
     clippy::disallowed_macros,
@@ -16,6 +16,15 @@ pub(crate) const HANG_STOP_JOIN: &str = "hang-stop-join";
 pub(crate) const HANG_ARM: &str = "hang-arm";
 /// Makes one OCR worker hang once, before its next Vision call.
 pub(crate) const HANG_OCR: &str = "hang-ocr";
+/// Parks the exclusion checker for a minute, so frames hold as `check_slow`.
+pub(crate) const HANG_CHECKER: &str = "hang-checker";
+/// Hides listed apps from the filter targets for a minute, so a settled
+/// refresh marks a hold `not_listed`.
+pub(crate) const EXCLUSION_UNLISTED: &str = "exclusion-unlisted";
+/// The next capture filter update never completes.
+pub(crate) const STICK_FILTER_UPDATE: &str = "stick-filter-update";
+/// Every capture filter update in the next 5 minutes never completes.
+pub(crate) const STICK_FILTER_UPDATES: &str = "stick-filter-updates";
 
 fn trigger_dir(home: &OsStr) -> Option<PathBuf> {
     let home = Path::new(home);
@@ -34,7 +43,7 @@ pub(crate) fn take(name: &str) -> bool {
     let home = std::env::var_os("HOME").unwrap_or_default();
     let fired = trigger_dir(&home).is_some_and(|dir| take_in(&dir, name));
     if fired {
-        log::warn!("fault hook {name} fired; hanging on purpose");
+        log::warn!("fault hook {name} fired");
     }
     fired
 }
@@ -72,9 +81,24 @@ mod tests {
     #[test]
     fn the_release_guard_checks_every_trigger_name() {
         let guard = include_str!("../../scripts/check-no-fault-hook.sh");
-        for name in [HANG_STOP_JOIN, HANG_ARM, HANG_OCR] {
+        let checked: Vec<&str> = guard
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("for name in "))
+            .and_then(|l| l.strip_suffix("; do"))
+            .expect("the guard's name loop")
+            .split_whitespace()
+            .collect();
+        for name in [
+            HANG_STOP_JOIN,
+            HANG_ARM,
+            HANG_OCR,
+            HANG_CHECKER,
+            EXCLUSION_UNLISTED,
+            STICK_FILTER_UPDATE,
+            STICK_FILTER_UPDATES,
+        ] {
             assert!(
-                guard.contains(name),
+                checked.contains(&name),
                 "check-no-fault-hook.sh must check {name}"
             );
         }

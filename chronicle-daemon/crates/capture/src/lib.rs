@@ -25,7 +25,7 @@ pub(crate) mod deps;
 /// Capture engine managing per-display SCStreams.
 pub mod engine;
 
-/// Frame handler bridging SCK callbacks to an mpsc channel.
+/// Frame handler bridging SCK callbacks to the exclusion gate.
 pub(crate) mod handler;
 
 /// Stream delegate that reports SCK stopping a stream.
@@ -39,6 +39,12 @@ pub mod metadata;
 
 /// CoreVideo pixel buffer FFI.
 pub(crate) mod pixel_buffer;
+
+/// Mapping processes to apps, for app exclusion.
+pub mod exclusion;
+
+/// Window list and process lookups for app exclusion.
+pub mod windows;
 
 pub use delegate::{StopCause, StreamStopped, stop_cause};
 pub use drops::{CaptureDropCounters, CaptureDropSnapshot};
@@ -100,6 +106,9 @@ pub struct CaptureConfig<'a> {
     /// debug if it fails. The daemon sets it for the retries StartRetry makes
     /// after its backoff. Default: false
     pub quiet: bool,
+    /// The excluded list and every stream's filter coverage. `Default` builds
+    /// one with an empty list.
+    pub exclusion: Arc<exclusion::ExclusionState>,
 }
 
 /// Seconds between captured frames. Named so a caller that wants only the
@@ -121,6 +130,9 @@ impl<'a> Default for CaptureConfig<'a> {
             run: 0,
             stop_notices: None,
             quiet: false,
+            exclusion: Arc::new(exclusion::ExclusionState::new(Arc::new(
+                windows::MacWindows,
+            ))),
         }
     }
 }
@@ -134,6 +146,7 @@ impl fmt::Debug for CaptureConfig<'_> {
             .field("drop_counters", &self.drop_counters.snapshot())
             .field("run", &self.run)
             .field("stop_notices", &self.stop_notices.is_some())
+            .field("excluded", &self.exclusion.excluded().len())
             .finish()
     }
 }
@@ -162,9 +175,11 @@ pub struct CapturedFrame {
 pub struct CaptureStatus {
     /// Number of displays currently being captured.
     pub active_displays: usize,
-    /// Total frames sent to the channel.
+    /// Total frames that passed the exclusion gate and were sent to the
+    /// channel.
     pub total_frames_captured: u64,
-    /// Total frames dropped due to channel backpressure.
+    /// Total frames dropped because the gate queue or the channel was full or
+    /// closed. Exclusion drops are not counted here.
     pub total_frames_dropped: u64,
 }
 

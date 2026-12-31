@@ -13,10 +13,12 @@ chronicle-daemon/crates/capture/src/drops.rs
 chronicle-daemon/crates/capture/src/encoder.rs
 chronicle-daemon/crates/capture/src/engine.rs
 chronicle-daemon/crates/capture/src/error.rs
+chronicle-daemon/crates/capture/src/exclusion.rs
 chronicle-daemon/crates/capture/src/handler.rs
 chronicle-daemon/crates/capture/src/lib.rs
 chronicle-daemon/crates/capture/src/metadata.rs
 chronicle-daemon/crates/capture/src/pixel_buffer.rs
+chronicle-daemon/crates/capture/src/windows.rs
 chronicle-daemon/crates/ipc/src/assist.rs
 chronicle-daemon/crates/ipc/src/data_root.rs
 chronicle-daemon/crates/ipc/src/lib.rs
@@ -130,6 +132,7 @@ chronicle-ui/Sources/ChronicleUI/DataRoot.swift
 chronicle-ui/Sources/ChronicleUI/DesktopConfigMerge.swift
 chronicle-ui/Sources/ChronicleUI/DesktopConfigWriter.swift
 chronicle-ui/Sources/ChronicleUI/DisplayChoice.swift
+chronicle-ui/Sources/ChronicleUI/ExcludedAppsModel.swift
 chronicle-ui/Sources/ChronicleUI/FrameList.swift
 chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
 chronicle-ui/Sources/ChronicleUI/Info.plist
@@ -156,6 +159,7 @@ chronicle-ui/Sources/ChronicleUI/OnboardingWindowPresenter.swift
 chronicle-ui/Sources/ChronicleUI/PipelineLoss.swift
 chronicle-ui/Sources/ChronicleUI/PlaybackController.swift
 chronicle-ui/Sources/ChronicleUI/PlayerBar.swift
+chronicle-ui/Sources/ChronicleUI/PrivacyTab.swift
 chronicle-ui/Sources/ChronicleUI/ProcessRunner.swift
 chronicle-ui/Sources/ChronicleUI/ResultRow.swift
 chronicle-ui/Sources/ChronicleUI/RetentionCopy.swift

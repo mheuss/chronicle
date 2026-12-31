@@ -504,8 +504,8 @@ async fn join_span_writer(mut handle: tokio::task::JoinHandle<()>, grace: Durati
 ///
 /// **Called from the event loop, and once more from the shutdown drain after
 /// that loop has exited** — never concurrently, which is the correctness
-/// requirement here rather than a style choice. All four settings writers
-/// share one fixed temp path (`settings.tmp`) — see the single-writer note at
+/// requirement here rather than a style choice. Every settings writer shares
+/// one fixed temp path (`settings.tmp`) — see the single-writer note at
 /// the mic arm below — so strict serialization is the only thing making that
 /// safe. Two truly concurrent callers would surface a lost race as
 /// `AlreadyExists`, and worse, the loser's cleanup can delete the winner's
@@ -528,9 +528,10 @@ fn handle_provision_event(base_dir: &std::path::Path, evt: provisioning::Provisi
                 Ok(()) => {
                     log::info!("whisper model '{variant}' provisioned; setting persisted")
                 }
-                // The io::Error from open/rename carries no path, so name the
-                // directory — otherwise an operator gets "No space left on
-                // device" twice with nothing saying which file.
+                // The io::Error from the settings read or write carries no
+                // path, so name the directory — otherwise an operator gets
+                // "No space left on device" twice with nothing saying which
+                // file.
                 Err(e) => log::error!(
                     "whisper model '{variant}' is serving, but persisting the setting \
                      under {} failed: {e} — the daemon will fall back to the previous \
@@ -1125,7 +1126,18 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let capture_probe_holder: Arc<std::sync::Mutex<Option<chronicle_capture::EngineStatusProbe>>> =
         Arc::new(std::sync::Mutex::new(None));
     let capture_ready = Arc::new(AtomicBool::new(false));
-    let ui_refresh = ipc_handler::UiRefresh::new();
+    let exclusion_refresh = ipc_handler::ExclusionRefresh::new();
+    // Shared by the IPC handler, which reads the list and the hold, and the
+    // capture supervisor, which owns it.
+    let (hold_tx, hold_rx) = tokio::sync::mpsc::unbounded_channel();
+    let exclusion_state = Arc::new(
+        chronicle_capture::exclusion::ExclusionState::new(Arc::new(
+            chronicle_capture::windows::MacWindows,
+        ))
+        .with_hold_events(hold_tx),
+    );
+    let (exclusion_tx, mut exclusion_rx) =
+        tokio::sync::mpsc::channel::<ipc_handler::ExclusionCommand>(8);
     let backfill_status = Arc::new(pipeline::backfill::BackfillStatus::default());
     let handler = ipc_handler::DaemonHandler::new(
         Arc::clone(&counters),
@@ -1144,7 +1156,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     .with_permissions(Arc::clone(&permissions_snapshot))
     .with_capture_phase(Arc::clone(&capture_phase_mirror))
     .with_backfill_status(Arc::clone(&backfill_status))
-    .with_ui_refresh(Arc::clone(&ui_refresh))
+    .with_exclusion_refresh(Arc::clone(&exclusion_refresh))
+    .with_exclusion(Arc::clone(&exclusion_state), exclusion_tx)
     .with_retention_lock(Arc::clone(&retention_lock))
     .with_assistants(
         Arc::clone(&assist_registry),
@@ -1227,7 +1240,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     .with_stop_notices(stop_tx)
     .with_span_updates(span_tx)
     .with_lock_reader(Box::new(session_lock::read))
+    .with_exclusion(Arc::clone(&exclusion_state), hold_rx)
     .with_phase_mirror(Arc::clone(&capture_phase_mirror));
+    // Before the first start, so its filters leave out the listed apps.
+    let mut excluded_loaded = load_excluded_apps(storage.base_dir(), &supervisor.exclusion());
 
     if initial_capture_paused {
         log::info!("Capture is paused (persisted setting); skipping runtime start");
@@ -1426,11 +1442,14 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // --- Event loop: serve mic toggles until a shutdown signal arrives ---
     // Toggles are handled inline, one per iteration.
     //
-    // **The single-writer note.** All four settings writers run from this
-    // loop — `write_mic_setting` here, `write_capture_paused` via
+    // **The single-writer note.** Every settings writer with a caller runs
+    // from this loop — `write_mic_setting` here, `write_capture_paused` via
     // `mark_user_paused` in the capture arm and, for a -3817 stop, via
     // `on_stream_failed` in the stop arm, `write_whisper_model` via
-    // `handle_provision_event`, and `write_mic_setting(false)` inside the mic
+    // `handle_provision_event`, `seed_excluded_apps` via `load_excluded_apps`
+    // in the stall arm (and once before this loop starts, while nothing else
+    // writes), `write_excluded_apps` via `apply_exclusion_command` in the
+    // exclusion command arm, and `write_mic_setting(false)` inside the mic
     // gate (`mic_gate::apply_mic_intent`), which this arm, the supervisor's
     // `start()`, and `mic_gate::reapply_mic_gate` all reach. They share one
     // fixed temp path (`settings.tmp`), so one-at-a-time processing is the
@@ -1438,21 +1457,22 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // `AlreadyExists`, and the loser's cleanup can delete the winner's temp
     // file and break its rename.
     //
-    // Two calls run outside this loop, and neither can overlap it. The boot
-    // `supervisor.reconcile` above runs before the loop starts. Its `start()`
-    // can reach the gate. `handle_provision_event` in the shutdown drain below
-    // runs after the loop has exited. `handle_provision_event`'s doc points
-    // here for this reasoning, so it must keep naming all four writers. This
-    // note must keep naming both exceptions.
+    // Three calls run outside this loop, and none can overlap it. The boot
+    // `load_excluded_apps` and `supervisor.reconcile` above run before the
+    // loop starts. The reconcile's `start()` can reach the gate.
+    // `handle_provision_event` in the shutdown drain below runs after the loop
+    // has exited. `handle_provision_event`'s doc points here for this
+    // reasoning, so this note must keep naming every writer and all three
+    // exceptions.
     //
     // The two permission arms (`screen_rx`, `mic_rx_perm`) follow the same
     // rule. They are the only callers of `set_sr_denied` and the only
     // permission-driven callers of `reapply_mic_gate` (design N5).
     // Open the readiness gates: from here the loop drains `mic_rx`,
-    // `capture_rx` and `model_rx`, so the IPC handler can forward toggles
-    // instead of rejecting them. All gates open together, which is why the
-    // model path reuses `capture_ready` rather than carrying a third
-    // always-equal flag.
+    // `capture_rx`, `model_rx` and `exclusion_rx`, so the IPC handler can
+    // forward toggles instead of rejecting them. All gates open together,
+    // which is why the model and exclusion paths reuse `capture_ready` rather
+    // than carrying more always-equal flags.
     mic_ready.store(true, Ordering::Release);
     capture_ready.store(true, Ordering::Release);
     // Adds 1 after each mic command and each capture start (design §3, AD20).
@@ -1493,6 +1513,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     let mut loop_exit: Option<u8> = None;
     let mut provision_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut stall_tick = stall_watch::stall_heartbeat(supervisor.stall_heartbeat_period());
+    let exclusion = supervisor.exclusion();
     let mut lock_recheck = lock_recheck_interval();
     let mut held = permission_gate::HeldSlot::default();
     let exit_guard = beacon.exit_guard();
@@ -1824,6 +1845,31 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 if fault_hook::take(fault_hook::HANG_ARM) {
                     std::future::pending::<()>().await;
                 }
+                #[cfg(debug_assertions)]
+                if fault_hook::take(fault_hook::HANG_CHECKER) {
+                    exclusion.debug_park_checker();
+                }
+                #[cfg(debug_assertions)]
+                if fault_hook::take(fault_hook::EXCLUSION_UNLISTED) {
+                    exclusion.debug_hide_from_lookup();
+                    supervisor.on_exclusion_list_change(tokio::time::Instant::now());
+                }
+                #[cfg(debug_assertions)]
+                if fault_hook::take(fault_hook::STICK_FILTER_UPDATE) {
+                    chronicle_capture::engine::debug_stick::stick_next();
+                }
+                #[cfg(debug_assertions)]
+                if fault_hook::take(fault_hook::STICK_FILTER_UPDATES) {
+                    chronicle_capture::engine::debug_stick::stick_for(
+                        std::time::Duration::from_secs(300),
+                    );
+                }
+                if !excluded_loaded {
+                    excluded_loaded = load_excluded_apps(storage.base_dir(), &exclusion);
+                    if excluded_loaded {
+                        supervisor.on_exclusion_list_change(tokio::time::Instant::now());
+                    }
+                }
                 let now = Instant::now();
                 match supervisor.check_stall(now) {
                     StallCheck::Quiet => {}
@@ -1894,10 +1940,38 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 let _arm = beacon.enter(LoopArm::HeldResume);
                 held.on_deadline();
             }
-            _ = ui_refresh.requested() => {
-                let _arm = beacon.enter(LoopArm::UiRefresh);
-                ipc_handler::run_ui_refresh(&ui_refresh, || supervisor.refresh_ui_exclusion())
-                    .await;
+            _ = exclusion_refresh.requested() => {
+                let _arm = beacon.enter(LoopArm::ExclusionRefresh);
+                let now = tokio::time::Instant::now();
+                supervisor.on_exclusion_ui_trigger(now);
+                ipc_handler::run_exclusion_refresh(&exclusion_refresh, || {
+                    take_then_refresh(&exclusion, || supervisor.refresh_exclusion())
+                })
+                .await;
+            }
+            _ = exclusion.refresh_wanted.notified() => {
+                let _arm = beacon.enter(LoopArm::ExclusionDrop);
+                supervisor.on_exclusion_drop(tokio::time::Instant::now());
+            }
+            _ = due_at(supervisor.next_exclusion_refresh()) => {
+                let _arm = beacon.enter(LoopArm::ExclusionDue);
+                take_then_refresh(&exclusion, || supervisor.refresh_exclusion()).await;
+            }
+            Some(cmd) = exclusion_rx.recv() => {
+                let _arm = beacon.enter(LoopArm::ExclusionCommand);
+                // The handler gave up waiting, and has already answered with
+                // the old list.
+                if !cmd.still_waiting.load(Ordering::Acquire) {
+                    continue;
+                }
+                let reply = apply_exclusion_command(storage.base_dir(), &exclusion, &cmd.ids, || {
+                    supervisor.on_exclusion_list_change(tokio::time::Instant::now())
+                });
+                let _ = cmd.reply.send(reply);
+            }
+            _ = exclusion.hold_events_ready.notified() => {
+                let _arm = beacon.enter(LoopArm::HoldEvents);
+                supervisor.on_hold_events();
             }
         }
     }
@@ -2284,6 +2358,105 @@ fn after_drain(loop_exit: Option<u8>, shutdown_failed: bool) -> Result<u8> {
         anyhow::bail!("shutdown completed with task failures (see log)");
     }
     Ok(0)
+}
+
+/// Failures to read the excluded list or save its seeded defaults. Retried on
+/// each stall tick.
+static EXCLUDED_LOAD_LOG: limited_log::LimitedLog = limited_log::LimitedLog::new(module_path!());
+
+/// Reads the excluded list and seeds the defaults. On success the gate gets
+/// the list and any settings hold ends. Until both the read and the seed's
+/// write succeed, capture stays held as `settings_unreadable`. Returns
+/// whether they did.
+#[expect(
+    clippy::disallowed_macros,
+    reason = "the count of invalid stored ids, once when the list loads"
+)]
+fn load_excluded_apps(
+    base_dir: &std::path::Path,
+    exclusion: &chronicle_capture::exclusion::ExclusionState,
+) -> bool {
+    let dropped = match settings::read_excluded_apps(base_dir) {
+        Ok(settings::ExcludedRead::Read { dropped, .. }) => dropped,
+        Ok(settings::ExcludedRead::FirstRun) => 0,
+        Err(e) => {
+            exclusion.set_settings_unreadable(true);
+            EXCLUDED_LOAD_LOG.failed(
+                log::Level::Warn,
+                format_args!("excluded app list unreadable, capture held: {}", e.kind()),
+            );
+            return false;
+        }
+    };
+    match settings::seed_excluded_apps(base_dir) {
+        Ok(list) => {
+            if dropped > 0 {
+                log::warn!("excluded app list: ignored {dropped} invalid stored ids");
+            }
+            exclusion.set_excluded(list);
+            exclusion.set_settings_unreadable(false);
+            EXCLUDED_LOAD_LOG.recovered(format_args!("excluded app list read"));
+            true
+        }
+        Err(e) => {
+            exclusion.set_settings_unreadable(true);
+            EXCLUDED_LOAD_LOG.failed(
+                log::Level::Warn,
+                format_args!("excluded app list not saved, capture held: {}", e.kind()),
+            );
+            false
+        }
+    }
+}
+
+/// Write a new excluded list, swap it in, then call `on_change` to refresh
+/// the filters. Returns whether it was stored and the list in effect. While
+/// the settings file is flagged unreadable, nothing is written.
+#[expect(
+    clippy::disallowed_macros,
+    reason = "at most one line per user list change"
+)]
+fn apply_exclusion_command(
+    base_dir: &std::path::Path,
+    exclusion: &chronicle_capture::exclusion::ExclusionState,
+    ids: &[String],
+    on_change: impl FnOnce(),
+) -> (bool, Vec<String>) {
+    if exclusion.settings_unreadable() {
+        return (false, exclusion.excluded());
+    }
+    match settings::write_excluded_apps(base_dir, ids, true) {
+        Ok(list) => {
+            exclusion.set_excluded(list.clone());
+            on_change();
+            (true, list)
+        }
+        Err(e) => {
+            log::warn!("excluded app list not saved: {}", e.kind());
+            (false, exclusion.excluded())
+        }
+    }
+}
+
+/// Sleeps until `at`, or forever when there is none.
+async fn due_at(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Takes the gate's refresh request before refreshing, so a frame dropped
+/// during the refresh asks again.
+async fn take_then_refresh<F, Fut>(
+    exclusion: &chronicle_capture::exclusion::ExclusionState,
+    refresh: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    exclusion.take_refresh_request();
+    refresh().await;
 }
 
 #[cfg(test)]
@@ -3170,6 +3343,88 @@ mod tests {
     }
     use super::*;
 
+    fn settings_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn gate() -> chronicle_capture::exclusion::ExclusionState {
+        chronicle_capture::exclusion::ExclusionState::new(Arc::new(
+            chronicle_capture::windows::MacWindows,
+        ))
+    }
+
+    fn held_kind(
+        state: &chronicle_capture::exclusion::ExclusionState,
+    ) -> Option<chronicle_capture::exclusion::HoldKind> {
+        state.hold().map(|h| h.kind)
+    }
+
+    #[test]
+    fn settings_recovery_seeds_sets_the_list_and_clears_the_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings");
+        std::fs::write(&file, "capture_paused=false\n").unwrap();
+        settings_mode(&file, 0o000);
+        let state = gate();
+        assert!(!load_excluded_apps(dir.path(), &state));
+        assert_eq!(
+            held_kind(&state),
+            Some(chronicle_capture::exclusion::HoldKind::SettingsUnreadable)
+        );
+        assert!(state.excluded().is_empty());
+        settings_mode(&file, 0o600);
+        assert!(load_excluded_apps(dir.path(), &state));
+        assert_eq!(held_kind(&state), None);
+        let mut defaults: Vec<String> = settings::DEFAULT_EXCLUDED_APPS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        defaults.sort();
+        assert_eq!(state.excluded(), defaults);
+    }
+
+    #[test]
+    fn a_failed_seed_write_keeps_the_hold_until_read_and_seed_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings"), "capture_paused=false\n").unwrap();
+        settings_mode(dir.path(), 0o500);
+        let state = gate();
+        let loaded = load_excluded_apps(dir.path(), &state);
+        settings_mode(dir.path(), 0o700);
+        assert!(!loaded, "the seed can't write into a read-only folder");
+        assert_eq!(
+            held_kind(&state),
+            Some(chronicle_capture::exclusion::HoldKind::SettingsUnreadable)
+        );
+        assert!(load_excluded_apps(dir.path(), &state));
+        assert_eq!(held_kind(&state), None);
+        assert!(!state.excluded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_loop_takes_the_refresh_request_before_refreshing() {
+        let state = chronicle_capture::exclusion::ExclusionState::new(Arc::new(
+            chronicle_capture::windows::MacWindows,
+        ));
+        state.request_refresh();
+        let seen_inside = std::cell::Cell::new(None);
+        take_then_refresh(&state, || async {
+            seen_inside.set(Some(state.take_refresh_request()));
+            state.request_refresh();
+        })
+        .await;
+        assert_eq!(
+            seen_inside.get(),
+            Some(false),
+            "taken before the refresh ran"
+        );
+        assert!(
+            state.take_refresh_request(),
+            "a drop during the refresh still asks again"
+        );
+    }
+
     #[tokio::test]
     async fn ready_event_persists_variant() {
         let dir = tempfile::tempdir().unwrap();
@@ -3767,5 +4022,65 @@ mod tests {
         assert!(!stop(), "must not stop before cancellation");
         cancel.cancel();
         assert!(stop(), "must stop once cancelled");
+    }
+
+    #[test]
+    fn exclusion_command_writes_then_swaps_then_requests_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = gate();
+        let refreshed = std::cell::Cell::new(false);
+        let ids = vec!["com.example.b".to_string(), "com.example.a".to_string()];
+        let (ok, list) = apply_exclusion_command(dir.path(), &state, &ids, || {
+            assert_eq!(state.excluded(), ["com.example.a", "com.example.b"]);
+            refreshed.set(true);
+        });
+        assert!(ok && refreshed.get());
+        assert_eq!(list, ["com.example.a", "com.example.b"]);
+        match settings::read_excluded_apps(dir.path()).unwrap() {
+            settings::ExcludedRead::Read { ids, seeded, .. } => {
+                assert_eq!(ids, list);
+                assert!(seeded);
+            }
+            settings::ExcludedRead::FirstRun => panic!("nothing was written"),
+        }
+    }
+
+    #[test]
+    fn set_excluded_apps_is_refused_while_settings_are_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = gate();
+        state.set_excluded(["com.example.a".to_string()]);
+        state.set_settings_unreadable(true);
+        let (ok, list) =
+            apply_exclusion_command(dir.path(), &state, &["com.example.b".into()], || {
+                panic!("no refresh")
+            });
+        assert!(!ok);
+        assert_eq!(list, ["com.example.a"]);
+        assert!(matches!(
+            settings::read_excluded_apps(dir.path()).unwrap(),
+            settings::ExcludedRead::FirstRun
+        ));
+    }
+
+    #[test]
+    fn a_failed_list_write_keeps_the_old_list_and_refreshes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("settings"), "capture_paused=false\n").unwrap();
+        let state = gate();
+        state.set_excluded(["com.example.a".to_string()]);
+        settings_mode(dir.path(), 0o500);
+        let (ok, list) =
+            apply_exclusion_command(dir.path(), &state, &["com.example.b".into()], || {
+                panic!("no refresh after a failed write")
+            });
+        settings_mode(dir.path(), 0o700);
+        assert!(!ok);
+        assert_eq!(list, ["com.example.a"]);
+        assert_eq!(
+            state.excluded(),
+            ["com.example.a"],
+            "swapped only after the write"
+        );
     }
 }

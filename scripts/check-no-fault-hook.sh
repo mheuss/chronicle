@@ -14,7 +14,7 @@ if [ ! -f "$bin" ] || [ ! -r "$bin" ]; then
     exit 2
 fi
 status=0
-for name in hang-stop-join hang-arm hang-ocr; do
+for name in hang-stop-join hang-arm hang-ocr hang-checker exclusion-unlisted stick-filter-update stick-filter-updates; do
     rc=0
     count="$(LC_ALL=C grep -c -a -F -- "$name" "$bin")" || rc=$?
     if [ "$rc" -gt 1 ]; then

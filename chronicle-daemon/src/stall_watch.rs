@@ -43,8 +43,9 @@ pub enum StallCheck {
     Lost(Stall),
     /// `ended_at` is the tick that last saw the display make progress, up to
     /// one heartbeat after its last buffer, or the run's start if it never
-    /// did. The death budget measures the run up to it, so the stall's quiet
-    /// time doesn't count as healthy.
+    /// did. For a stuck filter update, it is the update's submit time. The
+    /// death budget measures the run up to it, so the stall's quiet time
+    /// doesn't count as healthy.
     Stalled {
         run: u64,
         stall: Stall,
@@ -333,6 +334,25 @@ mod tests {
             }
         );
         assert_eq!(p.snapshot().state, EngineState::Failed);
+    }
+
+    #[test]
+    fn an_exclusion_hold_that_drops_every_frame_is_not_a_stall() {
+        // The gate drops every frame during a hold, so frames_captured stays
+        // still. Buffers still arrive, and they are what the watch reads.
+        let p = probe(EngineState::Running, &[(1, 0)]);
+        let t0 = Instant::now();
+        let mut watch = StallWatch::new(T);
+        watch.reset(t0, buffer_counts(&p));
+        for k in 1..=10u32 {
+            p.display_buffers[0].count.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(
+                decide_stall(&p, &mut watch, 7, t0 + H * k),
+                StallCheck::Quiet
+            );
+        }
+        assert_eq!(p.frames_captured.load(Ordering::Relaxed), 0);
+        assert_eq!(p.snapshot().state, EngineState::Running);
     }
 
     #[test]
