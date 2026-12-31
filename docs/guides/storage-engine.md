@@ -412,8 +412,8 @@ rather than restarting it.
    An accepted value gives the cutoff: the trusted present minus
    `retention_days * 86400 * 1000`, with checked arithmetic so a large value
    cannot wrap it into the future. The trusted present comes from
-   `trusted_clock` (ADR-032). It is the wall clock unless the clock jumped in
-   a way that can't be confirmed.
+   `trusted_clock` (ADR-032). It is the wall clock unless the clock jumped, or
+   the Mac was off for over 24 hours, and that can't be confirmed yet.
 2. A value that is not a number, is negative, or is above 36,500 days is
    *refused*, not treated as an error. The run reports
    `CleanupOutcome::ConfigInvalid`, deletes nothing, writes no checkpoint, and
@@ -514,15 +514,17 @@ Known limits:
   every hour and a run every 6 hours, that is at most about 7 minutes a day.
   Each extra refresh or run adds its own allowance.
 
-The hourly refresh counts running time, so the checkpoint can be more than
-an hour old. Three things cause this:
+The checkpoint can be more than an hour old. Causes include:
 
-- Sleep during that hour.
+- Sleep during the hour. The refresh counts running time.
 - A refused refresh.
 - A new boot that hasn't had its first cleanup run yet.
+- Keep Forever or an invalid setting, under which nothing moves it.
+- The daemon not running while the Mac is on.
 
-A later reboot gap then reads long. That can only start or extend a hold, so
-cleanup deletes less.
+A later reboot gap then reads long, which starts or extends a hold. A refused
+step back is the exception: it leaves the saved wall time ahead, so a later gap
+can read a little short.
 
 ### Changing the period (`Storage::set_retention`)
 
