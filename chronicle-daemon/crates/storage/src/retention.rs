@@ -104,7 +104,20 @@ pub(crate) fn count_expired(conn: &Connection, cutoff: i64) -> Result<(u64, u64)
 }
 
 /// The saved clock state, or `None` when there is none or it can't be used.
+/// A corrupt row logs one warning. Only the cleanup run reads the state this way.
 pub(crate) fn read_clock_state(conn: &Connection) -> Result<Option<ClockState>> {
+    Ok(match stored_clock_state(conn)? {
+        Stored::Missing => None,
+        Stored::Corrupt => {
+            log::warn!("{}", trusted_clock::CORRUPT_STATE_LOG);
+            None
+        }
+        Stored::Valid(state) => Some(state),
+    })
+}
+
+/// The saved clock state as stored, with no log line.
+fn stored_clock_state(conn: &Connection) -> Result<Stored> {
     let raw = match conn.query_row(
         "SELECT value FROM config WHERE key = ?1",
         [trusted_clock::STATE_KEY],
@@ -114,14 +127,7 @@ pub(crate) fn read_clock_state(conn: &Connection) -> Result<Option<ClockState>> 
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
         Err(e) => return Err(e.into()),
     };
-    Ok(match trusted_clock::parse_state(raw.as_deref()) {
-        Stored::Missing => None,
-        Stored::Corrupt => {
-            log::warn!("{}", trusted_clock::CORRUPT_STATE_LOG);
-            None
-        }
-        Stored::Valid(state) => Some(state),
-    })
+    Ok(trusted_clock::parse_state(raw.as_deref()))
 }
 
 /// The newest timestamp in any table that cleanup deletes from.
@@ -183,7 +189,8 @@ pub(crate) fn refresh_checkpoint(conn: &Connection, reading: &ClockReading) -> R
     ) {
         return Ok(false);
     }
-    let Some(prev) = read_clock_state(&tx)? else {
+    // A corrupt row is left to the next cleanup run, which resets it and logs that.
+    let Stored::Valid(prev) = stored_clock_state(&tx)? else {
         return Ok(false);
     };
     let Some(next) = trusted_clock::refresh(&prev, reading) else {

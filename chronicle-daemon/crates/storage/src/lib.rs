@@ -3212,4 +3212,70 @@ mod tests {
         );
         assert_eq!(state_row(&storage), None);
     }
+
+    #[tokio::test]
+    async fn an_accepted_refresh_keeps_the_hold() {
+        const HOUR: i64 = 3_600_000;
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        let held = ClockState {
+            doubt_ms: 5 * DAY_MS,
+            confirmed_ms: 2 * HOUR,
+            ..ClockState::checkpoint(&at(now - HOUR, 1_000, "a"))
+        };
+        save_state(&storage, &held);
+
+        assert!(
+            storage
+                .refresh_clock_checkpoint(at(now, 1_000 + HOUR, "a"))
+                .await
+                .unwrap()
+        );
+
+        let crate::trusted_clock::Stored::Valid(saved) =
+            crate::trusted_clock::parse_state(state_row(&storage).as_deref())
+        else {
+            panic!("the refreshed state must parse")
+        };
+        assert_eq!(
+            (saved.wall_ms, saved.mono_ms),
+            (now, Some(1_000 + HOUR)),
+            "the checkpoint moved"
+        );
+        assert_eq!(
+            (
+                saved.doubt_ms,
+                saved.confirmed_ms,
+                saved.assess_boot.clone(),
+                saved.assess_mono_ms
+            ),
+            (
+                held.doubt_ms,
+                held.confirmed_ms,
+                held.assess_boot.clone(),
+                held.assess_mono_ms
+            ),
+            "the hold and the assess point are unchanged"
+        );
+        let stats = storage
+            .run_cleanup(at(now + 1_000, 2_000 + HOUR, "a"))
+            .await
+            .unwrap();
+        assert_eq!(stats.trusted_now_ms, Some(now + 1_000 - 5 * DAY_MS));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_leaves_a_corrupt_row_for_the_cleanup_run() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        seed_config(&storage, STATE_KEY, "not json");
+        assert!(
+            !storage
+                .refresh_clock_checkpoint(at(wall_now(), 1_000, "a"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(state_row(&storage).as_deref(), Some("not json"));
+    }
 }

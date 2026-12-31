@@ -1,4 +1,4 @@
-//! The scheduled retention cleanup task.
+//! The scheduled retention cleanup task and the hourly clock checkpoint refresh.
 //!
 //! One deadline governs the loop: sleep until it, run, recompute. There is no
 //! `tokio::time::interval` and no separate due check, and adding either back
@@ -376,7 +376,9 @@ where
 }
 
 /// Refresh the clock checkpoint every [`CHECKPOINT_PERIOD`] until cancelled.
-/// A separate loop, so the cleanup loop keeps its single deadline.
+/// A separate loop, so the cleanup loop keeps its single deadline. It keeps
+/// going if the cleanup loop stops on a panic: a refresh can only move the
+/// checkpoint, never change a hold.
 pub(crate) async fn run_checkpoint_loop<O>(ops: Arc<O>, cancel: CancellationToken)
 where
     O: CleanupOps + 'static,
@@ -936,6 +938,11 @@ mod loop_tests {
             1,
             "a panicked cleanup must not retry every period"
         );
+        assert_eq!(
+            ops.refreshes.load(Ordering::SeqCst),
+            0,
+            "an Err exit skips the shutdown refresh"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1106,6 +1113,11 @@ mod loop_tests {
             "must leave the task failed, got: {outcome:?}"
         );
         assert_eq!(ops.run_count(), 0, "and no cleanup may run");
+        assert_eq!(
+            ops.refreshes.load(Ordering::SeqCst),
+            0,
+            "an Err exit skips the shutdown refresh"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1128,6 +1140,11 @@ mod loop_tests {
             "must leave the task failed, got: {outcome:?}"
         );
         assert_eq!(ops.run_count(), 1, "after exactly one run");
+        assert_eq!(
+            ops.refreshes.load(Ordering::SeqCst),
+            0,
+            "an Err exit skips the shutdown refresh"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1310,6 +1327,11 @@ mod loop_tests {
         assert!(
             matches!(outcome, Err(StorageError::Join(ref j)) if j.is_panic()),
             "must leave the task failed, got: {outcome:?}"
+        );
+        assert_eq!(
+            ops.refreshes.load(Ordering::SeqCst),
+            0,
+            "an Err exit skips the shutdown refresh"
         );
     }
 
