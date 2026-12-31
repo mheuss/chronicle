@@ -32,8 +32,15 @@ fn map_level(raw: u32) -> log::Level {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static CLEANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Decodes lossily, trims, and caps at `LINE_CAP` bytes.
 fn clean(raw: &CStr) -> String {
+    #[cfg(test)]
+    CLEANS.with(|n| n.set(n.get() + 1));
     match raw.to_string_lossy() {
         Cow::Borrowed(text) => cut(text.trim(), LINE_CAP).to_owned(),
         Cow::Owned(mut text) => {
@@ -357,11 +364,15 @@ unsafe extern "C" fn on_log(level: u32, text: *const c_char, _user_data: *mut c_
         if text.is_null() {
             return;
         }
+        let level = map_level(level);
+        if level >= log::Level::Debug && !log::log_enabled!(target: TARGET, level) {
+            return;
+        }
         // SAFETY: non-null and NUL-terminated per this function's contract.
         // The text is copied into an owned String before this returns.
         let raw = unsafe { CStr::from_ptr(text) };
         let line = WhisperLine {
-            level: map_level(level),
+            level,
             text: clean(raw),
         };
         route(line, &DIRECT, now_ms());
@@ -912,6 +923,77 @@ mod tests {
         let lines = guard.into_attached().lines;
         assert_eq!(lines[0].text, "a\u{FFFD}b");
         assert_eq!(lines[1].text.len(), LINE_CAP);
+    }
+
+    fn cleans() -> u64 {
+        CLEANS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn the_callback_skips_a_filtered_debug_line_before_decoding_it() {
+        let log = crate::test_log::start(Some("info"));
+        let before = cleans();
+        // SAFETY: a NUL-terminated literal.
+        unsafe { on_log(1, c"token 'hello'".as_ptr(), std::ptr::null_mut()) };
+        assert_eq!(cleans(), before, "a filtered Debug line is never decoded");
+        assert!(
+            log.take().is_empty(),
+            "the filter drops it with or without the early return"
+        );
+    }
+
+    #[test]
+    fn the_callback_still_decodes_filtered_lines_a_capture_may_attach() {
+        let _log = crate::test_log::start(Some("error"));
+        let guard = open_with(leaked_latch(), fixed_clock);
+        let before = cleans();
+        // SAFETY: each pointer is a NUL-terminated literal.
+        unsafe {
+            on_log(2, c"held info".as_ptr(), std::ptr::null_mut());
+            on_log(3, c"held warn".as_ptr(), std::ptr::null_mut());
+        }
+        assert_eq!(
+            cleans(),
+            before + 2,
+            "an Error site's log_attached logs held context at Error, past this filter"
+        );
+        let texts: Vec<_> = guard
+            .into_attached()
+            .lines
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(texts, ["held info", "held warn"]);
+    }
+
+    #[test]
+    fn the_callback_still_routes_an_enabled_debug_line() {
+        let log = crate::test_log::start(None);
+        let before = cleans();
+        // SAFETY: a NUL-terminated literal.
+        unsafe { on_log(1, c"token 'hello'".as_ptr(), std::ptr::null_mut()) };
+        assert_eq!(cleans(), before + 1);
+        let lines = log.take();
+        assert_eq!(
+            crate::test_log::matching(&lines, Level::Debug, "token 'hello'").len(),
+            1,
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn the_callback_still_decodes_and_routes_an_info_line() {
+        let log = crate::test_log::start(Some("info"));
+        let before = cleans();
+        // SAFETY: a NUL-terminated literal.
+        unsafe { on_log(2, c"model loaded".as_ptr(), std::ptr::null_mut()) };
+        assert_eq!(cleans(), before + 1);
+        let lines = log.take();
+        assert_eq!(
+            crate::test_log::matching(&lines, Level::Info, "model loaded").len(),
+            1,
+            "{lines:#?}"
+        );
     }
 
     fn attached(lines: Vec<WhisperLine>, more: u64) -> WhisperLines {
