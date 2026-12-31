@@ -1,4 +1,4 @@
-//! The scheduled retention cleanup task.
+//! The scheduled retention cleanup task and the hourly clock checkpoint refresh.
 //!
 //! One deadline governs the loop: sleep until it, run, recompute. There is no
 //! `tokio::time::interval` and no separate due check, and adding either back
@@ -15,7 +15,7 @@
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "a few lines per cleanup run or scheduler start"
+    reason = "a few lines per cleanup run, scheduler start or checkpoint refresh"
 )]
 
 use std::collections::HashSet;
@@ -25,7 +25,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chronicle_ipc::CancellationToken;
 use chronicle_storage::assistants::AssistPruneStats;
-use chronicle_storage::{CleanupOutcome, CleanupStats, StopSignal, Storage, StorageError};
+use chronicle_storage::{
+    CleanupOutcome, CleanupStats, ClockReading, StopSignal, Storage, StorageError,
+};
 
 use crate::assist::registry::Registry;
 
@@ -38,6 +40,9 @@ pub(crate) const CLEANUP_START_DELAY: Duration = Duration::from_secs(3 * 60);
 
 /// Time from one run finishing to the next starting.
 pub(crate) const CLEANUP_PERIOD: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Time between refreshes of the clock checkpoint (ADR-032), in running time.
+pub(crate) const CHECKPOINT_PERIOD: Duration = Duration::from_secs(60 * 60);
 
 /// The clamp in `run_cleanup_loop` is a no-op in normal operation only while the
 /// start delay fits inside one period. Raise `CLEANUP_START_DELAY` past
@@ -80,7 +85,7 @@ pub(crate) fn initial_deadline_ms(
     std::cmp::max(start_delay_end, due)
 }
 
-/// The scheduler's five dependencies, behind one seam.
+/// The scheduler's dependencies, behind one seam.
 ///
 /// Production uses [`StorageCleanupOps`]. Tests supply a fake with a
 /// controllable run duration, a panicking variant, and a clock that tracks
@@ -90,15 +95,22 @@ pub(crate) trait CleanupOps: Send + Sync {
     /// Wall-clock now, in ms. Injected so paused-time tests move it with the
     /// timer.
     fn now_ms(&self) -> i64;
-    /// Run one cleanup pass.
+    /// The clocks, read now.
+    fn clock_reading(&self) -> ClockReading;
+    /// Run one cleanup pass. It reads the clocks under its write lock.
     async fn run_cleanup(&self) -> Result<CleanupStats, StorageError>;
+    /// Move the clock checkpoint to `reading`, if the clock agrees.
+    async fn refresh_checkpoint(&self, reading: ClockReading) -> Result<bool, StorageError>;
     /// Read the stored `last_cleanup_ms`, exactly as stored.
     async fn read_last_cleanup(&self) -> Result<Option<String>, StorageError>;
     /// Record a completed run's finish time.
     async fn write_last_cleanup(&self, value_ms: i64) -> Result<(), StorageError>;
     /// Prune the assistants' read log under the assistant list's write lock.
-    /// `None` when no list is wired or it isn't loaded, so nothing ran.
-    async fn prune_assist(&self) -> Result<Option<AssistPruneStats>, StorageError>;
+    /// Its retention cutoff is measured from no later than `trusted_ms`, the
+    /// run's trusted present. `None` when no list is wired or it isn't loaded,
+    /// so nothing ran.
+    async fn prune_assist(&self, trusted_ms: i64)
+    -> Result<Option<AssistPruneStats>, StorageError>;
 }
 
 /// The production implementation, over the real [`Storage`].
@@ -117,7 +129,8 @@ impl StorageCleanupOps {
         }
     }
 
-    /// Prune the assistants' read log after each completed run.
+    /// Prune the assistants' read log after each completed run that reports a
+    /// trusted time.
     pub(crate) fn with_assist(mut self, registry: Arc<Registry>) -> Self {
         self.assist = Some(registry);
         self
@@ -130,10 +143,18 @@ impl CleanupOps for StorageCleanupOps {
         chrono::Utc::now().timestamp_millis()
     }
 
+    fn clock_reading(&self) -> ClockReading {
+        crate::clock_reading::read()
+    }
+
     async fn run_cleanup(&self) -> Result<CleanupStats, StorageError> {
         self.storage
-            .run_cleanup_interruptible(Arc::clone(&self.stop))
+            .run_cleanup_interruptible(Arc::clone(&self.stop), crate::clock_reading::read)
             .await
+    }
+
+    async fn refresh_checkpoint(&self, reading: ClockReading) -> Result<bool, StorageError> {
+        self.storage.refresh_clock_checkpoint(reading).await
     }
 
     async fn read_last_cleanup(&self) -> Result<Option<String>, StorageError> {
@@ -146,7 +167,10 @@ impl CleanupOps for StorageCleanupOps {
             .await
     }
 
-    async fn prune_assist(&self) -> Result<Option<AssistPruneStats>, StorageError> {
+    async fn prune_assist(
+        &self,
+        trusted_ms: i64,
+    ) -> Result<Option<AssistPruneStats>, StorageError> {
         let Some(registry) = &self.assist else {
             return Ok(None);
         };
@@ -159,7 +183,7 @@ impl CleanupOps for StorageCleanupOps {
         let day_start_ms = registry.clock().day_start_ms(now_ms);
         let stats = registry
             .storage()
-            .prune_assist(now_ms, day_start_ms)
+            .prune_assist(now_ms, day_start_ms, trusted_ms)
             .await?;
         if !stats.assistant_ids.is_empty() {
             let pruned: HashSet<i64> = stats.assistant_ids.iter().copied().collect();
@@ -305,21 +329,26 @@ where
                                 "retention cleanup finished: {stats:?}; {LAST_CLEANUP_KEY} not recorded: {e}"
                             ),
                         }
-                        match ops.prune_assist().await {
-                            Ok(Some(pruned)) => {
-                                log::info!("assistant read log pruned: {pruned:?}")
-                            }
-                            Ok(None) => {}
-                            Err(e) if is_worker_panic(&e) => {
-                                log::error!(
-                                    "assistant read log prune panicked; stopping the scheduler: {}",
-                                    e.for_log()
-                                );
-                                return Err(e);
-                            }
-                            Err(e) => {
-                                log::warn!("assistant read log prune failed: {}", e.for_log())
-                            }
+                        match stats.trusted_now_ms {
+                            None => log::warn!(
+                                "assistant read log prune skipped: the run reported no trusted time"
+                            ),
+                            Some(trusted_ms) => match ops.prune_assist(trusted_ms).await {
+                                Ok(Some(pruned)) => {
+                                    log::info!("assistant read log pruned: {pruned:?}")
+                                }
+                                Ok(None) => {}
+                                Err(e) if is_worker_panic(&e) => {
+                                    log::error!(
+                                        "assistant read log prune panicked; stopping the scheduler: {}",
+                                        e.for_log()
+                                    );
+                                    return Err(e);
+                                }
+                                Err(e) => {
+                                    log::warn!("assistant read log prune failed: {}", e.for_log())
+                                }
+                            },
                         }
                     }
                     // Reports what the run did, not what it implies about the
@@ -334,8 +363,9 @@ where
                     // setting someone chose, a refused value is a fault nobody
                     // chose. Neither the value nor `{stats:?}` appears here —
                     // `ConfigInvalid` carries no payload and its counts are
-                    // structural zeros. The storage warning this outcome comes
-                    // from names the value once.
+                    // structural zeros. When storage refuses the value on its first
+                    // read, its own warning names the value once. A value that turns
+                    // invalid under the run's lock is not named.
                     CleanupOutcome::ConfigInvalid => log::warn!(
                         "retention cleanup skipped, no checkpoint recorded: \
                          retention_days was refused"
@@ -349,7 +379,32 @@ where
             Err(e) => log::error!("retention cleanup failed: {e}"),
         }
     }
+    // An orderly shutdown tries one more refresh, so the next boot's gap
+    // starts near the stop.
+    refresh_checkpoint(ops.as_ref()).await;
     Ok(())
+}
+
+/// Separate from the cleanup loop, which keeps its single deadline. This one
+/// outlives a cleanup panic, which is safe: a refresh never changes the doubt.
+pub(crate) async fn run_checkpoint_loop<O>(ops: Arc<O>, cancel: CancellationToken)
+where
+    O: CleanupOps + 'static,
+{
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(CHECKPOINT_PERIOD) => {}
+        }
+        refresh_checkpoint(ops.as_ref()).await;
+    }
+}
+
+async fn refresh_checkpoint<O: CleanupOps>(ops: &O) {
+    if let Err(e) = ops.refresh_checkpoint(ops.clock_reading()).await {
+        log::warn!("clock checkpoint refresh failed: {}", e.for_log());
+    }
 }
 
 #[cfg(test)]
@@ -517,8 +572,16 @@ mod loop_tests {
         /// `run_duration + CLEANUP_PERIOD`, so a test wanting a bare period
         /// must leave `run_duration` at zero.
         run_times: Mutex<Vec<Duration>>,
+        /// The reading each `run_cleanup` took.
+        readings: Mutex<Vec<ClockReading>>,
+        /// Calls to `refresh_checkpoint`.
+        refreshes: AtomicUsize,
         /// Calls to `prune_assist`.
         prunes: AtomicUsize,
+        /// What `run_cleanup` reports as its trusted time.
+        trusted_now: Option<i64>,
+        /// Every `trusted_ms` that `prune_assist` received.
+        prune_args: Mutex<Vec<i64>>,
         /// Return an ordinary error from the prune — the loop must keep going.
         prune_fails: bool,
         /// Panic the prune — fatal.
@@ -544,7 +607,11 @@ mod loop_tests {
                 clock_offset_ms: AtomicI64::new(0),
                 step_back_on_write_ms: AtomicI64::new(0),
                 run_times: Mutex::new(Vec::new()),
+                readings: Mutex::new(Vec::new()),
+                refreshes: AtomicUsize::new(0),
                 prunes: AtomicUsize::new(0),
+                trusted_now: Some(NOW),
+                prune_args: Mutex::new(Vec::new()),
                 prune_fails: false,
                 prune_panics: false,
             }
@@ -560,7 +627,19 @@ mod loop_tests {
             NOW + self.origin.elapsed().as_millis() as i64
                 + self.clock_offset_ms.load(Ordering::SeqCst)
         }
+        fn clock_reading(&self) -> ClockReading {
+            ClockReading {
+                wall_ms: self.now_ms(),
+                mono_ms: Some(self.origin.elapsed().as_millis() as i64),
+                boot: Some("fake".into()),
+            }
+        }
+        async fn refresh_checkpoint(&self, _reading: ClockReading) -> Result<bool, StorageError> {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
         async fn run_cleanup(&self) -> Result<CleanupStats, StorageError> {
+            self.readings.lock().unwrap().push(self.clock_reading());
             self.runs.fetch_add(1, Ordering::SeqCst);
             self.run_times.lock().unwrap().push(self.origin.elapsed());
             tokio::time::sleep(self.run_duration).await;
@@ -574,6 +653,7 @@ mod loop_tests {
             }
             Ok(CleanupStats {
                 outcome: self.outcome,
+                trusted_now_ms: self.trusted_now,
                 ..CleanupStats::default()
             })
         }
@@ -608,7 +688,11 @@ mod loop_tests {
             }
             Ok(())
         }
-        async fn prune_assist(&self) -> Result<Option<AssistPruneStats>, StorageError> {
+        async fn prune_assist(
+            &self,
+            trusted_ms: i64,
+        ) -> Result<Option<AssistPruneStats>, StorageError> {
+            self.prune_args.lock().unwrap().push(trusted_ms);
             self.prunes.fetch_add(1, Ordering::SeqCst);
             if self.prune_panics {
                 return Err(StorageError::Join(join_error_from_panic().await));
@@ -873,6 +957,11 @@ mod loop_tests {
             1,
             "a panicked cleanup must not retry every period"
         );
+        assert_eq!(
+            ops.refreshes.load(Ordering::SeqCst),
+            0,
+            "an Err exit skips the shutdown refresh"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -899,7 +988,7 @@ mod loop_tests {
         // The two guards are not interchangeable. The recheck is load-bearing:
         // it reads the token later than the select structurally can, narrowing
         // the window where cancel lands after the select resolves on the sleep
-        // branch but before `run_cleanup()` is entered. It cannot close that
+        // branch but before `run_cleanup(..)` is entered. It cannot close that
         // window, but the window is now bounded rather than open-ended: a run
         // that starts into it observes the token through its stop predicate and
         // ends at the next batch boundary. `biased;` is redundant given the
@@ -1043,6 +1132,11 @@ mod loop_tests {
             "must leave the task failed, got: {outcome:?}"
         );
         assert_eq!(ops.run_count(), 0, "and no cleanup may run");
+        assert_eq!(
+            ops.refreshes.load(Ordering::SeqCst),
+            0,
+            "an Err exit skips the shutdown refresh"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1065,6 +1159,11 @@ mod loop_tests {
             "must leave the task failed, got: {outcome:?}"
         );
         assert_eq!(ops.run_count(), 1, "after exactly one run");
+        assert_eq!(
+            ops.refreshes.load(Ordering::SeqCst),
+            0,
+            "an Err exit skips the shutdown refresh"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1114,14 +1213,9 @@ mod loop_tests {
         task.await.unwrap().unwrap();
     }
 
-    /// The production adapter, which every other test in this file bypasses.
-    ///
-    /// `FakeOps` implements `CleanupOps` directly, so nothing else here reaches
-    /// `StorageCleanupOps` at all — and it is the only place that decides
-    /// whether the interruptible variant is called. Swap
-    /// `run_cleanup_interruptible` back to `run_cleanup` and the whole
-    /// workspace stays green apart from a dead-field lint, which vanishes the
-    /// moment someone deletes the field too.
+    /// The only test that runs the production adapter's cleanup. Without it, swap
+    /// `run_cleanup_interruptible` back to `run_cleanup` and the workspace stays
+    /// green apart from a dead-field lint.
     #[tokio::test]
     async fn the_production_ops_honour_their_stop_signal() {
         let dir = tempfile::tempdir().unwrap();
@@ -1211,7 +1305,7 @@ mod loop_tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = crate::assist::testing::open_storage(dir.path()).await;
         let ops = StorageCleanupOps::new(storage, Arc::new(|| false));
-        assert_eq!(ops.prune_assist().await.unwrap(), None);
+        assert_eq!(ops.prune_assist(i64::MAX).await.unwrap(), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1247,6 +1341,11 @@ mod loop_tests {
             matches!(outcome, Err(StorageError::Join(ref j)) if j.is_panic()),
             "must leave the task failed, got: {outcome:?}"
         );
+        assert_eq!(
+            ops.refreshes.load(Ordering::SeqCst),
+            0,
+            "an Err exit skips the shutdown refresh"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1280,7 +1379,7 @@ mod loop_tests {
         let held = registry.write().await;
         let prune = tokio::spawn({
             let ops = Arc::clone(&ops);
-            async move { ops.prune_assist().await }
+            async move { ops.prune_assist(i64::MAX).await }
         });
         // A database call holds the paused clock still, so a prune that skipped
         // the lock would finish before this sleep ends.
@@ -1365,7 +1464,7 @@ mod loop_tests {
         let ops = StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false))
             .with_assist(Arc::clone(&registry));
 
-        let stats = ops.prune_assist().await.unwrap().unwrap();
+        let stats = ops.prune_assist(i64::MAX).await.unwrap().unwrap();
 
         assert_eq!(stats.assistant_ids, [first, last]);
         assert!(registry.lookup(&first_token.hash()).is_none(), "pruned");
@@ -1412,7 +1511,7 @@ mod loop_tests {
         let ops =
             StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false)).with_assist(registry);
 
-        let stats = ops.prune_assist().await.unwrap();
+        let stats = ops.prune_assist(i64::MAX).await.unwrap();
 
         assert_eq!(stats, None, "nothing ran");
         let entries = storage.read_log_page(Some(gone), None, 200).await.unwrap();
@@ -1421,6 +1520,115 @@ mod loop_tests {
             storage.load_assistants().await.unwrap().len(),
             1,
             "the removed row stays"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_passes_a_fresh_reading_to_each_run() {
+        let ops = Arc::new(FakeOps::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(CLEANUP_START_DELAY + CLEANUP_PERIOD + Duration::from_secs(1)).await;
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+
+        let readings = ops.readings.lock().unwrap().clone();
+        assert_eq!(readings.len(), 2);
+        assert!(readings[1].mono_ms > readings[0].mono_ms);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_checkpoint_loop_refreshes_every_hour() {
+        let ops = Arc::new(FakeOps::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_checkpoint_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(CHECKPOINT_PERIOD - Duration::from_secs(1)).await;
+        assert_eq!(ops.refreshes.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(CHECKPOINT_PERIOD).await;
+        assert_eq!(ops.refreshes.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(CHECKPOINT_PERIOD).await;
+        assert_eq!(ops.refreshes.load(Ordering::SeqCst), 2);
+
+        cancel.cancel();
+        task.await.unwrap();
+        assert_eq!(ops.refreshes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_orderly_shutdown_refreshes_once() {
+        let ops = Arc::new(FakeOps::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+
+        assert_eq!(ops.refreshes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_without_trusted_time_skips_the_prune() {
+        let ops = Arc::new(FakeOps {
+            trusted_now: None,
+            ..FakeOps::new()
+        });
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(CLEANUP_START_DELAY + Duration::from_secs(1)).await;
+        assert_eq!(ops.run_count(), 1);
+        assert_eq!(ops.prunes.load(Ordering::SeqCst), 0);
+
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_prune_gets_the_runs_trusted_time() {
+        let ops = Arc::new(FakeOps {
+            trusted_now: Some(NOW - 1_000),
+            ..FakeOps::new()
+        });
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(CLEANUP_START_DELAY + Duration::from_secs(1)).await;
+        assert_eq!(*ops.prune_args.lock().unwrap(), [NOW - 1_000]);
+
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_production_prune_measures_from_the_trusted_time() {
+        use crate::assist::clock::TestClock;
+        use crate::assist::registry::Registry;
+        use crate::assist::testing::{self, ALL, DAY_MS, NOON_MS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        storage.set_config("retention_days", "30").await.unwrap();
+        let (id, _token) = testing::add(&storage, "Reader", NOON_MS - 50 * DAY_MS, ALL).await;
+        testing::log_read(&storage, id, NOON_MS - 40 * DAY_MS, 10).await;
+        testing::log_read(&storage, id, NOON_MS - 31 * DAY_MS, 10).await;
+        let registry = Registry::load(Arc::clone(&storage), Arc::new(TestClock::new(NOON_MS, 0)))
+            .await
+            .unwrap();
+        let ops =
+            StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false)).with_assist(registry);
+
+        let stats = ops
+            .prune_assist(NOON_MS - 2 * DAY_MS)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            stats.entries, 1,
+            "only the entry past 30 days of trusted time"
         );
     }
 }

@@ -2,6 +2,7 @@ mod assist;
 mod capture_runtime;
 mod capture_supervisor;
 mod child_process;
+mod clock_reading;
 mod drop_reporter;
 #[cfg(debug_assertions)]
 mod fault_hook;
@@ -132,7 +133,10 @@ async fn sweep_then_refresh_status(
 ) {
     let started = std::time::Instant::now();
     match storage
-        .sweep_orphans(cancellation_stop_signal(&cancel))
+        .sweep_orphans(
+            cancellation_stop_signal(&cancel),
+            crate::clock_reading::read(),
+        )
         .await
     {
         Ok(stats) if cancel.is_cancelled() => log::info!(
@@ -188,6 +192,16 @@ async fn prime_storage_status(storage: &Storage) -> ipc_handler::StorageStatusSn
                 ..Default::default()
             }
         }
+    }
+}
+
+/// Saves cleanup's first clock assessment before capture starts, while the
+/// newest stored stamp still predates this start (ADR-032). On failure the
+/// first cleanup run assesses instead.
+#[expect(clippy::disallowed_macros, reason = "once per start")]
+async fn seed_clock_state(storage: &Storage) {
+    if let Err(e) = storage.seed_clock_state(clock_reading::read()).await {
+        log::error!("cleanup: the clock state could not be seeded: {e}");
     }
 }
 
@@ -322,7 +336,8 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// Do not raise this to silence the "cleanup still running" warning. No
 /// value here bounds anything: `busy_timeout` is 5000 ms
 /// (`crates/storage/src/schema.rs`), so a batch waiting for the lock can outlast
-/// any grace, and the timeout arm re-awaits to completion either way.
+/// any grace, and the timeout arm re-awaits to completion either way. After
+/// the last batch, the task also writes one clock checkpoint refresh.
 const CLEANUP_GRACE: Duration = Duration::from_millis(600);
 
 /// How long shutdown waits for the last capture spans to be stored.
@@ -989,6 +1004,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // refresher task below ticks every 30 s; without this prime, the first
     // `Status` request that lands during boot would see Default zeros.
     storage_status_snapshot.store(Arc::new(prime_storage_status(&storage).await));
+    seed_clock_state(&storage).await;
 
     let cancel = CancellationToken::new();
 
@@ -1414,6 +1430,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         )
         .with_assist(Arc::clone(&assist_registry)),
     );
+    tokio::spawn(retention_task::run_checkpoint_loop(
+        Arc::clone(&cleanup_ops),
+        cancel.clone(),
+    ));
     let cleanup_handle = tokio::spawn(retention_task::run_cleanup_loop(
         cleanup_ops,
         cancel.clone(),
@@ -2918,7 +2938,10 @@ mod tests {
         super::refresh_storage_status(&storage, &snapshot, &lock, &StatusLogs::default()).await;
         assert_eq!(media_bytes(), 0, "nothing was stale");
 
-        storage.run_cleanup().await.unwrap();
+        storage
+            .run_cleanup(chronicle_storage::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
         super::refresh_storage_status(&storage, &snapshot, &lock, &StatusLogs::default()).await;
         assert_eq!(media_bytes(), 50);
     }

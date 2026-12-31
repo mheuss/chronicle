@@ -81,8 +81,8 @@ base64 = "0.22"
 subtle = "2"
 # Matches the storage crate verbatim so both resolve to one version. The
 # checkpoint has to sit on the same epoch and units as storage's own clock:
-# retention.rs computes its cutoff from chrono::Utc::now().timestamp_millis(),
-# so a period measured here means the same thing there.
+# retention.rs measures its cutoff like chrono::Utc::now().timestamp_millis(),
+# less any doubted offset, so a period measured here means the same thing there.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [features]
@@ -102,3 +102,6 @@ rusqlite = { version = "0.41", features = ["bundled-full"] }
 # The downloader tests compute digests in-test rather than hardcoding them.
 # chronicle-transcription's sha1 is a private transitive dep, not importable.
 sha1 = "0.10"
+# trusted_reading for tests that need cleanup to trust the clock. Dev only, so
+# the release build never has it.
+chronicle-storage = { path = "crates/storage", features = ["test-support"] }

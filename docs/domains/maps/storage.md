@@ -16,6 +16,7 @@
 - inside: where a captured file lands, bucketed by date — `chronicle-daemon/crates/storage/src/files.rs` — `screenshot_path`
 - inside: row access for each capture kind — `chronicle-daemon/crates/storage/src/screenshots.rs` — `complete_ocr`
 - inside: deleting rows past the cutoff, in batches, interruptibly — `chronicle-daemon/crates/storage/src/retention.rs` — `run_cleanup_interruptible`
+- inside: the present that paths deleting by age may trust, from a clock reading and a saved state — `chronicle-daemon/crates/storage/src/trusted_clock.rs` — `assess`
 - inside: the error vocabulary every caller matches on — `chronicle-daemon/crates/storage/src/error.rs` — `StorageError`
 - inside: absorbed from the `search` candidate on 2026-09-17 — FTS5 queries over both index tables, user-input sanitization and snippet extraction — `chronicle-daemon/crates/storage/src/search.rs` — `sanitize_fts5_query`
 - inside: the rules for what was on each display when: recorded time, the picture for a moment, breaks and runs — `chronicle-daemon/crates/storage/src/screen_timeline.rs` — `coverage`
@@ -61,6 +62,7 @@
 - chronicle-daemon/crates/storage/src/screen_timeline.rs
 - chronicle-daemon/crates/storage/src/screenshots.rs
 - chronicle-daemon/crates/storage/src/search.rs
+- chronicle-daemon/crates/storage/src/trusted_clock.rs
 
 ## Depends On
 

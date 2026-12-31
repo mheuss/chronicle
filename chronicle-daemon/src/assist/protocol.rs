@@ -1166,7 +1166,7 @@ mod tests {
         let ops = StorageCleanupOps::new(Arc::clone(&f.storage), Arc::new(|| false))
             .with_assist(Arc::clone(&registry));
         assert_eq!(
-            ops.prune_assist().await.unwrap().unwrap(),
+            ops.prune_assist(i64::MAX).await.unwrap().unwrap(),
             AssistPruneStats {
                 entries: 0,
                 assistant_ids: vec![a]

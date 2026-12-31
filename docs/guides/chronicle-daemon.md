@@ -97,7 +97,10 @@ flowchart TD
    run saved. With none saved, or a saved 0, this step walks the media folders
    once and logs how long that took. The task in step 14 corrects the total and
    refreshes the snapshot every 30 seconds. See "How disk use is counted" in
-   [the storage guide](storage-engine.md).
+   [the storage guide](storage-engine.md). Then, with a retention period set
+   and no usable clock state saved, it saves cleanup's first clock assessment
+   (ADR-032). This runs before capture starts. The newest stored row
+   therefore predates any row stamped by this start's clock.
 9. `IpcServer::start()` — starts the Unix-socket request server. After the
    bind and before it accepts connections, it writes `ipc.secret` next to the
    socket through the `PeerAuthenticator`. Startup fails if that write fails.
@@ -125,8 +128,9 @@ flowchart TD
     awaited, so a slow model load delays everything after it, including
     `audio_store_loop` and the event loop.
 14. Spawns the rest of the background work: `transcribe_loop`, the
-    transcription backfill, the OCR backfill, `audio_store_loop` (Task C), the
-    storage status task, and the retention cleanup loop. The storage status task
+    transcription backfill, the OCR backfill, `audio_store_loop` (Task C) and the
+    storage status task. It also spawns the hourly clock checkpoint
+    refresh (ADR-032), then the retention cleanup loop. The storage status task
     first runs the startup orphan sweep, which deletes media files that have no
     database row. Capture doesn't wait for it. See "Startup orphan sweep" in
     [the storage guide](storage-engine.md).

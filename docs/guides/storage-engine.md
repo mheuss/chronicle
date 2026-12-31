@@ -409,8 +409,12 @@ rather than restarting it.
    for the rules. It supplies the fallback when the key is absent. The key is
    seeded at 30, and an absent key also falls back to 30. `0` disables cleanup
    entirely.
-   An accepted value gives the cutoff: `now - retention_days * 86400 * 1000`,
-   with checked arithmetic so a large value cannot wrap it into the future.
+   An accepted value gives the cutoff: the trusted present minus
+   `retention_days * 86400 * 1000`. The arithmetic is checked, so a large value
+   cannot wrap the cutoff into the future. The trusted present comes from
+   `trusted_clock` (ADR-032). It is usually the wall clock. It differs after a
+   clock jump, or after the Mac was off for over 24 hours. This lasts until the
+   time can be confirmed.
 2. A value that is not a number, is negative, or is above 36,500 days is
    *refused*, not treated as an error. The run reports
    `CleanupOutcome::ConfigInvalid`, deletes nothing, writes no checkpoint, and
@@ -424,7 +428,7 @@ rather than restarting it.
    leaves `last_cleanup_ms` alone. That makes the next boot clean early instead
    of waiting out a full period.
    Once it has the lock, each batch works out the cutoff again from the current
-   setting and the current time. It uses the earliest cutoff the run has seen. A longer
+   setting and the trusted time. It uses the earliest cutoff the run has seen. A longer
    period therefore applies from the next batch. "Keep forever" or an invalid
    value ends the run. Such a run still counts as completed and writes
    `last_cleanup_ms`. For an invalid value it also logs
@@ -474,6 +478,66 @@ A batch that can't get the lock fails before it deletes a file.
 So files-first does not make a batch atomic, and calling it "crash-safe" would
 overstate it. What it buys is that the *common* failure — one bad unlink — lands
 in the recoverable direction instead of the permanent one.
+
+### The trusted present
+
+Before it deletes anything, a cleanup run reads the saved `trusted_clock` row
+and a clock reading from the daemon. The reading holds the wall clock,
+`CLOCK_MONOTONIC` and the boot session id. The run takes it under its write
+lock. A checkpoint refresh therefore can't commit a newer reading while the
+run waits. The run saves the new state and commits before its first batch. Keep
+Forever and an invalid setting read no clock state and save none.
+
+- Within one boot, the wall clock may drift from the monotonic clock by a
+  minute plus 0.1% of the time since the checkpoint. A wall clock that moves
+  ahead by more is doubted by the amount it moved. A step back shrinks the
+  doubt.
+- After a reboot, a gap over 24 hours from the saved checkpoint is doubted
+  past 24 hours. With no saved state, or a corrupt one, the gap is measured
+  from the newest screenshot, audio segment or capture span. The daemon
+  saves that first assessment at startup, before capture starts. The newest
+  row therefore predates any row stamped by this start's clock. The
+  assessment deletes nothing.
+- The run deletes by the wall clock minus the doubt. Once the clock has
+  agreed with the monotonic clock for 24 hours, the doubt is dropped. Those
+  hours are measured within a boot, at each cleanup run and each agreeing
+  refresh. They add up across reboots that add no doubt. The next cleanup run
+  drops the old doubt, though a reboot gap over 24 hours starts a new one.
+- The daemon refreshes the checkpoint every hour of running time. It tries
+  once more at an orderly shutdown. It writes only when the clock agrees.
+- The read-log prune and the orphan sweep use the same present. The sweep's
+  limit of 20 files still counts by the wall clock. With no retention period,
+  the sweep ignores the saved state.
+
+Known limits:
+
+- A jump of up to 24 hours across a reboot is not caught. It can delete up to
+  a day early at the retention edge.
+- The startup seed saves nothing under Keep Forever or an invalid setting.
+  Say the daemon starts that way with the clock already ahead by more than the
+  period. A period is then set before the next restart. The first cleanup run
+  measures from rows this start captured, so it deletes by the wall clock.
+- A clock that stays wrong is accepted after 24 hours.
+- If the `trusted_clock` row is corrupt during a hold, the hold is lost.
+- A Mac used only a few hours a week rarely gets 24 hours of agreement
+  between power-offs of over a day. At 3 hours once a week, its doubt grows
+  by about 141 hours a week. Data then stays well past its period.
+- Steady forward steps under the tolerance add up undetected. A refresh
+  allows 5 s plus 0.1%. A cleanup run allows 60 s plus 0.1%. With a refresh
+  every hour and a run every 6 hours, that is at most about 7 minutes a day.
+  Each extra refresh or run adds its own allowance.
+
+The checkpoint can be more than an hour old. Causes include:
+
+- Sleep during the hour. The refresh counts running time.
+- A refused refresh.
+- A new boot that hasn't had its first cleanup run yet.
+- Keep Forever or an invalid setting, under which nothing moves it.
+- The daemon not running while the Mac is on.
+
+A later reboot gap then reads long. That starts or extends a hold. A refused
+step back is the exception. It leaves the saved wall time ahead. A later gap can
+then read a little short.
 
 ### Changing the period (`Storage::set_retention`)
 
@@ -531,7 +595,7 @@ The exceptions are settings where cleanup never re-selects the row:
 
 - `retention_days = 0` ("keep forever") — `Storage::run_cleanup_interruptible`
   classifies the stored value and returns `Disabled` without examining anything.
-  The inner `retention::RunWindow::new` has its own `<= 0` guard.
+  The inner `retention::RunWindow::at` has its own `<= 0` guard.
   That guard has been unreachable from production since CHR-33. It exists as
   defence against a caller that skips the public boundary.
 - `retention_days > MAX_RETENTION_DAYS` (36,500), negative, or unparseable —
@@ -540,10 +604,10 @@ The exceptions are settings where cleanup never re-selects the row:
   `Retention::classify`. The inner `Err` for the same case is unreachable from
   production.
 - **Raising `retention_days` after a row is stranded.** This is the one you are
-  most likely to hit. The cutoff is `now - retention_days * 86_400 * 1000`, so a
-  larger window moves it *earlier*: a row stranded at 31 days old under a 30-day
-  policy is newer than a 365-day cutoff, and is not re-selected until it is 365
-  days old.
+  most likely to hit. The cutoff is the trusted present minus
+  `retention_days * 86_400 * 1000`. So a larger window moves it *earlier*.
+  For example, a row stranded at 31 days old under a 30-day policy is newer
+  than a 365-day cutoff. It is not re-selected until it is 365 days old.
 
 This is why CHR-34 ships a counter rather than a repair. On the one database
 anyone had measured at the time — a single developer machine on 2026-08-26,
@@ -602,6 +666,12 @@ A file is deleted only if all of these hold:
   hidden file with another name first.
 - **It was last written before the sweep began.** This is a second guard. The
   folder rule doesn't need it.
+- **It was last written before the trusted present (ADR-032).** The sweep
+  reads the saved clock state and assesses the clock the way a cleanup run
+  does. It saves nothing. During a hold, a file newer than the trusted time is
+  kept. With retention set to keep everything, or to a value that isn't valid,
+  the sweep ignores the saved state. No cleanup run moves the state then.
+  Reading it would hold back every newer orphan after a reboot.
 
 In any other folder, the file is from an earlier process. That process has
 ended, because each daemon locks `chronicle.lock` before it opens storage. So no
@@ -615,13 +685,19 @@ files, or rows that are wrong, such as after a restored database. The sweep can'
 tell which, so someone has to look and remove the files by hand. The limit is a
 fixed number. A share of the store would let new captures dilute the count, and
 the old files would go at a later start.
+The count uses every file that passes the other rules, before the trusted-time
+check. So a hold can only keep files. It can't turn a refused sweep into one
+that deletes.
 
 A cleanup can run at the same time. It only removes files and rows, and no row is
 ever added for an old file. So an old file with no row never gets one.
 
 ### Assistant read log (`prune_assist`)
 
-`Storage::prune_assist` deletes read-log entries older than the cleanup cutoff.
+`Storage::prune_assist` deletes read-log entries older than the retention cutoff.
+It measures that cutoff from the smaller of `now_ms` and `trusted_ms`, the
+cleanup run's trusted time (ADR-032). The daemon skips the prune when the run
+reports no trusted time.
 It never deletes an entry from the current local day, even when the cutoff is
 later than the day's start. The caller passes that start in `day_start_ms`.
 Then it deletes each removed assistant that has no entries left, with its token

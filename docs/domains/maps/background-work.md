@@ -10,6 +10,7 @@
 - inside: the loop that drives a recurring job and stops it at shutdown — `chronicle-daemon/src/retention_task.rs` — `run_cleanup_loop`
 - inside: the abstraction that keeps the scheduler ignorant of the work it schedules — `chronicle-daemon/src/retention_task.rs` — `CleanupOps`
 - inside: recording that a run happened, so a restart resumes the schedule rather than restarting it — `chronicle-daemon/src/retention_task.rs` — `LAST_CLEANUP_KEY`
+- inside: reading the boot session and the monotonic clock that cleanup's trusted present needs — `chronicle-daemon/src/clock_reading.rs` — `read`
 - outside: the deletion work itself, batching and the orphan sweep — `chronicle-daemon/crates/storage/src/retention.rs` — `run_cleanup_interruptible`
 - outside: what a configured retention value means, and what an invalid one means — `chronicle-daemon/crates/ipc/src/retention.rs` — `Retention`
 - outside: the other recurring worker the catalogue groups under this name — `chronicle-daemon/src/pipeline.rs` — `transcribe_loop`
@@ -20,11 +21,13 @@
 
 ## Owned Files
 
+- chronicle-daemon/src/clock_reading.rs
 - chronicle-daemon/src/retention_task.rs
 
 ## Depends On
 
 - storage — `chronicle-daemon/src/retention_task.rs` — `Storage`
+- storage — the reading's type — `chronicle-daemon/src/clock_reading.rs` — `ClockReading`
 - IPC — the scheduler names no wire type; this is `chronicle-ipc`'s re-export of `tokio_util`'s cancellation token, which the daemon has no other path to — `chronicle-daemon/src/retention_task.rs` — `CancellationToken`
 - IPC — the read-log prune holds the assistant list's write lock and drops pruned assistants from it — `chronicle-daemon/src/retention_task.rs` — `Registry`
 

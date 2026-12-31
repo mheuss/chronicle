@@ -203,7 +203,14 @@ async fn full_workflow() {
     assert_eq!(status.oldest_entry, Some(ts));
 
     // 15. Run cleanup (nothing expired with fresh data and 7-day retention)
-    let cleanup: CleanupStats = storage.run_cleanup().await.unwrap();
+    let cleanup: CleanupStats = storage
+        .run_cleanup(chronicle_storage::ClockReading {
+            wall_ms: chrono::Utc::now().timestamp_millis(),
+            mono_ms: None,
+            boot: None,
+        })
+        .await
+        .unwrap();
     assert_eq!(
         cleanup.screenshots_deleted, 0,
         "no screenshots should be deleted"

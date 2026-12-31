@@ -12,6 +12,7 @@ use crate::assistants::AssistPruneStats;
 use crate::error::{Result, StorageError};
 use crate::media::MediaManager;
 use crate::models::{CleanupOutcome, CleanupStats};
+use crate::trusted_clock::{self, Assessment, ClockReading, ClockState, ReadClock, Stored};
 
 /// Rows per batch. Changing this invalidates `CLEANUP_GRACE` in
 /// `chronicle-daemon/src/main.rs`, which is four times a measured batch at this
@@ -102,22 +103,214 @@ pub(crate) fn count_expired(conn: &Connection, cutoff: i64) -> Result<(u64, u64)
     Ok((screenshots as u64, audio as u64))
 }
 
+/// The saved clock state as stored, with no log line.
+fn stored_clock_state(conn: &Connection) -> Result<Stored> {
+    let raw = match conn.query_row(
+        "SELECT value FROM config WHERE key = ?1",
+        [trusted_clock::STATE_KEY],
+        |row| row.get::<_, String>(0),
+    ) {
+        Ok(value) => Some(value),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.into()),
+    };
+    Ok(trusted_clock::parse_state(raw.as_deref()))
+}
+
+/// The newest timestamp in any table that cleanup deletes from.
+fn newest_stamp(conn: &Connection) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT MAX(t) FROM (
+             SELECT MAX(timestamp) AS t FROM screenshots
+             UNION ALL SELECT MAX(start_timestamp) FROM audio_segments
+             UNION ALL SELECT MAX(end_timestamp) FROM capture_spans)",
+        [],
+        |row| row.get::<_, Option<i64>>(0),
+    )?)
+}
+
+/// The trusted present for `reading`, saving and logging nothing. Without a retention period
+/// it ignores the saved state, which would otherwise hold back newer orphans.
+pub(crate) fn assess_read_only(conn: &Connection, reading: &ClockReading) -> Result<Assessment> {
+    let has_period = matches!(
+        Retention::from_stored(stored_setting(conn)?.as_deref()),
+        Retention::Days { .. }
+    );
+    let prev = match stored_clock_state(conn)? {
+        Stored::Valid(state) if has_period => Some(state),
+        Stored::Valid(_) | Stored::Missing | Stored::Corrupt => None,
+    };
+    assess_from(conn, prev, reading)
+}
+
+fn assess_from(
+    conn: &Connection,
+    prev: Option<ClockState>,
+    reading: &ClockReading,
+) -> Result<Assessment> {
+    let newest = if prev.is_none() {
+        newest_stamp(conn)?
+    } else {
+        None
+    };
+    trusted_clock::assess(prev.as_ref(), reading, newest)
+}
+
+/// How a run's clock check ended.
+pub(crate) enum RunStart {
+    /// The state is saved, and the run may delete by this assessment.
+    Ready(Assessment),
+    /// The setting read under the lock keeps everything, so nothing was saved.
+    Ended(Retention),
+}
+
+/// One write lock covers the clock reading, the setting read, the assessment
+/// and the save. It commits before the first batch, so no delete can happen
+/// without the hold saved.
+pub(crate) fn begin_run(conn: &Connection, reading: impl ReadClock) -> Result<RunStart> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let reading = &reading.read_clock();
+    let setting = Retention::from_stored(stored_setting(&tx)?.as_deref());
+    if !matches!(setting, Retention::Days { .. }) {
+        return Ok(RunStart::Ended(setting));
+    }
+    let stored = stored_clock_state(&tx)?;
+    let corrupt = matches!(stored, Stored::Corrupt);
+    let prev = match stored {
+        Stored::Valid(state) => Some(state),
+        Stored::Missing | Stored::Corrupt => None,
+    };
+    let assessment = assess_from(&tx, prev, reading)?;
+    crate::write_config(&tx, trusted_clock::STATE_KEY, &assessment.state.to_json()?)?;
+    tx.commit()?;
+    // After the commit, so the line is true only once the reset is saved.
+    if corrupt {
+        log::warn!("{}", trusted_clock::CORRUPT_STATE_LOG);
+    }
+    log_assessment(&assessment);
+    Ok(RunStart::Ready(assessment))
+}
+
+/// Saves a first assessment when a period is set and the saved state is missing
+/// or corrupt. Run before capture starts, while the newest stamp predates this start.
+pub(crate) fn seed_clock_state(conn: &Connection, reading: &ClockReading) -> Result<bool> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if !matches!(
+        Retention::from_stored(stored_setting(&tx)?.as_deref()),
+        Retention::Days { .. }
+    ) {
+        return Ok(false);
+    }
+    let stored = stored_clock_state(&tx)?;
+    let corrupt = match stored {
+        Stored::Valid(_) => return Ok(false),
+        Stored::Missing => false,
+        Stored::Corrupt => true,
+    };
+    let assessment = assess_from(&tx, None, reading)?;
+    crate::write_config(&tx, trusted_clock::STATE_KEY, &assessment.state.to_json()?)?;
+    tx.commit()?;
+    if corrupt {
+        log::warn!("{}", trusted_clock::CORRUPT_STATE_LOG);
+    }
+    log_assessment(&assessment);
+    Ok(true)
+}
+
+/// Moves the saved checkpoint and assess point to `reading` when it is in the
+/// same boot and the clock agrees, adding the time to a hold's confirmation.
+/// Keep Forever and an invalid setting write nothing. Returns whether it wrote.
+pub(crate) fn refresh_checkpoint(conn: &Connection, reading: &ClockReading) -> Result<bool> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if !matches!(
+        Retention::from_stored(stored_setting(&tx)?.as_deref()),
+        Retention::Days { .. }
+    ) {
+        return Ok(false);
+    }
+    // A corrupt row is left to the next cleanup run, which resets it and logs that.
+    let Stored::Valid(prev) = stored_clock_state(&tx)? else {
+        return Ok(false);
+    };
+    let Some(next) = trusted_clock::refresh(&prev, reading) else {
+        return Ok(false);
+    };
+    crate::write_config(&tx, trusted_clock::STATE_KEY, &next.to_json()?)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+fn log_assessment(a: &Assessment) {
+    if let Some(moved) = a.step_ms {
+        if a.doubt_ms > 0 {
+            log::info!(
+                "cleanup: the clock moved {} against the monotonic clock; confirmation restarts",
+                span(moved)
+            );
+        } else {
+            log::info!(
+                "cleanup: the clock moved {} against the monotonic clock",
+                span(moved)
+            );
+        }
+    }
+    if a.accepted {
+        log::info!("cleanup: the clock has agreed for 24 h; accepting the earlier hold");
+    }
+    if a.doubt_ms > 0 {
+        log::info!(
+            "cleanup: the clock is {} ahead of what can be confirmed; deleting only what is \
+             due by {} until it has agreed for 24 h ({} to go)",
+            span(a.doubt_ms),
+            instant(a.trusted_ms),
+            span(trusted_clock::CONFIRM_MS - a.state.confirmed_ms)
+        );
+    }
+}
+
+/// A duration for a log line: days and hours, hours and minutes, or seconds.
+fn span(ms: i64) -> String {
+    let sign = if ms < 0 { "-" } else { "" };
+    let secs = ms.unsigned_abs() / 1000;
+    let (days, hours, mins) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
+    if days > 0 {
+        format!("{sign}{days} d {hours} h")
+    } else if hours > 0 {
+        format!("{sign}{hours} h {mins} min")
+    } else {
+        format!("{sign}{secs} s")
+    }
+}
+
+fn instant(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms).map_or_else(
+        || ms.to_string(),
+        |t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
+}
+
 /// What one cleanup run may delete. A setting or a clock that changes during
 /// the run can only make its later batches delete less.
 pub(crate) struct RunWindow {
     /// The earliest cutoff so far, or `None` once the run has to end.
     cutoff: Option<i64>,
+    /// Subtracted from the wall clock for each later batch.
+    doubt_ms: i64,
 }
 
 impl RunWindow {
     /// `retention_days` of `0` or less is "keep forever" and gives a window that
-    /// has already ended. Above [`MAX_RETENTION_DAYS`] is an error.
+    /// has already ended. Above [`MAX_RETENTION_DAYS`] is an error. The first
+    /// cutoff is `trusted_ms` minus the period.
     ///
     /// Neither is reachable from production. `Storage::run_cleanup_interruptible`
     /// builds a window only from a parsed `Retention::Days`.
-    pub(crate) fn new(retention_days: i64) -> Result<Self> {
+    pub(crate) fn at(retention_days: i64, trusted_ms: i64, doubt_ms: i64) -> Result<Self> {
         if retention_days <= 0 {
-            return Ok(Self { cutoff: None });
+            return Ok(Self {
+                cutoff: None,
+                doubt_ms,
+            });
         }
         if retention_days > MAX_RETENTION_DAYS {
             // Logged too, because a caller that swallows the `Err` would leave
@@ -130,9 +323,9 @@ impl RunWindow {
                 "retention_days {retention_days} exceeds maximum {MAX_RETENTION_DAYS}"
             )));
         }
-        let cutoff = compute_cutoff(chrono::Utc::now().timestamp_millis(), retention_days)?;
         Ok(Self {
-            cutoff: Some(cutoff),
+            cutoff: Some(compute_cutoff(trusted_ms, retention_days)?),
+            doubt_ms,
         })
     }
 
@@ -148,7 +341,13 @@ impl RunWindow {
         };
         self.cutoff = match Retention::from_stored(stored_setting(conn)?.as_deref()) {
             Retention::Days { value } => {
-                let current = compute_cutoff(now_millis, i64::from(value))?;
+                let trusted_now = now_millis.checked_sub(self.doubt_ms).ok_or_else(|| {
+                    StorageError::Other(format!(
+                        "trusted time underflows i64: now_millis {now_millis}, doubt {}",
+                        self.doubt_ms
+                    ))
+                })?;
+                let current = compute_cutoff(trusted_now, i64::from(value))?;
                 Some(earliest.min(current))
             }
             Retention::Disabled => None,
@@ -463,8 +662,9 @@ pub(crate) fn prune_assist(
 /// all.
 const MAX_ORPHANS: usize = 20;
 
-/// Walk media directories and delete files not tracked in the database. Safe
-/// beside capture, because of [`MediaManager::delete_orphan`].
+/// Walk media directories and delete files not tracked in the database and
+/// modified before `trusted_ms`. Safe beside capture, because of
+/// [`MediaManager::delete_orphan`].
 ///
 /// Deletes nothing if a folder can't be listed in full, a file with no row can't
 /// be read, or a row can't be read or matched with a file. Nor does it if `stop`
@@ -476,6 +676,7 @@ pub(crate) fn sweep_orphans(
     conn: &Connection,
     media_mgr: &MediaManager,
     stop: &StopSignal,
+    trusted_ms: i64,
 ) -> Result<u64> {
     if stop() {
         return Ok(0);
@@ -499,7 +700,7 @@ pub(crate) fn sweep_orphans(
     }
 
     // Only files that would be deleted count toward the limit.
-    let mut orphans = Vec::new();
+    let mut orphans: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
     for file in files {
         if stop() {
             return Ok(0);
@@ -519,22 +720,28 @@ pub(crate) fn sweep_orphans(
         {
             continue;
         }
-        orphans.push(file);
+        let modified = meta.modified().map_err(|e| cannot_read(&file, &e))?;
+        orphans.push((file, modified));
     }
     if orphans.len() > MAX_ORPHANS {
         log::error!(
             "orphan sweep: {} media files have no database row. That is too many to be leftovers \
              from a crash, so none were deleted. The first is {}",
             orphans.len(),
-            orphans[0].display()
+            orphans[0].0.display()
         );
         return Ok(0);
     }
 
     let mut bytes_freed: u64 = 0;
-    for path in &orphans {
+    for (path, modified) in &orphans {
         if stop() {
             break;
+        }
+        // The cap above counts by the wall-clock rule, so this filter can only
+        // keep files, never let a refused sweep delete (ADR-032).
+        if !before_trusted(*modified, trusted_ms) {
+            continue;
         }
         match media_mgr.delete_orphan(path) {
             Ok(freed) => bytes_freed += freed.unwrap_or(0),
@@ -626,6 +833,19 @@ fn modified_since(
     cutoff: std::time::SystemTime,
 ) -> std::io::Result<bool> {
     Ok(meta.modified()? >= cutoff)
+}
+
+/// True when `modified` is before `trusted_ms`, which may be before the epoch.
+/// A trusted time past what a `SystemTime` can hold lets every file through,
+/// and one before what it can hold keeps every file.
+fn before_trusted(modified: std::time::SystemTime, trusted_ms: i64) -> bool {
+    let span = std::time::Duration::from_millis(trusted_ms.unsigned_abs());
+    let trusted = if trusted_ms >= 0 {
+        std::time::UNIX_EPOCH.checked_add(span)
+    } else {
+        std::time::UNIX_EPOCH.checked_sub(span)
+    };
+    trusted.map_or(trusted_ms > 0, |trusted| modified < trusted)
 }
 
 #[cfg(test)]
@@ -752,7 +972,7 @@ mod tests {
         SWEEP_QUERY_COUNT.store(0, AtomicOrdering::Relaxed);
         conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_stmt))
             .unwrap();
-        let swept = sweep_orphans(&conn, &media_mgr, &never());
+        let swept = sweep_orphans(&conn, &media_mgr, &never(), i64::MAX);
         conn.trace_v2(
             TraceEventCodes::SQLITE_TRACE_STMT,
             None::<fn(TraceEvent<'_>)>,
@@ -978,7 +1198,7 @@ mod tests {
         assert!(orphan_file.exists());
 
         let media_mgr = crate::media::MediaManager::new(dir.path().to_path_buf()).unwrap();
-        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
         assert!(bytes_freed > 0);
         assert!(!orphan_file.exists());
     }
@@ -1076,7 +1296,7 @@ mod tests {
         track_screenshot(&conn, &cross_table);
 
         let media_mgr = crate::media::MediaManager::new(root.clone()).unwrap();
-        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
 
         for path in &tracked_shots {
             assert!(
@@ -1157,7 +1377,7 @@ mod tests {
         std::fs::write(folder.join(".DS_Store"), b"kept").unwrap();
         add_orphans(&folder, 1);
 
-        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
         assert_eq!(file_count(&folder), 7, "only the orphan goes");
         assert!(!folder.join("orphan0_1.heif").exists());
     }
@@ -1178,7 +1398,10 @@ mod tests {
             let (conn, _dir, media_mgr, folder) = store_with_rows(0);
             std::fs::write(folder.join("1_K.heif"), b"kept").unwrap();
             add_row(&conn, row);
-            assert!(sweep_orphans(&conn, &media_mgr, &never()).is_err(), "{row}");
+            assert!(
+                sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).is_err(),
+                "{row}"
+            );
             assert_eq!(file_count(&folder), 1, "{row}");
         }
     }
@@ -1192,7 +1415,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("audio")).unwrap();
         std::fs::write(dir.path().join("audio/1_mic.opus"), b"x").unwrap();
 
-        assert!(sweep_orphans(&conn, &media_mgr, &never()).is_err());
+        assert!(sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).is_err());
         assert_eq!(file_count(&folder), 2);
         assert!(dir.path().join("audio/1_mic.opus").exists());
     }
@@ -1208,7 +1431,7 @@ mod tests {
             add_orphans(&folder, 1);
             conn.execute(insert, []).unwrap();
 
-            assert!(sweep_orphans(&conn, &media_mgr, &never()).is_err());
+            assert!(sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).is_err());
             assert_eq!(file_count(&folder), 4, "{insert}");
         }
     }
@@ -1222,7 +1445,7 @@ mod tests {
         ] {
             let (conn, _dir, media_mgr, folder) = store_with_rows(rows);
             add_orphans(&folder, orphans);
-            sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+            sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
             let left = if deletes { rows } else { rows + orphans };
             assert_eq!(file_count(&folder), left, "{orphans} orphans, {rows} rows");
         }
@@ -1244,7 +1467,7 @@ mod tests {
             file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
                 .unwrap();
         }
-        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
         assert_eq!(file_count(today), MAX_ORPHANS);
         assert_eq!(file_count(&new), MAX_ORPHANS);
         assert_eq!(file_count(&folder), 0);
@@ -1260,7 +1483,7 @@ mod tests {
         std::fs::create_dir(&locked).unwrap();
         add_orphans(&locked, MAX_ORPHANS);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let swept = sweep_orphans(&conn, &media_mgr, &never());
+        let swept = sweep_orphans(&conn, &media_mgr, &never(), i64::MAX);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(swept.is_err());
         assert_eq!(file_count(&folder), 1);
@@ -1288,7 +1511,7 @@ mod tests {
         add_row(&conn, &format!("/.vol/{dev}/{ino}"));
         add_orphans(&folder, 1);
 
-        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
         assert!(linked.exists() && hard.exists() && inode.exists() && same_name.exists());
         assert_eq!(file_count(&folder), 4, "only the orphan goes");
     }
@@ -1299,7 +1522,7 @@ mod tests {
         add_orphans(&folder, MAX_ORPHANS);
         std::fs::create_dir(dir.path().join("audio")).unwrap();
         std::fs::write(dir.path().join("audio/1_mic.opus"), b"x").unwrap();
-        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
         assert_eq!(file_count(&folder), MAX_ORPHANS);
     }
 
@@ -1323,7 +1546,7 @@ mod tests {
             let stop: StopSignal =
                 Arc::new(move || asked.fetch_add(1, AtomicOrdering::Relaxed) == at);
 
-            sweep_orphans(&conn, &media_mgr, &stop).unwrap();
+            sweep_orphans(&conn, &media_mgr, &stop, i64::MAX).unwrap();
             let deleted = at.saturating_sub(checks_before_deletes);
             assert_eq!(file_count(&folder), 5 - deleted, "stopped at check {at}");
         }
@@ -1386,7 +1609,7 @@ mod tests {
             Some(create_file_on_stmt),
         )
         .unwrap();
-        let swept = sweep_orphans(&conn, &media_mgr, &never());
+        let swept = sweep_orphans(&conn, &media_mgr, &never(), i64::MAX);
         conn.trace_v2(
             TraceEventCodes::SQLITE_TRACE_STMT,
             None::<fn(TraceEvent<'_>)>,
@@ -1466,7 +1689,7 @@ mod tests {
             .unwrap();
 
         let media_mgr = crate::media::MediaManager::new(dir.path().to_path_buf()).unwrap();
-        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
 
         assert!(
             in_flight.exists(),
@@ -1894,7 +2117,7 @@ mod tests {
     }
 
     /// As `run_cleanup`, but leaves the stored setting alone. At the seeded 30
-    /// days, only a guard in `RunWindow::new` can spare a 100-day-old row.
+    /// days, only a guard in `RunWindow::at` can spare a 100-day-old row.
     fn run_from(
         conn: &Connection,
         media_mgr: &MediaManager,
@@ -1904,7 +2127,7 @@ mod tests {
         run_cleanup_interruptible(
             conn,
             media_mgr,
-            &mut RunWindow::new(retention_days)?,
+            &mut RunWindow::at(retention_days, now_millis(), 0)?,
             &never,
         )
     }
@@ -2016,13 +2239,14 @@ mod tests {
     /// applies.
     fn up_to_now() -> RunWindow {
         RunWindow {
+            doubt_ms: 0,
             cutoff: Some(now_millis()),
         }
     }
 
     /// The window of a run at the seeded 30-day setting.
     fn month() -> RunWindow {
-        RunWindow::new(30).unwrap()
+        RunWindow::at(30, now_millis(), 0).unwrap()
     }
 
     /// Cleanup keeps the row at the cutoff and dates audio by its start, so
@@ -2077,6 +2301,7 @@ mod tests {
         };
         let start = 1_000 * DAY;
         let mut window = RunWindow {
+            doubt_ms: 0,
             cutoff: Some(start - 30 * DAY),
         };
         let mut next = |now: i64| window.next_cutoff_at(&conn, now).unwrap();
@@ -3077,5 +3302,158 @@ mod tests {
                 .collect();
             (!name.is_empty() && rest[name.len()..].starts_with(['(', '<'])).then_some(name)
         })
+    }
+
+    const T: i64 = 2_000_000_000_000;
+    const DAY_MS: i64 = 86_400_000;
+
+    #[test]
+    fn run_window_starts_from_the_trusted_time() {
+        let conn = setup_db();
+        let mut window = RunWindow::at(30, T, 0).unwrap();
+        assert_eq!(
+            window.next_cutoff_at(&conn, T + 1).unwrap(),
+            Some(T - 30 * DAY_MS)
+        );
+    }
+
+    #[test]
+    fn a_clock_jump_after_the_assessment_deletes_nothing_extra() {
+        let conn = setup_db();
+        let mut window = RunWindow::at(30, T, 0).unwrap();
+        assert_eq!(
+            window.next_cutoff_at(&conn, T + 60 * DAY_MS).unwrap(),
+            Some(T - 30 * DAY_MS)
+        );
+    }
+
+    #[test]
+    fn later_batches_subtract_the_doubt() {
+        let conn = setup_db();
+        let doubt = 59 * DAY_MS;
+        let mut window = RunWindow::at(30, T, doubt).unwrap();
+        assert_eq!(
+            window.next_cutoff_at(&conn, T + doubt - 10_000).unwrap(),
+            Some(T - 10_000 - 30 * DAY_MS)
+        );
+    }
+
+    #[test]
+    fn the_hold_line_spells_durations_in_days_hours_and_seconds() {
+        assert_eq!(span(59 * DAY_MS), "59 d 0 h");
+        assert_eq!(span(90 * 60_000), "1 h 30 min");
+        assert_eq!(span(-4_000), "-4 s");
+    }
+
+    #[test]
+    fn begin_run_reads_the_setting_in_its_own_transaction() {
+        let reading = ClockReading {
+            wall_ms: T,
+            mono_ms: Some(1_000),
+            boot: Some("a".into()),
+        };
+        for (stored, ended) in [("0", Retention::Disabled), ("abc", Retention::Invalid)] {
+            let conn = setup_db();
+            crate::write_config(&conn, "retention_days", stored).unwrap();
+            let start = begin_run(&conn, reading.clone()).unwrap();
+            assert!(
+                matches!(start, RunStart::Ended(r) if r == ended),
+                "{stored}"
+            );
+            assert_eq!(
+                stored_clock_row(&conn),
+                None,
+                "{stored}: no clock state may be written"
+            );
+        }
+        let conn = setup_db();
+        assert!(matches!(
+            begin_run(&conn, reading).unwrap(),
+            RunStart::Ready(_)
+        ));
+        assert!(stored_clock_row(&conn).is_some());
+    }
+
+    fn stored_clock_row(conn: &Connection) -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM config WHERE key = ?1",
+            [trusted_clock::STATE_KEY],
+            |r| r.get(0),
+        )
+        .ok()
+    }
+
+    /// `n` orphan screenshot files with no rows, modified at `mtime`.
+    fn orphans_at(dir: &Path, n: usize, mtime: std::time::SystemTime) -> Vec<PathBuf> {
+        let shots = dir.join("screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        (0..n)
+            .map(|i| {
+                let path = shots.join(format!("orphan-{i}-{}.heif", mtime_ms(mtime)));
+                std::fs::write(&path, b"x").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(mtime)
+                    .unwrap();
+                path
+            })
+            .collect()
+    }
+
+    fn mtime_ms(t: std::time::SystemTime) -> u128 {
+        t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+    }
+
+    fn ms_ago(ms: u64) -> std::time::SystemTime {
+        std::time::SystemTime::now() - std::time::Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn before_trusted_handles_a_trusted_time_before_the_epoch() {
+        let ms = std::time::Duration::from_millis;
+        let epoch = std::time::UNIX_EPOCH;
+        assert!(
+            !before_trusted(epoch - ms(1), -5_000),
+            "after a pre-epoch trusted time"
+        );
+        assert!(before_trusted(epoch - ms(6_000), -5_000));
+        assert!(!before_trusted(epoch, 0), "a tie is kept");
+        assert!(before_trusted(epoch + ms(1), 2));
+    }
+
+    #[test]
+    fn sweep_skips_files_newer_than_trusted_now() {
+        let conn = setup_db();
+        let dir = tempfile::tempdir().unwrap();
+        let old = orphans_at(dir.path(), 1, ms_ago(10 * DAY_MS as u64));
+        let recent = orphans_at(dir.path(), 1, ms_ago(DAY_MS as u64));
+        let media_mgr = crate::media::MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let trusted = now_millis() - 5 * DAY_MS;
+
+        sweep_orphans(&conn, &media_mgr, &never(), trusted).unwrap();
+
+        assert!(!old[0].exists());
+        assert!(recent[0].exists(), "newer than the trusted present");
+    }
+
+    #[test]
+    fn twenty_one_wall_clock_orphans_still_refuse_when_one_is_newer_than_trusted_now() {
+        let conn = setup_db();
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = orphans_at(dir.path(), 20, ms_ago(10 * DAY_MS as u64));
+        files.extend(orphans_at(dir.path(), 1, ms_ago(DAY_MS as u64)));
+        let media_mgr = crate::media::MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let trusted = now_millis() - 5 * DAY_MS;
+
+        assert_eq!(
+            sweep_orphans(&conn, &media_mgr, &never(), trusted).unwrap(),
+            0
+        );
+        assert!(
+            files.iter().all(|f| f.exists()),
+            "21 by the wall-clock rule refuses all"
+        );
     }
 }
