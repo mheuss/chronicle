@@ -3026,7 +3026,10 @@ mod tests {
             seed_config(&storage, "retention_days", stored);
             let old = shot_at(&storage, now - 400 * DAY_MS);
 
-            let stats = storage.run_cleanup(at(now, 1_000, "a")).await.unwrap();
+            let stats = storage
+                .run_cleanup(at(now + 60_000, 61_000, "a"))
+                .await
+                .unwrap();
 
             assert_eq!(stats.outcome, outcome, "{stored}");
             assert_eq!(stats.trusted_now_ms, None, "{stored}");
@@ -3054,7 +3057,12 @@ mod tests {
             )
             .unwrap();
 
-        assert!(storage.run_cleanup(at(now, 1_000, "a")).await.is_err());
+        assert!(
+            storage
+                .run_cleanup(at(now + 60_000, 61_000, "a"))
+                .await
+                .is_err()
+        );
 
         assert!(has_screenshot(&storage, due));
         assert_eq!(state_row(&storage), before);
@@ -3065,7 +3073,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let storage = open_in(&dir).await;
         let now = wall_now();
-        seed_config(&storage, STATE_KEY, "{\"v\":1,\"doubt_ms\":-5}");
+        let bad = ClockState {
+            doubt_ms: -5,
+            ..ClockState::checkpoint(&at(now, 1_000, "a"))
+        };
+        seed_config(&storage, STATE_KEY, &bad.to_json().unwrap());
         let newest = shot_at(&storage, now - 60 * DAY_MS);
 
         let stats = storage.run_cleanup(at(now, 50, "b")).await.unwrap();

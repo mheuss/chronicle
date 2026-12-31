@@ -1145,7 +1145,6 @@ mod loop_tests {
         // Explicit, so a change to the absent-row default in
         // `Retention::from_stored` can't fail this test for an unrelated reason.
         storage.set_config("retention_days", "30").await.unwrap();
-        chronicle_storage::test_support::trusted_reading(&storage).await;
 
         let ops = StorageCleanupOps::new(storage, Arc::new(|| true));
         let stats = ops.run_cleanup().await.unwrap();

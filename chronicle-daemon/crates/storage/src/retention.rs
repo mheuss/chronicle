@@ -160,10 +160,17 @@ pub(crate) fn begin_run(conn: &Connection, reading: &ClockReading) -> Result<Ass
 
 fn log_assessment(a: &Assessment) {
     if let Some(moved) = a.step_ms {
-        log::info!(
-            "cleanup: the clock moved {} against the monotonic clock; confirmation restarts",
-            span(moved)
-        );
+        if a.doubt_ms > 0 {
+            log::info!(
+                "cleanup: the clock moved {} against the monotonic clock; confirmation restarts",
+                span(moved)
+            );
+        } else {
+            log::info!(
+                "cleanup: the clock moved {} against the monotonic clock",
+                span(moved)
+            );
+        }
     }
     if a.accepted {
         log::info!("cleanup: the clock has agreed for 24 h; accepting it");
