@@ -1134,8 +1134,8 @@ mod tests {
     #[test]
     fn concat_segment_text_treats_unicode_whitespace_as_whitespace() {
         // `trim` and `trim_start` use `char::is_whitespace`, so no-break and
-        // ideographic spaces count as whitespace. An ASCII-only trim would
-        // fail this test.
+        // ideographic spaces count as whitespace. An ASCII-only inner trim or
+        // `trim_start` would fail this test.
         for s in ["[\u{00A0}]", "[\u{3000}]"] {
             let segs = [s];
             assert_eq!(
