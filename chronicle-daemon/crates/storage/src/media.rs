@@ -34,6 +34,13 @@ const FAILED_WALK_RETRY: Duration = Duration::from_secs(10 * 60);
 /// is counted by the growth its writer reports. The files a successful cleanup
 /// freed are subtracted. Every cleanup also marks the total stale. So does an
 /// orphan sweep that deleted something. The next walk replaces a stale total.
+/// The walks as [`MediaTotal::walk_mark`] saw them before a delete.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WalkMark {
+    begun: u64,
+    walking: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct MediaTotal {
     state: Mutex<TotalState>,
@@ -50,7 +57,8 @@ struct TotalState {
     added_during_walk: u64,
     /// True from a `begin_walk` that returned true until that walk ends.
     walking: bool,
-    /// How many walks have begun. A deleter reads it before it deletes.
+    /// How many walks have begun. A deleter notes it, in a [`WalkMark`], before
+    /// it deletes.
     walks_begun: u64,
     retry_at: Option<Instant>,
     failure_logged: bool,
@@ -97,20 +105,26 @@ impl MediaTotal {
         state.added_during_walk = state.added_during_walk.saturating_add(len);
     }
 
-    /// Read before deleting a file, and pass to [`MediaTotal::remove`].
-    pub(crate) fn walks_begun(&self) -> u64 {
-        self.state().walks_begun
+    /// Note the walks, just before deleting a file. Pass the mark to
+    /// [`MediaTotal::remove`].
+    pub(crate) fn walk_mark(&self) -> WalkMark {
+        let state = self.state();
+        WalkMark {
+            begun: state.walks_begun,
+            walking: state.walking,
+        }
     }
 
-    /// Take a deleted file's bytes off the total. `since` is what
-    /// [`MediaTotal::walks_begun`] said before the file was deleted. A walk
-    /// under way now, or one that began since then, may have counted the file
-    /// or left it out. Either way the total is marked stale, and the next
-    /// refresh walks again.
-    pub(crate) fn remove(&self, len: u64, since: u64) {
+    /// Take a deleted file's bytes off the total. `mark` is what
+    /// [`MediaTotal::walk_mark`] gave before the file was deleted. Any walk that
+    /// overlapped the time from the mark to now may have counted the file or
+    /// left it out. That is a walk under way at the mark, one under way now, or
+    /// one that began in between. After any of them the total is marked stale,
+    /// and the next refresh walks again.
+    pub(crate) fn remove(&self, len: u64, mark: WalkMark) {
         let mut state = self.state();
         state.bytes = state.bytes.map(|b| b.saturating_sub(len));
-        if state.walking || state.walks_begun != since {
+        if mark.walking || state.walking || state.walks_begun != mark.begun {
             state.stale = true;
         }
     }
@@ -808,18 +822,31 @@ mod tests {
         assert!(!total.begin_walk(now), "nothing is stale now");
     }
 
-    /// A walk that counted a file must not undo that file's delete for good.
     #[test]
     fn a_walk_that_ends_before_the_subtraction_leads_to_another_walk() {
         let total = MediaTotal::default();
         let now = Instant::now();
-        let before_the_delete = total.walks_begun();
+        let before_the_delete = total.walk_mark();
         assert!(total.begin_walk(now));
         total.finish_walk(read(60), now);
         total.remove(40, before_the_delete);
         assert!(
             total.begin_walk(now),
             "the walk may already have left the deleted file out"
+        );
+    }
+
+    #[test]
+    fn a_walk_under_way_at_the_mark_leads_to_another_walk() {
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        assert!(total.begin_walk(now));
+        let before_the_delete = total.walk_mark();
+        total.finish_walk(read(60), now);
+        total.remove(40, before_the_delete);
+        assert!(
+            total.begin_walk(now),
+            "the walk may have left the deleted file out"
         );
     }
 
@@ -831,13 +858,14 @@ mod tests {
         assert!(!total.state().walking);
     }
 
+    /// A walk that counted a file must not undo that file's delete for good.
     #[test]
     fn a_delete_during_a_walk_leads_to_another_walk() {
         let total = MediaTotal::default();
         let now = Instant::now();
         assert!(total.begin_walk(now));
         total.finish_walk(read(100), now);
-        total.remove(40, total.walks_begun());
+        total.remove(40, total.walk_mark());
         assert_eq!(total.bytes(), Some(60));
         assert!(
             !total.begin_walk(now),
@@ -846,7 +874,7 @@ mod tests {
 
         total.mark_stale();
         assert!(total.begin_walk(now));
-        total.remove(10, total.walks_begun());
+        total.remove(10, total.walk_mark());
         total.finish_walk(read(60), now);
         assert!(
             total.begin_walk(now),

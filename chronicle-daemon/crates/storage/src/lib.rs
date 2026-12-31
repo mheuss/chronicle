@@ -920,7 +920,7 @@ impl Storage {
         // On every outcome, because a run that failed may have deleted files.
         let stale = StaleOnDrop(Arc::clone(&self.media_total));
         let media_total = Arc::clone(&self.media_total);
-        let walks = media_total.walks_begun();
+        let walks = media_total.walk_mark();
         tokio::task::spawn_blocking(move || {
             let _stale = stale;
             // The block drops `conn` before the reconcile, which takes the
