@@ -1226,9 +1226,6 @@ impl ExclusionState {
     /// time, clear a hold that nothing on screen still needs, or update its
     /// kind and app to the current cause.
     fn recheck(&self, snapshot: &Snapshot) {
-        let Some(owners) = &snapshot.owners else {
-            return;
-        };
         let mut inner = self.lock();
         if inner
             .hold
@@ -1238,11 +1235,14 @@ impl ExclusionState {
             return;
         }
         // A frame judged while the list emptied can start a hold no frame
-        // clears on a still screen.
+        // clears on a still screen. An empty list needs no window read.
         if inner.excluded.is_empty() {
             self.clear_hold(&mut inner);
             return;
         }
+        let Some(owners) = &snapshot.owners else {
+            return;
+        };
         match judge_owners(snapshot.read_at, owners, &inner.excluded, &inner.book).0 {
             Verdict::Safe => {
                 self.clear_hold(&mut inner);
@@ -3059,6 +3059,22 @@ mod tests {
         state.recheck(&Snapshot {
             read_at: host_now().unwrap(),
             owners: Some(vec![(None, BundleOf::LookupFailed)]),
+        });
+        assert_eq!(state.hold(), None);
+    }
+
+    #[test]
+    fn the_recheck_clears_a_hold_on_an_empty_list_when_windows_fail_to_read() {
+        let (state, sys, _rx) = held_with(Duration::from_secs(60));
+        sys.starts.lock().unwrap().insert(30, [5].into());
+        *sys.owners.lock().unwrap() = vec![30];
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        state.lock().excluded.clear();
+        assert_eq!(kind(&state), Some(HoldKind::LookupFailed));
+        state.recheck(&Snapshot {
+            read_at: host_now().unwrap(),
+            owners: None,
         });
         assert_eq!(state.hold(), None);
     }
