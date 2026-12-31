@@ -22,9 +22,11 @@ pub enum BundleOf {
     NoApp,
     LookupFailed,
     /// The id of every bundle on the path, outermost first. The
-    /// outermost one always has an id. An inner one whose id can't be read
-    /// is left out.
+    /// outermost one always has an id.
     App(Vec<String>),
+    /// Like `App`, but an inner bundle's id couldn't be read, so the process
+    /// may belong to a listed app this list doesn't show.
+    Incomplete(Vec<String>),
 }
 
 impl BundleOf {
@@ -33,7 +35,7 @@ impl BundleOf {
     /// outer app, and an app inside another through its own id.
     pub(crate) fn listed_in<'a>(&'a self, excluded: &BTreeSet<String>) -> Option<&'a str> {
         match self {
-            BundleOf::App(ids) => ids
+            BundleOf::App(ids) | BundleOf::Incomplete(ids) => ids
                 .iter()
                 .rev()
                 .find(|id| excluded.contains(*id))
@@ -42,8 +44,7 @@ impl BundleOf {
         }
     }
 
-    /// The innermost bundle id read, which is the process's own unless that
-    /// read failed.
+    /// The process's own bundle id, the innermost one, when it was read.
     fn own_id(&self) -> Option<&str> {
         match self {
             BundleOf::App(ids) => ids.last().map(String::as_str),
@@ -110,7 +111,11 @@ impl BundleCache {
                                     None => inner_missing = true,
                                 }
                             }
-                            BundleOf::App(ids)
+                            if inner_missing {
+                                BundleOf::Incomplete(ids)
+                            } else {
+                                BundleOf::App(ids)
+                            }
                         }
                     },
                 }
@@ -124,9 +129,6 @@ impl BundleCache {
         if sys.process_identity(pid) != Some(id) {
             return (Some(id), BundleOf::LookupFailed);
         }
-        // An inner id that couldn't be read is asked for again next time, so
-        // one failed read can't hide a listed nested app for the process's
-        // life.
         if !inner_missing {
             self.by_process.insert(id, bundle.clone());
         }
@@ -531,10 +533,14 @@ fn judge_owners(
                 kind: HoldKind::LookupFailed,
                 bundle_id: None,
             },
-            b @ BundleOf::App(_) => match b.listed_in(excluded) {
+            b @ (BundleOf::App(_) | BundleOf::Incomplete(_)) => match b.listed_in(excluded) {
                 Some(listed) => Verdict::Drop {
                     kind: HoldKind::Launching,
                     bundle_id: Some(listed.to_string()),
+                },
+                None if matches!(b, BundleOf::Incomplete(_)) => Verdict::Drop {
+                    kind: HoldKind::LookupFailed,
+                    bundle_id: None,
                 },
                 None => continue,
             },
@@ -1039,7 +1045,7 @@ impl ExclusionState {
             return false;
         }
         match BundleCache::default().lookup(&*self.sys, pid).1 {
-            BundleOf::LookupFailed => true,
+            BundleOf::LookupFailed | BundleOf::Incomplete(_) => true,
             b @ BundleOf::App(_) => b.listed_in(&excluded).is_some(),
             BundleOf::NoApp => false,
         }
@@ -3791,12 +3797,43 @@ mod tests {
         let mut cache = BundleCache::default();
         assert_eq!(
             cache.lookup(&sys, 50).1,
-            BundleOf::App(vec!["com.foo".into()])
+            BundleOf::Incomplete(vec!["com.foo".into()])
         );
         assert_eq!(
             cache.lookup(&sys, 50).1,
             BundleOf::App(vec!["com.foo".into(), "com.foo.sim".into()])
         );
+    }
+
+    #[test]
+    fn a_failed_inner_read_drops_the_frame_until_it_reads() {
+        let sys = Arc::new(nested_sys());
+        sys.bundles.lock().unwrap().insert(
+            "/Applications/Foo.app/Contents/Developer/Sim.app".into(),
+            [None].into(),
+        );
+        *sys.owners.lock().unwrap() = vec![50];
+        let state = Arc::new(ExclusionState::new(sys.clone()));
+        state.set_excluded(["com.foo.sim".to_string()]);
+        let a = stream_on(&state, 1, 3);
+        assert!(matches!(
+            state.check_frame(a, 1, host_now()),
+            Verdict::Drop { .. }
+        ));
+        assert_eq!(kind(&state), Some(HoldKind::LookupFailed));
+        assert!(state.hides_process(50), "every read stays incomplete");
+    }
+
+    #[test]
+    fn a_failed_inner_read_under_a_listed_outer_app_still_targets_it() {
+        let sys = nested_sys();
+        sys.bundles.lock().unwrap().insert(
+            "/Applications/Foo.app/Contents/Developer/Sim.app".into(),
+            [None].into(),
+        );
+        let state = ExclusionState::new(Arc::new(sys));
+        state.set_excluded(["com.foo".to_string()]);
+        assert_eq!(state.target_for(&[], &[50]).listed, vec![0]);
     }
 
     #[test]
