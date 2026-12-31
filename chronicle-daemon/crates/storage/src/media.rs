@@ -31,8 +31,8 @@ const FAILED_WALK_RETRY: Duration = Duration::from_secs(10 * 60);
 /// The size of the media folders, kept so that reading it needs no walk.
 ///
 /// A still or a temporary still adds its file when its row is inserted. A video
-/// adds its growth. The files a cleanup freed are subtracted. A cleanup also
-/// marks the total stale. So does an orphan sweep that deleted something. The
+/// is counted by the growth its writer reports. The files a successful cleanup
+/// freed are subtracted. Every cleanup also marks the total stale. So does an orphan sweep that deleted something. The
 /// next walk replaces a stale total.
 #[derive(Default)]
 pub(crate) struct MediaTotal {
@@ -45,7 +45,7 @@ struct TotalState {
     /// `None` until a walk or a saved total gives a number.
     bytes: Option<u64>,
     stale: bool,
-    /// Bytes inserted since the current walk began. The walk may have passed
+    /// Bytes added since the current walk began. The walk may have passed
     /// their folder already.
     added_during_walk: u64,
     /// True from a `begin_walk` that returned true until that walk ends.
@@ -797,8 +797,7 @@ mod tests {
         assert!(!total.begin_walk(now), "nothing is stale now");
     }
 
-    /// Codex review of CHR-315, I2: a walk that counted a file must not undo
-    /// that file's delete for good.
+    /// A walk that counted a file must not undo that file's delete for good.
     #[test]
     fn a_delete_during_a_walk_leads_to_another_walk() {
         let total = MediaTotal::default();

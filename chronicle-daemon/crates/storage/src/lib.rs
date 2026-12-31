@@ -266,8 +266,8 @@ impl Storage {
     }
 
     /// Add `len` bytes that a video grew by to the disk use. Many rows name one
-    /// video, so its rows add nothing. CHR-317's video writer is its production
-    /// caller. It calls this after each append.
+    /// video, so its rows add nothing. It has no production caller yet. CHR-317's
+    /// video writer will call it after each append.
     pub fn add_media_bytes(&self, len: u64) {
         self.media_total.add(len);
     }
