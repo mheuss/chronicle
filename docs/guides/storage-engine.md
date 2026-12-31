@@ -652,8 +652,8 @@ in the background, while capture runs.
 
 `sweep_orphans` lists the files under `screenshots/` and `audio/`, then reads
 every path in each media table with one query. Covering indexes on the two path
-columns (migrations 002 and 008) keep the queries off the tables themselves. All of that
-comes before the first delete. The sweep fails with an error in the log, and
+columns (migrations 002 and 008) keep the queries off the tables themselves. All
+of that comes before the first delete. The sweep fails with an error in the log, and
 deletes nothing, in these cases:
 
 - A folder can't be listed, or a file with no row can't be read.
