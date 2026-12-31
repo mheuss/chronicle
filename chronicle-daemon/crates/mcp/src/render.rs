@@ -70,9 +70,8 @@ struct ItemView<'a> {
     recorded: Recorded<'a>,
 }
 
-/// Everything captured: text, and for a screen the frontmost app's name and
-/// window title. Screen text covers the whole display, so it can come from
-/// other apps.
+/// Everything captured. For a screen, the app and window are the frontmost ones,
+/// but the text covers the whole display and can come from other apps.
 #[derive(Serialize)]
 struct Recorded<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
