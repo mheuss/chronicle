@@ -189,9 +189,9 @@ pub(crate) fn begin_run(conn: &Connection, reading: &ClockReading) -> Result<Run
     Ok(RunStart::Ready(assessment))
 }
 
-/// Moves the saved checkpoint to `reading` when it is in the same boot and the
-/// clock agrees. Keep Forever and an invalid setting write nothing. Returns
-/// whether it wrote.
+/// Moves the saved checkpoint and assess point to `reading` when it is in the
+/// same boot and the clock agrees, adding the time to a hold's confirmation.
+/// Keep Forever and an invalid setting write nothing. Returns whether it wrote.
 pub(crate) fn refresh_checkpoint(conn: &Connection, reading: &ClockReading) -> Result<bool> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     if !matches!(
@@ -227,7 +227,7 @@ fn log_assessment(a: &Assessment) {
         }
     }
     if a.accepted {
-        log::info!("cleanup: the clock has agreed for 24 h; accepting it");
+        log::info!("cleanup: the clock has agreed for 24 h; accepting the earlier hold");
     }
     if a.doubt_ms > 0 {
         log::info!(

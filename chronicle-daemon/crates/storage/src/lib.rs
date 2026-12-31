@@ -1020,8 +1020,8 @@ impl Storage {
     }
 
     /// Moves the clock checkpoint to `reading` when it is in the same boot and
-    /// the clock agrees with the monotonic clock. Returns whether it wrote. It
-    /// never changes the doubt.
+    /// the clock agrees with the monotonic clock, and adds that time to a hold's
+    /// confirmation. Returns whether it wrote. It never changes the doubt.
     pub async fn refresh_clock_checkpoint(&self, reading: ClockReading) -> Result<bool> {
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || {

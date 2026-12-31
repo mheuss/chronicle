@@ -52,6 +52,8 @@ pub struct ClockState {
     pub boot: Option<String>,
     pub mono_ms: Option<i64>,
     pub wall_ms: i64,
+    // Every writer sets the assess point equal to the checkpoint. Both stay in
+    // the format, so a later rule can split them without a new version.
     pub assess_boot: Option<String>,
     pub assess_mono_ms: Option<i64>,
     pub doubt_ms: i64,
@@ -169,16 +171,22 @@ pub fn assess(
         confirmed = 0;
     }
     accepted |= accepted_now;
+    let state = ClockState {
+        doubt_ms: doubt,
+        confirmed_ms: confirmed,
+        ..ClockState::checkpoint(r)
+    };
+    // A state the reader would call corrupt would drop the hold on the next run,
+    // so it is an error here and nothing is saved or deleted.
+    if !state.in_range() {
+        return Err(overflow());
+    }
     Ok(Assessment {
         trusted_ms: sub(r.wall_ms, doubt)?,
         doubt_ms: doubt,
         step_ms,
         accepted,
-        state: ClockState {
-            doubt_ms: doubt,
-            confirmed_ms: confirmed,
-            ..ClockState::checkpoint(r)
-        },
+        state,
     })
 }
 
@@ -208,6 +216,7 @@ pub fn refresh(prev: &ClockState, r: &ClockReading) -> Option<ClockState> {
         confirmed_ms,
         ..prev.clone()
     })
+    .filter(ClockState::in_range)
 }
 
 /// The monotonic time since `p`'s checkpoint, when `r` is in the same boot.
@@ -579,6 +588,30 @@ mod tests {
         let r = reading(NOW + HOUR, 50, "b");
         let a = assess(Some(&prev), &r, None).unwrap();
         assert_eq!((a.trusted_ms, a.doubt_ms), (r.wall_ms, 0));
+    }
+
+    #[test]
+    fn a_reading_past_the_state_bound_is_an_error_and_saves_nothing() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        let past = reading(MAX_STATE_MS + 1, 1_000 + HOUR, "a");
+        assert!(assess(Some(&prev), &past, None).is_err());
+        assert_eq!(refresh(&prev, &past), None);
+        let before_epoch = reading(-1, 1_000 + HOUR, "b");
+        assert!(assess(Some(&prev), &before_epoch, None).is_err());
+        let near = held(MAX_STATE_MS - 1_000, 1_000, "a", 0, 0);
+        let agreeing = reading(MAX_STATE_MS - 1_000 + HOUR, 1_000 + HOUR, "a");
+        assert_eq!(
+            refresh(&near, &agreeing),
+            None,
+            "it agrees but crosses the bound"
+        );
+    }
+
+    #[test]
+    fn a_doubt_past_the_state_bound_is_an_error() {
+        let prev = held(NOW, 1_000, "a", MAX_STATE_MS - HOUR, 0);
+        let r = reading(NOW + HOUR + 2 * HOUR, 1_000 + HOUR, "a");
+        assert!(assess(Some(&prev), &r, None).is_err());
     }
 
     #[test]

@@ -496,8 +496,9 @@ clock state and save none.
   from the newest screenshot, audio segment or capture span.
 - The run deletes by the wall clock minus the doubt. Once the clock has
   agreed with the monotonic clock for 24 hours, the doubt is dropped. Those
-  hours count within one boot, at each cleanup run and each agreeing refresh.
-  The next cleanup run drops the doubt, even after a reboot.
+  hours are measured within a boot, at each cleanup run and each agreeing
+  refresh. They add up across reboots that add no doubt. The next cleanup run
+  drops the old doubt, though a reboot gap over 24 hours starts a new one.
 - The daemon refreshes the checkpoint every hour of running time. It tries
   once more at an orderly shutdown. It writes only when the clock agrees.
 - The read-log prune and the orphan sweep use the same present. The sweep's
