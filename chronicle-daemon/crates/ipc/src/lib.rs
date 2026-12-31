@@ -363,7 +363,8 @@ pub enum Response {
         bundle_ids: Vec<String>,
     },
     /// Result of `SetExcludedApps`. `ok: false` means the list was not stored,
-    /// and `bundle_ids` is the list still in effect.
+    /// or the daemon took too long to say. `bundle_ids` is the list in effect
+    /// when it replied.
     SetExcludedApps {
         ok: bool,
         bundle_ids: Vec<String>,
@@ -448,8 +449,7 @@ pub struct StatusData {
     pub exclusion_hold: Option<ExclusionHold>,
 }
 
-/// Why capture is held for app exclusion. A client shows a kind it doesn't
-/// know as a generic hold.
+/// Why capture is held for app exclusion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExclusionHoldKind {

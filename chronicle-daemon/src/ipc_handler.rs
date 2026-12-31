@@ -6875,7 +6875,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn set_excluded_apps_with_one_bad_id_changes_nothing() {
-        let (handler, mut rx, _dir) = excluding_handler(exclusion_with(&["com.example.a"])).await;
+        let state = exclusion_with(&["com.example.a"]);
+        let (handler, mut rx, dir) = excluding_handler(Arc::clone(&state)).await;
         let resp = handler.handle(set(&["com.example.b", "not a bundle id"]));
         assert!(matches!(
             resp,
@@ -6885,6 +6886,11 @@ mod tests {
             }
         ));
         assert!(rx.try_recv().is_err(), "nothing reached the loop");
+        assert_eq!(state.excluded(), ["com.example.a"]);
+        assert!(matches!(
+            crate::settings::read_excluded_apps(dir.path()).unwrap(),
+            crate::settings::ExcludedRead::FirstRun
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]

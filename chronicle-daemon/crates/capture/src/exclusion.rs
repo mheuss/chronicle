@@ -1209,7 +1209,7 @@ impl ExclusionState {
     /// Capture stopped, by a pause, a lock, a Screen Recording loss or a
     /// budget hold, and the stop retired every stream. Clear any exclusion
     /// hold but `SettingsUnreadable`. An empty book covers nothing, so a hold
-    /// left in place would last the whole stop. The rechecks stop with it, so
+    /// for a window still on screen would last the whole stop. The rechecks stop with it, so
     /// the checker reads no windows while no stream runs.
     pub fn on_capture_stopped(&self) {
         let mut inner = self.lock();
