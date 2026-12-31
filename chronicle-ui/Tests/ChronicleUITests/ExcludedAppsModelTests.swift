@@ -1,0 +1,171 @@
+import Foundation
+import Testing
+@testable import ChronicleUI
+
+@MainActor
+private final class FakeExcludedAppsDaemon: ExcludedAppsDaemonClient {
+    enum Call: Equatable {
+        case get
+        case set([String])
+    }
+    private(set) var calls: [Call] = []
+    var getReplies: [Result<ExcludedAppsResponse, any Error>] = []
+    var setReplies: [Result<ExcludedAppsResponse, any Error>] = []
+    /// Runs once, while a set request is out.
+    var whileOut: (() async -> Void)?
+
+    func getExcludedApps() async throws -> ExcludedAppsResponse {
+        calls.append(.get)
+        guard !getReplies.isEmpty else { throw IPCError.connectionClosed }
+        return try getReplies.removeFirst().get()
+    }
+
+    func setExcludedApps(_ ids: [String]) async throws -> ExcludedAppsResponse {
+        calls.append(.set(ids))
+        let hook = whileOut
+        whileOut = nil
+        await hook?()
+        guard !setReplies.isEmpty else { throw IPCError.connectionClosed }
+        return try setReplies.removeFirst().get()
+    }
+}
+
+private func list(ok: Bool = true, _ ids: [String]) -> Result<ExcludedAppsResponse, any Error> {
+    .success(ExcludedAppsResponse(ok: ok, bundleIds: ids))
+}
+
+private let refused: Result<ExcludedAppsResponse, any Error> = .failure(
+    IPCError.daemonError("refused", code: .invalidRequest))
+
+@Suite("Excluded apps model", .watchdog)
+@MainActor
+struct ExcludedAppsModelTests {
+    private let daemon = FakeExcludedAppsDaemon()
+    private var model: ExcludedAppsModel { ExcludedAppsModel(daemon: daemon) }
+
+    /// A model that has loaded `ids`.
+    private func loaded(_ ids: [String]) async -> ExcludedAppsModel {
+        daemon.getReplies = [list(ids)]
+        let model = ExcludedAppsModel(daemon: daemon)
+        await model.load()
+        return model
+    }
+
+    @Test func loadShowsTheDaemonList() async {
+        let model = await loaded(["com.example.notes"])
+        #expect(model.ids == ["com.example.notes"])
+        #expect(model.canEdit)
+        #expect(!model.isUnavailable)
+        #expect(model.error == nil)
+    }
+
+    @Test func addSendsTheWholeListAndShowsTheReply() async {
+        let model = await loaded(["com.example.a"])
+        daemon.setReplies = [list(["com.example.a", "com.example.b"])]
+        await model.add("com.example.b")
+        #expect(daemon.calls.last == .set(["com.example.a", "com.example.b"]))
+        #expect(model.ids == ["com.example.a", "com.example.b"])
+        #expect(model.error == nil)
+    }
+
+    @Test func removeSendsTheWholeListAndShowsTheReply() async {
+        let model = await loaded(["com.example.a", "com.example.b"])
+        daemon.setReplies = [list(["com.example.b"])]
+        await model.remove("com.example.a")
+        #expect(daemon.calls.last == .set(["com.example.b"]))
+        #expect(model.ids == ["com.example.b"])
+    }
+
+    @Test func failureShowsTheStoredListAndAnError() async {
+        let model = await loaded(["com.example.a"])
+        daemon.setReplies = [list(ok: false, ["com.example.a"])]
+        daemon.getReplies = [list(["com.example.a"])]
+        await model.add("com.example.b")
+        #expect(model.ids == ["com.example.a"])
+        #expect(model.error == ExcludedAppsCopy.notSaved)
+        #expect(daemon.calls.last == .get, "a refusal reads the stored list again")
+    }
+
+    @Test func invalidRequestOnLoadMeansUnavailable() async {
+        daemon.getReplies = [refused]
+        let model = model
+        await model.load()
+        #expect(model.isUnavailable)
+        #expect(!model.canEdit)
+    }
+
+    @Test func refusedIdOnAddShowsAnInlineError() async {
+        let model = await loaded([])
+        await model.add("not a bundle id")
+        await model.add(ExcludedAppsModel.chronicleId)
+        #expect(model.error == ExcludedAppsCopy.unusableId)
+        #expect(daemon.calls == [.get], "nothing was sent")
+    }
+
+    @Test func controlsAreBusyUntilTheReply() async {
+        let model = await loaded([])
+        daemon.setReplies = [list(["com.example.a"])]
+        var busyWhileOut = false
+        daemon.whileOut = { busyWhileOut = model.isBusy }
+        await model.add("com.example.a")
+        #expect(busyWhileOut)
+        #expect(!model.isBusy)
+    }
+
+    @Test func chosenAppWithoutBundleIdIsRefusedInline() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent("Plain.app")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir.deletingLastPathComponent()) }
+        let model = await loaded([])
+        await model.addChosenApp(at: dir)
+        #expect(model.error == ExcludedAppsCopy.unusableId)
+        #expect(daemon.calls == [.get])
+    }
+
+    @Test func uninstalledDefaultShowsItsKnownName() {
+        #expect(ExcludedAppsModel.name(for: "com.bitwarden.desktop", installed: nil) == "Bitwarden")
+        #expect(ExcludedAppsModel.name(for: "com.example.gone", installed: nil) == "com.example.gone")
+        #expect(ExcludedAppsModel.name(for: "com.example.here", installed: "Here") == "Here")
+    }
+
+    @Test func runningAppsLeaveOutListedAndChronicle() {
+        let running = [
+            RunningApp(bundleId: "com.example.a", name: "A"),
+            RunningApp(bundleId: ExcludedAppsModel.chronicleId, name: "Chronicle"),
+            RunningApp(bundleId: "com.example.b", name: "B"),
+        ]
+        #expect(
+            ExcludedAppsModel.addable(running, listed: ["com.example.a"])
+                == [RunningApp(bundleId: "com.example.b", name: "B")])
+    }
+
+    @Test func refusalWhileSettingsUnreadableShowsTheReadErrorText() async {
+        let model = await loaded(["com.example.a"])
+        model.currentHoldKind = { "settings_unreadable" }
+        daemon.setReplies = [list(ok: false, ["com.example.a"])]
+        daemon.getReplies = [list(ok: false, [])]
+        await model.add("com.example.b")
+        #expect(model.error == ExcludedAppsCopy.settingsUnreadable)
+    }
+
+    @Test func anEditFromAListReadWhileUnreadableIsNeverSent() async {
+        daemon.getReplies = [list(ok: false, [])]
+        let model = model
+        await model.holdChanged(to: "settings_unreadable")
+        await model.load()
+        #expect(!model.canEdit)
+        #expect(model.error == ExcludedAppsCopy.settingsUnreadable)
+        await model.add("com.example.b")
+        #expect(daemon.calls == [.get], "no edit from a list read while unreadable")
+
+        daemon.getReplies = [list(["com.example.a"])]
+        await model.holdChanged(to: nil)
+        #expect(model.canEdit)
+        #expect(model.ids == ["com.example.a"])
+        daemon.setReplies = [list(["com.example.a", "com.example.b"])]
+        await model.add("com.example.b")
+        #expect(daemon.calls == [.get, .get, .set(["com.example.a", "com.example.b"])])
+    }
+}

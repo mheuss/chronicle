@@ -392,6 +392,25 @@ final class DaemonConnection {
         return response
     }
 
+    func getExcludedApps() async throws -> ExcludedAppsResponse {
+        struct Req: Codable, Sendable { let type: String }
+        return try await sendRequest(
+            Req(type: "get_excluded_apps"), expecting: ExcludedAppsResponse.self)
+    }
+
+    func setExcludedApps(_ ids: [String]) async throws -> ExcludedAppsResponse {
+        struct Req: Codable, Sendable {
+            let type: String
+            let bundleIds: [String]
+            enum CodingKeys: String, CodingKey {
+                case type
+                case bundleIds = "bundle_ids"
+            }
+        }
+        return try await sendRequest(
+            Req(type: "set_excluded_apps", bundleIds: ids), expecting: ExcludedAppsResponse.self)
+    }
+
     #if CHRONICLE_ASSISTANTS
     /// The fixed text of a malformed `assistant_add` reply's error. A decode
     /// error could quote the reply, and that reply holds the token.
@@ -1015,6 +1034,7 @@ struct StatusResponse: Decodable, Sendable {
         #if CHRONICLE_ASSISTANTS
         copy.assistantReading = data.assistantReading
         #endif
+        copy.exclusionHold = data.exclusionHold
         return StatusResponse(type: type, ok: ok, data: copy)
     }
 
@@ -1042,6 +1062,7 @@ struct StatusResponse: Decodable, Sendable {
         #if CHRONICLE_ASSISTANTS
         copy.assistantReading = data.assistantReading
         #endif
+        copy.exclusionHold = data.exclusionHold
         return StatusResponse(type: type, ok: ok, data: copy)
     }
 }
@@ -1063,6 +1084,17 @@ struct StatusData: Decodable, Sendable {
     /// Optional, so a reply from a daemon without assistants still decodes.
     var assistantReading: AssistantReading? = nil
     #endif
+    /// Optional, so a daemon without app exclusion, or with no hold, decodes
+    /// to nil.
+    var exclusionHold: ExclusionHold? = nil
+}
+
+/// Capture is held for app exclusion. `kind` stays a string, so a kind this UI
+/// doesn't know still decodes.
+struct ExclusionHold: Decodable, Sendable, Equatable {
+    let kind: String
+    let bundleId: String?
+    let sinceMs: Int64
 }
 
 struct CaptureStats: Codable, Sendable {

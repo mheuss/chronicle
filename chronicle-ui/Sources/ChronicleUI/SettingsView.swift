@@ -25,6 +25,7 @@ struct SettingsView: View {
             #if CHRONICLE_ASSISTANTS
             AssistantsTab().tabItem { Label("Assistants", systemImage: "sparkles") }
             #endif
+            PrivacyTab().tabItem { Label("Privacy", systemImage: "hand.raised") }
         }
         .padding(20)
         .task {

@@ -20,6 +20,7 @@
 - inside: carrying out the person's background-capture switch by registering the daemon's login agent and the app's login item, and showing what went wrong when that fails — `chronicle-ui/Sources/ChronicleUI/BackgroundService.swift` — `BackgroundService`
 - inside: running every microphone operation one at a time: toggles, the consent request and re-checks — `chronicle-ui/Sources/ChronicleUI/MicController.swift` — `MicController`
 - inside: changing the retention period one request at a time, asking before a shorter one, and saying why a change failed — `chronicle-ui/Sources/ChronicleUI/RetentionModel.swift` — `RetentionModel`
+- inside: changing the excluded app list one whole-list request at a time, refusing edits until the stored list is read, and saying why a change failed — `chronicle-ui/Sources/ChronicleUI/ExcludedAppsModel.swift` — `ExcludedAppsModel`
 - inside: what the Microphone row shows, chosen from the permission read, Status and the connection — `chronicle-ui/Sources/ChronicleUI/MicRowState.swift` — `MicRowState`
 - inside: playing stored audio as back-to-back clock-time ranges, holding stops, and recovering when a file goes away — `chronicle-ui/Sources/ChronicleUI/PlaybackController.swift` — `PlaybackController`
 - inside: which stored segments a Transcript window lists, their text, which sources it shows, the one text fetch slot all windows share, and what its keys do to the text — `chronicle-ui/Sources/ChronicleUI/TranscriptFollow.swift` — `TranscriptFollow`
@@ -57,6 +58,7 @@
 - chronicle-ui/Sources/ChronicleUI/DesktopConfigMerge.swift
 - chronicle-ui/Sources/ChronicleUI/DesktopConfigWriter.swift
 - chronicle-ui/Sources/ChronicleUI/DisplayChoice.swift
+- chronicle-ui/Sources/ChronicleUI/ExcludedAppsModel.swift
 - chronicle-ui/Sources/ChronicleUI/FrameList.swift
 - chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
 - chronicle-ui/Sources/ChronicleUI/Info.plist
@@ -83,6 +85,7 @@
 - chronicle-ui/Sources/ChronicleUI/PipelineLoss.swift
 - chronicle-ui/Sources/ChronicleUI/PlaybackController.swift
 - chronicle-ui/Sources/ChronicleUI/PlayerBar.swift
+- chronicle-ui/Sources/ChronicleUI/PrivacyTab.swift
 - chronicle-ui/Sources/ChronicleUI/ProcessRunner.swift
 - chronicle-ui/Sources/ChronicleUI/ResultRow.swift
 - chronicle-ui/Sources/ChronicleUI/RetentionCopy.swift
