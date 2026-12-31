@@ -1012,6 +1012,18 @@ impl Storage {
         .await?
     }
 
+    /// Moves the clock checkpoint to `reading` when it is in the same boot and
+    /// the clock agrees with the monotonic clock. Returns whether it wrote. It
+    /// never changes a hold.
+    pub async fn refresh_clock_checkpoint(&self, reading: ClockReading) -> Result<bool> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get()?;
+            retention::refresh_checkpoint(&conn, &reading)
+        })
+        .await?
+    }
+
     /// Prune read-log entries older than the retention cutoff, but none at or
     /// after `day_start_ms`. Then delete the removed assistants that have no
     /// entries left, and return their ids. Keeping everything, or an invalid
@@ -3099,5 +3111,105 @@ mod tests {
 
         assert_eq!(stats.trusted_now_ms, Some(now - 59 * DAY_MS));
         assert!(has_screenshot(&storage, newest));
+    }
+
+    #[tokio::test]
+    async fn hourly_refreshes_then_a_20h_reboot_gap_does_not_hold() {
+        const HOUR: i64 = 3_600_000;
+        let now = wall_now();
+        let start = now - 25 * HOUR;
+        for refreshed in [true, false] {
+            let dir = tempdir().unwrap();
+            let storage = open_in(&dir).await;
+            save_state(&storage, &ClockState::checkpoint(&at(start, 1_000, "a")));
+            if refreshed {
+                for h in 1..=5 {
+                    let r = at(start + h * HOUR, 1_000 + h * HOUR, "a");
+                    assert!(storage.refresh_clock_checkpoint(r).await.unwrap());
+                }
+            }
+            let stats = storage.run_cleanup(at(now, 50, "b")).await.unwrap();
+            let expected = if refreshed { now } else { now - HOUR };
+            assert_eq!(
+                stats.trusted_now_ms,
+                Some(expected),
+                "refreshed: {refreshed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_between_refreshes_is_still_caught() {
+        const HOUR: i64 = 3_600_000;
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        let start = now - 10 * DAY_MS - 3 * HOUR;
+        save_state(&storage, &ClockState::checkpoint(&at(start, 1_000, "a")));
+        assert!(
+            storage
+                .refresh_clock_checkpoint(at(start + HOUR, 1_000 + HOUR, "a"))
+                .await
+                .unwrap()
+        );
+        let before_step = state_row(&storage);
+        assert!(
+            !storage
+                .refresh_clock_checkpoint(at(now - HOUR, 1_000 + 2 * HOUR, "a"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            state_row(&storage),
+            before_step,
+            "a refresh that sees a step writes nothing"
+        );
+
+        let stats = storage
+            .run_cleanup(at(now, 1_000 + 3 * HOUR, "a"))
+            .await
+            .unwrap();
+
+        assert_eq!(stats.trusted_now_ms, Some(now - 10 * DAY_MS));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_under_keep_forever_or_an_invalid_setting_writes_nothing() {
+        const HOUR: i64 = 3_600_000;
+        for stored in ["0", "abc"] {
+            let dir = tempdir().unwrap();
+            let storage = open_in(&dir).await;
+            let now = wall_now();
+            save_state(
+                &storage,
+                &ClockState {
+                    doubt_ms: 5 * DAY_MS,
+                    ..ClockState::checkpoint(&at(now - HOUR, 1_000, "a"))
+                },
+            );
+            let before = state_row(&storage);
+            seed_config(&storage, "retention_days", stored);
+
+            let wrote = storage
+                .refresh_clock_checkpoint(at(now, 1_000 + HOUR, "a"))
+                .await
+                .unwrap();
+
+            assert!(!wrote, "{stored}");
+            assert_eq!(state_row(&storage), before, "{stored}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_with_no_state_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        assert!(
+            !storage
+                .refresh_clock_checkpoint(at(wall_now(), 1_000, "a"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(state_row(&storage), None);
     }
 }

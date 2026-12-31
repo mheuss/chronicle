@@ -172,6 +172,28 @@ pub(crate) fn begin_run(conn: &Connection, reading: &ClockReading) -> Result<Run
     Ok(RunStart::Ready(assessment))
 }
 
+/// Moves the saved checkpoint to `reading` when it is in the same boot and the
+/// clock agrees. Keep Forever and an invalid setting write nothing. Returns
+/// whether it wrote.
+pub(crate) fn refresh_checkpoint(conn: &Connection, reading: &ClockReading) -> Result<bool> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if !matches!(
+        Retention::from_stored(stored_setting(&tx)?.as_deref()),
+        Retention::Days { .. }
+    ) {
+        return Ok(false);
+    }
+    let Some(prev) = read_clock_state(&tx)? else {
+        return Ok(false);
+    };
+    let Some(next) = trusted_clock::refresh(&prev, reading) else {
+        return Ok(false);
+    };
+    crate::write_config(&tx, trusted_clock::STATE_KEY, &next.to_json()?)?;
+    tx.commit()?;
+    Ok(true)
+}
+
 fn log_assessment(a: &Assessment) {
     if let Some(moved) = a.step_ms {
         if a.doubt_ms > 0 {

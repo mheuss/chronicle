@@ -1,6 +1,9 @@
 //! Reads the clocks that cleanup's trusted present needs (ADR-032).
 
-#![allow(clippy::disallowed_macros, reason = "at most one line per cleanup run")]
+#![allow(
+    clippy::disallowed_macros,
+    reason = "at most one line per cleanup run or hourly checkpoint refresh"
+)]
 
 use chronicle_storage::ClockReading;
 

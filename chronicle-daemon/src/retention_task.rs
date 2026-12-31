@@ -15,7 +15,7 @@
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "a few lines per cleanup run or scheduler start"
+    reason = "a few lines per cleanup run, scheduler start or checkpoint refresh"
 )]
 
 use std::collections::HashSet;
@@ -40,6 +40,11 @@ pub(crate) const CLEANUP_START_DELAY: Duration = Duration::from_secs(3 * 60);
 
 /// Time from one run finishing to the next starting.
 pub(crate) const CLEANUP_PERIOD: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Time between refreshes of the clock checkpoint (ADR-032), in running time.
+/// While refreshes are accepted, a reboot gap reads at most this much running
+/// time, plus any sleep in it, longer than it was.
+pub(crate) const CHECKPOINT_PERIOD: Duration = Duration::from_secs(60 * 60);
 
 /// The clamp in `run_cleanup_loop` is a no-op in normal operation only while the
 /// start delay fits inside one period. Raise `CLEANUP_START_DELAY` past
@@ -96,6 +101,8 @@ pub(crate) trait CleanupOps: Send + Sync {
     fn clock_reading(&self) -> ClockReading;
     /// Run one cleanup pass, trusting the present that `reading` allows.
     async fn run_cleanup(&self, reading: ClockReading) -> Result<CleanupStats, StorageError>;
+    /// Move the clock checkpoint to `reading`, if the clock agrees.
+    async fn refresh_checkpoint(&self, reading: ClockReading) -> Result<bool, StorageError>;
     /// Read the stored `last_cleanup_ms`, exactly as stored.
     async fn read_last_cleanup(&self) -> Result<Option<String>, StorageError>;
     /// Record a completed run's finish time.
@@ -142,6 +149,10 @@ impl CleanupOps for StorageCleanupOps {
         self.storage
             .run_cleanup_interruptible(Arc::clone(&self.stop), reading)
             .await
+    }
+
+    async fn refresh_checkpoint(&self, reading: ClockReading) -> Result<bool, StorageError> {
+        self.storage.refresh_clock_checkpoint(reading).await
     }
 
     async fn read_last_cleanup(&self) -> Result<Option<String>, StorageError> {
@@ -358,7 +369,32 @@ where
             Err(e) => log::error!("retention cleanup failed: {e}"),
         }
     }
+    // An orderly shutdown tries one more refresh, so the next boot's gap
+    // starts near the stop.
+    refresh_checkpoint(ops.as_ref()).await;
     Ok(())
+}
+
+/// Refresh the clock checkpoint every [`CHECKPOINT_PERIOD`] until cancelled.
+/// A separate loop, so the cleanup loop keeps its single deadline.
+pub(crate) async fn run_checkpoint_loop<O>(ops: Arc<O>, cancel: CancellationToken)
+where
+    O: CleanupOps + 'static,
+{
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(CHECKPOINT_PERIOD) => {}
+        }
+        refresh_checkpoint(ops.as_ref()).await;
+    }
+}
+
+async fn refresh_checkpoint<O: CleanupOps>(ops: &O) {
+    if let Err(e) = ops.refresh_checkpoint(ops.clock_reading()).await {
+        log::warn!("clock checkpoint refresh failed: {}", e.for_log());
+    }
 }
 
 #[cfg(test)]
@@ -528,6 +564,8 @@ mod loop_tests {
         run_times: Mutex<Vec<Duration>>,
         /// Every reading `run_cleanup` received.
         readings: Mutex<Vec<ClockReading>>,
+        /// Calls to `refresh_checkpoint`.
+        refreshes: AtomicUsize,
         /// Calls to `prune_assist`.
         prunes: AtomicUsize,
         /// Return an ordinary error from the prune — the loop must keep going.
@@ -556,6 +594,7 @@ mod loop_tests {
                 step_back_on_write_ms: AtomicI64::new(0),
                 run_times: Mutex::new(Vec::new()),
                 readings: Mutex::new(Vec::new()),
+                refreshes: AtomicUsize::new(0),
                 prunes: AtomicUsize::new(0),
                 prune_fails: false,
                 prune_panics: false,
@@ -578,6 +617,10 @@ mod loop_tests {
                 mono_ms: Some(self.origin.elapsed().as_millis() as i64),
                 boot: Some("fake".into()),
             }
+        }
+        async fn refresh_checkpoint(&self, _reading: ClockReading) -> Result<bool, StorageError> {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
         }
         async fn run_cleanup(&self, reading: ClockReading) -> Result<CleanupStats, StorageError> {
             self.readings.lock().unwrap().push(reading);
@@ -1458,5 +1501,36 @@ mod loop_tests {
         let readings = ops.readings.lock().unwrap().clone();
         assert_eq!(readings.len(), 2);
         assert!(readings[1].mono_ms > readings[0].mono_ms);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_checkpoint_loop_refreshes_every_hour() {
+        let ops = Arc::new(FakeOps::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_checkpoint_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(CHECKPOINT_PERIOD - Duration::from_secs(1)).await;
+        assert_eq!(ops.refreshes.load(Ordering::SeqCst), 0);
+        tokio::time::sleep(CHECKPOINT_PERIOD).await;
+        assert_eq!(ops.refreshes.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(CHECKPOINT_PERIOD).await;
+        assert_eq!(ops.refreshes.load(Ordering::SeqCst), 2);
+
+        cancel.cancel();
+        task.await.unwrap();
+        assert_eq!(ops.refreshes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_orderly_shutdown_refreshes_once() {
+        let ops = Arc::new(FakeOps::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+
+        assert_eq!(ops.refreshes.load(Ordering::SeqCst), 1);
     }
 }

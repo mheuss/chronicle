@@ -1399,6 +1399,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         )
         .with_assist(Arc::clone(&assist_registry)),
     );
+    tokio::spawn(retention_task::run_checkpoint_loop(
+        Arc::clone(&cleanup_ops),
+        cancel.clone(),
+    ));
     let cleanup_handle = tokio::spawn(retention_task::run_cleanup_loop(
         cleanup_ops,
         cancel.clone(),
