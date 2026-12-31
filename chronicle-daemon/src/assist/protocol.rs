@@ -306,6 +306,8 @@ mod read_tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
     use super::*;
+    use chronicle_ipc::assist::MIN_MAX_TOKENS;
+
     use crate::assist::layer::{LastReader, REPLY_TOKENS, Source};
     use crate::assist::stub::*;
     use crate::assist::testing::{self, ALL, HOUR_MS, NOON_MS, TestToken};
@@ -541,6 +543,44 @@ mod read_tests {
             assert_eq!(value["code"], "bad_request", "{line}");
         }
         assert!(h.log(id).await.is_empty(), "a refused read logs nothing");
+    }
+
+    #[tokio::test]
+    async fn a_bad_max_tokens_on_the_wire_gets_bad_request_and_logs_nothing() {
+        let setup = Setup::new().await;
+        let id = setup.add(ALL).await;
+        let h = setup.load().await;
+        let protocol = protocol_for(&h);
+        let from = NOON_MS - HOUR_MS;
+        let search = |max_tokens: &str| {
+            format!(
+                r#"{{"type":"search","query":"kettle","from_ms":{from},"to_ms":{NOON_MS},"max_tokens":{max_tokens}}}"#
+            )
+        };
+        let text = |max_tokens: &str| {
+            format!(
+                r#"{{"type":"read_text","from_ms":{from},"to_ms":{NOON_MS},"at_ms":{from},"max_tokens":{max_tokens}}}"#
+            )
+        };
+        let floor = MIN_MAX_TOKENS.to_string();
+        let under = (MIN_MAX_TOKENS - 1).to_string();
+        for line in [search(&floor), text(&floor)] {
+            let value = reply_value(&protocol, id, &line).await;
+            assert_eq!(value["type"], "read", "{line}");
+        }
+        let entries = h.log(id).await.len();
+        assert_eq!(entries, 2, "each good read logs");
+        for max_tokens in ["-1", r#""5000""#, &under] {
+            for line in [search(max_tokens), text(max_tokens)] {
+                let value = reply_value(&protocol, id, &line).await;
+                assert_eq!(value["code"], "bad_request", "{line}");
+            }
+        }
+        assert_eq!(
+            h.log(id).await.len(),
+            entries,
+            "a refused read logs nothing"
+        );
     }
 
     #[tokio::test]
