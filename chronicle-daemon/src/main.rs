@@ -133,7 +133,10 @@ async fn sweep_then_refresh_status(
 ) {
     let started = std::time::Instant::now();
     match storage
-        .sweep_orphans(cancellation_stop_signal(&cancel))
+        .sweep_orphans(
+            cancellation_stop_signal(&cancel),
+            crate::clock_reading::read(),
+        )
         .await
     {
         Ok(stats) if cancel.is_cancelled() => log::info!(

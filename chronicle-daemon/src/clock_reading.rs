@@ -2,7 +2,7 @@
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "at most one line per cleanup run or hourly checkpoint refresh"
+    reason = "at most one line per cleanup run, hourly checkpoint refresh or startup sweep"
 )]
 
 use chronicle_storage::ClockReading;

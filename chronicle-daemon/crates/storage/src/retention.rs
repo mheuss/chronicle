@@ -144,7 +144,25 @@ fn newest_stamp(conn: &Connection) -> Result<Option<i64>> {
 
 /// The trusted present for `reading`, without saving anything.
 pub(crate) fn assess_clock(conn: &Connection, reading: &ClockReading) -> Result<Assessment> {
-    let prev = read_clock_state(conn)?;
+    assess_from(conn, read_clock_state(conn)?, reading)
+}
+
+/// As [`assess_clock`], for a path that saves nothing. A corrupt row counts as
+/// no state with no log line, since the next cleanup run with a retention period
+/// resets it and logs that.
+pub(crate) fn assess_read_only(conn: &Connection, reading: &ClockReading) -> Result<Assessment> {
+    let prev = match stored_clock_state(conn)? {
+        Stored::Valid(state) => Some(state),
+        Stored::Missing | Stored::Corrupt => None,
+    };
+    assess_from(conn, prev, reading)
+}
+
+fn assess_from(
+    conn: &Connection,
+    prev: Option<ClockState>,
+    reading: &ClockReading,
+) -> Result<Assessment> {
     let newest = if prev.is_none() {
         newest_stamp(conn)?
     } else {
@@ -636,6 +654,7 @@ pub(crate) fn sweep_orphans(
     conn: &Connection,
     media_mgr: &MediaManager,
     stop: &StopSignal,
+    trusted_ms: i64,
 ) -> Result<u64> {
     if stop() {
         return Ok(0);
@@ -659,7 +678,7 @@ pub(crate) fn sweep_orphans(
     }
 
     // Only files that would be deleted count toward the limit.
-    let mut orphans = Vec::new();
+    let mut orphans: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
     for file in files {
         if stop() {
             return Ok(0);
@@ -679,22 +698,28 @@ pub(crate) fn sweep_orphans(
         {
             continue;
         }
-        orphans.push(file);
+        let modified = meta.modified().map_err(|e| cannot_read(&file, &e))?;
+        orphans.push((file, modified));
     }
     if orphans.len() > MAX_ORPHANS {
         log::error!(
             "orphan sweep: {} media files have no database row. That is too many to be leftovers \
              from a crash, so none were deleted. The first is {}",
             orphans.len(),
-            orphans[0].display()
+            orphans[0].0.display()
         );
         return Ok(0);
     }
 
     let mut bytes_freed: u64 = 0;
-    for path in &orphans {
+    for (path, modified) in &orphans {
         if stop() {
             break;
+        }
+        // The cap above counts by the wall-clock rule, so this filter can only
+        // keep files, never let a refused sweep delete (ADR-032).
+        if !before_trusted(*modified, trusted_ms) {
+            continue;
         }
         match media_mgr.delete_orphan(path) {
             Ok(freed) => bytes_freed += freed.unwrap_or(0),
@@ -786,6 +811,15 @@ fn modified_since(
     cutoff: std::time::SystemTime,
 ) -> std::io::Result<bool> {
     Ok(meta.modified()? >= cutoff)
+}
+
+/// True when `modified` is before `trusted_ms`. A trusted time past what a
+/// `SystemTime` can hold lets every file through.
+fn before_trusted(modified: std::time::SystemTime, trusted_ms: i64) -> bool {
+    let since_epoch = std::time::Duration::from_millis(trusted_ms.max(0) as u64);
+    std::time::UNIX_EPOCH
+        .checked_add(since_epoch)
+        .is_none_or(|trusted| modified < trusted)
 }
 
 #[cfg(test)]
@@ -912,7 +946,7 @@ mod tests {
         SWEEP_QUERY_COUNT.store(0, AtomicOrdering::Relaxed);
         conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_stmt))
             .unwrap();
-        let swept = sweep_orphans(&conn, &media_mgr, &never());
+        let swept = sweep_orphans(&conn, &media_mgr, &never(), i64::MAX);
         conn.trace_v2(
             TraceEventCodes::SQLITE_TRACE_STMT,
             None::<fn(TraceEvent<'_>)>,
@@ -1138,7 +1172,7 @@ mod tests {
         assert!(orphan_file.exists());
 
         let media_mgr = crate::media::MediaManager::new(dir.path().to_path_buf()).unwrap();
-        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
         assert!(bytes_freed > 0);
         assert!(!orphan_file.exists());
     }
@@ -1236,7 +1270,7 @@ mod tests {
         track_screenshot(&conn, &cross_table);
 
         let media_mgr = crate::media::MediaManager::new(root.clone()).unwrap();
-        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
 
         for path in &tracked_shots {
             assert!(
@@ -1317,7 +1351,7 @@ mod tests {
         std::fs::write(folder.join(".DS_Store"), b"kept").unwrap();
         add_orphans(&folder, 1);
 
-        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
         assert_eq!(file_count(&folder), 7, "only the orphan goes");
         assert!(!folder.join("orphan0_1.heif").exists());
     }
@@ -1338,7 +1372,10 @@ mod tests {
             let (conn, _dir, media_mgr, folder) = store_with_rows(0);
             std::fs::write(folder.join("1_K.heif"), b"kept").unwrap();
             add_row(&conn, row);
-            assert!(sweep_orphans(&conn, &media_mgr, &never()).is_err(), "{row}");
+            assert!(
+                sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).is_err(),
+                "{row}"
+            );
             assert_eq!(file_count(&folder), 1, "{row}");
         }
     }
@@ -1352,7 +1389,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("audio")).unwrap();
         std::fs::write(dir.path().join("audio/1_mic.opus"), b"x").unwrap();
 
-        assert!(sweep_orphans(&conn, &media_mgr, &never()).is_err());
+        assert!(sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).is_err());
         assert_eq!(file_count(&folder), 2);
         assert!(dir.path().join("audio/1_mic.opus").exists());
     }
@@ -1368,7 +1405,7 @@ mod tests {
             add_orphans(&folder, 1);
             conn.execute(insert, []).unwrap();
 
-            assert!(sweep_orphans(&conn, &media_mgr, &never()).is_err());
+            assert!(sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).is_err());
             assert_eq!(file_count(&folder), 4, "{insert}");
         }
     }
@@ -1382,7 +1419,7 @@ mod tests {
         ] {
             let (conn, _dir, media_mgr, folder) = store_with_rows(rows);
             add_orphans(&folder, orphans);
-            sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+            sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
             let left = if deletes { rows } else { rows + orphans };
             assert_eq!(file_count(&folder), left, "{orphans} orphans, {rows} rows");
         }
@@ -1404,7 +1441,7 @@ mod tests {
             file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
                 .unwrap();
         }
-        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
         assert_eq!(file_count(today), MAX_ORPHANS);
         assert_eq!(file_count(&new), MAX_ORPHANS);
         assert_eq!(file_count(&folder), 0);
@@ -1420,7 +1457,7 @@ mod tests {
         std::fs::create_dir(&locked).unwrap();
         add_orphans(&locked, MAX_ORPHANS);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let swept = sweep_orphans(&conn, &media_mgr, &never());
+        let swept = sweep_orphans(&conn, &media_mgr, &never(), i64::MAX);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(swept.is_err());
         assert_eq!(file_count(&folder), 1);
@@ -1448,7 +1485,7 @@ mod tests {
         add_row(&conn, &format!("/.vol/{dev}/{ino}"));
         add_orphans(&folder, 1);
 
-        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
         assert!(linked.exists() && hard.exists() && inode.exists() && same_name.exists());
         assert_eq!(file_count(&folder), 4, "only the orphan goes");
     }
@@ -1459,7 +1496,7 @@ mod tests {
         add_orphans(&folder, MAX_ORPHANS);
         std::fs::create_dir(dir.path().join("audio")).unwrap();
         std::fs::write(dir.path().join("audio/1_mic.opus"), b"x").unwrap();
-        sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
         assert_eq!(file_count(&folder), MAX_ORPHANS);
     }
 
@@ -1483,7 +1520,7 @@ mod tests {
             let stop: StopSignal =
                 Arc::new(move || asked.fetch_add(1, AtomicOrdering::Relaxed) == at);
 
-            sweep_orphans(&conn, &media_mgr, &stop).unwrap();
+            sweep_orphans(&conn, &media_mgr, &stop, i64::MAX).unwrap();
             let deleted = at.saturating_sub(checks_before_deletes);
             assert_eq!(file_count(&folder), 5 - deleted, "stopped at check {at}");
         }
@@ -1546,7 +1583,7 @@ mod tests {
             Some(create_file_on_stmt),
         )
         .unwrap();
-        let swept = sweep_orphans(&conn, &media_mgr, &never());
+        let swept = sweep_orphans(&conn, &media_mgr, &never(), i64::MAX);
         conn.trace_v2(
             TraceEventCodes::SQLITE_TRACE_STMT,
             None::<fn(TraceEvent<'_>)>,
@@ -1626,7 +1663,7 @@ mod tests {
             .unwrap();
 
         let media_mgr = crate::media::MediaManager::new(dir.path().to_path_buf()).unwrap();
-        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never()).unwrap();
+        let bytes_freed = sweep_orphans(&conn, &media_mgr, &never(), i64::MAX).unwrap();
 
         assert!(
             in_flight.exists(),
@@ -3318,5 +3355,66 @@ mod tests {
             |r| r.get(0),
         )
         .ok()
+    }
+
+    /// `n` orphan screenshot files with no rows, modified at `mtime`.
+    fn orphans_at(dir: &Path, n: usize, mtime: std::time::SystemTime) -> Vec<PathBuf> {
+        let shots = dir.join("screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        (0..n)
+            .map(|i| {
+                let path = shots.join(format!("orphan-{i}-{}.heif", mtime_ms(mtime)));
+                std::fs::write(&path, b"x").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(mtime)
+                    .unwrap();
+                path
+            })
+            .collect()
+    }
+
+    fn mtime_ms(t: std::time::SystemTime) -> u128 {
+        t.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+    }
+
+    fn ms_ago(ms: u64) -> std::time::SystemTime {
+        std::time::SystemTime::now() - std::time::Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn sweep_skips_files_newer_than_trusted_now() {
+        let conn = setup_db();
+        let dir = tempfile::tempdir().unwrap();
+        let old = orphans_at(dir.path(), 1, ms_ago(10 * DAY_MS as u64));
+        let recent = orphans_at(dir.path(), 1, ms_ago(DAY_MS as u64));
+        let media_mgr = crate::media::MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let trusted = now_millis() - 5 * DAY_MS;
+
+        sweep_orphans(&conn, &media_mgr, &never(), trusted).unwrap();
+
+        assert!(!old[0].exists());
+        assert!(recent[0].exists(), "newer than the trusted present");
+    }
+
+    #[test]
+    fn twenty_one_wall_clock_orphans_still_refuse_when_one_is_newer_than_trusted_now() {
+        let conn = setup_db();
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = orphans_at(dir.path(), 20, ms_ago(10 * DAY_MS as u64));
+        files.extend(orphans_at(dir.path(), 1, ms_ago(DAY_MS as u64)));
+        let media_mgr = crate::media::MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let trusted = now_millis() - 5 * DAY_MS;
+
+        assert_eq!(
+            sweep_orphans(&conn, &media_mgr, &never(), trusted).unwrap(),
+            0
+        );
+        assert!(
+            files.iter().all(|f| f.exists()),
+            "21 by the wall-clock rule refuses all"
+        );
     }
 }

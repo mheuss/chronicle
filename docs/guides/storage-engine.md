@@ -606,6 +606,10 @@ A file is deleted only if all of these hold:
   hidden file with another name first.
 - **It was last written before the sweep began.** This is a second guard. The
   folder rule doesn't need it.
+- **It was last written before the trusted present (ADR-032).** The sweep
+  reads the saved clock state and assesses the clock the way a cleanup run
+  does, but saves nothing. During a hold, a file newer than the trusted time is
+  kept.
 
 In any other folder, the file is from an earlier process. That process has
 ended, because each daemon locks `chronicle.lock` before it opens storage. So no
@@ -619,6 +623,9 @@ files, or rows that are wrong, such as after a restored database. The sweep can'
 tell which, so someone has to look and remove the files by hand. The limit is a
 fixed number. A share of the store would let new captures dilute the count, and
 the old files would go at a later start.
+The count uses every file that passes the other rules, before the trusted-time
+check. So a hold can only keep files. It can't turn a refused sweep into one
+that deletes.
 
 A cleanup can run at the same time. It only removes files and rows, and no row is
 ever added for an old file. So an old file with no row never gets one.

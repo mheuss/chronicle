@@ -994,13 +994,21 @@ impl Storage {
     /// every file in a folder this process has captured into.
     ///
     /// Safe beside capture and cleanup. Ends early once `stop` returns true.
-    pub async fn sweep_orphans(&self, stop: StopSignal) -> Result<CleanupStats> {
+    /// Deletes only files modified before the present that `reading` lets
+    /// cleanup trust.
+    pub async fn sweep_orphans(
+        &self,
+        stop: StopSignal,
+        reading: ClockReading,
+    ) -> Result<CleanupStats> {
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
         let media_total = Arc::clone(&self.media_total);
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            let bytes_freed = retention::sweep_orphans(&conn, &media_mgr, &stop)?;
+            // Read-only: the sweep saves no clock state.
+            let trusted_ms = retention::assess_read_only(&conn, &reading)?.trusted_ms;
+            let bytes_freed = retention::sweep_orphans(&conn, &media_mgr, &stop, trusted_ms)?;
             if bytes_freed > 0 {
                 media_total.mark_stale();
             }
@@ -2583,10 +2591,17 @@ mod tests {
         std::fs::create_dir_all(&orphan_dir).unwrap();
         let orphan_file = orphan_dir.join("999_orphan.heif");
         std::fs::write(&orphan_file, b"orphan data").unwrap();
+        backdate(&orphan_file);
         assert!(orphan_file.exists());
 
         // Run sweep (what startup would do)
-        let stats = storage.sweep_orphans(never()).await.unwrap();
+        let stats = storage
+            .sweep_orphans(
+                never(),
+                crate::test_support::trusted_reading(&storage).await,
+            )
+            .await
+            .unwrap();
         assert!(stats.bytes_freed > 0, "should have freed orphan bytes");
         assert!(!orphan_file.exists(), "orphan file should be deleted");
         for tracked_path in &tracked_paths {
@@ -2618,10 +2633,27 @@ mod tests {
             file.set_modified(std::time::UNIX_EPOCH).unwrap();
         }
 
-        storage.sweep_orphans(never()).await.unwrap();
+        storage
+            .sweep_orphans(
+                never(),
+                crate::test_support::trusted_reading(&storage).await,
+            )
+            .await
+            .unwrap();
         for path in [&picture, &sound, &hidden] {
             assert!(path.exists(), "{}", path.display());
         }
+    }
+
+    /// Sets a file's modification time an hour back, as an orphan left by an
+    /// earlier run would be. The sweep keeps files newer than the trusted present.
+    fn backdate(path: &std::path::Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
     }
 
     #[tokio::test]
@@ -2631,9 +2663,16 @@ mod tests {
         let folder = dir.path().join("audio/2020/01/01");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("1_mic.opus"), [0u8; 50]).unwrap();
+        backdate(&folder.join("1_mic.opus"));
         assert_eq!(media_bytes(&storage).await, 50);
 
-        storage.sweep_orphans(never()).await.unwrap();
+        storage
+            .sweep_orphans(
+                never(),
+                crate::test_support::trusted_reading(&storage).await,
+            )
+            .await
+            .unwrap();
         storage.refresh_media_total().await;
         assert_eq!(media_bytes(&storage).await, 0);
     }
@@ -3282,6 +3321,71 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert_eq!(state_row(&storage).as_deref(), Some("not json"));
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_start_sweeps_exactly_what_it_does_today() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        shot_at(&storage, now - 1_000);
+        let shots = storage.base_dir().join("screenshots");
+        let orphan = shots.join("orphan.heif");
+        std::fs::write(&orphan, b"x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&orphan)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+
+        let stats = storage
+            .sweep_orphans(Arc::new(|| false), at(now, 1_000, "a"))
+            .await
+            .unwrap();
+
+        assert!(stats.bytes_freed > 0);
+        assert!(!orphan.exists());
+        assert_eq!(state_row(&storage), None, "the sweep saves no clock state");
+    }
+
+    #[tokio::test]
+    async fn the_storage_sweep_keeps_an_orphan_newer_than_a_held_present() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        jumped_from(&storage, now - 10 * DAY_MS);
+        let shots = storage.base_dir().join("screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let orphan = shots.join("held.heif");
+        std::fs::write(&orphan, b"x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&orphan)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400))
+            .unwrap();
+
+        storage
+            .sweep_orphans(Arc::new(|| false), at(now, 50, "b"))
+            .await
+            .unwrap();
+
+        assert!(orphan.exists(), "newer than the held present");
+    }
+
+    #[tokio::test]
+    async fn the_sweep_leaves_a_corrupt_row_for_the_cleanup_run() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        seed_config(&storage, STATE_KEY, "not json");
+
+        storage
+            .sweep_orphans(Arc::new(|| false), at(wall_now(), 1_000, "a"))
+            .await
+            .unwrap();
+
         assert_eq!(state_row(&storage).as_deref(), Some("not json"));
     }
 }
