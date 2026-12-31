@@ -95,10 +95,12 @@ If the folder was moved, first move the old images back into the current
 pending again. Run this on `chronicle.db`:
 
     UPDATE screenshots SET ocr_attempts = 0
-    WHERE ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts >= 3;
+    WHERE ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts >= 3
+      AND media_offset_ms IS NULL;
 
 The query can't tell a missing file from three failures. The next pass gives up
-the rows whose files are still missing.
+the rows whose files are still missing. It leaves video rows alone. A given-up
+video row has lost its temporary still, so OCR would read the video file.
 
 ## Module structure
 
