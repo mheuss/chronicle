@@ -876,10 +876,12 @@ impl ExclusionState {
             Verdict::Drop { kind, bundle_id } => {
                 let change = match inner.hold.as_mut() {
                     None => {
+                        // The frame's own time, so Status and the timeline's
+                        // break agree on when the hold began.
                         inner.hold = Some(Hold {
                             kind: *kind,
                             bundle_id: bundle_id.clone(),
-                            since_ms: unix_ms(),
+                            since_ms: at.wall_ms,
                         });
                         inner.log_hold(true, *kind, 0);
                         HoldChange::Started
@@ -3269,7 +3271,16 @@ mod tests {
 
     #[test]
     fn a_retired_stream_frame_with_an_empty_list_ends_no_span() {
-        let (state, _sys, mut rx) = held();
+        // No checker, so no recheck relabels or clears the hold mid-test.
+        let sys = Arc::new(apps_sys());
+        *sys.owners.lock().unwrap() = vec![10];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(
+            ExclusionState::new(sys)
+                .with_hold_events(tx)
+                .with_spawn(Box::new(|_| Ok(()))),
+        );
+        state.set_excluded(["com.foo".to_string()]);
         let a = stream_on(&state, 1, 3);
         state.check_frame(a, 1, None);
         got(&mut rx);
@@ -3688,5 +3699,17 @@ mod tests {
         let reads = sys.reads.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(sys.reads.load(Ordering::SeqCst), reads);
+    }
+
+    #[test]
+    fn a_hold_starts_at_its_frame_time() {
+        let (state, _sys, _rx) = held_with(Duration::from_secs(60));
+        let a = stream_on(&state, 1, 3);
+        let at = FrameTime {
+            wall_ms: 1_357,
+            uptime: Instant::now(),
+        };
+        state.check_frame_at(a, 1, None, at);
+        assert_eq!(state.hold().unwrap().since_ms, 1_357);
     }
 }
