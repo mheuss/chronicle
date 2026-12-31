@@ -478,7 +478,10 @@ impl<'a> CaptureEngine<'a> {
             displays: &shareable.displays,
             apps: &apps,
         };
-        let settled = run_refresh(&self.exclusion, &targets.set, &updater, FILTER_UPDATE_WAIT);
+        let settled = refresh_settled(
+            run_refresh(&self.exclusion, &targets.set, &updater, FILTER_UPDATE_WAIT),
+            &targets,
+        );
         if settled {
             if self.excluded_pids.as_ref() != Some(&pids) {
                 log::info!(
@@ -486,10 +489,8 @@ impl<'a> CaptureEngine<'a> {
                     !shareable.ui_apps.is_empty()
                 );
             }
-            self.ui_exclusion_known.store(
-                !pids.is_empty() && !targets.ui_unresolved,
-                Ordering::Release,
-            );
+            self.ui_exclusion_known
+                .store(!pids.is_empty(), Ordering::Release);
             self.excluded_pids = Some(pids);
         } else {
             self.ui_exclusion_known.store(false, Ordering::Release);
@@ -645,6 +646,12 @@ pub(crate) fn run_refresh(
         state.time_out(stream, generation);
     }
     state.settled()
+}
+
+/// A ChronicleUI process whose identity read failed is missing from the set,
+/// so no update covers it. The refresh stays unsettled and runs again.
+fn refresh_settled(book_settled: bool, targets: &crate::exclusion::Targets) -> bool {
+    book_settled && !targets.ui_unresolved
 }
 
 /// Sends a stream's filter update to SCK, built from one refresh's lookup when
@@ -2153,6 +2160,15 @@ mod tests {
             fake.calls.lock().unwrap().clone(),
             vec![(ids[0], set(&[21]))]
         );
+    }
+
+    #[test]
+    fn an_unresolved_ui_process_keeps_the_refresh_unsettled() {
+        let mut targets = crate::exclusion::Targets::default();
+        assert!(refresh_settled(true, &targets));
+        targets.ui_unresolved = true;
+        assert!(!refresh_settled(true, &targets));
+        assert!(!refresh_settled(false, &targets));
     }
 
     #[test]

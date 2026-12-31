@@ -242,12 +242,15 @@ impl CoverageBook {
 
     /// An update SCK reported as failed. SCStream.h doesn't say whether the old
     /// filter stays in place after a failure, so all coverage is revoked.
-    pub(crate) fn fail(&mut self, s: StreamId, generation: u64) {
-        if let Some(r) = self.current(s, generation) {
-            r.covered.clear();
-            r.pending = None;
-            r.applied = None;
-        }
+    /// Returns whether the update was the stream's current one.
+    pub(crate) fn fail(&mut self, s: StreamId, generation: u64) -> bool {
+        let Some(r) = self.current(s, generation) else {
+            return false;
+        };
+        r.covered.clear();
+        r.pending = None;
+        r.applied = None;
+        true
     }
 
     /// An update with no completion in time. It stays pending.
@@ -949,9 +952,10 @@ impl ExclusionState {
         match (error, at) {
             (None, Some(at)) => inner.book.complete(s, generation, at),
             (error, _) => {
-                inner.book.fail(s, generation);
-                inner.last_update_error =
-                    Some(error.unwrap_or_else(|| "no clock read at completion".into()));
+                if inner.book.fail(s, generation) {
+                    inner.last_update_error =
+                        Some(error.unwrap_or_else(|| "no clock read at completion".into()));
+                }
             }
         }
     }
@@ -1233,7 +1237,7 @@ impl ExclusionState {
         {
             return;
         }
-        match judge_owners(HostNs::MAX, owners, &inner.excluded, &inner.book).0 {
+        match judge_owners(snapshot.read_at, owners, &inner.excluded, &inner.book).0 {
             Verdict::Safe => {
                 self.clear_hold(&mut inner);
             }
@@ -1255,7 +1259,8 @@ impl ExclusionState {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Replace the list. A hold for an app no longer on it clears.
+    /// Replace the list. A hold for an app no longer on it clears, and so does
+    /// any hold once the list is empty.
     pub fn set_excluded(&self, ids: impl IntoIterator<Item = String>) {
         let mut inner = self.lock();
         inner.excluded = ids.into_iter().collect();
@@ -1264,7 +1269,7 @@ impl ExclusionState {
             .as_ref()
             .and_then(|h| h.bundle_id.as_ref())
             .is_some_and(|b| !inner.excluded.contains(b));
-        if removed {
+        if removed || inner.excluded.is_empty() {
             self.clear_hold(&mut inner);
         }
     }
@@ -2375,17 +2380,17 @@ mod tests {
         assert_eq!(sys.reads.load(Ordering::SeqCst), 1);
     }
 
+    /// Room for a loaded test runner, still far short of the slow reads.
+    const SLACK: Duration = Duration::from_secs(1);
+
     #[test]
     fn a_slow_read_past_the_budget_gives_no_snapshot() {
-        let (state, _sys) = checking(200);
+        let (state, _sys) = checking(2_000);
         let began = Instant::now();
         assert!(state.snapshot_after(host_now().unwrap()).is_none());
         let waited = began.elapsed();
         assert!(waited >= CHECK_BUDGET, "{waited:?}");
-        assert!(
-            waited < CHECK_BUDGET + Duration::from_millis(100),
-            "{waited:?}"
-        );
+        assert!(waited < CHECK_BUDGET + SLACK, "{waited:?}");
     }
 
     #[test]
@@ -2394,7 +2399,7 @@ mod tests {
         for _ in 0..3 {
             let began = Instant::now();
             assert!(state.snapshot_after(host_now().unwrap()).is_none());
-            assert!(began.elapsed() < CHECK_BUDGET + Duration::from_millis(100));
+            assert!(began.elapsed() < CHECK_BUDGET + SLACK);
         }
     }
 
@@ -2425,7 +2430,7 @@ mod tests {
         });
         state.snapshot_after(host_now().unwrap()).unwrap();
         state.set_holding(true);
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(600));
         let while_holding = sys.reads.load(Ordering::SeqCst);
         assert!(while_holding >= 3, "{while_holding}");
         state.set_holding(false);
@@ -2672,7 +2677,7 @@ mod tests {
         sys.bundle_delay_ms.store(5_000, Ordering::SeqCst);
         let began = Instant::now();
         assert_eq!(state.check_frame(s, 1, host_now()), check_slow());
-        assert!(began.elapsed() < CHECK_BUDGET + Duration::from_millis(100));
+        assert!(began.elapsed() < CHECK_BUDGET + SLACK);
     }
 
     #[test]
@@ -3025,6 +3030,58 @@ mod tests {
     }
 
     #[test]
+    fn emptying_the_list_clears_a_hold_naming_no_app() {
+        let (state, sys, _rx) = held_with(Duration::from_secs(60));
+        sys.starts.lock().unwrap().insert(30, [5].into());
+        *sys.owners.lock().unwrap() = vec![30];
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        assert_eq!(kind(&state), Some(HoldKind::LookupFailed));
+        state.set_excluded(Vec::new());
+        assert_eq!(state.hold(), None);
+    }
+
+    #[test]
+    fn the_recheck_counts_coverage_only_after_settle() {
+        let (state, _sys, _rx) = held_with(Duration::from_secs(60));
+        let a = stream_on(&state, 1, 3);
+        state.check_frame(a, 1, host_now());
+        assert_eq!(kind(&state), Some(HoldKind::Launching));
+        let (stream, generation, _) =
+            state.plan_refresh(&BTreeSet::from([ident(10)]), Instant::now())[0].clone();
+        let done = 1_000_000_000;
+        state.finish_update(stream, generation, None, Some(done));
+        let owners = || {
+            Some(vec![(
+                Some(ident(10)),
+                BundleOf::App(vec!["com.foo".into()]),
+            )])
+        };
+        state.recheck(&Snapshot {
+            read_at: done + SETTLE - 1,
+            owners: owners(),
+        });
+        assert_eq!(kind(&state), Some(HoldKind::Launching));
+        state.recheck(&Snapshot {
+            read_at: done + SETTLE,
+            owners: owners(),
+        });
+        assert_eq!(state.hold(), None);
+    }
+
+    #[test]
+    fn a_stale_update_failure_records_no_error() {
+        let (state, _sys, _rx) = held_with(Duration::from_secs(60));
+        let _a = stream_on(&state, 1, 3);
+        let (stream, generation, _) =
+            state.plan_refresh(&BTreeSet::from([ident(10)]), Instant::now())[0].clone();
+        state.finish_update(stream, generation + 1, Some("late".into()), host_now());
+        assert_eq!(state.take_update_error(), None);
+        state.finish_update(stream, generation, Some("now".into()), host_now());
+        assert_eq!(state.take_update_error().as_deref(), Some("now"));
+    }
+
+    #[test]
     fn removing_the_app_clears_its_hold() {
         let (state, _sys, _rx) = held();
         let a = stream_on(&state, 1, 3);
@@ -3331,7 +3388,7 @@ mod tests {
         state.set_excluded(Vec::new());
         assert_eq!(state.check_frame(a, 1, host_now()), Verdict::Safe);
         assert!(got(&mut rx).is_empty());
-        assert_eq!(kind(&state), Some(HoldKind::CheckSlow));
+        assert_eq!(state.hold(), None, "emptying the list cleared it");
     }
 
     #[test]

@@ -153,14 +153,12 @@ impl SpanRecorder {
             }
             return;
         }
-        if self.clock_stepped(now) {
-            log::info!("the wall clock jumped; starting new capture spans");
-            self.split_at_last_check(now, EndReason::ClockChanged, counts);
-            self.send(self.live.iter().map(|l| l.update(l.end, None)).collect());
+        let counts: Vec<(u32, u64)> = counts.collect();
+        if self.split_if_stepped(now, counts.iter().copied()) {
             return;
         }
         self.checked = Some(now);
-        self.note_counts(now, counts);
+        self.note_counts(now, counts.into_iter());
         if self
             .extended
             .is_some_and(|t| now.uptime.saturating_duration_since(t) < EXTEND_AFTER)
@@ -228,9 +226,27 @@ impl SpanRecorder {
         })
     }
 
+    /// After a wall clock jump, closes every live span with `ClockChanged` and
+    /// opens the next, as `observe` does. Returns whether it did.
+    fn split_if_stepped(&mut self, now: Moment, counts: impl Iterator<Item = (u32, u64)>) -> bool {
+        if !self.clock_stepped(now) {
+            return false;
+        }
+        log::info!("the wall clock jumped; starting new capture spans");
+        self.split_at_last_check(now, EndReason::ClockChanged, counts);
+        self.send(self.live.iter().map(|l| l.update(l.end, None)).collect());
+        true
+    }
+
     /// An exclusion hold started on `display_id`: its span ends at `at`. A
-    /// display with no open span is ignored, as after a failed start.
-    pub fn held(&mut self, display_id: u32, at: Moment) {
+    /// display with no open span is ignored, as after a failed start. A clock
+    /// jump since the last check splits the spans first, so the held one ends
+    /// on the new clock.
+    pub fn held(&mut self, display_id: u32, at: Moment, counts: impl Iterator<Item = (u32, u64)>) {
+        if !self.live.iter().any(|l| l.display_id == display_id) {
+            return;
+        }
+        self.split_if_stepped(at, counts);
         let Some(i) = self.live.iter().position(|l| l.display_id == display_id) else {
             return;
         };
@@ -433,7 +449,8 @@ mod tests {
         }
 
         fn hold(&mut self, display: u32) {
-            self.recorder.held(display, self.now);
+            self.recorder
+                .held(display, self.now, self.counts.clone().into_iter());
         }
 
         fn release(&mut self, display: u32) {
@@ -522,6 +539,23 @@ mod tests {
         rig.take();
         rig.hold(1);
         assert_eq!(rig.take(), [(1, 1, 0, 6, EXCLUDED)]);
+    }
+
+    #[test]
+    fn a_hold_after_a_clock_jump_splits_the_span_first() {
+        let mut rig = Rig::started(&[1]);
+        rig.tick(&[1]);
+        rig.take();
+        rig.now.wall_ms += 3_600_000;
+        rig.pass(1);
+        rig.hold(1);
+        let sent = rig.take();
+        assert_eq!(sent[0], (1, 1, 0, 5, Some(EndReason::ClockChanged)));
+        assert_eq!(sent.last().unwrap().4, EXCLUDED);
+        assert!(
+            sent.last().unwrap().3 >= 3_600,
+            "the hold ends on the new clock"
+        );
     }
 
     #[test]

@@ -509,7 +509,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
                 uptime: event.uptime,
             };
             if event.started {
-                self.spans.held(event.display_id, at);
+                self.spans
+                    .held(event.display_id, at, counts.iter().map(|(&d, &c)| (d, c)));
             } else {
                 let count = counts.get(&event.display_id).copied().unwrap_or(0);
                 self.spans
