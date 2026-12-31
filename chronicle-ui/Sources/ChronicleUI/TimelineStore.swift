@@ -50,22 +50,23 @@ final class TimelineStore {
 
     /// Loads the block that holds `ms`, unless it is held already. With `opening`
     /// it always asks, so the daemon gets to leave the player out of captures.
+    /// It asks even for a day after `latestMs`, since a result can come from there.
     func load(around ms: Int64, opening: Bool) async throws {
         let n = Self.block(ms)
         center = n
-        if opening { return try await fetch(n, opening: true) }
-        try await hold(n)
+        if opening { return try await fetch(n, opening: true, asked: true) }
+        try await hold(n, asked: true)
     }
 
     /// Loads what `isNearbyLoaded` needs. The blocks to keep stay the same.
     func loadNearby(around ms: Int64) async throws {
-        for n in Self.nearbyBlocks(ms) { try await hold(n) }
+        for n in Self.nearbyBlocks(ms) { try await hold(n, asked: false) }
     }
 
-    private func hold(_ n: Int64) async throws {
+    private func hold(_ n: Int64, asked: Bool) async throws {
         if blocks[n] != nil { return }
         if let task = loading[n] { return try await task.value }
-        let task = Task { try await fetch(n, opening: false) }
+        let task = Task { try await fetch(n, opening: false, asked: asked) }
         loading[n] = task
         defer { loading[n] = nil }
         try await task.value
@@ -89,11 +90,11 @@ final class TimelineStore {
         }
     }
 
-    private func fetch(_ n: Int64, opening: Bool) async throws {
+    private func fetch(_ n: Int64, opening: Bool, asked: Bool = false) async throws {
         let end = Self.start(n + 1)
         var from = Self.start(n)
-        // Nothing is recorded in a day that has not started.
-        guard from < nowMs else { return }
+        // Nothing is recorded in a day that has not started, unless the clock was set back.
+        guard asked || from < latestMs else { return }
         lastRequest += 1
         let request = lastRequest
         var whole: ScreenTimeline?
@@ -195,8 +196,12 @@ final class TimelineStore {
     }
 
     func isNearbyLoaded(around ms: Int64) -> Bool {
-        Self.nearbyBlocks(ms).allSatisfy { timeline($0) != nil || Self.start($0) >= nowMs }
+        Self.nearbyBlocks(ms).allSatisfy { timeline($0) != nil || Self.start($0) >= latestMs }
     }
+
+    /// The present, or the end of everything recorded if a held reply puts it later.
+    /// A clock set back after recording leaves recorded time ahead of the present.
+    var latestMs: Int64 { blocks.values.compactMap(\.timeline.newestMs).reduce(nowMs, max) }
 
     /// The newest picture of each display that has one, from the reply around `ms`.
     func newestPictures(around ms: Int64) -> [String: Int64] {

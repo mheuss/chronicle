@@ -20,6 +20,9 @@ final class LookbackWorld {
     var sounds: [ClockRange] = []
     /// The newest picture's time by display.
     var newestPictures: [String: Int64] = [:]
+    /// The clock was set back after recording. Then the recording past `nowMs` is
+    /// stored, and the daemon answers up to its end.
+    var clockSetBack = false
 
     let source = FakeLookbackSource()
     let memory = LookbackMemory()
@@ -65,8 +68,11 @@ final class LookbackWorld {
         parked.removeValue(forKey: path)?.forEach { $0.resume() }
     }
 
+    /// Where the daemon's answers stop: the present, or the end of what is stored if that is later.
+    private var presentMs: Int64 { clockSetBack ? max(nowMs, runs.last?.toMs ?? nowMs) : nowMs }
+
     func timeline(_ ask: FakeLookbackSource.TimelineAsk) -> ScreenTimeline {
-        let end = min(ask.to, nowMs)
+        let end = min(ask.to, presentMs)
         func inside(_ ranges: [ClockRange]) -> [ClockRange] {
             ranges.filter { $0.fromMs < end && ask.from < $0.toMs }
                 .map { ClockRange(fromMs: max($0.fromMs, ask.from), toMs: min($0.toMs, end)) }
@@ -102,7 +108,7 @@ final class LookbackWorld {
         frames.removeAll { frame in
             frame.shownToMs <= ask.from || ask.to <= frame.shownFromMs || unsaved.contains { $0.holds(frame.shownFromMs) }
         }
-        return FramePage(frames: frames, completeToMs: min(ask.to, nowMs), more: false)
+        return FramePage(frames: frames, completeToMs: min(ask.to, presentMs), more: false)
     }
 
     func playback(_ from: Int64) -> PlaybackRangeReply {
@@ -2443,5 +2449,56 @@ struct LookbackPanesTests {
         #expect(ids == [nil])
         await w.openScreen()
         #expect(ids == ["1"])
+    }
+}
+
+/// The Mac's clock ran ahead while it recorded, and was then set back.
+@Suite("Look-back model: a clock set back", .watchdog)
+@MainActor
+struct LookbackModelClockSetBackTests {
+    let w = LookbackWorld()
+
+    init() {
+        w.clockSetBack = true
+        w.nowMs = B - 300_000
+    }
+
+    @Test func aScreenResultAheadOfTheClockShowsItsPicture() async {
+        await w.openScreen(4_000)
+        #expect(w.model.pane.picture != .removed)
+        #expect(await w.shows(4_000))
+    }
+
+    @Test func anAudioResultAheadOfTheClockShowsItsPicture() async {
+        w.sounds = [range(-600_000, 600_000)]
+        await w.openAudio(4_000)
+        #expect(await w.shows(4_000))
+    }
+
+    @Test func aStepForwardStopsAtTheNewestPicture() async {
+        await w.openScreen(596_000)
+        w.model.step(by: 1)
+        #expect(await w.shows(598_000))
+        w.model.step(by: 1)
+        await w.settle()
+        #expect(w.shownId == 598_000)
+        w.model.move(to: B + 3_600_000, scrubbing: false)
+        #expect(w.at == 600_000)
+    }
+
+    @Test func aResultOnADayAheadOfTheClockShowsItsPicture() async {
+        w.runs = [range(LookbackWorld.day, LookbackWorld.day + 600_000)]
+        w.displays = ["1": w.runs]
+        await w.openScreen(LookbackWorld.day + 4_000)
+        #expect(w.model.pane.picture != .removed)
+        #expect(await w.shows(LookbackWorld.day + 4_000))
+    }
+
+    @Test func withNothingAheadAMoveStopsAtThePresent() async {
+        w.clockSetBack = false
+        w.nowMs = B + 3_600_000
+        await w.openScreen(4_000)
+        w.model.move(to: B + 7_200_000, scrubbing: false)
+        #expect(w.at == 3_600_000)
     }
 }

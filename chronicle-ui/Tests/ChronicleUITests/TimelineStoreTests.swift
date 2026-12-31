@@ -282,10 +282,29 @@ struct TimelineStoreTests {
         #expect(store.isRecorded(displayId: "7", at: Self.base))
     }
 
-    @Test func aDayThatHasNotStartedIsNotAskedFor() async throws {
+    @Test func aNearbyDayThatHasNotStartedIsNotAskedFor() async throws {
+        let store = store(nowMs: Self.base + 5)
+        try await store.loadNearby(around: Self.base + Self.day - 1)
+        #expect(source.timelineAsks == [.init(from: Self.base, to: Self.base + Self.day)])
+        #expect(store.latestMs == Self.base + 5)
+    }
+
+    /// The clock was set back after recording there.
+    @Test func aNearbyDayIsAskedForWhenRecordingReachesIt() async throws {
+        let store = store(nowMs: Self.base + 5)
+        source.timeline = { ask in
+            ScreenTimeline(
+                completeToMs: ask.to, more: false, displays: [], runs: [], previousRunEndMs: nil,
+                nextRunStartMs: nil, oldestMs: Self.base, newestMs: Self.base + Self.day + 100)
+        }
+        try await store.loadNearby(around: Self.base + Self.day - 1)
+        #expect(source.timelineAsks.map(\.from) == [Self.base, Self.base + Self.day])
+        #expect(store.latestMs == Self.base + Self.day + 100)
+    }
+
+    @Test func aResultOnADayThatHasNotStartedIsAskedFor() async throws {
         let store = store(nowMs: Self.base + 5)
         try await store.load(around: Self.base + Self.day, opening: false)
-        #expect(source.timelineAsks.isEmpty)
-        #expect(store.nearestRecorded(to: Self.base + Self.day) == nil)
+        #expect(source.timelineAsks == [.init(from: Self.base + Self.day, to: Self.base + 2 * Self.day)])
     }
 }
