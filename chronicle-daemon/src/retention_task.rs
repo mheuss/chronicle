@@ -108,7 +108,9 @@ pub(crate) trait CleanupOps: Send + Sync {
     /// Record a completed run's finish time.
     async fn write_last_cleanup(&self, value_ms: i64) -> Result<(), StorageError>;
     /// Prune the assistants' read log under the assistant list's write lock.
-    /// `None` when no list is wired or it isn't loaded, so nothing ran.
+    /// Its retention cutoff is measured from no later than `trusted_ms`, the
+    /// run's trusted present. `None` when no list is wired or it isn't loaded,
+    /// so nothing ran.
     async fn prune_assist(&self, trusted_ms: i64)
     -> Result<Option<AssistPruneStats>, StorageError>;
 }
@@ -129,7 +131,8 @@ impl StorageCleanupOps {
         }
     }
 
-    /// Prune the assistants' read log after each completed run.
+    /// Prune the assistants' read log after each completed run that reports a
+    /// trusted time.
     pub(crate) fn with_assist(mut self, registry: Arc<Registry>) -> Self {
         self.assist = Some(registry);
         self
@@ -1607,5 +1610,35 @@ mod loop_tests {
 
         cancel.cancel();
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_production_prune_measures_from_the_trusted_time() {
+        use crate::assist::clock::TestClock;
+        use crate::assist::registry::Registry;
+        use crate::assist::testing::{self, ALL, DAY_MS, NOON_MS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = testing::open_storage(dir.path()).await;
+        storage.set_config("retention_days", "30").await.unwrap();
+        let (id, _token) = testing::add(&storage, "Reader", NOON_MS - 50 * DAY_MS, ALL).await;
+        testing::log_read(&storage, id, NOON_MS - 40 * DAY_MS, 10).await;
+        testing::log_read(&storage, id, NOON_MS - 31 * DAY_MS, 10).await;
+        let registry = Registry::load(Arc::clone(&storage), Arc::new(TestClock::new(NOON_MS, 0)))
+            .await
+            .unwrap();
+        let ops =
+            StorageCleanupOps::new(Arc::clone(&storage), Arc::new(|| false)).with_assist(registry);
+
+        let stats = ops
+            .prune_assist(NOON_MS - 2 * DAY_MS)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            stats.entries, 1,
+            "only the entry past 30 days of trusted time"
+        );
     }
 }
