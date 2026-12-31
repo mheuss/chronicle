@@ -357,7 +357,8 @@ pub enum Response {
         /// Set when the period is shorter and was not confirmed.
         needs_confirmation: Option<RetentionLoss>,
     },
-    /// The excluded list in effect.
+    /// The excluded list in effect. `ok: false` with an empty list while the
+    /// settings file can't be read, since the stored list is unknown then.
     GetExcludedApps {
         ok: bool,
         bundle_ids: Vec<String>,

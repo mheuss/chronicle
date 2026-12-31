@@ -1884,6 +1884,15 @@ impl RequestHandler for DaemonHandler {
                 }
             }
             Request::SetWhisperModel { variant } => self.set_whisper_model(&variant),
+            // While the settings file can't be read, the list in memory isn't
+            // the stored one, and a client editing it would replace the stored
+            // list once the file is fixed.
+            Request::GetExcludedApps if self.exclusion.settings_unreadable() => {
+                Response::GetExcludedApps {
+                    ok: false,
+                    bundle_ids: Vec::new(),
+                }
+            }
             Request::GetExcludedApps => Response::GetExcludedApps {
                 ok: true,
                 bundle_ids: self.exclusion.excluded(),
@@ -6976,5 +6985,24 @@ mod tests {
         let phase = Arc::new(AtomicU8::new(CapturePhase::Held as u8));
         let handler = handler.with_capture_phase(phase);
         assert_eq!(status_hold(handler.handle(Request::Status)), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_excluded_apps_fails_while_settings_are_unreadable() {
+        let state = exclusion_with(&["com.example.a"]);
+        state.set_settings_unreadable(true);
+        let (handler, _rx, _dir) = excluding_handler(Arc::clone(&state)).await;
+        assert_eq!(
+            handler.handle(Request::GetExcludedApps),
+            Response::GetExcludedApps {
+                ok: false,
+                bundle_ids: vec![],
+            }
+        );
+        state.set_settings_unreadable(false);
+        assert!(matches!(
+            handler.handle(Request::GetExcludedApps),
+            Response::GetExcludedApps { ok: true, .. }
+        ));
     }
 }
