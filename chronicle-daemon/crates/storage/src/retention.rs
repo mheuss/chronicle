@@ -103,19 +103,6 @@ pub(crate) fn count_expired(conn: &Connection, cutoff: i64) -> Result<(u64, u64)
     Ok((screenshots as u64, audio as u64))
 }
 
-/// The saved clock state, or `None` when there is none or it can't be used.
-/// A corrupt row logs one warning. Only the cleanup run reads the state this way.
-pub(crate) fn read_clock_state(conn: &Connection) -> Result<Option<ClockState>> {
-    Ok(match stored_clock_state(conn)? {
-        Stored::Missing => None,
-        Stored::Corrupt => {
-            log::warn!("{}", trusted_clock::CORRUPT_STATE_LOG);
-            None
-        }
-        Stored::Valid(state) => Some(state),
-    })
-}
-
 /// The saved clock state as stored, with no log line.
 fn stored_clock_state(conn: &Connection) -> Result<Stored> {
     let raw = match conn.query_row(
@@ -142,12 +129,7 @@ fn newest_stamp(conn: &Connection) -> Result<Option<i64>> {
     )?)
 }
 
-/// The trusted present for `reading`, without saving anything.
-pub(crate) fn assess_clock(conn: &Connection, reading: &ClockReading) -> Result<Assessment> {
-    assess_from(conn, read_clock_state(conn)?, reading)
-}
-
-/// As [`assess_clock`], but saves and logs nothing. Without a retention period
+/// The trusted present for `reading`, saving and logging nothing. Without a retention period
 /// it ignores the saved state, which would otherwise hold back newer orphans.
 pub(crate) fn assess_read_only(conn: &Connection, reading: &ClockReading) -> Result<Assessment> {
     let has_period = matches!(
@@ -190,9 +172,19 @@ pub(crate) fn begin_run(conn: &Connection, reading: &ClockReading) -> Result<Run
     if !matches!(setting, Retention::Days { .. }) {
         return Ok(RunStart::Ended(setting));
     }
-    let assessment = assess_clock(&tx, reading)?;
+    let stored = stored_clock_state(&tx)?;
+    let corrupt = matches!(stored, Stored::Corrupt);
+    let prev = match stored {
+        Stored::Valid(state) => Some(state),
+        Stored::Missing | Stored::Corrupt => None,
+    };
+    let assessment = assess_from(&tx, prev, reading)?;
     crate::write_config(&tx, trusted_clock::STATE_KEY, &assessment.state.to_json()?)?;
     tx.commit()?;
+    // After the commit, so the line is true only once the reset is saved.
+    if corrupt {
+        log::warn!("{}", trusted_clock::CORRUPT_STATE_LOG);
+    }
     log_assessment(&assessment);
     Ok(RunStart::Ready(assessment))
 }
@@ -642,8 +634,9 @@ pub(crate) fn prune_assist(
 /// all.
 const MAX_ORPHANS: usize = 20;
 
-/// Walk media directories and delete files not tracked in the database. Safe
-/// beside capture, because of [`MediaManager::delete_orphan`].
+/// Walk media directories and delete files not tracked in the database and
+/// modified before `trusted_ms`. Safe beside capture, because of
+/// [`MediaManager::delete_orphan`].
 ///
 /// Deletes nothing if a folder can't be listed in full, a file with no row can't
 /// be read, or a row can't be read or matched with a file. Nor does it if `stop`

@@ -326,7 +326,8 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// Do not raise this to silence the "cleanup still running" warning. No
 /// value here bounds anything: `busy_timeout` is 5000 ms
 /// (`crates/storage/src/schema.rs`), so a batch waiting for the lock can outlast
-/// any grace, and the timeout arm re-awaits to completion either way.
+/// any grace, and the timeout arm re-awaits to completion either way. After
+/// the last batch, the task also writes one clock checkpoint refresh.
 const CLEANUP_GRACE: Duration = Duration::from_millis(600);
 
 /// How long shutdown waits for the last capture spans to be stored.

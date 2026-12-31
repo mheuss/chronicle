@@ -125,9 +125,9 @@ flowchart TD
     awaited, so a slow model load delays everything after it, including
     `audio_store_loop` and the event loop.
 14. Spawns the rest of the background work: `transcribe_loop`, the
-    transcription backfill, the OCR backfill, `audio_store_loop` (Task C), the
-    storage status task, and the retention cleanup loop. It also spawns the
-    hourly clock checkpoint refresh (ADR-032). The storage status task
+    transcription backfill, the OCR backfill, `audio_store_loop` (Task C) and the
+    storage status task. It also spawns the hourly clock checkpoint
+    refresh (ADR-032), then the retention cleanup loop. The storage status task
     first runs the startup orphan sweep, which deletes media files that have no
     database row. Capture doesn't wait for it. See "Startup orphan sweep" in
     [the storage guide](storage-engine.md).

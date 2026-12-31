@@ -386,7 +386,7 @@ where
 }
 
 /// Separate from the cleanup loop, which keeps its single deadline. This one
-/// outlives a cleanup panic, which is safe: a refresh never changes a hold.
+/// outlives a cleanup panic, which is safe: a refresh never changes the doubt.
 pub(crate) async fn run_checkpoint_loop<O>(ops: Arc<O>, cancel: CancellationToken)
 where
     O: CleanupOps + 'static,

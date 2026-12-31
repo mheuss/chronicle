@@ -23,6 +23,10 @@ const ASSESS_TOLERANCE_MS: i64 = 60_000;
 /// assessments.
 const REFRESH_TOLERANCE_MS: i64 = 5_000;
 
+/// The end of the year 9999 in milliseconds. A saved wall time or doubt past it
+/// is corrupt, so its arithmetic can't overflow on every run.
+const MAX_STATE_MS: i64 = 253_402_300_799_999;
+
 /// The warning for a saved state that can't be used. A constant, so the row's
 /// content can't reach the log.
 pub const CORRUPT_STATE_LOG: &str =
@@ -84,7 +88,8 @@ impl ClockState {
 
     fn in_range(&self) -> bool {
         self.v == VERSION
-            && self.doubt_ms >= 0
+            && (0..=MAX_STATE_MS).contains(&self.wall_ms)
+            && (0..=MAX_STATE_MS).contains(&self.doubt_ms)
             && (0..=CONFIRM_MS).contains(&self.confirmed_ms)
             && self.mono_ms.is_none_or(|m| m >= 0)
             && self.assess_mono_ms.is_none_or(|m| m >= 0)
@@ -125,6 +130,13 @@ pub fn assess(
 ) -> Result<Assessment> {
     let mut doubt = prev.map_or(0, |p| p.doubt_ms.max(0));
     let mut confirmed = prev.map_or(0, |p| p.confirmed_ms);
+    // Refreshes can earn the 24 h between runs. That hold is accepted before
+    // this reading's own gap can start a new one.
+    let mut accepted = doubt > 0 && confirmed >= CONFIRM_MS;
+    if accepted {
+        doubt = 0;
+        confirmed = 0;
+    }
     let mut step_ms = None;
     match prev.and_then(|p| same_boot(p, r).map(|elapsed| (p, elapsed))) {
         Some((p, elapsed)) => {
@@ -151,11 +163,12 @@ pub fn assess(
             }
         }
     }
-    let accepted = doubt > 0 && confirmed >= CONFIRM_MS;
-    if accepted || doubt == 0 {
+    let accepted_now = doubt > 0 && confirmed >= CONFIRM_MS;
+    if accepted_now || doubt == 0 {
         doubt = 0;
         confirmed = 0;
     }
+    accepted |= accepted_now;
     Ok(Assessment {
         trusted_ms: sub(r.wall_ms, doubt)?,
         doubt_ms: doubt,
@@ -169,19 +182,30 @@ pub fn assess(
     })
 }
 
-/// `prev` with its checkpoint moved to `r`, or `None` unless `r` is in the same
-/// boot and the clock agrees within 5 s plus 0.1% of the time elapsed. The
-/// doubt and the confirmation never change here.
+/// `prev` with its checkpoint and assess point moved to `r`, or `None` unless
+/// `r` is in the same boot and the clock agrees within 5 s plus 0.1% of the
+/// time elapsed. A hold gains the agreeing time as confirmation. The doubt
+/// never changes here.
 pub fn refresh(prev: &ClockState, r: &ClockReading) -> Option<ClockState> {
     let elapsed = same_boot(prev, r)?;
     let moved = r.wall_ms.checked_sub(prev.wall_ms.checked_add(elapsed)?)?;
     if !agrees_within(REFRESH_TOLERANCE_MS, moved, elapsed).ok()? {
         return None;
     }
+    let confirmed_ms = if prev.doubt_ms > 0 {
+        prev.confirmed_ms
+            .checked_add(since_assessment(prev, r))?
+            .min(CONFIRM_MS)
+    } else {
+        prev.confirmed_ms
+    };
     Some(ClockState {
         boot: r.boot.clone(),
         mono_ms: r.mono_ms,
         wall_ms: r.wall_ms,
+        assess_boot: r.boot.clone(),
+        assess_mono_ms: r.mono_ms,
+        confirmed_ms,
         ..prev.clone()
     })
 }
@@ -300,6 +324,18 @@ mod tests {
             },
             ClockState {
                 assess_mono_ms: Some(-1),
+                ..base.clone()
+            },
+            ClockState {
+                wall_ms: -1,
+                ..base.clone()
+            },
+            ClockState {
+                wall_ms: MAX_STATE_MS + 1,
+                ..base.clone()
+            },
+            ClockState {
+                doubt_ms: MAX_STATE_MS + 1,
                 ..base.clone()
             },
         ];
@@ -559,30 +595,82 @@ mod tests {
     }
 
     #[test]
-    fn a_same_boot_agreeing_refresh_moves_only_the_checkpoint() {
+    fn an_agreeing_refresh_moves_the_checkpoint_and_the_assess_point() {
         let prev = held(NOW, 1_000, "a", 0, 0);
         let r = reading(NOW + HOUR, 1_000 + HOUR, "a");
         let next = refresh(&prev, &r).unwrap();
         assert_eq!((next.wall_ms, next.mono_ms), (r.wall_ms, r.mono_ms));
         assert_eq!(
             (next.assess_boot, next.assess_mono_ms),
-            (prev.assess_boot, prev.assess_mono_ms)
+            (r.boot.clone(), r.mono_ms)
         );
+        assert_eq!((next.doubt_ms, next.confirmed_ms), (0, 0));
     }
 
     #[test]
-    fn a_refresh_never_changes_doubt_or_confirmation() {
+    fn an_agreeing_refresh_adds_confirmation_to_a_hold() {
         let prev = held(NOW, 1_000, "a", 5 * HOUR, 3 * HOUR);
         let next = refresh(&prev, &reading(NOW + HOUR, 1_000 + HOUR, "a")).unwrap();
-        assert_eq!((next.doubt_ms, next.confirmed_ms), (5 * HOUR, 3 * HOUR));
+        assert_eq!((next.doubt_ms, next.confirmed_ms), (5 * HOUR, 4 * HOUR));
     }
 
     #[test]
     fn a_refresh_that_sees_a_step_returns_nothing() {
-        let prev = held(NOW, 1_000, "a", 0, 0);
+        let prev = held(NOW, 1_000, "a", 5 * HOUR, 3 * HOUR);
         assert_eq!(
             refresh(&prev, &reading(NOW + HOUR + 10 * DAY, 1_000 + HOUR, "a")),
             None
+        );
+    }
+
+    #[test]
+    fn a_refresh_then_an_assessment_counts_the_time_once() {
+        let prev = held(NOW, 1_000, "a", 5 * HOUR, 0);
+        let refreshed = refresh(&prev, &reading(NOW + HOUR, 1_000 + HOUR, "a")).unwrap();
+        let r = reading(NOW + 2 * HOUR, 1_000 + 2 * HOUR, "a");
+        let a = assess(Some(&refreshed), &r, None).unwrap();
+        assert_eq!((a.doubt_ms, a.state.confirmed_ms), (5 * HOUR, 2 * HOUR));
+    }
+
+    #[test]
+    fn earned_confirmation_is_accepted_before_a_new_gap_is_doubted() {
+        let prev = held(NOW, 1_000, "a", 40 * HOUR, CONFIRM_MS);
+        let a = assess(Some(&prev), &reading(NOW + 67 * HOUR, 50, "b"), None).unwrap();
+        assert!(a.accepted);
+        assert_eq!((a.doubt_ms, a.state.confirmed_ms), (43 * HOUR, 0));
+    }
+
+    /// Five hours a day, Monday to Friday, with the Mac off at night and over
+    /// the weekend. Each boot's first run is at +3 min.
+    #[test]
+    fn five_hour_weekdays_confirm_by_friday_and_monday_accepts() {
+        const MIN: i64 = 60 * 1000;
+        let monday = NOW;
+        let mut state = held(monday + 3 * MIN, 3 * MIN, "d0", 40 * HOUR, 0);
+        for day in 0..5 {
+            let boot = format!("d{day}");
+            let start = monday + day * DAY;
+            if day > 0 {
+                let r = reading(start + 3 * MIN, 3 * MIN, &boot);
+                let a = assess(Some(&state), &r, None).unwrap();
+                assert_eq!(a.doubt_ms, 40 * HOUR, "day {day}: a night adds no doubt");
+                state = a.state;
+            }
+            for mono in [HOUR, 2 * HOUR, 3 * HOUR, 4 * HOUR, 5 * HOUR] {
+                state = refresh(&state, &reading(start + mono, mono, &boot)).unwrap();
+            }
+            if day == 3 {
+                assert!(state.confirmed_ms < CONFIRM_MS, "not yet by Thursday");
+            }
+        }
+        assert_eq!(state.confirmed_ms, CONFIRM_MS, "confirmed by Friday");
+        let next_monday = reading(monday + 7 * DAY + 3 * MIN, 3 * MIN, "next");
+        let a = assess(Some(&state), &next_monday, None).unwrap();
+        assert!(a.accepted, "Monday's first run accepts the old hold");
+        assert_eq!(
+            a.doubt_ms,
+            67 * HOUR + 3 * MIN - JUMP_MS,
+            "only the weekend"
         );
     }
 
@@ -624,18 +712,5 @@ mod tests {
         ] {
             assert_eq!(refresh(&prev, &r), None, "{r:?}");
         }
-    }
-
-    #[test]
-    fn confirmation_counts_from_the_last_assessment_not_the_last_refresh() {
-        let prev = held(NOW, 1_000, "a", 5 * HOUR, 0);
-        let moved = refresh(&prev, &reading(NOW + HOUR, 1_000 + HOUR, "a")).unwrap();
-        let a = assess(
-            Some(&moved),
-            &reading(NOW + 6 * HOUR, 1_000 + 6 * HOUR, "a"),
-            None,
-        )
-        .unwrap();
-        assert_eq!(a.state.confirmed_ms, 6 * HOUR);
     }
 }

@@ -1021,7 +1021,7 @@ impl Storage {
 
     /// Moves the clock checkpoint to `reading` when it is in the same boot and
     /// the clock agrees with the monotonic clock. Returns whether it wrote. It
-    /// never changes a hold.
+    /// never changes the doubt.
     pub async fn refresh_clock_checkpoint(&self, reading: ClockReading) -> Result<bool> {
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || {
@@ -3257,7 +3257,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_accepted_refresh_keeps_the_hold() {
+    async fn an_accepted_refresh_keeps_the_doubt_and_confirms_the_hour() {
         const HOUR: i64 = 3_600_000;
         let dir = tempdir().unwrap();
         let storage = open_in(&dir).await;
@@ -3295,11 +3295,11 @@ mod tests {
             ),
             (
                 held.doubt_ms,
-                held.confirmed_ms,
-                held.assess_boot.clone(),
-                held.assess_mono_ms
+                held.confirmed_ms + HOUR,
+                Some("a".to_owned()),
+                Some(1_000 + HOUR)
             ),
-            "the hold and the assess point are unchanged"
+            "the doubt stays, and the agreeing hour counts toward confirmation"
         );
         let stats = storage
             .run_cleanup(at(now + 1_000, 2_000 + HOUR, "a"))

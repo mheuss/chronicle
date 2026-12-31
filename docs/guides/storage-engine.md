@@ -496,8 +496,8 @@ clock state and save none.
   from the newest screenshot, audio segment or capture span.
 - The run deletes by the wall clock minus the doubt. Once the clock has
   agreed with the monotonic clock for 24 hours, the doubt is dropped. Those
-  hours count only between cleanup runs within one boot. A Mac that reboots
-  often therefore takes longer to get there.
+  hours count within one boot, at each cleanup run and each agreeing refresh.
+  The next cleanup run drops the doubt, even after a reboot.
 - The daemon refreshes the checkpoint every hour of running time. It tries
   once more at an orderly shutdown. It writes only when the clock agrees.
 - The read-log prune and the orphan sweep use the same present. The sweep's
@@ -510,6 +510,9 @@ Known limits:
   a day early at the retention edge.
 - A clock that stays wrong is accepted after 24 hours.
 - If the `trusted_clock` row is corrupt during a hold, the hold is lost.
+- A Mac used only a few hours a week rarely gets 24 hours of agreement
+  between power-offs of over a day. At 3 hours once a week, its doubt grows
+  by about 141 hours a week. Data then stays well past its period.
 - Steady forward steps under the tolerance add up undetected. A refresh
   allows 5 s plus 0.1%. A cleanup run allows 60 s plus 0.1%. With a refresh
   every hour and a run every 6 hours, that is at most about 7 minutes a day.
