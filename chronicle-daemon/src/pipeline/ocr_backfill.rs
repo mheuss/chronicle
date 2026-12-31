@@ -386,7 +386,7 @@ done"#;
     }
 
     /// Like `store_all`, from `start`. Each call needs its own times, since a
-    /// path is never given out twice.
+    /// path is refused while its file exists.
     async fn store_all_from(storage: &Storage, start: i64, contents: &[&[u8]]) -> Vec<i64> {
         let mut rows = Vec::new();
         for (i, bytes) in contents.iter().enumerate() {

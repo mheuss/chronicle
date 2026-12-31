@@ -504,8 +504,8 @@ impl MediaManager {
     /// Creates parent directories with mode 0o700. From here on, the orphan
     /// sweep deletes nothing in that folder. Creates the file itself, empty and
     /// owner-only, and refuses a path where anything exists. So no two calls
-    /// get one path, and a path is never written twice. The caller writes over
-    /// the empty file.
+    /// get one path while its file exists, and a stored file is never handed
+    /// out to be written again. The caller writes over the empty file.
     pub fn allocate_path(
         &self,
         subdir: &str,
@@ -747,9 +747,10 @@ mod tests {
     }
 
     /// Design section 1.9: a path and an offset always name one picture. The
-    /// file is created with the path, so two calls can never share it.
+    /// file is created with the path, so two calls can never share it while
+    /// the file exists.
     #[test]
-    fn allocate_path_never_gives_out_one_path_twice() {
+    fn allocate_path_never_shares_a_path_while_its_file_exists() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
         let ts: i64 = 1774094400000;

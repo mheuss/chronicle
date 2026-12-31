@@ -30,7 +30,8 @@ writes.
    date-bucketed path (`screenshots/2026/03/21/1774094400000_display1.heif`) and
    creates the parent directories. It also creates the file, empty and
    owner-only, and refuses a path where anything exists. So no two callers get
-   one path, and a path is never written twice.
+   one path while its file exists, and a stored file is never handed out to be
+   written again.
 2. **Caller writes the file.** The capture or audio crate writes the actual
    image or audio data over the empty file. A write that fails deletes it.
 3. **Insert metadata.** The caller calls `insert_screenshot()` or
