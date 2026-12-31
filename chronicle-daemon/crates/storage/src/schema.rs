@@ -262,9 +262,10 @@ mod tests {
         insert(14, "sic]");
         // Only the length clause spares this one.
         insert(8, "[]");
-        // The Rust rule rejects ANY whitespace; SQL has to name each kind, so
-        // these two pin the tab and newline clauses. Without them those clauses
-        // could be deleted and every assertion would still pass.
+        // The Rust rule before CHR-35 rejected ANY whitespace. SQL has to name
+        // each kind, so these three pin the tab, newline and CR clauses.
+        // Without them those clauses could be deleted and every assertion
+        // would still pass.
         insert(9, "[tab\there]");
         insert(10, "[nl\nhere]");
         insert(11, "[cr\rhere]");

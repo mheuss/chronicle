@@ -296,9 +296,10 @@ fn is_whisper_marker(s: &str) -> bool {
 /// already skips a decode window's segments when `no_speech_prob` is above
 /// `no_speech_thold` (default 0.6) and `avg_logprob` is below `logprob_thold`
 /// (default -1.0). The engine keeps both defaults, so the skip is on.
-/// `suppress_blank` is set too. whisper-rs 0.14.4 does not expose the
-/// per-segment `no_speech_prob` for a state made by `create_state`, so
-/// nothing here can filter on it (CHR-74).
+/// `suppress_blank` is set too, but it only stops a window from opening with
+/// end-of-text or a space. It is not a noise filter. whisper-rs 0.14.4 does
+/// not expose the per-segment `no_speech_prob` for a state made by
+/// `create_state`, so nothing here can filter on it (CHR-74).
 pub fn concat_segment_text<'a>(segments: impl IntoIterator<Item = &'a str>) -> String {
     let mut out = String::new();
     for text in segments {
