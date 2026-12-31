@@ -56,17 +56,32 @@ impl BundleOf {
 
 /// Every bundle directory in an executable path, outermost first, as
 /// `is_bundle` judges each. A helper matches its outer app's id and a nested
-/// app its own. A directory `is_bundle` couldn't judge is `None` in its place.
+/// app its own. A directory `is_bundle` couldn't judge is `None` in its place
+/// when it is named `.app` or lies inside a bundle. Above the outermost bundle,
+/// any other directory that couldn't be judged counts as no bundle, so a tool
+/// in a folder the daemon may not read isn't held as unknown.
 pub fn bundle_dirs(path: &str, is_bundle: impl Fn(&str) -> Option<bool>) -> Vec<Option<&str>> {
+    let mut inside = false;
     path.match_indices('/')
         .map(|(i, _)| &path[..i])
         .filter(|dir| !dir.is_empty())
         .filter_map(|dir| match is_bundle(dir) {
-            Some(true) => Some(Some(dir)),
+            Some(true) => {
+                inside = true;
+                Some(Some(dir))
+            }
             Some(false) => None,
-            None => Some(None),
+            None if inside || named_app(dir) => Some(None),
+            None => None,
         })
         .collect()
+}
+
+/// Whether the last part of `dir` ends in `.app`, in any case.
+fn named_app(dir: &str) -> bool {
+    std::path::Path::new(dir)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
 }
 
 /// The system calls app exclusion needs. `windows.rs` binds the real ones.
@@ -3841,20 +3856,57 @@ mod tests {
         );
     }
 
+    /// A folder the daemon may not read: every check inside it fails.
+    fn denied_sys(pid: i32, exe: &str) -> FakeSys {
+        let sys = apps_sys();
+        sys.starts.lock().unwrap().insert(pid, [5].into());
+        sys.paths.lock().unwrap().insert(pid, exe.into());
+        let mut unknown = sys.unknown_dirs.lock().unwrap();
+        for (i, _) in exe.match_indices('/') {
+            let dir = &exe[..i];
+            if dir.starts_with("/Users/me/Documents") {
+                unknown.insert(dir.to_string());
+            }
+        }
+        drop(unknown);
+        sys
+    }
+
     #[test]
-    fn a_directory_above_the_outer_bundle_that_cannot_be_checked_fails_the_lookup() {
+    fn an_app_in_a_folder_that_cannot_be_checked_fails_the_lookup() {
+        let sys = denied_sys(60, "/Users/me/Documents/Foo.app/Contents/MacOS/Foo");
+        let mut cache = BundleCache::default();
+        assert_eq!(cache.lookup(&sys, 60).1, BundleOf::LookupFailed);
+        sys.unknown_dirs.lock().unwrap().clear();
+        sys.bundles.lock().unwrap().insert(
+            "/Users/me/Documents/Foo.app".into(),
+            [Some("com.foo".to_string())].into(),
+        );
+        assert_eq!(
+            cache.lookup(&sys, 60).1,
+            BundleOf::App(vec!["com.foo".into()]),
+            "not cached"
+        );
+    }
+
+    #[test]
+    fn a_tool_in_a_folder_that_cannot_be_checked_is_no_app() {
+        let sys = denied_sys(61, "/Users/me/Documents/proj/target/debug/tool");
+        let mut cache = BundleCache::default();
+        assert_eq!(cache.lookup(&sys, 61).1, BundleOf::NoApp);
+    }
+
+    #[test]
+    fn a_folder_inside_the_outer_bundle_that_cannot_be_checked_is_incomplete() {
         let sys = nested_sys();
         sys.unknown_dirs
             .lock()
             .unwrap()
-            .insert("/Applications".into());
+            .insert("/Applications/Foo.app/Contents/Developer".into());
         let mut cache = BundleCache::default();
-        assert_eq!(cache.lookup(&sys, 50).1, BundleOf::LookupFailed);
-        sys.unknown_dirs.lock().unwrap().clear();
         assert_eq!(
             cache.lookup(&sys, 50).1,
-            BundleOf::App(vec!["com.foo".into(), "com.foo.sim".into()]),
-            "not cached"
+            BundleOf::Incomplete(vec!["com.foo".into(), "com.foo.sim".into()])
         );
     }
 
