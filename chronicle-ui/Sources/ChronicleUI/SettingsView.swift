@@ -27,6 +27,7 @@ struct SettingsView: View {
             #endif
             PrivacyTab().tabItem { Label("Privacy", systemImage: "hand.raised") }
         }
+        .background(FocusScroller())
         .padding(20)
         .task {
             // A rejection describes one attempt. `.onChange` below catches the
@@ -109,6 +110,8 @@ struct SettingsView: View {
                         Color.clear.frame(height: 0).id(Self.scrollEndID)
                     }
                 }
+                // Tab finishes the rows before it reaches the footer buttons.
+                .focusSection()
                 .scrollIndicatorsFlash(onAppear: true)
                 .onScrollGeometryChange(for: Bool.self) { geometry in
                     Self.hasMoreBelow(
