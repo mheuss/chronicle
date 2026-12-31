@@ -76,7 +76,12 @@ impl SystemWindows for MacWindows {
             return None;
         }
         buf.truncate(n as usize);
-        String::from_utf8(buf).ok()
+        let path = String::from_utf8(buf).ok()?;
+        #[cfg(debug_assertions)]
+        if debug_path_fail::fails_now(&path) {
+            return None;
+        }
+        Some(path)
     }
 
     fn bundle_id(&self, app_path: &str) -> Option<String> {
@@ -164,10 +169,63 @@ fn read_kinfo_proc(pid: i32) -> Option<(Vec<u64>, usize)> {
     Some((buf, len))
 }
 
+/// Debug fault hook: for a while, the path of a program under `~/Downloads`
+/// can't be read, so its bundle lookup fails on both the gate and the filter
+/// side.
+#[cfg(debug_assertions)]
+pub mod debug_path_fail {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+    /// Fails lookups under `~/Downloads` for the next `for_`. Returns whether
+    /// the fault was off before this call.
+    pub fn fail_for(for_: Duration) -> bool {
+        let now = Instant::now();
+        let mut until = UNTIL.lock().unwrap_or_else(|p| p.into_inner());
+        let was_off = !until.is_some_and(|t| now < t);
+        *until = Some(now + for_);
+        was_off
+    }
+
+    pub(crate) fn fails(until: Option<Instant>, path: &str, home: &str, now: Instant) -> bool {
+        until.is_some_and(|t| now < t) && path.starts_with(&format!("{home}/Downloads/"))
+    }
+
+    pub(super) fn fails_now(path: &str) -> bool {
+        let until = *UNTIL.lock().unwrap_or_else(|p| p.into_inner());
+        let home = std::env::var("HOME").unwrap_or_default();
+        !home.is_empty() && fails(until, path, &home, Instant::now())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::exclusion::SystemWindows;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_path_fail_fails_downloads_paths_until_the_deadline() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let until = Some(now + Duration::from_secs(60));
+        let fails = |path: &str, at: Instant| debug_path_fail::fails(until, path, "/Users/a", at);
+        assert!(fails("/Users/a/Downloads/P.app/Contents/MacOS/P", now));
+        assert!(!fails("/Applications/P.app/Contents/MacOS/P", now));
+        assert!(!fails("/Users/a/DownloadsX/P", now));
+        assert!(!fails(
+            "/Users/a/Downloads/P.app/Contents/MacOS/P",
+            now + Duration::from_secs(60)
+        ));
+        assert!(!debug_path_fail::fails(
+            None,
+            "/Users/a/Downloads/P",
+            "/Users/a",
+            now
+        ));
+    }
 
     #[test]
     fn window_source_lists_this_process_identity() {

@@ -1855,6 +1855,14 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     supervisor.on_exclusion_list_change(tokio::time::Instant::now());
                 }
                 #[cfg(debug_assertions)]
+                if fault_hook::take(fault_hook::EXCLUSION_DOWNLOADS_FAIL)
+                    && chronicle_capture::windows::debug_path_fail::fail_for(
+                        std::time::Duration::from_secs(60),
+                    )
+                {
+                    supervisor.on_exclusion_list_change(tokio::time::Instant::now());
+                }
+                #[cfg(debug_assertions)]
                 if fault_hook::take(fault_hook::STICK_FILTER_UPDATE) {
                     chronicle_capture::engine::debug_stick::stick_next();
                 }

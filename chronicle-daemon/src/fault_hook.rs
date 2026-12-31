@@ -21,6 +21,8 @@ pub(crate) const HANG_CHECKER: &str = "hang-checker";
 /// Hides listed apps from the filter targets for a minute, so a settled
 /// refresh marks a hold `not_listed`.
 pub(crate) const EXCLUSION_UNLISTED: &str = "exclusion-unlisted";
+/// For a minute, fails the bundle lookup of programs under `~/Downloads`.
+pub(crate) const EXCLUSION_DOWNLOADS_FAIL: &str = "exclusion-downloads-fail";
 /// The next capture filter update never completes.
 pub(crate) const STICK_FILTER_UPDATE: &str = "stick-filter-update";
 /// Every capture filter update in the next 5 minutes never completes.
@@ -94,6 +96,7 @@ mod tests {
             HANG_OCR,
             HANG_CHECKER,
             EXCLUSION_UNLISTED,
+            EXCLUSION_DOWNLOADS_FAIL,
             STICK_FILTER_UPDATE,
             STICK_FILTER_UPDATES,
         ] {
