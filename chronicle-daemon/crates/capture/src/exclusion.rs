@@ -3810,7 +3810,7 @@ mod tests {
         let sys = Arc::new(nested_sys());
         sys.bundles.lock().unwrap().insert(
             "/Applications/Foo.app/Contents/Developer/Sim.app".into(),
-            [None].into(),
+            [None, None, Some("com.foo.sim".to_string())].into(),
         );
         *sys.owners.lock().unwrap() = vec![50];
         let state = Arc::new(ExclusionState::new(sys.clone()));
@@ -3821,7 +3821,12 @@ mod tests {
             Verdict::Drop { .. }
         ));
         assert_eq!(kind(&state), Some(HoldKind::LookupFailed));
-        assert!(state.hides_process(50), "every read stays incomplete");
+        assert!(state.hides_process(50));
+        state.check_frame(a, 1, host_now());
+        assert_eq!(
+            state.hold().map(|h| (h.kind, h.bundle_id)),
+            Some((HoldKind::Launching, Some("com.foo.sim".to_string())))
+        );
     }
 
     #[test]
