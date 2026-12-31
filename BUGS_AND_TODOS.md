@@ -31,34 +31,6 @@ mutation that shows it.
   `.claude/worktrees/`, as one directory entry, so the files inside it would
   no longer match and would be reported as strays (PR #95 review).
 
-## Storage
-
-- **Migration 008 has parts no test pins.** Review ledger row 4, branch
-  `mrheuss/CHR-315-live-video-storage`. Each of these mutations of
-  `008_live_video.sql` leaves every test green:
-  - drop `WHERE ocr_still_path IS NOT NULL` from `idx_screenshots_ocr_still`
-  - swap `idx_screenshots_path_time` to `(timestamp, image_path)`
-  - remove `CHECK (ocr_skipped IN (0, 1))`
-  - weaken the `NOT NULL` columns or the `path` primary key of `video_files`
-  The column order backs the comment that the leading column serves every
-  lookup by path. Fix: assert the index columns with `PRAGMA index_info`, and
-  plan a `WHERE image_path = ?` lookup and a `video_files` insert in a test.
-
-- **Migration 008 drops its old index without `IF EXISTS`.** Review ledger
-  row 5, branch `mrheuss/CHR-315-live-video-storage`. A store whose
-  `idx_screenshots_image_path` was removed by hand fails 008 and stays at
-  version 7. Migration 002 creates the index on every real store, so this is
-  a deliberate loud failure. Decide whether a hand-edited store should pass.
-
-- **Storage accepts a skip mark that contradicts the row.** Review ledger
-  row 11, branch `mrheuss/CHR-315-live-video-storage`. `screenshots::insert`
-  stores `ocr_skipped: true` together with `ocr_text: Some(..)`, which reads
-  as both skipped and completed with text. It also stores the mark on a still
-  row (`media_offset_ms: None`), which then never gets OCR. `complete_ocr`
-  still writes text to a skipped row. No caller writes these shapes yet. Fix,
-  for the ticket that first writes skipped rows: refuse `ocr_skipped = 1 AND
-  (media_offset_ms IS NULL OR ocr_text IS NOT NULL)` at insert.
-
 ## Playback timeline
 
 - **The walk's `<=` edge rule is pinned only with 5 s of slack.** Review
