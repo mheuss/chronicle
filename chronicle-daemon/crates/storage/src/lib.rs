@@ -353,6 +353,24 @@ impl Storage {
         .await?
     }
 
+    /// Delete the temporary still at `path` and subtract its size from the disk
+    /// use. Keeps the file if any row names it as an image or a temporary still.
+    /// Call it after the OCR write that cleared it has committed. Returns the
+    /// bytes freed: 0 when a row names the file or it is gone.
+    pub async fn delete_ocr_still(&self, path: &Path) -> Result<u64> {
+        let pool = self.pool.clone();
+        let media_mgr = self.media_mgr.clone();
+        let media_total = Arc::clone(&self.media_total);
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            if screenshots::names_file(&*pool.get()?, &path)? {
+                return Ok(0);
+            }
+            media_total.delete_counted(&media_mgr, &path)
+        })
+        .await?
+    }
+
     // --- Screen timeline operations ---
 
     /// Store capture spans in one transaction and return their row ids, in
@@ -2949,6 +2967,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(media_bytes(&storage).await, 7, "before any walk");
+    }
+
+    #[tokio::test]
+    async fn a_still_goes_only_once_no_row_names_it() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        assert_eq!(media_bytes(&storage).await, 0);
+        let video = storage
+            .media_manager()
+            .allocate_path("screenshots", 1_000, "1", "mov")
+            .unwrap();
+        std::fs::write(&video, [0u8; 100]).unwrap();
+        let still = write_picture(&storage, 1_000, 40).await;
+        let row = insert_video_row(&storage, 1_000, &video, Some(&still)).await;
+        let picture = write_picture(&storage, 2_000, 60).await;
+        insert_picture(&storage, 2_000, &picture).await;
+        assert_eq!(media_bytes(&storage).await, 100);
+
+        assert_eq!(storage.delete_ocr_still(&still).await.unwrap(), 0);
+        assert_eq!(storage.delete_ocr_still(&picture).await.unwrap(), 0);
+        assert!(still.exists() && picture.exists());
+
+        let write = storage
+            .complete_ocr(row, &still, "kettle".into())
+            .await
+            .unwrap();
+        let cleared = write.into_cleared_still().unwrap();
+        assert_eq!(storage.delete_ocr_still(&cleared).await.unwrap(), 40);
+        assert!(!still.exists());
+        assert!(video.exists());
+        assert_eq!(
+            media_bytes(&storage).await,
+            60,
+            "after OCR deleted the still"
+        );
     }
 
     #[tokio::test]

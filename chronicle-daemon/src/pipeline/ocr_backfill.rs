@@ -321,7 +321,9 @@ mod tests {
     use crate::ocr_worker;
     use crate::pipeline::ocr_loop;
     use crate::pipeline::sinks::{OcrJob, OcrSink, TokioOcrSink};
-    use crate::pipeline::tests::{insert_test_screenshot, ocr_state, store_image, temp_storage};
+    use crate::pipeline::tests::{
+        insert_test_screenshot, ocr_state, store_image, store_video, temp_storage,
+    };
 
     const LONG: Duration = Duration::from_secs(600);
 
@@ -1338,5 +1340,59 @@ done"#;
         let mut minutes = checks.lock().unwrap().clone();
         minutes.dedup();
         assert_eq!(minutes, [0, 10, 30, 70, 130, 190]);
+    }
+
+    /// Business requirement B3 of CHR-309: the backfill reads the still, and
+    /// never hands a skipped row to OCR.
+    #[tokio::test]
+    async fn a_video_is_read_through_its_still_and_its_skipped_rows_never() {
+        let (storage, _dir) = temp_storage().await;
+        let (rows, still, video) = store_video(&storage, 1_700_000_000_000, b"zebra").await;
+        let report = backfill(&storage, SCRIPT).pass().await;
+        assert_eq!(
+            report,
+            PassReport {
+                completed: 1,
+                ..PassReport::default()
+            }
+        );
+        assert_eq!(
+            ocr_state(&storage, rows[0]),
+            (true, Some("saw zebra".into()), 0)
+        );
+        for &row in &rows[1..] {
+            assert_eq!(
+                ocr_state(&storage, row),
+                (true, None, 0),
+                "no attempt counted"
+            );
+        }
+        assert!(!still.exists());
+        assert!(video.exists());
+    }
+
+    /// Business requirement B12 of CHR-309: still rows and video rows side by
+    /// side.
+    #[tokio::test]
+    async fn still_rows_and_a_video_are_read_side_by_side() {
+        let (storage, _dir) = temp_storage().await;
+        let (still_row, image) = store_image(&storage, 1_700_000_000_000, b"walrus").await;
+        let (rows, still, video) = store_video(&storage, 1_700_000_001_000, b"zebra").await;
+        let report = backfill(&storage, SCRIPT).pass().await;
+        assert_eq!(report.completed, 2);
+        assert_eq!(
+            ocr_state(&storage, still_row),
+            (true, Some("saw walrus".into()), 0)
+        );
+        assert_eq!(
+            ocr_state(&storage, rows[0]),
+            (true, Some("saw zebra".into()), 0)
+        );
+        for &row in &rows[1..] {
+            assert_eq!(ocr_state(&storage, row), (true, None, 0));
+        }
+        assert!(image.exists(), "a still row keeps its image");
+        assert!(!still.exists());
+        assert!(video.exists());
     }
 }

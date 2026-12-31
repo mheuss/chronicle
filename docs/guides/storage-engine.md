@@ -48,7 +48,8 @@ before transcription completes. The crate handles this with update methods:
    `COALESCE(ocr_still_path, image_path)`, which `pending_ocr` returns too. The
    same write clears `ocr_still_path` and returns the still it cleared.
    `give_up_ocr` and the last failed attempt in `record_failed_ocr` clear it
-   the same way.
+   the same way. The daemon then calls `Storage::delete_ocr_still`, which
+   deletes the still once no row names it.
 2. The `screenshots_au` trigger fires, deletes the old FTS entry, and inserts
    the new one.
 3. The same pattern applies for
@@ -737,7 +738,8 @@ so a walk is rare.
   nothing, because many rows name one video. A video's growth is counted
   through `Storage::add_media_bytes`. Nothing calls it yet. A file that can't be
   read adds nothing, and the insert still succeeds.
-- **Some deletes are subtracted.** A cleanup run that succeeds subtracts the
+- **Some deletes are subtracted.** A temporary still that OCR is done with is
+  subtracted when it is deleted. A cleanup run that succeeds subtracts the
   bytes it freed. A walk may have counted a deleted file, or left it out. So the
   subtraction marks the total stale after any walk that overlapped the delete.
   That is one under way just before the delete, or one that began after it. The

@@ -219,6 +219,16 @@ pub(crate) fn needs_ocr(
     )?)
 }
 
+/// Whether any row names `path` as its image or its temporary still.
+pub(crate) fn names_file(conn: &Connection, path: &Path) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM screenshots WHERE image_path = ?1)
+             OR EXISTS(SELECT 1 FROM screenshots WHERE ocr_still_path = ?1)",
+        params![path.to_string_lossy()],
+        |row| row.get(0),
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

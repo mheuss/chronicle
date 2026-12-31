@@ -38,8 +38,8 @@ pub(crate) struct WalkMark {
 /// The size of the media folders, kept so that reading it needs no walk.
 ///
 /// A still or a temporary still adds its file when its row is inserted. A video
-/// is counted by the growth its writer reports. The files a successful cleanup
-/// freed are subtracted. Every cleanup also marks the total stale. So does an
+/// is counted by the growth its writer reports. A deleted temporary still and
+/// the files a successful cleanup freed are subtracted. Every cleanup also marks the total stale. So does an
 /// orphan sweep that deleted something. The next walk replaces a stale total.
 #[derive(Default)]
 pub(crate) struct MediaTotal {
@@ -128,6 +128,16 @@ impl MediaTotal {
         if mark.walking || state.walks_begun != mark.begun {
             state.stale = true;
         }
+    }
+
+    /// Delete one file through `media` and take its bytes off the total. The
+    /// walk mark is taken before the delete, as [`MediaTotal::remove`] needs.
+    /// Returns the bytes freed: 0 when the file is gone.
+    pub(crate) fn delete_counted(&self, media: &MediaManager, path: &Path) -> Result<u64> {
+        let mark = self.walk_mark();
+        let freed = media.delete_file(path)?;
+        self.remove(freed, mark);
+        Ok(freed)
     }
 
     pub(crate) fn mark_stale(&self) {
@@ -848,6 +858,27 @@ mod tests {
         assert!(
             total.begin_walk(now),
             "the walk may have left the deleted file out"
+        );
+    }
+
+    #[test]
+    fn a_counted_delete_during_a_walk_leads_to_another_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let path = mgr
+            .allocate_path("screenshots", 1_000, "1", "heif")
+            .unwrap();
+        std::fs::write(&path, [0u8; 40]).unwrap();
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        total.start_from(100);
+        assert!(total.begin_walk(now));
+        assert_eq!(total.delete_counted(&mgr, &path).unwrap(), 40);
+        assert!(!path.exists());
+        total.finish_walk(read(100), now);
+        assert!(
+            total.begin_walk(now),
+            "the walk may have counted the deleted file"
         );
     }
 

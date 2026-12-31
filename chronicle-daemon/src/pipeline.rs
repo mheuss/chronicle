@@ -293,6 +293,7 @@ pub(crate) enum OcrOutcome {
 pub(crate) struct OcrLogs {
     failed: LimitedLog,
     store: LimitedLog,
+    still: LimitedLog,
 }
 
 impl Default for OcrLogs {
@@ -300,6 +301,7 @@ impl Default for OcrLogs {
         Self {
             failed: LimitedLog::new(module_path!()),
             store: LimitedLog::new(module_path!()),
+            still: LimitedLog::new(module_path!()),
         }
     }
 }
@@ -326,7 +328,7 @@ pub(crate) async fn record_ocr(
             storage
                 .complete_ocr(row_id, ocr_path, text)
                 .await
-                .map(|w| w.changed()),
+                .map(|w| (w.changed(), w.into_cleared_still())),
             OcrOutcome::Completed,
         ),
         Err(e @ OcrFailure::Launch(_)) => {
@@ -347,7 +349,7 @@ pub(crate) async fn record_ocr(
                 storage
                     .give_up_ocr(row_id, ocr_path)
                     .await
-                    .map(|w| w.changed()),
+                    .map(|w| (w.changed(), w.into_cleared_still())),
                 OcrOutcome::GaveUp,
             )
         }
@@ -362,13 +364,13 @@ pub(crate) async fn record_ocr(
                 storage
                     .record_failed_ocr(row_id, ocr_path)
                     .await
-                    .map(|f| f.changed()),
+                    .map(|f| (f.changed(), f.into_cleared_still())),
                 OcrOutcome::Failed,
             )
         }
     };
     match written {
-        Ok(stored) => {
+        Ok((stored, cleared_still)) => {
             logs.store
                 .recovered(format_args!("OCR outcomes are stored again"));
             if outcome == OcrOutcome::Completed {
@@ -376,6 +378,18 @@ pub(crate) async fn record_ocr(
             }
             if !stored {
                 log::debug!("OCR outcome for screenshot {row_id} not stored: the row has changed");
+            }
+            // After the write's commit, so a crash leaves an orphan for the sweep.
+            if let Some(still) = cleared_still {
+                match storage.delete_ocr_still(&still).await {
+                    Ok(_) => logs
+                        .still
+                        .recovered(format_args!("temporary OCR stills are deleted again")),
+                    Err(e) => logs.still.failed(
+                        log::Level::Warn,
+                        format_args!("a temporary OCR still was not deleted: {}", e.for_log()),
+                    ),
+                }
             }
             outcome
         }
@@ -1065,7 +1079,7 @@ async fn process_audio_segment(
 mod tests {
     use super::*;
     use crate::ocr_worker;
-    use chronicle_storage::StorageConfig;
+    use chronicle_storage::{MAX_OCR_ATTEMPTS, StorageConfig};
     use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
@@ -1266,6 +1280,45 @@ mod tests {
         (row_id, path)
     }
 
+    /// One video named by 4 rows, 500 ms apart from `timestamp`. The first row
+    /// has a temporary still holding `still`, and the others are skipped.
+    /// Returns the rows, the still and the video.
+    pub(crate) async fn store_video(
+        storage: &Storage,
+        timestamp: i64,
+        still: &[u8],
+    ) -> (Vec<i64>, PathBuf, PathBuf) {
+        let video = storage
+            .media_manager()
+            .allocate_path("screenshots", timestamp, "display1", "mov")
+            .unwrap();
+        std::fs::write(&video, b"made-up video").unwrap();
+        let still_path = storage
+            .allocate_screenshot_path(timestamp, "display1")
+            .await
+            .unwrap();
+        std::fs::write(&still_path, still).unwrap();
+        let mut rows = Vec::new();
+        for i in 0..4i64 {
+            let meta = ScreenshotMetadata {
+                timestamp: timestamp + i * 500,
+                display_id: "display1".into(),
+                app_name: None,
+                app_bundle_id: None,
+                window_title: None,
+                image_path: video.to_string_lossy().into_owned(),
+                ocr_text: None,
+                phash: None,
+                resolution: None,
+                media_offset_ms: Some(i * 500),
+                ocr_still_path: (i == 0).then(|| still_path.to_string_lossy().into_owned()),
+                ocr_skipped: i != 0,
+            };
+            rows.push(storage.insert_screenshot(meta).await.unwrap());
+        }
+        (rows, still_path, video)
+    }
+
     /// Whether OCR completed, the stored text, and the failed attempts.
     pub(crate) type OcrState = (bool, Option<String>, i64);
 
@@ -1404,6 +1457,45 @@ done"#,
         let outcome = record_ocr(&storage, &OcrLogs::default(), row, &path, result).await;
         assert_eq!(outcome, OcrOutcome::Failed);
         assert_eq!(ocr_state(&storage, row), (false, None, 1));
+    }
+
+    #[tokio::test]
+    async fn live_text_lands_on_the_still_row_and_the_still_goes() {
+        let (storage, _dir) = temp_storage().await;
+        let (rows, still, video) = store_video(&storage, 1_700_000_000_000, b"x").await;
+        let text = Ok(Reply::Text("kettle".into()));
+        let outcome = record_ocr(&storage, &OcrLogs::default(), rows[0], &still, text).await;
+        assert_eq!(outcome, OcrOutcome::Completed);
+        assert_eq!(
+            ocr_state(&storage, rows[0]),
+            (true, Some("kettle".into()), 0)
+        );
+        for &row in &rows[1..] {
+            assert_eq!(ocr_state(&storage, row), (true, None, 0));
+        }
+        assert!(!still.exists());
+        assert!(video.exists());
+    }
+
+    #[tokio::test]
+    async fn the_last_failed_attempt_deletes_the_still() {
+        let (storage, _dir) = temp_storage().await;
+        let (rows, still, _video) = store_video(&storage, 1_700_000_000_000, b"x").await;
+        for left in (0..MAX_OCR_ATTEMPTS).rev() {
+            let result = Ok(Reply::Error("no".into()));
+            let outcome = record_ocr(&storage, &OcrLogs::default(), rows[0], &still, result).await;
+            assert_eq!(outcome, OcrOutcome::Failed);
+            assert_eq!(still.exists(), left > 0, "{left}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_still_rows_image_stays_after_its_text() {
+        let (storage, _dir) = temp_storage().await;
+        let (row, path) = store_image(&storage, 1_700_000_000_000, b"x").await;
+        let text = Ok(Reply::Text("t".into()));
+        record_ocr(&storage, &OcrLogs::default(), row, &path, text).await;
+        assert!(path.exists());
     }
 
     #[tokio::test]
