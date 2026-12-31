@@ -467,11 +467,14 @@ and `read_around`. Its code is in `crates/mcp`.
   `time_zone`. The helper reads the zone's name from macOS. A named zone's
   offsets come from `chrono-tz` 0.10.4's own tz data until CHR-273 replaces
   it.
-- **Results.** Each result is one text block of compact JSON. Captured text,
-  app names and window titles sit under `recorded`. The helper asks for
-  `max_tokens` 4,500. With that, the largest reply fits in the 48,000
-  characters Claude Code keeps inline. That count includes the escaping inside
-  its JSON-RPC response.
+- **Results.** Each result is one text block of compact JSON. Captured text sits
+  under `recorded`. An item's `time` is when Chronicle saw the text on screen or
+  heard it, not when a message in it was sent. For a screen item, `recorded`
+  also has `frontmost_app` and `window_title` when they're known. They name the
+  app that was in front and its window. The item's text covers the whole
+  display. It can include text from other apps. The helper asks for `max_tokens`
+  4,500. With that, the largest reply fits in the 48,000 characters Claude Code
+  keeps inline. That count includes the escaping inside its JSON-RPC response.
 - **Recent speech.** A sound segment is stored only once it ends, about 30
   seconds in. So a `read_around` result that includes sound and ends within a
   minute of the call carries `recent_speech`. It says the last 30 seconds of

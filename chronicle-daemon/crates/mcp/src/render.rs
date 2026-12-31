@@ -70,11 +70,12 @@ struct ItemView<'a> {
     recorded: Recorded<'a>,
 }
 
-/// Everything captured: text, app name and window title.
+/// Everything captured. For a screen, the app and window are the frontmost ones,
+/// but the text covers the whole display and can come from other apps.
 #[derive(Serialize)]
 struct Recorded<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    app: Option<&'a str>,
+    frontmost_app: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     window_title: Option<&'a str>,
     text: &'a str,
@@ -129,7 +130,7 @@ fn view(item: &ReadItem, zone: Zone) -> ItemView<'_> {
         on_screen_since: item.captured_ms.map(|at_ms| time::format(at_ms, zone)),
         text_cut: item.text_cut,
         recorded: Recorded {
-            app: item.app.as_deref(),
+            frontmost_app: item.app.as_deref(),
             window_title: item.window_title.as_deref(),
             text: &item.text,
         },
@@ -217,7 +218,7 @@ mod tests {
                         "source": "screen",
                         "on_screen_since": "2026-12-28T08:58:00.000-05:00",
                         "text_cut": true,
-                        "recorded": {"app": "Mail", "window_title": "Inbox", "text": "Total\n150"}
+                        "recorded": {"frontmost_app": "Mail", "window_title": "Inbox", "text": "Total\n150"}
                     },
                     {
                         "time": "2026-12-28T09:01:00.000-05:00",
