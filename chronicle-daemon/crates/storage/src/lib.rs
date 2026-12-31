@@ -66,7 +66,7 @@ pub use playback_cache::{PreparedPlayback, PreparedRange, RangeFile};
 pub use retention::MAX_RETENTION_DAYS;
 pub use screen_rows::{DisplayTimeline, Frame, Frames, ScreenTimeline};
 pub use screenshots::MAX_OCR_ATTEMPTS;
-pub use trusted_clock::ClockReading;
+pub use trusted_clock::{ClockReading, ReadClock};
 
 /// A predicate that cleanup and the orphan sweep call to ask whether to stop.
 ///
@@ -877,11 +877,12 @@ impl Storage {
 
     /// Delete records and media files older than the configured retention period,
     /// measured from the present that `reading` lets cleanup trust (ADR-032).
+    /// The run reads the clock under its write lock.
     ///
     /// Only a settings change can end it early. Use
     /// [`Storage::run_cleanup_interruptible`] to let a caller end a run at a
     /// batch boundary.
-    pub async fn run_cleanup(&self, reading: ClockReading) -> Result<CleanupStats> {
+    pub async fn run_cleanup(&self, reading: impl ReadClock) -> Result<CleanupStats> {
         self.run_cleanup_interruptible(Arc::new(|| false), reading)
             .await
     }
@@ -893,7 +894,7 @@ impl Storage {
     pub async fn run_cleanup_interruptible(
         &self,
         stop: StopSignal,
-        reading: ClockReading,
+        reading: impl ReadClock,
     ) -> Result<CleanupStats> {
         let pool = self.pool.clone();
         let media_mgr = self.media_mgr.clone();
@@ -910,7 +911,7 @@ impl Storage {
 
                 match chronicle_ipc::Retention::from_stored(stored.as_deref()) {
                     chronicle_ipc::Retention::Days { value } => {
-                        match retention::begin_run(&conn, &reading) {
+                        match retention::begin_run(&conn, reading) {
                             Err(e) => (Err(e), None),
                             // The setting changed to keep everything after the read
                             // above. Nothing was saved or deleted, so it reports like
@@ -3049,6 +3050,47 @@ mod tests {
         assert!(
             matches!(saved, crate::trusted_clock::Stored::Valid(s) if s.doubt_ms == 59 * DAY_MS)
         );
+    }
+
+    #[tokio::test]
+    async fn cleanup_reads_the_clock_under_its_write_lock() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = wall_now();
+        save_state(
+            &storage,
+            &ClockState {
+                doubt_ms: DAY_MS,
+                ..ClockState::checkpoint(&at(now, 1_000, "a"))
+            },
+        );
+        assert!(
+            storage
+                .refresh_clock_checkpoint(at(now + 5_000, 6_000, "a"))
+                .await
+                .unwrap()
+        );
+        let db = dir.path().join("chronicle.db");
+        let locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&locked);
+        let reader = move || {
+            let other = rusqlite::Connection::open(&db).unwrap();
+            other.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let busy = other.execute_batch("BEGIN IMMEDIATE").is_err();
+            seen.store(busy, std::sync::atomic::Ordering::SeqCst);
+            at(now + 7_000, 8_000, "a")
+        };
+
+        storage.run_cleanup(reader).await.unwrap();
+
+        assert!(locked.load(std::sync::atomic::Ordering::SeqCst));
+        let crate::trusted_clock::Stored::Valid(saved) =
+            crate::trusted_clock::parse_state(state_row(&storage).as_deref())
+        else {
+            panic!("no valid state saved");
+        };
+        assert_eq!(saved.mono_ms, Some(8_000), "never behind the refresh");
+        assert_eq!(saved.confirmed_ms, 7_000, "each interval counted once");
     }
 
     #[tokio::test]

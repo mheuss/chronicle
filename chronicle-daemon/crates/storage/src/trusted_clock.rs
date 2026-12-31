@@ -45,6 +45,25 @@ pub struct ClockReading {
     pub boot: Option<String>,
 }
 
+/// Where a cleanup run gets its reading. The run takes it once, under its write
+/// lock, so a checkpoint saved while the run waited can't be newer than it.
+pub trait ReadClock: Send + 'static {
+    fn read_clock(self) -> ClockReading;
+}
+
+/// A fixed reading, for tests.
+impl ReadClock for ClockReading {
+    fn read_clock(self) -> ClockReading {
+        self
+    }
+}
+
+impl<F: FnOnce() -> ClockReading + Send + 'static> ReadClock for F {
+    fn read_clock(self) -> ClockReading {
+        self()
+    }
+}
+
 /// The saved checkpoint and hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClockState {

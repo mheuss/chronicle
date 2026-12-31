@@ -97,8 +97,8 @@ pub(crate) trait CleanupOps: Send + Sync {
     fn now_ms(&self) -> i64;
     /// The clocks, read now.
     fn clock_reading(&self) -> ClockReading;
-    /// Run one cleanup pass, trusting the present that `reading` allows.
-    async fn run_cleanup(&self, reading: ClockReading) -> Result<CleanupStats, StorageError>;
+    /// Run one cleanup pass. It reads the clocks under its write lock.
+    async fn run_cleanup(&self) -> Result<CleanupStats, StorageError>;
     /// Move the clock checkpoint to `reading`, if the clock agrees.
     async fn refresh_checkpoint(&self, reading: ClockReading) -> Result<bool, StorageError>;
     /// Read the stored `last_cleanup_ms`, exactly as stored.
@@ -147,9 +147,9 @@ impl CleanupOps for StorageCleanupOps {
         crate::clock_reading::read()
     }
 
-    async fn run_cleanup(&self, reading: ClockReading) -> Result<CleanupStats, StorageError> {
+    async fn run_cleanup(&self) -> Result<CleanupStats, StorageError> {
         self.storage
-            .run_cleanup_interruptible(Arc::clone(&self.stop), reading)
+            .run_cleanup_interruptible(Arc::clone(&self.stop), crate::clock_reading::read)
             .await
     }
 
@@ -289,7 +289,7 @@ where
             break;
         }
 
-        let result = ops.run_cleanup(ops.clock_reading()).await;
+        let result = ops.run_cleanup().await;
 
         // One clock read, used for both the next deadline and the persisted
         // checkpoint. Two separate `now_ms()` calls would drift apart if the
@@ -572,7 +572,7 @@ mod loop_tests {
         /// `run_duration + CLEANUP_PERIOD`, so a test wanting a bare period
         /// must leave `run_duration` at zero.
         run_times: Mutex<Vec<Duration>>,
-        /// Every reading `run_cleanup` received.
+        /// The reading each `run_cleanup` took.
         readings: Mutex<Vec<ClockReading>>,
         /// Calls to `refresh_checkpoint`.
         refreshes: AtomicUsize,
@@ -638,8 +638,8 @@ mod loop_tests {
             self.refreshes.fetch_add(1, Ordering::SeqCst);
             Ok(true)
         }
-        async fn run_cleanup(&self, reading: ClockReading) -> Result<CleanupStats, StorageError> {
-            self.readings.lock().unwrap().push(reading);
+        async fn run_cleanup(&self) -> Result<CleanupStats, StorageError> {
+            self.readings.lock().unwrap().push(self.clock_reading());
             self.runs.fetch_add(1, Ordering::SeqCst);
             self.run_times.lock().unwrap().push(self.origin.elapsed());
             tokio::time::sleep(self.run_duration).await;
@@ -1232,9 +1232,8 @@ mod loop_tests {
         // `Retention::from_stored` can't fail this test for an unrelated reason.
         storage.set_config("retention_days", "30").await.unwrap();
 
-        let reading = chronicle_storage::test_support::trusted_reading(&storage).await;
         let ops = StorageCleanupOps::new(storage, Arc::new(|| true));
-        let stats = ops.run_cleanup(reading).await.unwrap();
+        let stats = ops.run_cleanup().await.unwrap();
 
         assert_eq!(
             stats.outcome,

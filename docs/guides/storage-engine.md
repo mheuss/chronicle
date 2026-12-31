@@ -483,9 +483,10 @@ in the recoverable direction instead of the permanent one.
 
 Before it deletes anything, a cleanup run reads the saved `trusted_clock` row
 and a clock reading from the daemon. The reading holds the wall clock,
-`CLOCK_MONOTONIC` and the boot session id. The run saves the new state and
-commits before its first batch. Keep Forever and an invalid setting read no
-clock state and save none.
+`CLOCK_MONOTONIC` and the boot session id. The run takes it under its write
+lock. A checkpoint refresh therefore can't commit a newer reading while the
+run waits. The run saves the new state and commits before its first batch. Keep
+Forever and an invalid setting read no clock state and save none.
 
 - Within one boot, the wall clock may drift from the monotonic clock by a
   minute plus 0.1% of the time since the checkpoint. A wall clock that moves

@@ -12,7 +12,7 @@ use crate::assistants::AssistPruneStats;
 use crate::error::{Result, StorageError};
 use crate::media::MediaManager;
 use crate::models::{CleanupOutcome, CleanupStats};
-use crate::trusted_clock::{self, Assessment, ClockReading, ClockState, Stored};
+use crate::trusted_clock::{self, Assessment, ClockReading, ClockState, ReadClock, Stored};
 
 /// Rows per batch. Changing this invalidates `CLEANUP_GRACE` in
 /// `chronicle-daemon/src/main.rs`, which is four times a measured batch at this
@@ -164,10 +164,12 @@ pub(crate) enum RunStart {
     Ended(Retention),
 }
 
-/// One write lock covers the setting read, the assessment and the save. It
-/// commits before the first batch, so no delete can happen without the hold saved.
-pub(crate) fn begin_run(conn: &Connection, reading: &ClockReading) -> Result<RunStart> {
+/// One write lock covers the clock reading, the setting read, the assessment
+/// and the save. It commits before the first batch, so no delete can happen
+/// without the hold saved.
+pub(crate) fn begin_run(conn: &Connection, reading: impl ReadClock) -> Result<RunStart> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let reading = &reading.read_clock();
     let setting = Retention::from_stored(stored_setting(&tx)?.as_deref());
     if !matches!(setting, Retention::Days { .. }) {
         return Ok(RunStart::Ended(setting));
@@ -3327,7 +3329,7 @@ mod tests {
         for (stored, ended) in [("0", Retention::Disabled), ("abc", Retention::Invalid)] {
             let conn = setup_db();
             crate::write_config(&conn, "retention_days", stored).unwrap();
-            let start = begin_run(&conn, &reading).unwrap();
+            let start = begin_run(&conn, reading.clone()).unwrap();
             assert!(
                 matches!(start, RunStart::Ended(r) if r == ended),
                 "{stored}"
@@ -3340,7 +3342,7 @@ mod tests {
         }
         let conn = setup_db();
         assert!(matches!(
-            begin_run(&conn, &reading).unwrap(),
+            begin_run(&conn, reading).unwrap(),
             RunStart::Ready(_)
         ));
         assert!(stored_clock_row(&conn).is_some());
