@@ -92,8 +92,10 @@ pub(crate) trait CleanupOps: Send + Sync {
     /// Wall-clock now, in ms. Injected so paused-time tests move it with the
     /// timer.
     fn now_ms(&self) -> i64;
-    /// Run one cleanup pass.
-    async fn run_cleanup(&self) -> Result<CleanupStats, StorageError>;
+    /// The clocks, read now.
+    fn clock_reading(&self) -> ClockReading;
+    /// Run one cleanup pass, trusting the present that `reading` allows.
+    async fn run_cleanup(&self, reading: ClockReading) -> Result<CleanupStats, StorageError>;
     /// Read the stored `last_cleanup_ms`, exactly as stored.
     async fn read_last_cleanup(&self) -> Result<Option<String>, StorageError>;
     /// Record a completed run's finish time.
@@ -132,13 +134,11 @@ impl CleanupOps for StorageCleanupOps {
         chrono::Utc::now().timestamp_millis()
     }
 
-    async fn run_cleanup(&self) -> Result<CleanupStats, StorageError> {
-        // No boot id or monotonic value, so every run takes the new-boot rule.
-        let reading = ClockReading {
-            wall_ms: self.now_ms(),
-            mono_ms: None,
-            boot: None,
-        };
+    fn clock_reading(&self) -> ClockReading {
+        crate::clock_reading::read()
+    }
+
+    async fn run_cleanup(&self, reading: ClockReading) -> Result<CleanupStats, StorageError> {
         self.storage
             .run_cleanup_interruptible(Arc::clone(&self.stop), reading)
             .await
@@ -273,7 +273,7 @@ where
             break;
         }
 
-        let result = ops.run_cleanup().await;
+        let result = ops.run_cleanup(ops.clock_reading()).await;
 
         // One clock read, used for both the next deadline and the persisted
         // checkpoint. Two separate `now_ms()` calls would drift apart if the
@@ -525,6 +525,8 @@ mod loop_tests {
         /// `run_duration + CLEANUP_PERIOD`, so a test wanting a bare period
         /// must leave `run_duration` at zero.
         run_times: Mutex<Vec<Duration>>,
+        /// Every reading `run_cleanup` received.
+        readings: Mutex<Vec<ClockReading>>,
         /// Calls to `prune_assist`.
         prunes: AtomicUsize,
         /// Return an ordinary error from the prune — the loop must keep going.
@@ -552,6 +554,7 @@ mod loop_tests {
                 clock_offset_ms: AtomicI64::new(0),
                 step_back_on_write_ms: AtomicI64::new(0),
                 run_times: Mutex::new(Vec::new()),
+                readings: Mutex::new(Vec::new()),
                 prunes: AtomicUsize::new(0),
                 prune_fails: false,
                 prune_panics: false,
@@ -568,7 +571,15 @@ mod loop_tests {
             NOW + self.origin.elapsed().as_millis() as i64
                 + self.clock_offset_ms.load(Ordering::SeqCst)
         }
-        async fn run_cleanup(&self) -> Result<CleanupStats, StorageError> {
+        fn clock_reading(&self) -> ClockReading {
+            ClockReading {
+                wall_ms: self.now_ms(),
+                mono_ms: Some(self.origin.elapsed().as_millis() as i64),
+                boot: Some("fake".into()),
+            }
+        }
+        async fn run_cleanup(&self, reading: ClockReading) -> Result<CleanupStats, StorageError> {
+            self.readings.lock().unwrap().push(reading);
             self.runs.fetch_add(1, Ordering::SeqCst);
             self.run_times.lock().unwrap().push(self.origin.elapsed());
             tokio::time::sleep(self.run_duration).await;
@@ -1147,7 +1158,12 @@ mod loop_tests {
         storage.set_config("retention_days", "30").await.unwrap();
 
         let ops = StorageCleanupOps::new(storage, Arc::new(|| true));
-        let stats = ops.run_cleanup().await.unwrap();
+        let reading = ClockReading {
+            wall_ms: ops.now_ms(),
+            mono_ms: None,
+            boot: None,
+        };
+        let stats = ops.run_cleanup(reading).await.unwrap();
 
         assert_eq!(
             stats.outcome,
@@ -1430,5 +1446,20 @@ mod loop_tests {
             1,
             "the removed row stays"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_passes_a_fresh_reading_to_each_run() {
+        let ops = Arc::new(FakeOps::new());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_cleanup_loop(Arc::clone(&ops), cancel.clone()));
+
+        tokio::time::sleep(CLEANUP_START_DELAY + CLEANUP_PERIOD + Duration::from_secs(1)).await;
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+
+        let readings = ops.readings.lock().unwrap().clone();
+        assert_eq!(readings.len(), 2);
+        assert!(readings[1].mono_ms > readings[0].mono_ms);
     }
 }

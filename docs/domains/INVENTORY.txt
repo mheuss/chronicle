@@ -73,6 +73,7 @@ chronicle-daemon/src/assist/token.rs
 chronicle-daemon/src/capture_runtime.rs
 chronicle-daemon/src/capture_supervisor.rs
 chronicle-daemon/src/child_process.rs
+chronicle-daemon/src/clock_reading.rs
 chronicle-daemon/src/drop_reporter.rs
 chronicle-daemon/src/fault_hook.rs
 chronicle-daemon/src/instance_lock.rs

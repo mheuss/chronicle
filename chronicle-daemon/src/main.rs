@@ -2,6 +2,7 @@ mod assist;
 mod capture_runtime;
 mod capture_supervisor;
 mod child_process;
+mod clock_reading;
 mod drop_reporter;
 #[cfg(debug_assertions)]
 mod fault_hook;
