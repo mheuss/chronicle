@@ -903,7 +903,11 @@ impl Storage {
 
                 match chronicle_ipc::Retention::from_stored(stored.as_deref()) {
                     chronicle_ipc::Retention::Days { value } => {
-                        let mut window = retention::RunWindow::new(i64::from(value))?;
+                        let mut window = retention::RunWindow::at(
+                            i64::from(value),
+                            chrono::Utc::now().timestamp_millis(),
+                            0,
+                        )?;
                         let result = retention::run_cleanup_interruptible(
                             &conn,
                             &media_mgr,

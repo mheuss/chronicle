@@ -107,17 +107,23 @@ pub(crate) fn count_expired(conn: &Connection, cutoff: i64) -> Result<(u64, u64)
 pub(crate) struct RunWindow {
     /// The earliest cutoff so far, or `None` once the run has to end.
     cutoff: Option<i64>,
+    /// Subtracted from the wall clock for each later batch.
+    doubt_ms: i64,
 }
 
 impl RunWindow {
     /// `retention_days` of `0` or less is "keep forever" and gives a window that
-    /// has already ended. Above [`MAX_RETENTION_DAYS`] is an error.
+    /// has already ended. Above [`MAX_RETENTION_DAYS`] is an error. The first
+    /// cutoff is `trusted_ms` minus the period.
     ///
     /// Neither is reachable from production. `Storage::run_cleanup_interruptible`
     /// builds a window only from a parsed `Retention::Days`.
-    pub(crate) fn new(retention_days: i64) -> Result<Self> {
+    pub(crate) fn at(retention_days: i64, trusted_ms: i64, doubt_ms: i64) -> Result<Self> {
         if retention_days <= 0 {
-            return Ok(Self { cutoff: None });
+            return Ok(Self {
+                cutoff: None,
+                doubt_ms,
+            });
         }
         if retention_days > MAX_RETENTION_DAYS {
             // Logged too, because a caller that swallows the `Err` would leave
@@ -130,9 +136,9 @@ impl RunWindow {
                 "retention_days {retention_days} exceeds maximum {MAX_RETENTION_DAYS}"
             )));
         }
-        let cutoff = compute_cutoff(chrono::Utc::now().timestamp_millis(), retention_days)?;
         Ok(Self {
-            cutoff: Some(cutoff),
+            cutoff: Some(compute_cutoff(trusted_ms, retention_days)?),
+            doubt_ms,
         })
     }
 
@@ -148,7 +154,13 @@ impl RunWindow {
         };
         self.cutoff = match Retention::from_stored(stored_setting(conn)?.as_deref()) {
             Retention::Days { value } => {
-                let current = compute_cutoff(now_millis, i64::from(value))?;
+                let trusted_now = now_millis.checked_sub(self.doubt_ms).ok_or_else(|| {
+                    StorageError::Other(format!(
+                        "trusted time underflows i64: now_millis {now_millis}, doubt {}",
+                        self.doubt_ms
+                    ))
+                })?;
+                let current = compute_cutoff(trusted_now, i64::from(value))?;
                 Some(earliest.min(current))
             }
             Retention::Disabled => None,
@@ -1894,7 +1906,7 @@ mod tests {
     }
 
     /// As `run_cleanup`, but leaves the stored setting alone. At the seeded 30
-    /// days, only a guard in `RunWindow::new` can spare a 100-day-old row.
+    /// days, only a guard in `RunWindow::at` can spare a 100-day-old row.
     fn run_from(
         conn: &Connection,
         media_mgr: &MediaManager,
@@ -1904,7 +1916,7 @@ mod tests {
         run_cleanup_interruptible(
             conn,
             media_mgr,
-            &mut RunWindow::new(retention_days)?,
+            &mut RunWindow::at(retention_days, now_millis(), 0)?,
             &never,
         )
     }
@@ -2016,13 +2028,14 @@ mod tests {
     /// applies.
     fn up_to_now() -> RunWindow {
         RunWindow {
+            doubt_ms: 0,
             cutoff: Some(now_millis()),
         }
     }
 
     /// The window of a run at the seeded 30-day setting.
     fn month() -> RunWindow {
-        RunWindow::new(30).unwrap()
+        RunWindow::at(30, now_millis(), 0).unwrap()
     }
 
     /// Cleanup keeps the row at the cutoff and dates audio by its start, so
@@ -2077,6 +2090,7 @@ mod tests {
         };
         let start = 1_000 * DAY;
         let mut window = RunWindow {
+            doubt_ms: 0,
             cutoff: Some(start - 30 * DAY),
         };
         let mut next = |now: i64| window.next_cutoff_at(&conn, now).unwrap();
@@ -3077,5 +3091,39 @@ mod tests {
                 .collect();
             (!name.is_empty() && rest[name.len()..].starts_with(['(', '<'])).then_some(name)
         })
+    }
+
+    const T: i64 = 2_000_000_000_000;
+    const DAY_MS: i64 = 86_400_000;
+
+    #[test]
+    fn run_window_starts_from_the_trusted_time() {
+        let conn = setup_db();
+        let mut window = RunWindow::at(30, T, 0).unwrap();
+        assert_eq!(
+            window.next_cutoff_at(&conn, T + 1).unwrap(),
+            Some(T - 30 * DAY_MS)
+        );
+    }
+
+    #[test]
+    fn a_clock_jump_after_the_assessment_deletes_nothing_extra() {
+        let conn = setup_db();
+        let mut window = RunWindow::at(30, T, 0).unwrap();
+        assert_eq!(
+            window.next_cutoff_at(&conn, T + 60 * DAY_MS).unwrap(),
+            Some(T - 30 * DAY_MS)
+        );
+    }
+
+    #[test]
+    fn later_batches_subtract_the_doubt() {
+        let conn = setup_db();
+        let doubt = 59 * DAY_MS;
+        let mut window = RunWindow::at(30, T, doubt).unwrap();
+        assert_eq!(
+            window.next_cutoff_at(&conn, T + doubt - 10_000).unwrap(),
+            Some(T - 10_000 - 30 * DAY_MS)
+        );
     }
 }

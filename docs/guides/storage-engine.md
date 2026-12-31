@@ -531,7 +531,7 @@ The exceptions are settings where cleanup never re-selects the row:
 
 - `retention_days = 0` ("keep forever") — `Storage::run_cleanup_interruptible`
   classifies the stored value and returns `Disabled` without examining anything.
-  The inner `retention::RunWindow::new` has its own `<= 0` guard.
+  The inner `retention::RunWindow::at` has its own `<= 0` guard.
   That guard has been unreachable from production since CHR-33. It exists as
   defence against a caller that skips the public boundary.
 - `retention_days > MAX_RETENTION_DAYS` (36,500), negative, or unparseable —
