@@ -94,6 +94,111 @@ pub fn parse_state(raw: Option<&str>) -> Stored {
     }
 }
 
+/// What a cleanup run may take as the present, and the state to save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assessment {
+    /// `wall_ms - doubt_ms`.
+    pub trusted_ms: i64,
+    pub doubt_ms: i64,
+    /// How far the clock moved against the monotonic clock within one boot,
+    /// when it moved past the tolerance.
+    pub step_ms: Option<i64>,
+    /// True when this assessment dropped a doubt after 24 h of agreement.
+    pub accepted: bool,
+    pub state: ClockState,
+}
+
+/// Works out the trusted present for `r`. `newest_stamp` counts only when there
+/// is no saved state.
+pub fn assess(
+    prev: Option<&ClockState>,
+    r: &ClockReading,
+    newest_stamp: Option<i64>,
+) -> Result<Assessment> {
+    let mut doubt = prev.map_or(0, |p| p.doubt_ms);
+    let mut confirmed = prev.map_or(0, |p| p.confirmed_ms);
+    let mut step_ms = None;
+    match prev.and_then(|p| same_boot(p, r).map(|elapsed| (p, elapsed))) {
+        Some((p, elapsed)) => {
+            let moved = sub(r.wall_ms, add(p.wall_ms, elapsed)?)?;
+            if agrees(moved, elapsed)? {
+                confirmed = add(confirmed, since_assessment(p, r))?.min(CONFIRM_MS);
+            } else {
+                doubt = add(doubt, moved)?.max(0);
+                confirmed = 0;
+                step_ms = Some(moved);
+            }
+        }
+        None => {
+            let anchor = match prev {
+                Some(p) => Some(p.wall_ms),
+                None => newest_stamp,
+            };
+            if let Some(anchor) = anchor {
+                let gap = sub(r.wall_ms, anchor)?;
+                if gap > JUMP_MS {
+                    doubt = add(doubt, sub(gap, JUMP_MS)?)?;
+                    confirmed = 0;
+                }
+            }
+        }
+    }
+    let accepted = doubt > 0 && confirmed >= CONFIRM_MS;
+    if accepted || doubt == 0 {
+        doubt = 0;
+        confirmed = 0;
+    }
+    Ok(Assessment {
+        trusted_ms: sub(r.wall_ms, doubt)?,
+        doubt_ms: doubt,
+        step_ms,
+        accepted,
+        state: ClockState {
+            doubt_ms: doubt,
+            confirmed_ms: confirmed,
+            ..ClockState::checkpoint(r)
+        },
+    })
+}
+
+/// The monotonic time since `p`'s checkpoint, when `r` is in the same boot.
+fn same_boot(p: &ClockState, r: &ClockReading) -> Option<i64> {
+    let (Some(saved), Some(now), Some(then), Some(mono)) = (&p.boot, &r.boot, p.mono_ms, r.mono_ms)
+    else {
+        return None;
+    };
+    (saved == now && mono >= then).then(|| mono - then)
+}
+
+/// The monotonic time since the last assessment, or 0 when it was in another
+/// boot.
+fn since_assessment(p: &ClockState, r: &ClockReading) -> i64 {
+    match (&p.assess_boot, &r.boot, p.assess_mono_ms, r.mono_ms) {
+        (Some(saved), Some(now), Some(then), Some(mono)) if saved == now && mono >= then => {
+            mono - then
+        }
+        _ => 0,
+    }
+}
+
+/// True when the clock moved no more than 60 s plus 0.1% of `elapsed`.
+fn agrees(moved: i64, elapsed: i64) -> Result<bool> {
+    let limit = add(60_000, elapsed / 1000)?;
+    Ok(moved.checked_abs().ok_or_else(overflow)? <= limit)
+}
+
+fn add(a: i64, b: i64) -> Result<i64> {
+    a.checked_add(b).ok_or_else(overflow)
+}
+
+fn sub(a: i64, b: i64) -> Result<i64> {
+    a.checked_sub(b).ok_or_else(overflow)
+}
+
+fn overflow() -> StorageError {
+    StorageError::Other("the trusted clock's arithmetic overflowed".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +287,230 @@ mod tests {
     #[test]
     fn the_corrupt_state_warning_names_the_key() {
         assert!(CORRUPT_STATE_LOG.contains(STATE_KEY));
+    }
+
+    const HOUR: i64 = 60 * 60 * 1000;
+    const DAY: i64 = 24 * HOUR;
+
+    fn held(
+        wall_ms: i64,
+        mono_ms: i64,
+        boot: &str,
+        doubt_ms: i64,
+        confirmed_ms: i64,
+    ) -> ClockState {
+        ClockState {
+            doubt_ms,
+            confirmed_ms,
+            ..ClockState::checkpoint(&reading(wall_ms, mono_ms, boot))
+        }
+    }
+
+    #[test]
+    fn same_boot_agreeing_clock_is_trusted_however_old_the_newest_row() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        let r = reading(NOW + 40 * DAY, 1_000 + 40 * DAY, "a");
+        let a = assess(Some(&prev), &r, Some(NOW - 50 * DAY)).unwrap();
+        assert_eq!((a.trusted_ms, a.doubt_ms, a.step_ms), (r.wall_ms, 0, None));
+    }
+
+    #[test]
+    fn same_boot_step_ahead_starts_a_hold() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        let r = reading(NOW + HOUR + 60 * DAY, 1_000 + HOUR, "a");
+        let a = assess(Some(&prev), &r, None).unwrap();
+        assert_eq!(a.doubt_ms, 60 * DAY);
+        assert_eq!(a.trusted_ms, NOW + HOUR);
+        assert_eq!(a.step_ms, Some(60 * DAY));
+        assert_eq!(a.state.confirmed_ms, 0);
+    }
+
+    #[test]
+    fn same_boot_step_back_shrinks_doubt_not_below_zero() {
+        let prev = held(NOW, 1_000, "a", 10 * HOUR, 0);
+        let back = assess(
+            Some(&prev),
+            &reading(NOW + HOUR - 4 * HOUR, 1_000 + HOUR, "a"),
+            None,
+        );
+        assert_eq!(back.unwrap().doubt_ms, 6 * HOUR);
+        let past = assess(
+            Some(&prev),
+            &reading(NOW + HOUR - 20 * HOUR, 1_000 + HOUR, "a"),
+            None,
+        );
+        assert_eq!(past.unwrap().doubt_ms, 0);
+    }
+
+    #[test]
+    fn a_monotonic_value_below_the_saved_one_takes_the_new_boot_rule() {
+        let prev = held(NOW, 5_000_000, "a", 0, 0);
+        let a = assess(Some(&prev), &reading(NOW + 2 * DAY, 1_000, "a"), None).unwrap();
+        assert_eq!(a.doubt_ms, DAY);
+        assert_eq!(a.step_ms, None);
+    }
+
+    #[test]
+    fn the_same_boot_tolerance_is_60s_plus_a_thousandth() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        let elapsed = 1_000_000;
+        let inside = reading(NOW + elapsed + 61_000, 1_000 + elapsed, "a");
+        assert_eq!(assess(Some(&prev), &inside, None).unwrap().step_ms, None);
+        let outside = reading(NOW + elapsed + 61_001, 1_000 + elapsed, "a");
+        assert_eq!(
+            assess(Some(&prev), &outside, None).unwrap().step_ms,
+            Some(61_001)
+        );
+    }
+
+    #[test]
+    fn new_boot_gap_over_24h_starts_a_hold() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        let a = assess(Some(&prev), &reading(NOW + 60 * DAY, 50, "b"), None).unwrap();
+        assert_eq!(a.doubt_ms, 59 * DAY);
+        assert_eq!(a.trusted_ms, NOW + DAY);
+    }
+
+    #[test]
+    fn new_boot_gap_under_24h_passes() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        let r = reading(NOW + 20 * HOUR, 50, "b");
+        let a = assess(Some(&prev), &r, None).unwrap();
+        assert_eq!((a.trusted_ms, a.doubt_ms), (r.wall_ms, 0));
+    }
+
+    #[test]
+    fn new_boot_ignores_rows_captured_under_the_jumped_clock() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        let r = reading(NOW + 60 * DAY, 50, "b");
+        let a = assess(Some(&prev), &r, Some(r.wall_ms - 60_000)).unwrap();
+        assert_eq!(a.doubt_ms, 59 * DAY);
+    }
+
+    #[test]
+    fn new_boot_with_a_hold_carries_doubt_when_rows_followed_the_jump() {
+        let prev = held(NOW + 60 * DAY, 9_000, "a", 59 * DAY, 3 * HOUR);
+        let r = reading(NOW + 60 * DAY + 10 * HOUR, 20, "b");
+        let a = assess(Some(&prev), &r, Some(r.wall_ms - 1_000)).unwrap();
+        assert_eq!(a.doubt_ms, 59 * DAY);
+        assert_eq!(a.state.confirmed_ms, 3 * HOUR);
+    }
+
+    #[test]
+    fn new_boot_with_the_wall_clock_behind_the_checkpoint_keeps_doubt() {
+        let prev = held(NOW, 1_000, "a", 59 * DAY, 0);
+        let r = reading(NOW - 30 * DAY, 50, "b");
+        let a = assess(Some(&prev), &r, None).unwrap();
+        assert_eq!(a.doubt_ms, 59 * DAY);
+        assert_eq!(a.trusted_ms, r.wall_ms - 59 * DAY);
+    }
+
+    #[test]
+    fn confirmation_carries_across_a_reboot_that_adds_no_doubt() {
+        let prev = held(NOW, 1_000, "a", 5 * HOUR, 20 * HOUR);
+        let a = assess(Some(&prev), &reading(NOW + 12 * HOUR, 50, "b"), None).unwrap();
+        assert_eq!((a.doubt_ms, a.state.confirmed_ms), (5 * HOUR, 20 * HOUR));
+    }
+
+    #[test]
+    fn a_reboot_that_adds_doubt_resets_confirmation() {
+        let prev = held(NOW, 1_000, "a", 5 * HOUR, 20 * HOUR);
+        let a = assess(Some(&prev), &reading(NOW + 30 * HOUR, 50, "b"), None).unwrap();
+        assert_eq!((a.doubt_ms, a.state.confirmed_ms), (11 * HOUR, 0));
+    }
+
+    #[test]
+    fn a_same_boot_disagreement_resets_confirmation() {
+        let prev = held(NOW, 1_000, "a", 5 * HOUR, 20 * HOUR);
+        let r = reading(NOW + HOUR + 2 * HOUR, 1_000 + HOUR, "a");
+        let a = assess(Some(&prev), &r, None).unwrap();
+        assert_eq!((a.doubt_ms, a.state.confirmed_ms), (7 * HOUR, 0));
+    }
+
+    #[test]
+    fn confirmation_at_24h_minus_1ms_holds_and_at_24h_accepts() {
+        let prev = held(NOW, 1_000, "a", 5 * HOUR, CONFIRM_MS - 10);
+        let short = assess(Some(&prev), &reading(NOW + 9, 1_009, "a"), None).unwrap();
+        assert_eq!(
+            (short.doubt_ms, short.state.confirmed_ms, short.accepted),
+            (5 * HOUR, CONFIRM_MS - 1, false)
+        );
+        let r = reading(NOW + 10, 1_010, "a");
+        let full = assess(Some(&prev), &r, None).unwrap();
+        assert_eq!(
+            (full.doubt_ms, full.state.confirmed_ms, full.accepted),
+            (0, 0, true)
+        );
+        assert_eq!(full.trusted_ms, r.wall_ms);
+    }
+
+    #[test]
+    fn a_failed_reading_takes_the_new_boot_rule() {
+        let prev = held(NOW, 1_000, "a", 0, 0);
+        for r in [
+            ClockReading {
+                wall_ms: NOW + 2 * DAY,
+                mono_ms: None,
+                boot: Some("a".into()),
+            },
+            ClockReading {
+                wall_ms: NOW + 2 * DAY,
+                mono_ms: Some(1_000 + 2 * DAY),
+                boot: None,
+            },
+        ] {
+            assert_eq!(
+                assess(Some(&prev), &r, None).unwrap().doubt_ms,
+                DAY,
+                "{r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_state_written_after_a_failed_read_never_counts_as_same_boot() {
+        let failed = ClockReading {
+            wall_ms: NOW,
+            mono_ms: None,
+            boot: None,
+        };
+        let first = assess(None, &failed, None).unwrap();
+        let a = assess(
+            Some(&first.state),
+            &reading(NOW + 2 * DAY, 1_000, "a"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(a.doubt_ms, DAY);
+    }
+
+    #[test]
+    fn no_state_measures_from_the_newest_stamp() {
+        let r = reading(NOW, 1_000, "a");
+        assert_eq!(
+            assess(None, &r, Some(NOW - 3 * DAY)).unwrap().doubt_ms,
+            2 * DAY
+        );
+        assert_eq!(assess(None, &r, Some(NOW - HOUR)).unwrap().doubt_ms, 0);
+    }
+
+    #[test]
+    fn no_state_and_no_stamps_trusts_the_wall_clock() {
+        let r = reading(NOW, 1_000, "a");
+        let a = assess(None, &r, None).unwrap();
+        assert_eq!((a.trusted_ms, a.doubt_ms), (NOW, 0));
+    }
+
+    #[test]
+    fn overflow_is_an_error() {
+        let prev = held(i64::MIN, 0, "a", 0, 0);
+        assert!(assess(Some(&prev), &reading(i64::MAX, 0, "b"), None).is_err());
+    }
+
+    #[test]
+    fn an_assessment_saves_the_reading_as_its_checkpoint() {
+        let r = reading(NOW, 1_000, "a");
+        let state = assess(None, &r, None).unwrap().state;
+        assert_eq!(state, ClockState::checkpoint(&r));
     }
 }
