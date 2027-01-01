@@ -27,7 +27,8 @@ enum PauseShortcutCopy {
         return title + ", " + message(error)
     }
 
-    /// The error announcement, at high priority so a re-read doesn't drop it.
+    /// The error announcement, at high priority to keep a re-read from
+    /// dropping it.
     static func announcement(_ error: PauseShortcutError) -> [NSAccessibility.NotificationUserInfoKey: Any] {
         [.announcement: label + ": " + message(error),
          .priority: NSAccessibilityPriorityLevel.high.rawValue]
@@ -69,7 +70,7 @@ struct PauseShortcutRow: View {
         }
         .onChange(of: shortcut.error) { _, error in
             if let error {
-                NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                NSAccessibility.post(element: NSApp!, notification: .announcementRequested,
                                      userInfo: PauseShortcutCopy.announcement(error))
             }
         }
