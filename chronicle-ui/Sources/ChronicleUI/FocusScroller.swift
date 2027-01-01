@@ -12,7 +12,6 @@ final class FocusScrollerView: NSView {
     /// Room around the control for its focus ring.
     static let margin: CGFloat = 6
 
-    /// Runs each time the window's first responder changes while this view observes it.
     var onFocusChange: (() -> Void)?
 
     private var observation: NSKeyValueObservation?

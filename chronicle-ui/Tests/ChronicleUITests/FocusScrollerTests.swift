@@ -20,7 +20,6 @@ struct FocusScrollerTests {
         var value = 0
     }
 
-    /// A 400 × 200 scroll view over a 400 × 1000 document, plus a target outside it.
     @MainActor
     struct Fixture {
         let window: NSWindow
