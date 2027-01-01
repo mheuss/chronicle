@@ -60,7 +60,9 @@ final class PauseShortcut {
     }
 
     /// Loads the saved combo and registers it if it still passes the rules.
+    /// Does nothing while recording, so the old hot key stays off.
     func launch() {
+        guard !isRecording else { return }
         combo = PauseShortcutCombo.load(from: defaults)
         registerSaved()
     }
@@ -123,6 +125,9 @@ final class PauseShortcut {
 
     private func register(_ combo: PauseShortcutCombo) {
         let status = registrar.register(combo)
+        if status != noErr {
+            Self.logger.error("pause shortcut registration failed: \(status, privacy: .public)")
+        }
         error = status == noErr ? nil : .registrationFailed(status)
     }
 

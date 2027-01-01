@@ -158,6 +158,19 @@ final class PauseShortcutRecordingTests {
         #expect(shortcut.error == .needsTwoModifiers)
     }
 
+    @Test func launchWhileRecordingChangesNothing() {
+        let registrar = FakeRegistrar()
+        let shortcut = makeShortcut(daemon: FakePauseDaemon(), registrar: registrar, defaults: store(with: Self.saved))
+        shortcut.launch()
+        shortcut.beginRecording()
+        shortcut.showBareKeyError()
+        shortcut.launch()
+        #expect(shortcut.isRecording)
+        #expect(!registrar.isRegistered)
+        #expect(registrar.registered == [Self.saved])
+        #expect(shortcut.error == .needsTwoModifiers)
+    }
+
     @Test func recordingAReservedComboIsRefused() {
         let registrar = FakeRegistrar()
         let system = [SymbolicHotKey(keyCode: Self.other.keyCode, carbonModifiers: Self.other.carbonModifiers, enabled: true)]
