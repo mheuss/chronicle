@@ -186,7 +186,7 @@ struct OnboardingCopyTests {
     // form is checked by reading the #else branch.
     @Test func internetLineNamesAssistantsInAssistantsBuilds() {
         #expect(OnboardingCopy.internetLine ==
-            "Chronicle's only internet use is downloading a speech model when you ask. "
+            "Chronicle itself goes online only to download a speech model when you ask. "
                 + "Assistant apps you connect in Settings › Assistants can read your record, "
                 + "and may send what they read to their own service.")
     }
@@ -204,7 +204,7 @@ struct OnboardingCopyTests {
         #expect(OnboardingCopy.closingTitle == "You're Set Up")
         #expect(OnboardingCopy.iconHeading == "The menu bar icon")
         #expect(OnboardingCopy.otherShapesLine ==
-            "Other shapes show Chronicle starting, recovering or stopped. "
+            "Other shapes show Chronicle starting, recovering, stopped or having trouble. "
                 + "The Status row in Settings › General says which.")
         #expect(OnboardingCopy.iconClickLine ==
             "Click the icon to search what you've seen, or to open Look Back and Settings.")

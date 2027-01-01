@@ -157,11 +157,11 @@ enum OnboardingCopy {
     /// network client. A second one makes this line false.
     #if CHRONICLE_ASSISTANTS
     static let internetLine =
-        "Chronicle's only internet use is downloading a speech model when you ask. "
+        "Chronicle itself goes online only to download a speech model when you ask. "
             + "Assistant apps you connect in Settings › Assistants can read your record, "
             + "and may send what they read to their own service."
     #else
-    static let internetLine = "Chronicle's only internet use is downloading a speech model when you ask."
+    static let internetLine = "Chronicle itself goes online only to download a speech model when you ask."
     #endif
 
     static let continueButton = "Continue"
@@ -171,7 +171,7 @@ enum OnboardingCopy {
     static let closingTitle = "You're Set Up"
     static let iconHeading = "The menu bar icon"
     static let otherShapesLine =
-        "Other shapes show Chronicle starting, recovering or stopped. "
+        "Other shapes show Chronicle starting, recovering, stopped or having trouble. "
             + "The Status row in Settings › General says which."
     #if CHRONICLE_ASSISTANTS
     /// `AssistantSign.recentReadWindowMs` is the minute this names.
