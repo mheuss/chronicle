@@ -150,9 +150,9 @@ flowchart TD
     boot (CHR-96). It also stops if the permission monitor task or `ocr_loop`
     ends. The daemon then runs the full teardown and exits with status 3, and
     launchd starts a fresh process. A start or stop that may leave a stream
-    running exits with status 3 at any time. Except at boot, it runs the full
-    teardown first. A daemon started from Terminal does not restart after any
-    of these exits. Start it again by hand.
+    running exits with status 3 at any time. Except at boot, the daemon runs the
+    full teardown first. A daemon started from Terminal does not restart after
+    any of these exits. Start it again by hand.
 
 ### Channel Topology
 

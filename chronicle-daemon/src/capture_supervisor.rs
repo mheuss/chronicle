@@ -91,8 +91,8 @@ pub struct Gates {
     pub idle_epoch: u64,
 }
 
-/// What `Status` reports as the capture state. Keep the four-bit assert
-/// below `from_u8` on the last variant.
+/// What `Status` reports as the capture state. The assert "a phase must fit
+/// in four bits" must name the last variant.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapturePhase {
