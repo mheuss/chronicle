@@ -405,10 +405,10 @@ async fn finish_boot<T>(
 }
 
 /// The code the post-loop exit watchdog exits with, if one is needed. A
-/// poisoned engine and a failed start after a grant can both leave a stream
-/// running, and either can block the shutdown below. A stopped monitor or OCR
-/// loop leaves the engine healthy, so the normal teardown stops capture and none
-/// is armed.
+/// poisoned engine can leave a stream running that blocks the shutdown below.
+/// A failed start after a grant exits with code 4 under the same bound. A
+/// stopped monitor or OCR loop leaves the engine healthy. The normal teardown
+/// stops capture, and no watchdog is armed.
 fn exit_watchdog_code(loop_poisoned: bool, loop_exit: Option<u8>) -> Option<u8> {
     if loop_poisoned { Some(3) } else { loop_exit }
 }
@@ -639,30 +639,22 @@ enum BootDisposition {
     Exit,
 }
 
-/// A poisoned stop always exits, and a poisoned start exits until the first
-/// start succeeds: either may leave streams alive, so only a fresh process is
-/// safe. `boot_incident` outlives a retry-schedule reset; only `Started` clears it.
+/// A poisoned outcome exits at any time. A stream may still be running, and
+/// only a fresh process ends it (ADR-034). Every other outcome arms or resets
+/// the start retry.
 fn route_reconcile_outcome(
     outcome: &ReconcileOutcome,
-    boot_incident: &mut bool,
     start_retry: &mut StartRetry,
     retry_tx: &tokio::sync::mpsc::Sender<u64>,
 ) -> BootDisposition {
-    if *outcome == ReconcileOutcome::StopPoisoned {
-        return BootDisposition::Exit;
-    }
-    if *boot_incident
-        && matches!(
-            outcome,
-            ReconcileOutcome::StartFailed {
+    if matches!(
+        outcome,
+        ReconcileOutcome::StopPoisoned
+            | ReconcileOutcome::StartFailed {
                 partial_teardown: true
             }
-        )
-    {
+    ) {
         return BootDisposition::Exit;
-    }
-    if *outcome == ReconcileOutcome::Started {
-        *boot_incident = false;
     }
     note_reconcile_outcome(outcome, start_retry, retry_tx);
     BootDisposition::Continue
@@ -675,12 +667,11 @@ fn finish_stream_failure(
     gates: crate::capture_supervisor::Gates,
     mode_tx: &tokio::sync::watch::Sender<permission_gate::MonitorState>,
     mic_generation: u64,
-    boot_incident: &mut bool,
     start_retry: &mut StartRetry,
     retry_tx: &tokio::sync::mpsc::Sender<u64>,
 ) -> BootDisposition {
     permission_gate::publish_state(mode_tx, gates, mic_generation);
-    route_reconcile_outcome(outcome, boot_incident, start_retry, retry_tx)
+    route_reconcile_outcome(outcome, start_retry, retry_tx)
 }
 
 /// How often a locked screen's state is re-read, to catch a missed unlock post.
@@ -738,7 +729,6 @@ async fn reconcile_after_gate_change<'a, M>(
     audio: &'a AudioPipeline,
     mode_tx: &tokio::sync::watch::Sender<permission_gate::MonitorState>,
     mic_generation: &mut u64,
-    boot_incident: &mut bool,
     start_retry: &mut StartRetry,
     retry_tx: &tokio::sync::mpsc::Sender<u64>,
 ) -> BootDisposition
@@ -758,7 +748,7 @@ where
         *mic_generation += 1;
     }
     permission_gate::publish_state(mode_tx, supervisor.gates(), *mic_generation);
-    route_reconcile_outcome(&outcome, boot_incident, start_retry, retry_tx)
+    route_reconcile_outcome(&outcome, start_retry, retry_tx)
 }
 
 /// The lock arm's work for one drained wake. A post that leaves the lock
@@ -770,7 +760,6 @@ async fn handle_lock_post<'a, M>(
     audio: &'a AudioPipeline,
     mode_tx: &tokio::sync::watch::Sender<permission_gate::MonitorState>,
     mic_generation: &mut u64,
-    boot_incident: &mut bool,
     start_retry: &mut StartRetry,
     retry_tx: &tokio::sync::mpsc::Sender<u64>,
     lock_recheck: &mut tokio::time::Interval,
@@ -789,7 +778,6 @@ where
         audio,
         mode_tx,
         mic_generation,
-        boot_incident,
         start_retry,
         retry_tx,
     )
@@ -1266,11 +1254,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         );
     }
     let boot_entry = beacon.enter(LoopArm::Boot);
-    let mut boot_incident = true;
     let outcome = supervisor.reconcile(&audio_pipeline).await;
-    if route_reconcile_outcome(&outcome, &mut boot_incident, &mut start_retry, &retry_tx)
-        == BootDisposition::Exit
-    {
+    if route_reconcile_outcome(&outcome, &mut start_retry, &retry_tx) == BootDisposition::Exit {
         logging::fatal("capture start left streams possibly running; exiting with code 3");
         std::process::exit(3);
     }
@@ -1509,8 +1494,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // Set when the permission monitor or `ocr_loop` ends early. The daemon then
     // shuts down in full and exits with code 3.
     let mut stopped: Option<&'static str> = None;
-    // Set when the first start after a grant fails (design §4). The daemon
-    // then shuts down in full and exits with this code.
+    // Set when the first start after a grant fails with no stream left
+    // (design §4). The daemon then shuts down in full and exits with this code.
     let mut loop_exit: Option<u8> = None;
     let mut provision_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut stall_tick = stall_watch::stall_heartbeat(supervisor.stall_heartbeat_period());
@@ -1584,7 +1569,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     supervisor.gates(),
                     &mode_tx,
                     mic_generation,
-                    &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
                 );
@@ -1619,7 +1603,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     }
                     let disposition = route_reconcile_outcome(
                         &outcome,
-                        &mut boot_incident,
                         &mut start_retry,
                         &retry_tx,
                     );
@@ -1703,7 +1686,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     &audio_pipeline,
                     &mode_tx,
                     &mut mic_generation,
-                    &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
                 )
@@ -1764,7 +1746,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     &audio_pipeline,
                     &mode_tx,
                     &mut mic_generation,
-                    &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
                 )
@@ -1792,7 +1773,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     &audio_pipeline,
                     &mode_tx,
                     &mut mic_generation,
-                    &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
                     &mut lock_recheck,
@@ -1829,7 +1809,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 permission_gate::publish_state(&mode_tx, supervisor.gates(), mic_generation);
                 let disposition = route_reconcile_outcome(
                     &outcome,
-                    &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
                 );
@@ -1909,7 +1888,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                             supervisor.gates(),
                             &mode_tx,
                             mic_generation,
-                            &mut boot_incident,
                             &mut start_retry,
                             &retry_tx,
                         );
@@ -1932,7 +1910,6 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     &audio_pipeline,
                     &mode_tx,
                     &mut mic_generation,
-                    &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
                 )
@@ -3168,14 +3145,12 @@ mod tests {
         let (mode_tx, mode_rx) =
             tokio::sync::watch::channel(crate::permission_gate::state_for(Default::default(), 0));
         let (retry_tx, _retry_rx) = tokio::sync::mpsc::channel(4);
-        let mut boot_incident = false;
         let mut start_retry = StartRetry::new();
         let disposition = finish_stream_failure(
             &ReconcileOutcome::StopPoisoned,
             gates,
             &mode_tx,
             3,
-            &mut boot_incident,
             &mut start_retry,
             &retry_tx,
         );
@@ -3189,7 +3164,6 @@ mod tests {
             gates,
             &mode_tx,
             3,
-            &mut boot_incident,
             &mut start_retry,
             &retry_tx,
         );
@@ -3230,8 +3204,8 @@ mod tests {
     fn a_loop_exit_arms_the_watchdog_with_its_code() {
         assert_eq!(exit_watchdog_code(false, None), None);
         assert_eq!(exit_watchdog_code(true, None), Some(3));
-        // A post-grant start can fail with a partial teardown. The graceful
-        // shutdown can then hang on a survivor stream, so it needs the bound.
+        // A post-grant start failure with no stream left exits through the
+        // same graceful shutdown, under the same bound.
         assert_eq!(exit_watchdog_code(false, Some(4)), Some(4));
     }
 
@@ -3782,15 +3756,10 @@ mod tests {
     async fn boot_recoverable_failure_continues_and_arms_a_retry() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
-        let mut boot_incident = true;
 
-        let d = route_reconcile_outcome(&failed(), &mut boot_incident, &mut retry, &tx);
+        let d = route_reconcile_outcome(&failed(), &mut retry, &tx);
 
         assert_eq!(d, BootDisposition::Continue);
-        assert!(
-            boot_incident,
-            "a recoverable failure keeps the boot incident open"
-        );
         assert_eq!(retry.attempt(), 1);
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(
@@ -3808,9 +3777,8 @@ mod tests {
     async fn boot_poisoned_failure_exits_without_arming() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
-        let mut boot_incident = true;
 
-        let d = route_reconcile_outcome(&poisoned(), &mut boot_incident, &mut retry, &tx);
+        let d = route_reconcile_outcome(&poisoned(), &mut retry, &tx);
 
         assert_eq!(d, BootDisposition::Exit);
         assert_eq!(retry.attempt(), 0);
@@ -3819,7 +3787,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn boot_non_failure_outcomes_continue_without_arming() {
+    async fn non_failure_outcomes_continue_without_arming() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         for outcome in [
             ReconcileOutcome::Started,
@@ -3827,16 +3795,10 @@ mod tests {
             ReconcileOutcome::NoChange,
         ] {
             let mut retry = StartRetry::new();
-            let mut boot_incident = true;
 
-            let d = route_reconcile_outcome(&outcome, &mut boot_incident, &mut retry, &tx);
+            let d = route_reconcile_outcome(&outcome, &mut retry, &tx);
 
             assert_eq!(d, BootDisposition::Continue, "{outcome:?}");
-            assert_eq!(
-                boot_incident,
-                outcome != ReconcileOutcome::Started,
-                "only Started may end the boot incident ({outcome:?})"
-            );
             assert_eq!(retry.attempt(), 0, "{outcome:?}");
         }
         tokio::time::sleep(Duration::from_secs(120)).await;
@@ -3844,121 +3806,69 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn boot_incident_survives_a_pause_before_any_start() {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
-        let mut retry = StartRetry::new();
-        let mut boot_incident = true;
-
-        let _ = route_reconcile_outcome(&failed(), &mut boot_incident, &mut retry, &tx);
-        let paused = route_reconcile_outcome(
-            &ReconcileOutcome::NoChange,
-            &mut boot_incident,
-            &mut retry,
-            &tx,
-        );
-        let resumed = route_reconcile_outcome(&poisoned(), &mut boot_incident, &mut retry, &tx);
-
-        assert_eq!(paused, BootDisposition::Continue);
-        assert!(boot_incident, "a pause is not a successful start");
-        assert_eq!(resumed, BootDisposition::Exit);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn boot_incident_poison_exits_after_the_budget_runs_out() {
+    async fn poison_exits_after_the_budget_runs_out() {
         let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(8);
         let mut retry = StartRetry::new();
-        let mut boot_incident = true;
 
         for _ in 0..=StartRetry::MAX_ATTEMPTS {
-            let d = route_reconcile_outcome(&failed(), &mut boot_incident, &mut retry, &tx);
+            let d = route_reconcile_outcome(&failed(), &mut retry, &tx);
             assert_eq!(d, BootDisposition::Continue);
         }
-        assert_eq!(retry.attempt(), StartRetry::MAX_ATTEMPTS);
-        let d = route_reconcile_outcome(&poisoned(), &mut boot_incident, &mut retry, &tx);
+        let d = route_reconcile_outcome(&poisoned(), &mut retry, &tx);
 
-        assert_eq!(
-            d,
-            BootDisposition::Exit,
-            "an exhausted budget does not end the incident"
-        );
+        assert_eq!(d, BootDisposition::Exit);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn boot_incident_poisoned_retry_exits() {
+    async fn poison_after_a_no_change_exits() {
         let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
-        let mut boot_incident = true;
 
-        let first = route_reconcile_outcome(&failed(), &mut boot_incident, &mut retry, &tx);
-        let second = route_reconcile_outcome(&poisoned(), &mut boot_incident, &mut retry, &tx);
+        let first = route_reconcile_outcome(&ReconcileOutcome::NoChange, &mut retry, &tx);
+        let second = route_reconcile_outcome(&poisoned(), &mut retry, &tx);
 
         assert_eq!(first, BootDisposition::Continue);
         assert_eq!(second, BootDisposition::Exit);
-        assert_eq!(retry.attempt(), 1, "the exit must not arm another retry");
+        assert_eq!(retry.attempt(), 0, "the exit must not arm a retry");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn wake_incident_poisoned_outcome_still_retries() {
+    async fn wake_incident_poisoned_outcome_exits() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
-        let mut boot_incident = false;
 
-        let d = route_reconcile_outcome(&poisoned(), &mut boot_incident, &mut retry, &tx);
+        let started = route_reconcile_outcome(&ReconcileOutcome::Started, &mut retry, &tx);
+        let d = route_reconcile_outcome(&poisoned(), &mut retry, &tx);
 
-        assert_eq!(d, BootDisposition::Continue);
-        assert_eq!(retry.attempt(), 1);
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        assert!(
-            rx.try_recv().is_ok(),
-            "outside a boot incident the retry still arms"
+        assert_eq!(started, BootDisposition::Continue);
+        assert_eq!(
+            d,
+            BootDisposition::Exit,
+            "a poisoned start after a success exits"
         );
+        assert_eq!(retry.attempt(), 0);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(rx.try_recv().is_err(), "an exit must not arm a retry");
     }
 
     #[tokio::test(start_paused = true)]
     async fn stop_poisoned_exits_at_any_time() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
-        for in_boot_incident in [true, false] {
+        for before in [None, Some(ReconcileOutcome::Started)] {
             let mut retry = StartRetry::new();
-            let mut boot_incident = in_boot_incident;
+            if let Some(outcome) = &before {
+                let _ = route_reconcile_outcome(outcome, &mut retry, &tx);
+            }
 
-            let d = route_reconcile_outcome(
-                &ReconcileOutcome::StopPoisoned,
-                &mut boot_incident,
-                &mut retry,
-                &tx,
-            );
+            let d = route_reconcile_outcome(&ReconcileOutcome::StopPoisoned, &mut retry, &tx);
 
-            assert_eq!(d, BootDisposition::Exit, "boot_incident={in_boot_incident}");
+            assert_eq!(d, BootDisposition::Exit, "after {before:?}");
             assert_eq!(retry.attempt(), 0, "an exit must not consume an attempt");
         }
         tokio::time::sleep(Duration::from_secs(120)).await;
         assert!(
             rx.try_recv().is_err(),
             "an exit must not spawn a retry nudge"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn boot_incident_clears_on_recovery() {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
-        let mut retry = StartRetry::new();
-        let mut boot_incident = true;
-
-        let _ = route_reconcile_outcome(&failed(), &mut boot_incident, &mut retry, &tx);
-        let _ = route_reconcile_outcome(
-            &ReconcileOutcome::Started,
-            &mut boot_incident,
-            &mut retry,
-            &tx,
-        );
-        let later = route_reconcile_outcome(&poisoned(), &mut boot_incident, &mut retry, &tx);
-
-        assert!(!boot_incident);
-        assert_eq!(later, BootDisposition::Continue);
-        assert_eq!(
-            retry.attempt(),
-            1,
-            "a later poisoned start arms a wake-style retry"
         );
     }
 

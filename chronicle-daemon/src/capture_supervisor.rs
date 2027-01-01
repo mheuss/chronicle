@@ -55,9 +55,8 @@ fn decide(should_run: bool, running: bool) -> ReconcileAction {
 }
 
 /// The result of a `reconcile()` call. `route_reconcile_outcome` in `main.rs`
-/// escalates `StopPoisoned`, and `StartFailed { partial_teardown: true }`
-/// before the first successful start, to `exit(3)`; otherwise callers log and
-/// retry.
+/// exits with code 3 on `StopPoisoned` and on `StartFailed { partial_teardown:
+/// true }`, at any time. Callers log and retry every other failure.
 ///
 /// `must_use`: discarding an outcome silently skips the StartRetry arm/reset
 /// bookkeeping (`note_reconcile_outcome`) — exactly the bug class CHR-136
@@ -2820,7 +2819,6 @@ mod tests {
             tokio::sync::watch::channel(crate::permission_gate::state_for(supervisor.gates(), 0));
         let (retry_tx, _retry_rx) = mpsc::channel::<u64>(4);
         let mut start_retry = StartRetry::new();
-        let mut boot_incident = false;
         let mut mic_generation = 0;
 
         // The unlock lands before the daemon handles SystemWake, and its post is lost.
@@ -2831,7 +2829,6 @@ mod tests {
             &audio,
             &mode_tx,
             &mut mic_generation,
-            &mut boot_incident,
             &mut start_retry,
             &retry_tx,
         )
@@ -2867,7 +2864,6 @@ mod tests {
             tokio::sync::watch::channel(crate::permission_gate::state_for(supervisor.gates(), 0));
         let (retry_tx, _retry_rx) = mpsc::channel::<u64>(4);
         let mut start_retry = StartRetry::new();
-        let mut boot_incident = false;
         let mut mic_generation = 0;
         let mut lock_recheck = crate::lock_recheck_interval();
 
@@ -2879,7 +2875,6 @@ mod tests {
             &audio,
             &mode_tx,
             &mut mic_generation,
-            &mut boot_incident,
             &mut start_retry,
             &retry_tx,
             &mut lock_recheck,
@@ -2898,7 +2893,6 @@ mod tests {
             &audio,
             &mode_tx,
             &mut mic_generation,
-            &mut boot_incident,
             &mut start_retry,
             &retry_tx,
             &mut lock_recheck,
