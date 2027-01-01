@@ -138,6 +138,7 @@ chronicle-ui/Sources/ChronicleUI/ExcludedAppsModel.swift
 chronicle-ui/Sources/ChronicleUI/FocusScroller.swift
 chronicle-ui/Sources/ChronicleUI/FrameList.swift
 chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
+chronicle-ui/Sources/ChronicleUI/HotKeyRegistration.swift
 chronicle-ui/Sources/ChronicleUI/Info.plist
 chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift
 chronicle-ui/Sources/ChronicleUI/KeyLabel.swift
