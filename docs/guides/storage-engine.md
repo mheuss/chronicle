@@ -126,6 +126,7 @@ chronicle-daemon/crates/storage/src/
 ├── line_repeats.rs    Pure rules for which screen lines are repeats
 ├── media.rs           Path allocation, canonicalization, recursive walk, delete
 ├── retention.rs       Batch cleanup, orphan file sweep
+├── trusted_clock.rs   Pure rules for the present that deletes by age may trust (ADR-032)
 ├── playback_cache.rs  Decoded WAV cache for playback: segments and mixed ranges, a 64 MB cap, wipe, reconcile
 ├── playback_timeline.rs  Pure playback rules: runs, range plans, silence, mixing, fingerprints (ADR-026)
 ├── assistants.rs      Rows of the assistant and read-log tables (migration 007)
@@ -148,10 +149,12 @@ the caller.
 The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`,
 `schema`, `playback_cache`, `capture_spans`, `screen_rows`, `assist_reader`,
 `read_text`) are all `pub(crate)`. Callers interact through the `Storage` struct.
-Beside `error`, `media`, and `models`, four more modules are public.
+Beside `error`, `media`, and `models`, five more modules are public.
 `playback_timeline`, `screen_timeline` and `line_repeats` hold pure rules and no
 I/O. The daemon reads the types of the first two when it converts a result to a
 wire reply. `assistants` holds the assistant tables' types and queries.
+`trusted_clock` holds the pure rules for the present that deletes by age may
+trust.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs
 `setup_connection()` on every new pool connection to set PRAGMAs: `journal_mode=WAL`,
