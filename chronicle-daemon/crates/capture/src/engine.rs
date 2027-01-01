@@ -2609,9 +2609,8 @@ mod tests {
 
     #[test]
     fn repeated_poisoned_rollbacks_leave_simulated_survivors() {
-        // Simulated handles. Each round starts a hung stream on display 1 and a
-        // healthy one on display 2. A stop removes only the healthy one, so the
-        // hung ones pile up. It does not show that a real SCStream survives.
+        // Simulated handles. This shows the hung streams pile up across rounds,
+        // not that a real SCStream survives.
         let live = std::cell::RefCell::new(std::collections::BTreeSet::new());
         for round in 1..=3usize {
             let (hung, healthy) = (round * 10, round * 10 + 1);

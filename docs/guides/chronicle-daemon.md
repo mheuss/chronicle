@@ -117,10 +117,12 @@ flowchart TD
    is built later, when the mic is first turned on.
 11. `CaptureSupervisor::reconcile()` — starts the capture runtime, unless
    capture is paused in settings or the screen is locked. A locked boot waits
-   for the unlock. Capture also starts held when `poison-exits.json` in the
-   data root holds 3 poison exits from the last 10 minutes for this build and
-   boot (ADR-034). Pause and resume clears it. The runtime is `CaptureEngine` plus
-   `capture_store_loop` (Task A), started and stopped as one unit. `ocr_loop`
+   for the unlock. Capture also starts held after 3 poison exits in 10
+   minutes for the same build and boot (ADR-034). `poison-exits.json` in the
+   data root records them. A paused, locked or denied boot deletes the record
+   and holds nothing. A pause, a sleep, a lock or a Screen Recording denial
+   clears a hold. The runtime is `CaptureEngine` plus `capture_store_loop`
+   (Task A), started and stopped as one unit. `ocr_loop`
    (Task B) and the span writer (`span_recorder::write_spans`) are spawned just
    before this step and run until shutdown. A failed start is retried five times
    (`StartRetry::MAX_ATTEMPTS`) on a 5 to 30 second schedule. After that it is
@@ -148,8 +150,9 @@ flowchart TD
     boot (CHR-96). It also stops if the permission monitor task or `ocr_loop`
     ends. The daemon then runs the full teardown and exits with status 3, and
     launchd starts a fresh process. A start or stop that may leave a stream
-    running exits with status 3 the same way, at any time. A daemon started from Terminal does not restart
-    after any of these exits. Start it again by hand.
+    running exits with status 3 at any time. Except at boot, it runs the full
+    teardown first. A daemon started from Terminal does not restart after any
+    of these exits. Start it again by hand.
 
 ### Channel Topology
 

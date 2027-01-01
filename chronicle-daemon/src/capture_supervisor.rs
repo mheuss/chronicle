@@ -91,7 +91,8 @@ pub struct Gates {
     pub idle_epoch: u64,
 }
 
-/// What `Status` reports as the capture state.
+/// What `Status` reports as the capture state. Keep the four-bit assert
+/// below `from_u8` on the last variant.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapturePhase {
@@ -518,7 +519,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             "with_poison_record runs before with_poison_hold"
         );
         if self.user_paused || self.screen_locked || self.sr_denied {
-            log::info!("poison-exit budget spent; cleared by a paused, locked or denied boot");
+            log::info!("poison-exit budget spent; clearing it for a paused, locked or denied boot");
             self.clear_poison_record();
             return self;
         }

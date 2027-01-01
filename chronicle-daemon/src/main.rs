@@ -3878,11 +3878,7 @@ mod tests {
             );
             assert_eq!(d, BootDisposition::Continue);
         }
-        assert_eq!(
-            retry.attempt(),
-            StartRetry::MAX_ATTEMPTS,
-            "the retries ran out"
-        );
+        assert!(retry.in_fallback(), "the retries ran out");
         let d = route_reconcile_outcome(
             &poisoned(),
             &mut retry,
