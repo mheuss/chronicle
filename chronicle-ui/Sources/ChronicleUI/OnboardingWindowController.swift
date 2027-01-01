@@ -163,10 +163,13 @@ final class OnboardingWindowController {
     }
 
     /// Done saves the key and sets the page to `closing`. The window stays open.
+    /// A finish while an open still waits to present ends that open instead.
     func finish() {
+        let waiting = pendingOpen != nil
         pendingOpen = nil
         save(.done)
         page = .closing
+        if waiting { didClose() }
     }
 
     /// Close: leaves the key as it is.

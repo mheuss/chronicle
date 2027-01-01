@@ -371,6 +371,28 @@ final class OnboardingWindowControllerTests {
         controller.model.stop()
     }
 
+    /// A finish before the window shows ends the open, so nothing polls for a
+    /// window that isn't there and the next show starts fresh.
+    @Test func aFinishDuringTheWaitEndsTheOpen() async {
+        let ready = Ready()
+        let (controller, presenter, sleeper, daemon) = makeHeld(ready: ready)
+        let opening = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        #expect(controller.isOpen)
+        controller.finish()
+        #expect(!controller.isOpen, "a finish before the first present left the open running")
+        ready.value = true
+        sleeper.step()
+        await opening.value
+        let requests = daemon.requests
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(daemon.requests == requests, "the model kept polling with no window")
+        controller.show(.screenRecording)
+        #expect(controller.isOpen)
+        #expect(presenter.presents == 1)
+        controller.close()
+    }
+
     @Test func aSecondResumeJoinsThePendingWait() async {
         let ready = Ready()
         let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
