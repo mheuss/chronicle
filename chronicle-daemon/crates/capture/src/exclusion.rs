@@ -672,6 +672,8 @@ pub struct ExclusionState {
     spawner: Mutex<Spawner>,
     spawn: SpawnChecker,
     recheck: Duration,
+    /// How long a frame waits for its window snapshot.
+    check_budget: Duration,
     events: Option<tokio::sync::mpsc::UnboundedSender<HoldEvent>>,
     /// Set by a request until the refresh takes it, so repeated requests
     /// notify `refresh_wanted` once. A drop by a new process notifies again.
@@ -724,6 +726,7 @@ impl ExclusionState {
             spawner: Mutex::new(Spawner::default()),
             spawn: Box::new(spawn_checker),
             recheck: RECHECK,
+            check_budget: CHECK_BUDGET,
             events: None,
             refresh_requested: AtomicBool::new(false),
             new_blocker: AtomicBool::new(false),
@@ -741,7 +744,7 @@ impl ExclusionState {
     }
 
     /// A snapshot read after host time `t`, or `None` when none arrives within
-    /// `CHECK_BUDGET`. Also `None`, without asking the checker, while the list
+    /// `check_budget`. Also `None`, without asking the checker, while the list
     /// is empty: the gate needs no snapshot then.
     pub fn snapshot_after(self: &Arc<Self>, t: HostNs) -> Option<Arc<Snapshot>> {
         if self.lock().excluded.is_empty() {
@@ -750,7 +753,7 @@ impl ExclusionState {
         if !self.start_checker() {
             return None;
         }
-        let deadline = Instant::now() + CHECK_BUDGET;
+        let deadline = Instant::now() + self.check_budget;
         let mut check = self.check_lock();
         loop {
             if let Some(snap) = check.latest.as_ref().filter(|s| s.read_at > t) {
@@ -1641,6 +1644,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::time::Duration;
 
     fn dot_app(dir: &str) -> Option<bool> {
@@ -1713,6 +1717,9 @@ pub(crate) mod tests {
         bundle_delay_ms: AtomicU64,
         reads: AtomicUsize,
         read_called_at: Mutex<Vec<HostNs>>,
+        /// Holds the next read: it sends on the first channel once it starts,
+        /// then waits on the second.
+        read_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     }
 
     impl SystemWindows for FakeSys {
@@ -1734,6 +1741,10 @@ pub(crate) mod tests {
                 .unwrap()
                 .push(host_now().unwrap());
             self.reads.fetch_add(1, Ordering::SeqCst);
+            if let Some((started, release)) = self.read_gate.lock().unwrap().take() {
+                started.send(()).unwrap();
+                release.recv().unwrap();
+            }
             std::thread::sleep(Duration::from_millis(
                 self.read_delay_ms.load(Ordering::SeqCst),
             ));
@@ -3744,13 +3755,23 @@ pub(crate) mod tests {
 
     #[test]
     fn settings_going_unreadable_mid_check_still_holds_as_settings() {
-        let (state, sys, _rx) = held();
-        sys.read_delay_ms.store(30, Ordering::SeqCst);
+        let sys = Arc::new(apps_sys());
+        *sys.owners.lock().unwrap() = vec![10];
+        let state = Arc::new(ExclusionState {
+            check_budget: Duration::from_secs(10),
+            ..ExclusionState::new(sys.clone())
+        });
+        state.set_excluded(["com.foo".to_string()]);
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        *sys.read_gate.lock().unwrap() = Some((started_tx, release_rx));
         let a = stream_on(&state, 1, 3);
+        assert_eq!(sys.reads.load(Ordering::SeqCst), 0);
         let other = Arc::clone(&state);
         let flip = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(10));
+            started.recv().unwrap();
             other.set_settings_unreadable(true);
+            release.send(()).unwrap();
         });
         let v = state.check_frame(a, 1, host_now());
         flip.join().unwrap();
