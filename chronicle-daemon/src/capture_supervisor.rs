@@ -1373,6 +1373,21 @@ mod tests {
         }
 
         #[test]
+        fn a_drop_after_a_settled_first_refresh_waits_the_first_backoff() {
+            let mut s = ExclusionSchedule::default();
+            let now = TInstant::now();
+            for _ in 0..3 {
+                s.after_refresh(false, now);
+            }
+            s.on_new_blocker(now);
+            let end = now + Duration::from_millis(300);
+            s.after_refresh(true, end);
+            assert_eq!(s.next(), None, "a settled refresh schedules no retry");
+            s.on_drop(end + Duration::from_millis(100));
+            assert_eq!(s.next(), Some(end + Duration::from_secs(2)));
+        }
+
+        #[test]
         fn a_list_change_resets_the_backoff() {
             let mut s = ExclusionSchedule::default();
             let now = TInstant::now();

@@ -421,7 +421,8 @@ enum Note {
 }
 
 /// How long after the first read that lacks an owner a second read must begin
-/// to check it. SCK can list a new app later than its first window shows.
+/// to check it. SCK can list a new app later than its first window shows. It
+/// is a minimum: the refresh backoff sets when the second read runs.
 const FOLLOW_UP: Duration = Duration::from_secs(1);
 
 /// The most hold changes kept for the log. Past it the oldest is dropped.
@@ -631,7 +632,7 @@ fn judge(
 /// `judge` for owners already read, with no check of when. An owner is
 /// listed by its path or its SCK id. An owner with a full lookup that lists
 /// nothing, which `sck` calls unsettled, drops as `Launching` with no app, so
-/// it waits for a refresh to read its SCK id. A failed or incomplete lookup
+/// it waits for the SCK reads to check it. A failed or incomplete lookup
 /// still drops as `LookupFailed`.
 fn judge_owners(
     frame_at: HostNs,
@@ -1289,10 +1290,10 @@ impl ExclusionState {
 
     /// After a successful lookup, relabels an app's hold as `FilterFailed`
     /// when the refresh didn't settle, or `NotListed` when the app is still
-    /// uncovered. While the list is non-empty, a
-    /// `Launching` hold that names no app first takes the latest windows'
-    /// current cause, which can name one. A missing snapshot or failed read
-    /// counts as uncovered (design section 3.1).
+    /// uncovered. While the list is non-empty, a `Launching` hold that names no
+    /// app first takes the latest windows' current cause, which can name one.
+    /// A missing snapshot or failed read counts as uncovered (design section
+    /// 3.1).
     pub fn after_refresh(&self, settled: bool) {
         let latest = self.check_lock().latest.clone();
         let mut inner = self.lock();
@@ -1413,7 +1414,13 @@ impl ExclusionState {
         };
         inner.note_unknown(owners);
         let sck = inner.sck_view();
-        match judge_owners(snapshot.read_at, owners, &inner.excluded, &inner.book, sck).0 {
+        let (v, blocker) =
+            judge_owners(snapshot.read_at, owners, &inner.excluded, &inner.book, sck);
+        // A still screen sends the gate no frames, so no drop asks for the
+        // follow-up read of an owner one read lacked. Ask for it here.
+        let follow_up =
+            blocker.is_some_and(|p| matches!(inner.unknown.get(&p), Some(Note::Lacked(_))));
+        match v {
             Verdict::Safe => {
                 self.clear_hold(&mut inner);
             }
@@ -1423,6 +1430,10 @@ impl ExclusionState {
                 }
             }
             Verdict::Retired => {}
+        }
+        drop(inner);
+        if follow_up {
+            self.request_refresh();
         }
     }
 
@@ -1520,8 +1531,9 @@ impl ExclusionState {
     /// Targets for `ui_pids` and `apps`, given as (pid, SCK bundle id) from one
     /// SCK read begun at `read_at`. An app is listed by its path's bundle ids
     /// or by its SCK id, and ChronicleUI by neither. Keeps every app's SCK id
-    /// for the gate. An owner two reads lack, the second begun `FOLLOW_UP` or
-    /// more after the first, counts as checked until a later read shows it.
+    /// for the gate. An owner the gate has seen, which two later reads lack,
+    /// the second begun `FOLLOW_UP` or more after the first, counts as checked
+    /// until a later read shows it.
     /// No lock held during lookups.
     pub fn target_for(&self, ui_pids: &[i32], apps: &[(i32, &str)], read_at: Instant) -> Targets {
         let excluded = self.lock().excluded.clone();
@@ -4174,21 +4186,57 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_follow_up_read_begun_too_soon_does_not_check_it() {
+    fn a_recheck_asks_for_the_follow_up_read_on_a_still_screen() {
         let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
         assert_eq!(state.check_frame(s, 1, host_now()), unknown());
         let first = Instant::now();
+        state.target_for(&[], &[(10, "com.foo")], first);
+        assert!(state.take_refresh_request());
+        let bar = (Some(ident(12)), BundleOf::App(vec!["com.bar".to_string()]));
+        let snapshot = Snapshot {
+            read_at: host_now().unwrap(),
+            owners: Some(vec![bar]),
+        };
+        state.recheck(&snapshot);
+        assert!(
+            state.take_refresh_request(),
+            "no frame came, so the recheck asks"
+        );
+        state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP);
+        state.recheck(&snapshot);
+        assert_eq!(state.hold(), None);
+        assert!(!state.take_refresh_request(), "checked, so no more");
+    }
+
+    #[test]
+    fn reads_begun_before_the_owner_was_seen_do_not_check_it() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        let before = Instant::now();
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        state.target_for(&[], &[(10, "com.foo")], before);
+        state.target_for(&[], &[(10, "com.foo")], before + FOLLOW_UP / 2);
+        state.target_for(&[], &[(10, "com.foo")], before + FOLLOW_UP);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+    }
+
+    #[test]
+    fn the_follow_up_gap_counts_from_the_first_read_not_the_sighting() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        let first = Instant::now();
+        let seen = first - 2 * FOLLOW_UP;
+        state.lock().unknown.insert(ident(12), Note::Seen(seen));
         state.target_for(&[], &[(10, "com.foo")], first);
         state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP / 2);
         assert_eq!(state.check_frame(s, 1, host_now()), unknown());
     }
 
     #[test]
-    fn an_sck_read_begun_before_the_owner_was_seen_does_not_check_it() {
+    fn a_follow_up_read_begun_too_soon_does_not_check_it() {
         let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
-        let before = Instant::now();
         assert_eq!(state.check_frame(s, 1, host_now()), unknown());
-        state.target_for(&[], &[(10, "com.foo")], before);
+        let first = Instant::now();
+        state.target_for(&[], &[(10, "com.foo")], first);
+        state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP / 2);
         assert_eq!(state.check_frame(s, 1, host_now()), unknown());
     }
 
@@ -4214,7 +4262,10 @@ pub(crate) mod tests {
         sys.paths.lock().unwrap().insert(40, "/usr/bin/say".into());
         *sys.owners.lock().unwrap() = vec![12, 40];
         assert_eq!(state.check_frame(s, 1, host_now()), unknown());
-        check_out(&state);
+        let first = Instant::now();
+        state.target_for(&[], &[(10, "com.foo")], first);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP);
         assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
         assert_eq!(
             state.refresh_notifies(),
