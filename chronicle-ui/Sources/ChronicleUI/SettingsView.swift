@@ -625,11 +625,13 @@ struct SettingsView: View {
         (a == .held ? [CaptureAvailabilityCopy.heldHint] : []) + PipelineLossCopy.lines(losing)
     }
 
-    /// Whether rows sit below the scroll view's visible edge. The 1-point
-    /// slack absorbs layout rounding, which would otherwise leave the More
-    /// button showing when the user has scrolled to the end.
+    /// Whether rows sit below the scroll view's visible edge. The rows' bottom
+    /// padding is not a row. The 1-point slack absorbs layout rounding, which
+    /// would otherwise leave the More button showing when the user has
+    /// scrolled to the end.
     nonisolated static func hasMoreBelow(contentHeight: Double, visibleBottom: Double) -> Bool {
-        contentHeight - visibleBottom > 1
+        let bottomPadding = Double(FocusScrollerView.margin)
+        return contentHeight - visibleBottom > bottomPadding + 1
     }
 
     private var isPaused: Bool {

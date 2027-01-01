@@ -10,7 +10,7 @@ struct FocusScroller: NSViewRepresentable {
 
 final class FocusScrollerView: NSView {
     /// Room around the control for its focus ring.
-    static let margin: CGFloat = 6
+    nonisolated static let margin: CGFloat = 6
 
     var onFocusChange: (() -> Void)?
 
