@@ -88,13 +88,15 @@ final class PauseShortcutRecordingTests {
 
     @Test func refusalRegistersTheSavedComboAgain() {
         let registrar = FakeRegistrar()
-        let shortcut = makeShortcut(daemon: FakePauseDaemon(), registrar: registrar, defaults: store(with: Self.saved))
+        let defaults = store(with: Self.saved)
+        let shortcut = makeShortcut(daemon: FakePauseDaemon(), registrar: registrar, defaults: defaults)
         shortcut.launch()
         shortcut.beginRecording()
         shortcut.finishRecording(Self.weak)
         #expect(!shortcut.isRecording)
         #expect(shortcut.error == .needsTwoModifiers)
         #expect(shortcut.combo == Self.saved)
+        #expect(PauseShortcutCombo.load(from: defaults) == Self.saved)
         #expect(registrar.registered.last == Self.saved)
         #expect(registrar.isRegistered)
     }
@@ -126,7 +128,9 @@ final class PauseShortcutRecordingTests {
         let shortcut = makeShortcut(daemon: FakePauseDaemon(), registrar: registrar, defaults: defaults)
         shortcut.launch()
         shortcut.beginRecording()
+        shortcut.showBareKeyError()
         shortcut.clear()
+        #expect(shortcut.error == nil)
         #expect(!shortcut.isRecording)
         #expect(shortcut.combo == nil)
         #expect(PauseShortcutCombo.load(from: defaults) == nil)
@@ -152,5 +156,40 @@ final class PauseShortcutRecordingTests {
         shortcut.showBareKeyError()
         #expect(shortcut.isRecording)
         #expect(shortcut.error == .needsTwoModifiers)
+    }
+
+    @Test func recordingAReservedComboIsRefused() {
+        let registrar = FakeRegistrar()
+        let system = [SymbolicHotKey(keyCode: Self.other.keyCode, carbonModifiers: Self.other.carbonModifiers, enabled: true)]
+        let shortcut = makeShortcut(daemon: FakePauseDaemon(), registrar: registrar, defaults: store(with: Self.saved), symbolic: system)
+        shortcut.launch()
+        shortcut.beginRecording()
+        shortcut.finishRecording(Self.other)
+        #expect(shortcut.error == .reservedBySystem)
+        #expect(shortcut.combo == Self.saved)
+        #expect(registrar.registered.last == Self.saved)
+        #expect(registrar.isRegistered)
+    }
+
+    @Test func aGoodComboClearsAnEarlierBareKeyError() {
+        let shortcut = makeShortcut(daemon: FakePauseDaemon(), defaults: store())
+        shortcut.launch()
+        shortcut.beginRecording()
+        shortcut.showBareKeyError()
+        shortcut.finishRecording(Self.other)
+        #expect(shortcut.error == nil)
+        #expect(shortcut.combo == Self.other)
+    }
+
+    @Test func cancelWithNoSavedComboClearsTheBareKeyError() {
+        let registrar = FakeRegistrar()
+        let shortcut = makeShortcut(daemon: FakePauseDaemon(), registrar: registrar, defaults: store())
+        shortcut.launch()
+        shortcut.beginRecording()
+        shortcut.showBareKeyError()
+        shortcut.cancelRecording()
+        #expect(!shortcut.isRecording)
+        #expect(shortcut.error == nil)
+        #expect(registrar.registered.isEmpty)
     }
 }
