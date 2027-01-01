@@ -110,13 +110,14 @@ macOS Control Center won't register a menu bar icon for a loose executable.
    Click Allow. If macOS then offers to quit and reopen Chronicle, click
    Later.
 4. The window then offers the microphone. Turn it on or skip it. Then click
-   Done. Done needs Screen Recording. The last page explains the menu bar
-   icon, background capture and transcription. Settings › General › Help
-   reopens both pages. If you close the window before Done,
-   the menu bar popover reopens it. While capture reports Screen Recording is
-   off, its row reads "Screen Recording is off. Fix…". Otherwise it reads
-   "Finish setting up Chronicle…". Chronicle keeps running without Screen
-   Recording. Search still works for anything already saved.
+   Done. Done needs Screen Recording. Done opens a last page that explains the
+   menu bar icon, background capture and transcription. Click Close when
+   you're done. To see both pages again, click How Chronicle Works… under
+   Settings → General → Help. If you close the window before Done, the menu
+   bar popover reopens it. While capture reports Screen Recording is off, its
+   row reads "Screen Recording is off. Fix…". Otherwise it reads "Finish
+   setting up Chronicle…". Chronicle keeps running without Screen Recording.
+   Search still works for anything already saved.
 5. If Settings → Run at login shows "Needs approval in System Settings",
    click Open Login Items and enable Chronicle.
 
