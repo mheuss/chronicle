@@ -1071,6 +1071,14 @@ mod tests {
                 "SELECT audio_path FROM audio_segments",
                 "idx_audio_segments_audio_path",
             ),
+            (
+                "SELECT ocr_still_path FROM screenshots WHERE ocr_still_path IS NOT NULL",
+                "idx_screenshots_ocr_still",
+            ),
+            (
+                "SELECT path FROM video_files",
+                "sqlite_autoindex_video_files_1",
+            ),
         ] {
             let plan: String = conn
                 .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |row| row.get(3))

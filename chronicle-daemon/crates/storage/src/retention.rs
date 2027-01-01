@@ -795,18 +795,31 @@ pub(crate) fn prune_assist(
 
 /// The most files that one sweep deletes. A crash leaves at most a file or two
 /// per display and audio source. More than this is a power cut that lost rows, a
-/// cleanup that couldn't delete its files, or rows that are wrong, as after a
+/// cleanup that couldn't delete its files, temporary stills that OCR couldn't
+/// delete, or rows that are wrong, as after a
 /// restored database. The sweep can't tell which. A fixed number and not a share
 /// of the store, which new captures would dilute until the old files went after
 /// all.
 const MAX_ORPHANS: usize = 20;
+
+/// Each query reads paths that rows name, and is paired with its table. The
+/// sweep keeps every file at those paths.
+const KNOWN_PATHS: [(&str, &str); 4] = [
+    ("screenshots", "SELECT image_path FROM screenshots"),
+    (
+        "screenshots",
+        "SELECT ocr_still_path FROM screenshots WHERE ocr_still_path IS NOT NULL",
+    ),
+    ("video_files", "SELECT path FROM video_files"),
+    ("audio_segments", "SELECT audio_path FROM audio_segments"),
+];
 
 /// Walk media directories and delete files not tracked in the database and
 /// modified before `trusted_ms`. Safe beside capture, because of
 /// [`MediaManager::delete_orphan`].
 ///
 /// Deletes nothing if a folder can't be listed in full, a file with no row can't
-/// be read, or a row can't be read or matched with a file. Nor does it if `stop`
+/// be read, or a known path can't be read or matched with a file. Nor does it if `stop`
 /// turns true before the first delete. A listing that has begun runs to the end.
 ///
 /// Safe beside a cleanup too. A cleanup only removes files and rows, and no
@@ -830,12 +843,12 @@ pub(crate) fn sweep_orphans(
         return Ok(0);
     }
 
-    // Both tables together, so a row protects its file in either folder.
+    // Every source together, so a row protects its file in either folder.
     let mut tracked = TrackedFiles::default();
-    if !tracked.add_rows(conn, &SCREENSHOT_TABLE, stop)?
-        || !tracked.add_rows(conn, &AUDIO_TABLE, stop)?
-    {
-        return Ok(0);
+    for (table, sql) in KNOWN_PATHS {
+        if !tracked.add_rows(conn, table, sql, stop)? {
+            return Ok(0);
+        }
     }
 
     // Only files that would be deleted count toward the limit.
@@ -907,11 +920,11 @@ impl TrackedFiles {
     fn add_rows(
         &mut self,
         conn: &Connection,
-        media: &MediaTable,
+        table: &str,
+        select_sql: &str,
         stop: &StopSignal,
     ) -> Result<bool> {
-        let select_sql = format!("SELECT {} FROM {}", media.path_col, media.table);
-        let mut stmt = conn.prepare(&select_sql)?;
+        let mut stmt = conn.prepare(select_sql)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             if stop() {
@@ -921,7 +934,7 @@ impl TrackedFiles {
             let name = match_name(Path::new(&path)).ok_or_else(|| {
                 StorageError::Other(format!(
                     "a path in {} can't be matched with a file: {path:?}",
-                    media.table
+                    table
                 ))
             })?;
             // `components` drops a trailing slash, which would fail on a file.
@@ -1484,6 +1497,100 @@ mod tests {
         );
     }
 
+    /// A sweep over `dir` that trusts every file's age.
+    fn sweep(conn: &Connection, dir: &tempfile::TempDir) -> u64 {
+        let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
+        sweep_orphans(conn, &mgr, &never(), i64::MAX).unwrap()
+    }
+
+    fn file_in(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+        let folder = dir.path().join("screenshots");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(name), b"x").unwrap();
+        std::fs::canonicalize(folder.join(name)).unwrap()
+    }
+
+    fn insert_row(conn: &Connection, image: &Path, still: Option<&Path>) -> i64 {
+        insert_video_row(conn, image, 1, 0, still)
+    }
+
+    /// Business requirement B8 of CHR-309, for `ocr_still_path`.
+    #[test]
+    fn a_still_a_row_names_is_kept() {
+        let conn = setup_db();
+        let dir = tempfile::tempdir().unwrap();
+        let video = file_in(&dir, "v.mov");
+        let still = file_in(&dir, "s.heif");
+        insert_row(&conn, &video, Some(&still));
+        assert_eq!(sweep(&conn, &dir), 0);
+        assert!(still.exists() && video.exists());
+    }
+
+    /// Business requirement B8 of CHR-309, for `video_files`.
+    #[test]
+    fn a_video_its_entry_names_is_kept() {
+        let conn = setup_db();
+        let dir = tempfile::tempdir().unwrap();
+        let video = file_in(&dir, "v.mov");
+        conn.execute(
+            "INSERT INTO video_files (path, display_id, opened_at) VALUES (?1, 'd', 1)",
+            [video.to_string_lossy()],
+        )
+        .unwrap();
+        assert_eq!(sweep(&conn, &dir), 0);
+        assert!(video.exists());
+    }
+
+    /// Business requirement B4 of CHR-309: a kill between the row's update and
+    /// the still's delete leaves a still that no row names.
+    #[test]
+    fn a_still_left_by_a_kill_is_swept_and_the_text_stays() {
+        let conn = setup_db();
+        let dir = tempfile::tempdir().unwrap();
+        let video = file_in(&dir, "v.mov");
+        let still = file_in(&dir, "s.heif");
+        let row = insert_row(&conn, &video, Some(&still));
+        screenshots::complete_ocr(&conn, row, &still, "kettle").unwrap();
+
+        assert!(sweep(&conn, &dir) > 0);
+        assert!(!still.exists());
+        assert!(video.exists());
+        let text: Option<String> = conn
+            .query_row(
+                "SELECT ocr_text FROM screenshots WHERE id = ?1",
+                [row],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(text.as_deref(), Some("kettle"));
+    }
+
+    /// Business requirement B12 of CHR-309: still rows and video rows side by
+    /// side.
+    #[test]
+    fn a_sweep_over_still_and_video_rows_deletes_only_the_orphan() {
+        let conn = setup_db();
+        let dir = tempfile::tempdir().unwrap();
+        let picture = file_in(&dir, "p.heif");
+        track_screenshot(&conn, &picture);
+        let video = file_in(&dir, "v.mov");
+        let still = file_in(&dir, "s.heif");
+        insert_row(&conn, &video, Some(&still));
+        let open = file_in(&dir, "open.mov");
+        conn.execute(
+            "INSERT INTO video_files (path, display_id, opened_at) VALUES (?1, 'd', 1)",
+            [open.to_string_lossy()],
+        )
+        .unwrap();
+        let orphan = file_in(&dir, "orphan.heif");
+
+        assert!(sweep(&conn, &dir) > 0);
+        assert!(!orphan.exists());
+        for kept in [&picture, &video, &still, &open] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+    }
+
     /// A store with `rows` screenshots and their rows, in one folder.
     fn store_with_rows(rows: usize) -> (Connection, tempfile::TempDir, MediaManager, PathBuf) {
         let conn = setup_db();
@@ -1716,11 +1823,10 @@ mod tests {
     /// loop — that implementation passes all of them while taking minutes on a real
     /// database. This is the guard that actually fails.
     ///
-    /// Drives the full `sweep_orphans` so both `SCREENSHOT_TABLE` and `AUDIO_TABLE`
-    /// are exercised: they are separate descriptors, and a bad one would be
-    /// invisible to a screenshots-only test.
+    /// Drives the full `sweep_orphans` so every query in `KNOWN_PATHS` runs. A
+    /// bad one would be invisible to a screenshots-only test.
     #[test]
-    fn sweep_issues_one_query_per_media_table() {
+    fn sweep_issues_one_query_per_known_path_source() {
         // Two fixtures an order of magnitude apart. Asserting a constant against
         // one fixture would not actually prove independence from file count —
         // this compares the two, which is the property that matters.
@@ -1729,8 +1835,9 @@ mod tests {
         let large = sweep_query_count(&hooks, 50, 30);
 
         assert_eq!(
-            small, 2,
-            "sweep must issue exactly one SELECT per media table (2 total)"
+            small,
+            KNOWN_PATHS.len(),
+            "sweep must issue exactly one SELECT per known-path source"
         );
         assert_eq!(
             large, small,

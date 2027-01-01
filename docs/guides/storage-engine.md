@@ -675,14 +675,16 @@ a reason to look, not a conclusion on its own.
 ### Startup orphan sweep (`sweep_orphans`)
 
 The sweep deletes media files that no database row names. A crash leaves them
-behind, and so does a cleanup that can't delete a file. It runs once per start,
+behind, and so does a cleanup that can't delete a file, or a temporary still
+that OCR is done with but couldn't delete. It runs once per start,
 in the background, while capture runs.
 
 `sweep_orphans` lists the files under `screenshots/` and `audio/`, then reads
-every path in each media table with one query. Covering indexes on the two path
-columns (migrations 002 and 008) keep the queries off the tables themselves. All
-of that comes before the first delete. The sweep fails with an error in the log, and
-deletes nothing, in these cases:
+every path a row names, one query per source. The sources are `image_path`,
+every non-NULL `ocr_still_path`, every `video_files` path and `audio_path`.
+Indexes on those columns (migrations 002 and 008) keep the queries off the
+tables themselves. All of that comes before the first delete. The sweep fails
+with an error in the log, and deletes nothing, in these cases:
 
 - A folder can't be listed, or a file with no row can't be read.
 - There is a symlink in a media folder. A row may name a file through it.
@@ -691,7 +693,7 @@ deletes nothing, in these cases:
 
 A file is deleted only if all of these hold:
 
-- **No row in either table has its file name.** Names are compared and not paths,
+- **No known path has its file name.** Names are compared and not paths,
   so a row whose path is written another way still protects its file. ASCII case
   is ignored. A name that isn't plain ASCII is kept, because the daemon never
   writes one. So is `.DS_Store`.
