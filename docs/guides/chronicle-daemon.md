@@ -340,13 +340,15 @@ join logs that loop and detaches it after `STOP_JOIN_LIMIT`. It causes no
 code-5 exit. A poisoned stop aborts it instead. Creating `hang-ocr` makes one
 OCR worker hang once, at its next image. The live worker or the backfill's can
 take it. A worker has no log, so nothing
-records that hang when it starts. Four more test the exclusion gate.
+records that hang when it starts. Five more test the exclusion gate.
 `hang-checker` parks its window checker for a minute, so frames hold as
 `check_slow`. `exclusion-unlisted` hides listed apps from the capture filters
 for a minute, so a refresh holds them as `not_listed`. `stick-filter-update`
 makes the next filter update never complete, and `stick-filter-updates` does
-so for every update in the next 5 minutes. Each file is deleted before its
-fault starts. Every debug daemon on the Mac reads the same directory. So does
+so for every update in the next 5 minutes. `exclusion-downloads-fail` makes
+the bundle lookup of any program under `~/Downloads` fail for a minute. It
+also asks for one refresh right away. Create it again within the minute to
+keep it on. Each file is deleted before its fault starts. Every debug daemon on the Mac reads the same directory. So does
 `cargo test`, where a test that takes `hang-stop-join` fails or hangs. Remove a
 trigger you no longer want.
 `scripts/make-app.sh` fails a release build whose daemon binary contains

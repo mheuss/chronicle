@@ -29,6 +29,11 @@ SCK callback thread   CaptureOutputHandler   gate queue   gate thread       mpsc
    the list is empty, every frame passes. The exception is a settings file
    that can't be read. A frame that could show an excluded
    app is dropped and counted as `excluded`.
+   ScreenCaptureKit's content filter hides a listed app's windows and sound.
+   It leaves a process out when the bundle ids on its executable path name a
+   listed app. It also does so when ScreenCaptureKit's bundle id for the
+   process is listed. The gate judges by path lookup and by what the filters
+   cover.
 5. The gate thread calls `try_send` on the bounded frame channel with each
    frame that passed. If the channel is full, the frame is dropped and the
    drop counter increments.

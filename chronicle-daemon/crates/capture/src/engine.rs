@@ -92,12 +92,12 @@ pub struct CaptureEngine<'a> {
     active_displays_atom: Arc<AtomicUsize>,
     deps: EngineDeps,
     /// Sorted pids of the ChronicleUI processes every stream's filter
-    /// excludes. `None` after a refresh failed to update a stream's filter, so
-    /// the filters are unknown. A failed lookup leaves it as it was.
+    /// excludes. `None` after a refresh that didn't settle, so the filters are
+    /// unknown. A failed lookup leaves it as it was.
     excluded_pids: Option<Vec<i32>>,
-    /// True only while `excluded_pids` is `Some` and not empty, and the last
-    /// lookup succeeded: the filters are known to exclude a running ChronicleUI.
-    /// Shared through the status probe.
+    /// True when the filters are known to exclude a running ChronicleUI. That
+    /// needs a non-empty `excluded_pids`, a successful last lookup and every
+    /// ChronicleUI identity read. Shared through the status probe.
     ui_exclusion_known: Arc<AtomicBool>,
     /// Borrows the `AudioPipeline` for as long as the engine lives. Lets
     /// the borrow checker enforce that callers keep the pipeline alive
@@ -202,11 +202,8 @@ impl<'a> CaptureEngine<'a> {
 
         let (sender, receiver) = mpsc::channel(config.channel_buffer_size);
 
-        let Shareable {
-            displays,
-            ui_apps,
-            listed,
-        } = (deps.enumerate_shareable)()?;
+        let shareable = (deps.enumerate_shareable)()?;
+        let displays = &shareable.displays;
         if displays.is_empty() {
             return Err(CaptureError::NoDisplays);
         }
@@ -214,7 +211,7 @@ impl<'a> CaptureEngine<'a> {
             log::Level::Info,
             format!(
                 "Capture filter excludes ChronicleUI: {}",
-                !ui_apps.is_empty()
+                !shareable.ui_apps.is_empty()
             ),
         );
 
@@ -248,10 +245,12 @@ impl<'a> CaptureEngine<'a> {
             first_display_id
         };
 
-        let ui_pids = sorted_pids(&ui_apps);
-        let app_pids: Vec<i32> = listed.iter().map(|a| unsafe { a.processID() }).collect();
-        let targets = config.exclusion.target_for(&ui_pids, &app_pids);
-        let filter_apps = filter_apps(&ui_apps, &listed, &targets.listed);
+        let FilterPlan {
+            apps: filter_apps,
+            targets,
+            ui_pids,
+            ui_known,
+        } = plan_filter(&config.exclusion, &shareable);
 
         let mut delegates: Vec<Retained<StreamDelegate>> = Vec::with_capacity(displays.len());
         let mut streams: Vec<(StreamId, Retained<SCStream>)> = Vec::with_capacity(displays.len());
@@ -371,8 +370,8 @@ impl<'a> CaptureEngine<'a> {
             state_atom,
             active_displays_atom,
             deps,
-            excluded_pids: Some(sorted_pids(&ui_apps)),
-            ui_exclusion_known: Arc::new(AtomicBool::new(!ui_apps.is_empty())),
+            excluded_pids: Some(ui_pids),
+            ui_exclusion_known: Arc::new(AtomicBool::new(ui_known)),
             exclusion: Arc::clone(&config.exclusion),
             gate,
             _audio_token: config.audio,
@@ -465,38 +464,26 @@ impl<'a> CaptureEngine<'a> {
                 return Err(format!("lookup failed: {e}"));
             }
         };
-        let pids = sorted_pids(&shareable.ui_apps);
-        let app_pids: Vec<i32> = shareable
-            .listed
-            .iter()
-            .map(|a| unsafe { a.processID() })
-            .collect();
-        let targets = self.exclusion.target_for(&pids, &app_pids);
-        let apps = filter_apps(&shareable.ui_apps, &shareable.listed, &targets.listed);
+        let FilterPlan {
+            apps,
+            targets,
+            ui_pids: pids,
+            ui_known: _,
+        } = plan_filter(&self.exclusion, &shareable);
         let updater = SckUpdater {
             streams: &self.streams,
             display_ids: &self.display_ids,
             displays: &shareable.displays,
             apps: &apps,
         };
-        let settled = refresh_settled(
-            run_refresh(&self.exclusion, &targets.set, &updater, FILTER_UPDATE_WAIT),
+        let settled = finish_refresh(
+            &self.exclusion,
+            &self.ui_exclusion_known,
+            &mut self.excluded_pids,
             &targets,
+            pids,
+            &updater,
         );
-        if settled {
-            if self.excluded_pids.as_ref() != Some(&pids) {
-                log::info!(
-                    "Capture filter excludes ChronicleUI: {}",
-                    !shareable.ui_apps.is_empty()
-                );
-            }
-            self.ui_exclusion_known
-                .store(!pids.is_empty(), Ordering::Release);
-            self.excluded_pids = Some(pids);
-        } else {
-            self.ui_exclusion_known.store(false, Ordering::Release);
-            self.excluded_pids = None;
-        }
         Ok(Some(RefreshResult { settled }))
     }
 
@@ -552,8 +539,8 @@ pub struct EngineStatusSnapshot {
 
 impl EngineStatusProbe {
     /// True only while the filters are known to exclude a running
-    /// ChronicleUI. False when the last lookup failed or found none, or a
-    /// filter update failed.
+    /// ChronicleUI. False when the last lookup failed or found none, a
+    /// ChronicleUI identity couldn't be read, or a filter update failed.
     pub fn ui_exclusion_known(&self) -> bool {
         self.ui_exclusion_known.load(Ordering::Acquire)
     }
@@ -654,6 +641,39 @@ pub(crate) fn run_refresh(
 /// so no update covers it. The refresh stays unsettled and runs again.
 fn refresh_settled(book_settled: bool, targets: &crate::exclusion::Targets) -> bool {
     book_settled && !targets.ui_unresolved
+}
+
+pub(crate) fn settle_refresh(
+    state: &Arc<ExclusionState>,
+    targets: &crate::exclusion::Targets,
+    updater: &dyn crate::exclusion::FilterUpdater,
+    wait: Duration,
+) -> bool {
+    refresh_settled(run_refresh(state, &targets.set, updater, wait), targets)
+}
+
+/// Settles a refresh. Records ChronicleUI's pids and flag when it settles,
+/// and clears them when it doesn't.
+fn finish_refresh(
+    state: &Arc<ExclusionState>,
+    known: &AtomicBool,
+    excluded_pids: &mut Option<Vec<i32>>,
+    targets: &crate::exclusion::Targets,
+    pids: Vec<i32>,
+    updater: &dyn crate::exclusion::FilterUpdater,
+) -> bool {
+    let settled = settle_refresh(state, targets, updater, FILTER_UPDATE_WAIT);
+    if settled {
+        if excluded_pids.as_ref() != Some(&pids) {
+            log::info!("Capture filter excludes ChronicleUI: {}", !pids.is_empty());
+        }
+        known.store(!pids.is_empty(), Ordering::Release);
+        *excluded_pids = Some(pids);
+    } else {
+        known.store(false, Ordering::Release);
+        *excluded_pids = None;
+    }
+    settled
 }
 
 /// Sends a stream's filter update to SCK, built from one refresh's lookup when
@@ -924,21 +944,69 @@ fn ui_app_indices<'s>(ids: impl Iterator<Item = &'s str>) -> Vec<usize> {
         .collect()
 }
 
+/// One app from a `SCShareableContent` lookup, with the pid and bundle id read
+/// from that same object.
+#[derive(Clone)]
+pub(crate) struct AppEntry<A> {
+    pub object: A,
+    pub pid: i32,
+    pub sck_id: String,
+}
+
 /// What one `SCShareableContent` lookup returns to the engine.
-pub(crate) struct Shareable {
+pub(crate) struct Shareable<A = Retained<SCRunningApplication>> {
     pub displays: Vec<Retained<SCDisplay>>,
-    /// Every running ChronicleUI process.
-    pub ui_apps: Vec<Retained<SCRunningApplication>>,
-    pub listed: Vec<Retained<SCRunningApplication>>,
+    /// Every ChronicleUI app in the snapshot.
+    pub ui_apps: Vec<AppEntry<A>>,
+    /// Every app in the snapshot, ChronicleUI included.
+    pub apps: Vec<AppEntry<A>>,
+}
+
+/// One lookup's filter. `apps` are the apps to leave out, with ChronicleUI
+/// first. `targets` holds the listed apps, the identity set and
+/// `ui_unresolved`.
+pub(crate) struct FilterPlan<A> {
+    pub apps: Vec<A>,
+    pub targets: crate::exclusion::Targets,
+    /// ChronicleUI's pids, sorted.
+    pub ui_pids: Vec<i32>,
+    /// ChronicleUI is running and every one of its identities was read.
+    pub ui_known: bool,
+}
+
+/// The filter a lookup gives every stream. Capture start and the exclusion
+/// refresh both build theirs here.
+pub(crate) fn plan_filter<A: Clone>(
+    exclusion: &ExclusionState,
+    shareable: &Shareable<A>,
+) -> FilterPlan<A> {
+    let mut ui_pids: Vec<i32> = shareable.ui_apps.iter().map(|e| e.pid).collect();
+    ui_pids.sort_unstable();
+    let keys: Vec<(i32, &str)> = shareable
+        .apps
+        .iter()
+        .map(|e| (e.pid, e.sck_id.as_str()))
+        .collect();
+    let targets = exclusion.target_for(&ui_pids, &keys);
+    let ui: Vec<A> = shareable.ui_apps.iter().map(|e| e.object.clone()).collect();
+    let all: Vec<A> = shareable.apps.iter().map(|e| e.object.clone()).collect();
+    let apps = filter_apps(&ui, &all, &targets.listed);
+    let ui_known = !ui_pids.is_empty() && !targets.ui_unresolved;
+    FilterPlan {
+        apps,
+        targets,
+        ui_pids,
+        ui_known,
+    }
 }
 
 /// The apps every stream's first filter leaves out: each ChronicleUI process,
 /// then each listed app the exclusion list names.
-fn filter_apps<T: Clone>(ui_apps: &[T], listed: &[T], picked: &[usize]) -> Vec<T> {
+fn filter_apps<T: Clone>(ui_apps: &[T], apps: &[T], picked: &[usize]) -> Vec<T> {
     ui_apps
         .iter()
         .cloned()
-        .chain(picked.iter().filter_map(|&i| listed.get(i).cloned()))
+        .chain(picked.iter().filter_map(|&i| apps.get(i).cloned()))
         .collect()
 }
 
@@ -1119,13 +1187,6 @@ fn content_filter(
     }
 }
 
-/// Sorted process ids of `apps`.
-fn sorted_pids(apps: &[Retained<SCRunningApplication>]) -> Vec<i32> {
-    let mut pids: Vec<i32> = apps.iter().map(|a| unsafe { a.processID() }).collect();
-    pids.sort_unstable();
-    pids
-}
-
 /// Enumerate connected displays and find ChronicleUI via SCShareableContent.
 ///
 /// Uses a synchronous channel + block2 callback to bridge the async SCK API.
@@ -1163,18 +1224,26 @@ fn enumerate_shareable_within(timeout: Duration) -> Result<Shareable> {
                 result.push(displays.objectAtIndex(i));
             }
             let apps = unsafe { content.applications() };
-            let ids: Vec<String> = (0..apps.len())
-                .map(|i| unsafe { apps.objectAtIndex(i).bundleIdentifier() }.to_string())
+            let entries: Vec<AppEntry<Retained<SCRunningApplication>>> = (0..apps.len())
+                .map(|i| {
+                    let object = apps.objectAtIndex(i);
+                    let pid = unsafe { object.processID() };
+                    let sck_id = unsafe { object.bundleIdentifier() }.to_string();
+                    AppEntry {
+                        object,
+                        pid,
+                        sck_id,
+                    }
+                })
                 .collect();
-            let ui_apps = ui_app_indices(ids.iter().map(String::as_str))
+            let ui_apps = ui_app_indices(entries.iter().map(|e| e.sck_id.as_str()))
                 .into_iter()
-                .map(|i| apps.objectAtIndex(i))
+                .map(|i| entries[i].clone())
                 .collect();
-            let listed = (0..apps.len()).map(|i| apps.objectAtIndex(i)).collect();
             let _ = tx.send(Ok(Shareable {
                 displays: result,
                 ui_apps,
-                listed,
+                apps: entries,
             }));
         },
     );
@@ -1716,6 +1785,90 @@ mod tests {
         assert_eq!(filter_apps::<&str>(&[], &listed, &[1]), vec!["foo"]);
     }
 
+    fn entry(object: &'static str, pid: i32, sck_id: &str) -> AppEntry<&'static str> {
+        AppEntry {
+            object,
+            pid,
+            sck_id: sck_id.to_string(),
+        }
+    }
+
+    fn plain(
+        ui_apps: Vec<AppEntry<&'static str>>,
+        apps: Vec<AppEntry<&'static str>>,
+    ) -> Shareable<&'static str> {
+        Shareable {
+            displays: Vec::new(),
+            ui_apps,
+            apps,
+        }
+    }
+
+    fn listing(list: &[&str]) -> ExclusionState {
+        let state = ExclusionState::new(Arc::new(crate::exclusion::tests::apps_sys()));
+        state.set_excluded(list.iter().map(|s| s.to_string()));
+        state
+    }
+
+    #[test]
+    fn plan_filter_ui_known_needs_a_resolved_ui() {
+        let state = listing(&[]);
+        assert!(!plan_filter(&state, &plain(Vec::new(), Vec::new())).ui_known);
+        let resolved = entry("ui", 20, UI_BUNDLE_ID);
+        assert!(plan_filter(&state, &plain(vec![resolved.clone()], vec![resolved])).ui_known);
+        let unresolved = entry("ui", 99, UI_BUNDLE_ID);
+        assert!(!plan_filter(&state, &plain(vec![unresolved.clone()], vec![unresolved])).ui_known);
+    }
+
+    #[test]
+    fn plan_filter_includes_an_app_matched_by_sck_id() {
+        use crate::exclusion::tests::{apps_sys, ident};
+        let sys = apps_sys();
+        sys.starts.lock().unwrap().insert(30, [5].into());
+        let state = ExclusionState::new(Arc::new(sys));
+        state.set_excluded(["com.qt".to_string()]);
+        // Apps out of pid order, with ChronicleUI not last, so a pid paired
+        // with the wrong object would pick the wrong one.
+        let ui = entry("ui", 20, UI_BUNDLE_ID);
+        let ui_low = entry("ui-low", 15, UI_BUNDLE_ID);
+        let sh = plain(
+            vec![ui.clone(), ui_low],
+            vec![
+                entry("bar", 12, "com.bar"),
+                ui,
+                entry("qt", 30, "com.qt"),
+                entry("foo", 10, "com.foo"),
+            ],
+        );
+        let plan = plan_filter(&state, &sh);
+        assert_eq!(plan.apps, vec!["ui", "ui-low", "qt"]);
+        assert_eq!(plan.targets.listed, vec![2]);
+        assert_eq!(plan.ui_pids, vec![15, 20]);
+        assert_eq!(
+            plan.targets.set,
+            std::collections::BTreeSet::from([ident(20), ident(30)])
+        );
+    }
+
+    #[test]
+    fn plan_filter_puts_ui_then_listed_objects_in_the_filter() {
+        use crate::exclusion::tests::ident;
+        let state = listing(&["com.foo"]);
+        let ui = entry("ui", 20, UI_BUNDLE_ID);
+        let sh = plain(
+            vec![ui.clone()],
+            vec![entry("foo", 10, ""), entry("bar", 12, ""), ui],
+        );
+        let plan = plan_filter(&state, &sh);
+        assert_eq!(plan.apps, vec!["ui", "foo"]);
+        assert_eq!(plan.targets.listed, vec![0]);
+        assert_eq!(plan.ui_pids, vec![20]);
+        assert_eq!(
+            plan.targets.set,
+            std::collections::BTreeSet::from([ident(10), ident(20)])
+        );
+    }
+
     #[test]
     fn ui_app_indices_picks_every_chronicle_ui_bundle_id() {
         let ids = [
@@ -1741,7 +1894,7 @@ mod tests {
             Ok(Shareable {
                 displays: Vec::new(),
                 ui_apps: Vec::new(),
-                listed: Vec::new(),
+                apps: Vec::new(),
             })
         }
         fn unreachable_start(_: &SCStream) -> std::result::Result<(), StartStreamError> {
@@ -1954,7 +2107,7 @@ mod tests {
         Ok(Shareable {
             displays: Vec::new(),
             ui_apps: Vec::new(),
-            listed: Vec::new(),
+            apps: Vec::new(),
         })
     }
 
@@ -2171,6 +2324,78 @@ mod tests {
         targets.ui_unresolved = true;
         assert!(!refresh_settled(true, &targets));
         assert!(!refresh_settled(false, &targets));
+    }
+
+    #[test]
+    fn settle_refresh_is_unsettled_for_an_unresolved_ui() {
+        let (state, _ids) = book_state(&[&[20]]);
+        let fake = FakeUpdater::new(Reply::Complete);
+        let resolved = crate::exclusion::Targets {
+            set: set(&[20]),
+            ..Default::default()
+        };
+        assert!(settle_refresh(&state, &resolved, &fake, WAIT));
+        assert!(state.settled());
+        // Pid 99 has no identity, so its ChronicleUI entry is unresolved.
+        let unresolved = state.target_for(&[99], &[]);
+        assert!(unresolved.ui_unresolved);
+        assert!(!settle_refresh(&state, &unresolved, &fake, WAIT));
+    }
+
+    #[test]
+    fn finish_refresh_clears_the_record_for_an_unresolved_ui() {
+        let (state, _ids) = book_state(&[&[20]]);
+        let fake = FakeUpdater::new(Reply::Complete);
+        let known = AtomicBool::new(true);
+        let mut excluded = Some(vec![42]);
+        let unresolved = crate::exclusion::Targets {
+            set: set(&[20]),
+            ui_unresolved: true,
+            ..Default::default()
+        };
+        assert!(!finish_refresh(
+            &state,
+            &known,
+            &mut excluded,
+            &unresolved,
+            vec![20],
+            &fake
+        ));
+        assert!(!known.load(Ordering::Acquire));
+        assert_eq!(excluded, None);
+        let resolved = crate::exclusion::Targets {
+            set: set(&[20]),
+            ..Default::default()
+        };
+        assert!(finish_refresh(
+            &state,
+            &known,
+            &mut excluded,
+            &resolved,
+            vec![20],
+            &fake
+        ));
+        assert!(known.load(Ordering::Acquire));
+        assert_eq!(excluded, Some(vec![20]));
+    }
+
+    #[test]
+    fn an_unlisted_lasting_failure_still_settles() {
+        let sys = crate::exclusion::tests::apps_sys();
+        sys.starts.lock().unwrap().insert(30, [5].into());
+        let state = Arc::new(ExclusionState::new(Arc::new(sys)));
+        state.set_excluded(["com.foo".to_string()]);
+        let mut run = crate::exclusion::StartRun::new(&state, 0);
+        let s = run.register();
+        assert!(run.record(&[(s, 1)], &PidSet::new()));
+        run.finish();
+        let sh = plain(Vec::new(), vec![entry("other", 30, "com.other")]);
+        let fake = FakeUpdater::new(Reply::Complete);
+        for _ in 0..2 {
+            let plan = plan_filter(&state, &sh);
+            assert!(settle_refresh(&state, &plan.targets, &fake, WAIT));
+        }
+        assert!(fake.streams().is_empty());
     }
 
     #[test]
