@@ -10,6 +10,7 @@
 - inside: what the menu bar item shows about capture health — `chronicle-ui/Sources/ChronicleUI/MenuBarIcon.swift` — `MenuBarIcon`
 - inside: the classifier the menu bar, the Settings badge and the popover read — `chronicle-ui/Sources/ChronicleUI/CaptureAvailability.swift` — `CaptureAvailability`
 - inside: when the onboarding window opens, its saved progress, its Welcome and Closing pages, and its two steps — `chronicle-ui/Sources/ChronicleUI/OnboardingWindowController.swift` — `OnboardingWindowController`
+- inside: the How Chronicle Works window that Settings opens, showing the onboarding pages' content with no steps — `chronicle-ui/Sources/ChronicleUI/HowItWorksWindowController.swift` — `HowItWorksWindowController`
 - inside: where a window goes when its content changes height — `chronicle-ui/Sources/ChronicleUI/WindowSizing.swift` — `WindowSizing`
 - inside: the search field, its filter, its result list and its keys — `chronicle-ui/Sources/ChronicleUI/SearchPanel.swift` — `SearchPanel`
 - inside: the menu bar popover that holds the search panel, and the banners above it — `chronicle-ui/Sources/ChronicleUI/SearchPopoverView.swift` — `SearchPopoverView`
@@ -63,6 +64,8 @@
 - chronicle-ui/Sources/ChronicleUI/FocusScroller.swift
 - chronicle-ui/Sources/ChronicleUI/FrameList.swift
 - chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
+- chronicle-ui/Sources/ChronicleUI/HowItWorksWindowController.swift
+- chronicle-ui/Sources/ChronicleUI/HowItWorksWindowPresenter.swift
 - chronicle-ui/Sources/ChronicleUI/Info.plist
 - chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift
 - chronicle-ui/Sources/ChronicleUI/LookbackClock.swift
