@@ -1059,8 +1059,7 @@ async fn process_audio_segment(
     // 2. Move from staging to permanent location (atomic rename, same filesystem).
     //    rename(2) on the same filesystem is a metadata-only operation (microseconds).
     //    Both directories are under the Chronicle data dir, so no cross-mount copy.
-    //    The rename replaces the empty file the allocation created. A failed
-    //    move deletes that file.
+    //    The rename replaces the empty file the allocation created.
     if let Err(e) = storage.media_manager().move_file(&segment.path, &dest_path) {
         let _ = storage.media_manager().delete_file(&dest_path);
         return Err(e.into());

@@ -19,17 +19,11 @@
 //! which is 30 days, and at most 720. A short run prints its build times, from
 //! which to estimate a full one.
 //!
-//! Search, a 5-minute frames read and the pending OCR read are timed through
-//! `Storage`. So is one retention batch. Its time runs from the stop signal's
-//! call before the batch to its call after the commit. A batch picks 500 rows
-//! and rounds up to whole files, so a video batch deletes about 1,200 rows and
-//! a stills batch 500.
+//! A retention batch picks 500 rows and rounds up to whole files, so a video
+//! batch deletes about 1,200 rows and a stills batch 500.
 //!
-//! Each measure is marked against N4, as amended on 2027-01-01. App-name and
-//! window-title search have a 250 ms ceiling, and common-text search one of
-//! 2.5 s. The other measures must stay within twice the stills store's p95. A
-//! 720-hour run exits with an error when a measure misses. A shorter run is a
-//! report only, and exits 0.
+//! Each measure is marked against its entry in `LIMITS`. A 720-hour run exits
+//! with an error when a measure misses. A shorter run is a report only.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -476,7 +470,6 @@ fn judge(hours: i64, stills: &[f64; 7], video: &[f64; 7]) -> (Vec<String>, Verdi
     (lines, verdict)
 }
 
-/// One p95 for each of the seven measures, or an error for any other count.
 fn seven(p95s: Vec<f64>) -> Fallible<[f64; 7]> {
     p95s.try_into()
         .map_err(|p95s: Vec<f64>| format!("a store gave {} measures, not 7", p95s.len()).into())
