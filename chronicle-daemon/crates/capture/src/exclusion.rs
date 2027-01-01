@@ -4176,6 +4176,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_read_while_the_list_is_empty_keeps_the_sck_ids() {
+        let (state, sys, s) = gated(0);
+        *sys.owners.lock().unwrap() = vec![12];
+        state.set_excluded(Vec::<String>::new());
+        state.target_for(&[], &[(10, "com.foo"), (12, "com.wrap")], Instant::now());
+        state.set_excluded(["com.wrap".to_string()]);
+        assert_eq!(state.check_frame(s, 1, host_now()), by_sck());
+    }
+
+    #[test]
     fn the_ui_sck_id_never_lists_an_owner_at_the_gate() {
         let ui = crate::engine::UI_BUNDLE_ID;
         let (state, _sys, s) = wrapped(&[(10, "com.foo"), (12, ui)]);
