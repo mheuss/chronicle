@@ -50,7 +50,7 @@ enum CaptureAvailabilityCopy {
     static func heldDetail(reason: String?) -> String? {
         switch reason {
         case "poison_exits":
-            "Capture stopped: it failed to start or stop cleanly several times in a row. Pause and resume to try again."
+            "Capture stopped: it failed to start or stop cleanly several times in a few minutes. Pause and resume to try again."
         default:
             nil
         }

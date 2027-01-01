@@ -851,4 +851,11 @@ struct CodableTests {
         #expect(SettingsView.statusCaptions(.held, heldReason: capture.heldReason, losing: [:])
                 == [CaptureAvailabilityCopy.heldHint])
     }
+
+    @Test func decode_status_with_poison_exits_shows_its_line() throws {
+        let response = try decodeStatus(#"{"type":"status","ok":true,"data":{"uptime_secs":0,"version":"t","capture":{"state":"held","active_displays":0,"frames_captured":0,"frames_dropped":0,"frames_processed":0,"frames_failed":0,"paused":false,"held_reason":"poison_exits"}}}"#)
+        let capture = try #require(response.data.capture)
+        let line = try #require(CaptureAvailabilityCopy.heldDetail(reason: "poison_exits"))
+        #expect(SettingsView.statusCaptions(.held, heldReason: capture.heldReason, losing: [:]) == [line])
+    }
 }

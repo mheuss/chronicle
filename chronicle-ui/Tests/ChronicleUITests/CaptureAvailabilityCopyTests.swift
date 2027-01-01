@@ -82,7 +82,7 @@ struct CaptureAvailabilityCopyTests {
     }
 
     @Test func poison_exits_shows_reason_line() {
-        let line = "Capture stopped: it failed to start or stop cleanly several times in a row. Pause and resume to try again."
+        let line = "Capture stopped: it failed to start or stop cleanly several times in a few minutes. Pause and resume to try again."
         #expect(CaptureAvailabilityCopy.heldDetail(reason: "poison_exits") == line)
         #expect(CaptureAvailabilityCopy.heldDetail(reason: "stream_deaths") == nil)
         #expect(CaptureAvailabilityCopy.heldDetail(reason: nil) == nil)
