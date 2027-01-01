@@ -13,6 +13,7 @@ struct ChronicleApp: App {
     @State private var textFetches = TextFetchGate()
     @State private var background: BackgroundService
     @State private var onboarding: OnboardingWindowController
+    @State private var pauseShortcut: PauseShortcut
     #if CHRONICLE_ASSISTANTS
     @NSApplicationDelegateAdaptor(ChronicleAppDelegate.self) private var appDelegate
     @State private var assistants: AssistantServices
@@ -35,6 +36,9 @@ struct ChronicleApp: App {
         _background = State(initialValue: background)
         _onboarding = State(initialValue: OnboardingWindowController(
             model: model, reader: reader, presenter: OnboardingWindowPresenter()))
+        _pauseShortcut = State(initialValue: PauseShortcut(
+            daemon: connection, registrar: HotKeyRegistration(), defaults: .standard,
+            symbolic: { ShortcutRules.systemSymbolicHotKeys() }, beep: { NSSound.beep() }))
     }
 
     var body: some Scene {
@@ -61,6 +65,7 @@ struct ChronicleApp: App {
                     appDelegate.disconnect = { [connection] in connection.disconnect() }
                     #endif
                     connection.connect()
+                    pauseShortcut.launch()
                     await background.reconcileOnLaunch()
                 }
                 .onReceive(NotificationCenter.default.publisher(
@@ -77,6 +82,7 @@ struct ChronicleApp: App {
                 .environment(background)
                 .environment(onboarding)
                 .environment(mic)
+                .environment(pauseShortcut)
                 // Settings is a provision entry point too, so it needs to be
                 // able to spend a stale dismissal — see
                 // `TranscriptionAlertState.provisionRequested()`.
