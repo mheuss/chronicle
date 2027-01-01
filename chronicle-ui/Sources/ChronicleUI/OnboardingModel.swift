@@ -8,6 +8,8 @@ protocol OnboardingDaemon: AnyObject {
     func requestStatus() async throws -> StatusResponse
     /// Try to connect now, unless connected or an attempt is running.
     func nudgeReconnect()
+    /// The retention setting from the current Status, or nil with none.
+    var currentRetention: Retention? { get }
 }
 
 extension DaemonConnection: OnboardingDaemon {
@@ -21,6 +23,8 @@ extension DaemonConnection: OnboardingDaemon {
     func nudgeReconnect() {
         if state == .disconnected { reconnectNow() }
     }
+
+    var currentRetention: Retention? { currentStatus?.data.storage?.retention }
 }
 
 /// The onboarding window's state (CHR-94 design §3). stop() keeps Skip, a
@@ -32,6 +36,8 @@ final class OnboardingModel {
     /// Hidden while the connection is down or overdue, even when a request
     /// is still stalled.
     var status: StatusResponse? { daemon.isConnected ? lastStatus : nil }
+    /// Read live, so a page that shows it follows a new Status.
+    var retention: Retention? { daemon.currentRetention }
     private(set) var micSkipped = false
     /// The mic controller's send count when Turn on microphone succeeded.
     /// A later send from anywhere makes the success out of date.
