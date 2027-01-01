@@ -11,12 +11,13 @@
 //! the folder, builds one store at a time in it, and deletes the folder at the
 //! end. It also deletes the folder after an error, a panic, Ctrl-C or SIGTERM.
 //! A signal stops the program at the next hour of building or the next timed
-//! run. A kill by any other signal leaves the folder. The program prints the
-//! folder's path at the start.
+//! run. A second signal does nothing more, so a long step runs to its end. A
+//! kill by any other signal leaves the folder. The program prints the folder's
+//! path at the start.
 //!
 //! `hours` sets how many hours of capture are made up. It is 720 by default,
-//! which is 30 days. A short run prints its build times, from which to
-//! estimate a full one.
+//! which is 30 days, and at most 720. A short run prints its build times, from
+//! which to estimate a full one.
 //!
 //! Search, a 5-minute frames read and the pending OCR read are timed through
 //! `Storage`. So is one retention batch. Its time runs from the stop signal's
@@ -259,6 +260,12 @@ fn build(db: &Path, shape: &Shape, start: i64, hours: i64) -> Fallible<i64> {
             println!("  {} of {hours} hours built", hour + 1);
         }
     }
+    // Both shapes wrote their text differently, so merge the full-text index
+    // before any search is timed.
+    conn.execute(
+        "INSERT INTO screenshots_fts(screenshots_fts) VALUES ('optimize')",
+        [],
+    )?;
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     Ok(rows)
 }
@@ -276,7 +283,6 @@ const NAMES: [&str; 7] = [
 
 /// The p95 of each measure on one store, in the order of `NAMES`.
 async fn measure(folder: &Path, shape: &Shape, hours: i64) -> Fallible<Vec<f64>> {
-    std::fs::create_dir(folder)?;
     let storage = Storage::open(StorageConfig {
         base_dir: folder.to_path_buf(),
         pool_size: 4,
@@ -353,8 +359,21 @@ async fn measure(folder: &Path, shape: &Shape, hours: i64) -> Fallible<Vec<f64>>
 
     out.push(batch_p95(&storage, seed).await?);
     drop(storage);
-    std::fs::remove_dir_all(folder)?;
+    empty(folder)?;
     Ok(out)
+}
+
+/// Removes everything in `folder`, and keeps the folder for the next store.
+fn empty(folder: &Path) -> Fallible<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        if path.symlink_metadata()?.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// A reading whose wall and monotonic times have agreed since `seed`.
@@ -413,10 +432,12 @@ async fn main() -> Fallible<()> {
         [db, hours] => (db, hours.parse()?),
         _ => return Err("give the database path, and optionally the hours".into()),
     };
-    if hours < 8 {
-        return Err("give at least 8 hours".into());
+    if !(8..=720).contains(&hours) {
+        return Err("give 8 to 720 hours".into());
     }
     let folder = folder_for(Path::new(db))?;
+    // Made here, so the guard only ever deletes a folder this run created.
+    std::fs::create_dir(&folder)?;
     let guard = Folder(folder.clone());
     println!("using {}", folder.display());
     // Both streams exist before the first await, so no signal is missed.
@@ -433,6 +454,9 @@ async fn main() -> Fallible<()> {
     });
     let outcome = run(&folder, hours).await;
     drop(guard);
+    if let Err(e) = &outcome {
+        println!("the run failed: {e}");
+    }
     if folder.exists() {
         return Err(format!("{} is still there", folder.display()).into());
     }
