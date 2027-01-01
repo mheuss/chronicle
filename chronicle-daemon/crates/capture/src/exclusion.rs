@@ -1741,7 +1741,8 @@ pub(crate) mod tests {
                 .unwrap()
                 .push(host_now().unwrap());
             self.reads.fetch_add(1, Ordering::SeqCst);
-            if let Some((started, release)) = self.read_gate.lock().unwrap().take() {
+            let gate = self.read_gate.lock().unwrap().take();
+            if let Some((started, release)) = gate {
                 started.send(()).unwrap();
                 release.recv().unwrap();
             }
@@ -3774,6 +3775,9 @@ pub(crate) mod tests {
             release.send(()).unwrap();
         });
         let v = state.check_frame(a, 1, host_now());
+        // A check that never read leaves the gate set. Dropping it ends the
+        // flip thread's wait, so the join fails instead of hanging.
+        drop(sys.read_gate.lock().unwrap().take());
         flip.join().unwrap();
         assert_eq!(
             v,
