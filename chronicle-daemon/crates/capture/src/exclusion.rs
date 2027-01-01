@@ -1274,21 +1274,25 @@ impl ExclusionState {
     }
 
     /// After a successful lookup, relabels an uncovered app's hold as
-    /// `FilterFailed` or `NotListed`. A missing snapshot or failed read counts
-    /// as uncovered (design section 3.1).
+    /// `FilterFailed` or `NotListed`. A hold that names no app first takes the
+    /// latest windows' current cause, which can name one. A missing snapshot
+    /// or failed read counts as uncovered (design section 3.1).
     pub fn after_refresh(&self, settled: bool) {
         let latest = self.check_lock().latest.clone();
         let mut inner = self.lock();
         inner.last_refresh_settled = Some(settled);
-        // A hold on an owner the last read lacked names no app. Judge the
-        // latest windows with this read's SCK ids, so it names one if listed.
-        if let Some(snapshot) = latest.as_deref()
+        // A hold on an owner the last read lacked, and that its path doesn't
+        // list, names no app. Judge the latest windows with this read's SCK
+        // ids, so it can name a listed app that isn't covered yet.
+        if !inner.excluded.is_empty()
+            && let Some(snapshot) = latest.as_deref()
             && let Some(owners) = &snapshot.owners
             && inner
                 .hold
                 .as_ref()
                 .is_some_and(|h| h.kind == HoldKind::Launching && h.bundle_id.is_none())
         {
+            inner.note_unknown(owners);
             let v = judge_owners(
                 snapshot.read_at,
                 owners,
@@ -4196,13 +4200,30 @@ pub(crate) mod tests {
 
     #[test]
     fn a_hold_on_an_app_launched_after_the_last_read_relabels_after_a_refresh() {
+        for (settled, want) in [(false, HoldKind::FilterFailed), (true, HoldKind::NotListed)] {
+            let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+            assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+            state.target_for(&[], &[(10, "com.foo"), (12, "com.wrap")], Instant::now());
+            state.after_refresh(settled);
+            let hold = state.hold().unwrap();
+            assert_eq!(hold.kind, want, "settled: {settled}");
+            assert_eq!(hold.bundle_id.as_deref(), Some("com.wrap"));
+        }
+    }
+
+    #[test]
+    fn a_refresh_with_an_empty_list_leaves_an_unnamed_hold_alone() {
         let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
         assert_eq!(state.check_frame(s, 1, host_now()), unknown());
-        state.target_for(&[], &[(10, "com.foo"), (12, "com.wrap")], Instant::now());
-        state.after_refresh(false);
-        let hold = state.hold().unwrap();
-        assert_eq!(hold.kind, HoldKind::FilterFailed);
-        assert_eq!(hold.bundle_id.as_deref(), Some("com.wrap"));
+        state.check_lock().latest = Some(Arc::new(Snapshot {
+            read_at: host_now().unwrap(),
+            owners: Some(vec![(None, BundleOf::LookupFailed)]),
+        }));
+        // The race the recheck comment names: the list emptied, but a hold
+        // is still up.
+        state.lock().excluded.clear();
+        state.after_refresh(true);
+        assert_eq!(kind(&state), Some(HoldKind::Launching));
     }
 
     #[test]
