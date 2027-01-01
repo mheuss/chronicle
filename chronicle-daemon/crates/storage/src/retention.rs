@@ -561,6 +561,8 @@ fn cleanup_screenshots(
             .filter(|p| seen.insert(p.clone()))
             .collect();
 
+        // Each still is named by one row only, since allocate_path never gives
+        // out a path while its file exists. So no other row names these.
         for path in &paths {
             let stills: Vec<String> = {
                 let mut stmt = tx.prepare_cached(
@@ -591,7 +593,7 @@ fn cleanup_screenshots(
         tx.commit()?;
         deleted += count;
 
-        // The picked rows, not the deleted ones, tell whether more are left.
+        // Fewer picked than a batch means no expired file is left.
         if selected < CLEANUP_BATCH_SIZE {
             break;
         }
@@ -2009,6 +2011,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(text, 0);
+    }
+
+    /// A row at the cutoff has not expired, so it keeps its whole file, as a
+    /// still row at the cutoff is kept.
+    #[test]
+    fn a_row_at_the_cutoff_keeps_its_file() {
+        let conn = setup_db();
+        let mgr = dummy_media_mgr();
+        let cutoff = now_millis() - 100 * 86_400 * 1000;
+        let rows = [
+            ("/tmp/edge.mov", cutoff - 1),
+            ("/tmp/edge.mov", cutoff),
+            ("/tmp/old.mov", cutoff - 2),
+            ("/tmp/old.mov", cutoff - 1),
+        ];
+        for (path, timestamp) in rows {
+            let meta = ScreenshotMetadata {
+                timestamp,
+                display_id: "display1".into(),
+                app_name: None,
+                app_bundle_id: None,
+                window_title: None,
+                image_path: path.into(),
+                ocr_text: None,
+                phash: None,
+                resolution: None,
+                media_offset_ms: Some(timestamp - cutoff + 2),
+                ocr_still_path: None,
+                ocr_skipped: true,
+            };
+            screenshots::insert(&conn, &meta).unwrap();
+        }
+        let mut window = RunWindow {
+            cutoff: Some(cutoff),
+            doubt_ms: 0,
+        };
+        let out = cleanup_screenshots(&conn, &mgr, &mut window, &stop_after(1), &mut || (), &mut 0)
+            .unwrap();
+        assert_eq!(out.deleted, 2, "only the file whose rows all expired");
+        assert_eq!(surviving_shots(&conn), 2);
     }
 
     /// Design section 1.5: a path's rows never split across two batches.
@@ -3471,6 +3513,71 @@ mod tests {
         // an identical row count while measuring no file I/O at all.
         println!(
             "screenshot batch: {} rows, {} bytes freed, in {elapsed:?}",
+            out.deleted, out.freed
+        );
+    }
+
+    /// The largest batch a video store gives: 500 picked rows that round up to
+    /// two whole files of 600 rows each, one per display, as two displays at
+    /// 2 fps give in 5 minutes. Every row has OCR text, so the FTS triggers
+    /// fire on each delete. Compare it with `measure_one_screenshot_batch` and
+    /// with `CLEANUP_GRACE` in the daemon. A number recorded once, not a
+    /// repeatable benchmark.
+    ///
+    /// Run with:
+    ///   cargo test -p chronicle-storage measure_one_ -- --ignored --nocapture
+    #[test]
+    #[ignore = "measurement, not a check"]
+    fn measure_one_video_batch() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        std::fs::create_dir_all(mgr.base_dir().join("screenshots")).unwrap();
+        let video = vec![0u8; 20 * 1024 * 1024];
+        let start_ms = now_millis() - 100 * 86_400 * 1000;
+        let files: Vec<PathBuf> = ["display1", "display2"]
+            .iter()
+            .map(|display| {
+                let path = mgr
+                    .base_dir()
+                    .join("screenshots")
+                    .join(format!("{display}.mov"));
+                mgr.write_file(&path, &video).unwrap();
+                path
+            })
+            .collect();
+        for i in 0..600i64 {
+            for (d, path) in files.iter().enumerate() {
+                let meta = ScreenshotMetadata {
+                    timestamp: start_ms + i * 500 + d as i64,
+                    display_id: format!("display{}", d + 1),
+                    app_name: Some("Terminal".into()),
+                    app_bundle_id: Some("com.apple.Terminal".into()),
+                    window_title: Some("chronicle".into()),
+                    image_path: path.to_string_lossy().into_owned(),
+                    ocr_text: Some("lorem ipsum dolor sit amet ".repeat(40)),
+                    phash: None,
+                    resolution: None,
+                    media_offset_ms: Some(i * 500),
+                    // A row that OCR is done with has no still left. Inserting
+                    // needs one, so it is cleared below.
+                    ocr_still_path: Some(format!("/nowhere/{d}_{i}.heif")),
+                    ocr_skipped: false,
+                };
+                screenshots::insert(&conn, &meta).unwrap();
+            }
+        }
+        conn.execute("UPDATE screenshots SET ocr_still_path = NULL", [])
+            .unwrap();
+
+        let never: StopSignal = Arc::new(|| false);
+        let start = std::time::Instant::now();
+        let out =
+            cleanup_screenshots(&conn, &mgr, &mut up_to_now(), &never, &mut || (), &mut 0).unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(out.deleted, 1_200, "one batch takes both files whole");
+        println!(
+            "video batch: {} rows, {} bytes freed, in {elapsed:?}",
             out.deleted, out.freed
         );
     }

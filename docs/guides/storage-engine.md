@@ -437,22 +437,21 @@ rather than restarting it.
    log for `retention_days is not a usable value`. There is no error-level
    line.
 3. For screenshots: take the write lock and pick up to 500 rows older than the
-   cutoff, oldest first. A file with any row at or after the cutoff is
-   skipped. So a video goes only once its newest row has expired.
-   The batch rounds up to whole files. For each file, delete it and the
-   temporary stills of its rows from disk. Then DELETE all the rows that name
-   it and its `video_files` entry, and commit. A still row is its own file, so
-   for stills this is one file per row, as before. Repeat until no file is
-   left whose rows have all expired, or until the daemon begins shutting down. A run cut short reports `CleanupOutcome::StopObserved` and
-   leaves `last_cleanup_ms` alone. That makes the next boot clean early instead
-   of waiting out a full period.
-   Once it has the lock, each batch works out the cutoff again from the current
-   setting and the trusted time. It uses the earliest cutoff the run has seen. A longer
+   cutoff, oldest first. A file with any row at or after the cutoff is skipped.
+   So a video goes only once its newest row has expired. The batch rounds up to
+   whole files. For each file, delete it and the temporary stills of its rows
+   from disk. Then DELETE all the rows that name it and its `video_files` entry,
+   and commit. A still row is its own file, so for stills this is one file per
+   row, as before. Repeat until no file is left whose rows have all expired, or
+   until the daemon begins shutting down. A run cut short reports
+   `CleanupOutcome::StopObserved` and leaves `last_cleanup_ms` alone. That makes
+   the next boot clean early instead of waiting out a full period. Once it has
+   the lock, each batch works out the cutoff again from the current setting and
+   the trusted time. It uses the earliest cutoff the run has seen. A longer
    period therefore applies from the next batch. "Keep forever" or an invalid
    value ends the run. Such a run still counts as completed and writes
-   `last_cleanup_ms`. For an invalid value it also logs
-   `retention_days became unusable during a cleanup run`. A shorter period
-   waits for the next run.
+   `last_cleanup_ms`. For an invalid value it also logs `retention_days became
+   unusable during a cleanup run`. A shorter period waits for the next run.
    Before every batch except its first, the run sleeps for 170 ms and holds no
    lock. That includes the first audio batch and the first span batch. See
    "Changing the period" below for why.
@@ -470,15 +469,19 @@ rather than restarting it.
 Batching at 500 rows keeps SQLite transactions short, and the DELETE triggers
 clean up FTS entries automatically. It also bounds how much work a shutdown
 leaves in flight. A screenshot batch picks 500 rows and rounds up to whole
-files, so a batch over long videos deletes more. After `cancel.cancel()`, a run can still take one batch and one pause.
-It can also take one connection checkout, one `busy_timeout` and the reconcile. Those
+files, so a batch over long videos deletes more. Rows are picked oldest first,
+so only the files that straddle the 500th row add rows. That is at most one file
+per display. A batch is bounded by about 500 plus displays × rows per file.
+Capture's file rotation sets rows per file, and storage does not cap it.
+`measure_one_video_batch` times the case of two displays with 600 rows each.
+After `cancel.cancel()`, a run can still take one batch and one pause. It can
+also take one connection checkout, one `busy_timeout` and the reconcile. Those
 terms are small in the ordinary case, but a run blocked in `pool.get()` waits
 r2d2's 30 second default. The reconcile waits for the playback cache lock. A
 prepare holds that lock through its decode. A range prepare also holds it
 through its resume scan, which can take over a second. The reconcile then walks
-the cache folder.
-`CLEANUP_GRACE` in the daemon is derived from a measured batch of 500 rows.
-Changing the batch size means re-measuring it.
+the cache folder. `CLEANUP_GRACE` in the daemon is derived from a measured batch
+of 500 rows. Changing the batch size means re-measuring it.
 
 **Files are deleted before rows.** The two
 ways a batch can fail leave different wreckage, and it is worth being precise
@@ -487,14 +490,15 @@ about which:
 - **An unlink fails and the rows are deleted anyway** — the file survives with
   no row pointing at it. That is a plain orphan. The startup sweep below
   reclaims it, unless there are more than 20.
-- **A video keeps the same order.** Its file and stills go first, then all its
-  rows in the same transaction. A crash in between leaves rows that name a
-  missing file until the next run, never an orphan file.
 - **The unlinks succeed and the transaction then fails, or the process dies** —
   the rows survive with no files behind them. There is no dedicated reverse
   sweep — the orphan sweep only walks the filesystem looking for untracked
   files, never rows looking for missing ones — but these rows are not
   permanent. See "Stranded rows repair themselves" below.
+
+A video keeps the same order. Its file and stills go first, then all its rows
+in the same transaction. A crash in between leaves rows that name a missing
+file until the next run, never an orphan file.
 
 A batch that can't get the lock fails before it deletes a file.
 
@@ -621,11 +625,11 @@ not limits. Purging the 20,000 screenshots took 19 to 20 seconds, up from 12.
 Audio cleanup (`cleanup_media`) selects `WHERE {timestamp_col} < cutoff`.
 Screenshot cleanup (`cleanup_screenshots`) picks a file again once all its rows
 are older than the cutoff. A row stranded by a crash is expired by definition,
-and so are the other rows of its file, since that is how they were picked in
-the first place. The next scheduled run picks them again, `delete_file` returns `Ok(0)` for
-the already-missing file without erroring, and the `DELETE` commits. So the
-crash window costs at most one cleanup period of stale rows, not permanent
-ones.
+and so are the other rows of its file, since that is how they were picked in the
+first place. The next scheduled run picks them again, `delete_file` returns
+`Ok(0)` for the already-missing file without erroring, and the `DELETE` commits.
+So the crash window costs at most one cleanup period of stale rows, not
+permanent ones.
 
 The exceptions are settings where cleanup never re-selects the row:
 
