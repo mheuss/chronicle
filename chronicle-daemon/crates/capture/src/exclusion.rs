@@ -1274,9 +1274,10 @@ impl ExclusionState {
     }
 
     /// After a successful lookup, relabels an uncovered app's hold as
-    /// `FilterFailed` or `NotListed`. A hold that names no app first takes the
-    /// latest windows' current cause, which can name one. A missing snapshot
-    /// or failed read counts as uncovered (design section 3.1).
+    /// `FilterFailed` or `NotListed`. While the list is non-empty, a
+    /// `Launching` hold that names no app first takes the latest windows'
+    /// current cause, which can name one. A missing snapshot or failed read
+    /// counts as uncovered (design section 3.1).
     pub fn after_refresh(&self, settled: bool) {
         let latest = self.check_lock().latest.clone();
         let mut inner = self.lock();
