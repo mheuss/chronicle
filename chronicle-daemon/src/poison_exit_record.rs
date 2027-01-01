@@ -103,7 +103,8 @@ impl PoisonExitFile {
         self
     }
 
-    /// Log a read failure once per process. The line holds no path (ADR-020).
+    /// Log a read failure once per process. The line holds no path, because
+    /// the system log stores every line in plain text (ADR-020).
     fn note_read_failure(&self, what: &str, e: &str) {
         if !self.read_failure_logged.swap(true, Ordering::AcqRel) {
             log::error!("poison-exit record {what}: {e}");
