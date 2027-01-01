@@ -1,0 +1,402 @@
+//! Counts poison exits across relaunches. A Mac that keeps poisoning
+//! capture then comes up held (ADR-034).
+
+#![allow(
+    clippy::disallowed_macros,
+    reason = "at most one line per failure kind per process: one read failure, one write failure, one clear failure"
+)]
+
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+/// The record's file name in the data root, beside `ipc.sock`.
+pub(crate) const RECORD_NAME: &str = "poison-exits.json";
+/// How long an entry counts.
+pub(crate) const POISON_EXIT_WINDOW: Duration = Duration::from_secs(10 * 60);
+const RECORD_VERSION: u32 = 1;
+
+/// Why the process exits for a fresh one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PoisonReason {
+    StartPoisoned,
+    StopPoisoned,
+}
+
+/// Tells one daemon build from another. A new build starts with a fresh
+/// budget. Dev builds share build number 0. The executable's size and
+/// modification time tell them apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BuildKey {
+    pkg_version: String,
+    build_number: String,
+    exe_size: u64,
+    exe_mtime_ns: u64,
+}
+
+impl BuildKey {
+    /// `None` when the executable's size or modification time can't be read.
+    pub(crate) fn current() -> Option<Self> {
+        let meta = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+        let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some(Self {
+            pkg_version: env!("CARGO_PKG_VERSION").to_owned(),
+            build_number: env!("CHRONICLE_BUILD_NUMBER").to_owned(),
+            exe_size: meta.len(),
+            exe_mtime_ns: u64::try_from(mtime.as_nanos()).ok()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Entry {
+    at_unix_ms: u64,
+    reason: PoisonReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Record {
+    version: u32,
+    build: BuildKey,
+    boot_session: String,
+    exits: Vec<Entry>,
+}
+
+/// Records a poison exit before the shutdown begins.
+pub(crate) trait PoisonExitSink: Send + Sync {
+    fn record(&self, reason: PoisonReason);
+}
+
+type Clock = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// The record file for this build and boot session. It writes at most one
+/// entry per process.
+pub(crate) struct PoisonExitFile {
+    path: PathBuf,
+    build: Option<BuildKey>,
+    boot: Option<String>,
+    now_ms: Clock,
+    recorded: AtomicBool,
+    read_failure_logged: AtomicBool,
+}
+
+impl PoisonExitFile {
+    pub(crate) fn new(path: PathBuf, build: Option<BuildKey>, boot: Option<String>) -> Self {
+        Self {
+            path,
+            build,
+            boot,
+            now_ms: Box::new(wall_ms),
+            recorded: AtomicBool::new(false),
+            read_failure_logged: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_clock(mut self, now_ms: impl Fn() -> Option<u64> + Send + Sync + 'static) -> Self {
+        self.now_ms = Box::new(now_ms);
+        self
+    }
+
+    /// Log a read failure once per process. The line holds no path (ADR-020).
+    fn note_read_failure(&self, what: &str, e: &str) {
+        if !self.read_failure_logged.swap(true, Ordering::AcqRel) {
+            log::error!("poison-exit record {what}: {e}");
+        }
+    }
+}
+
+impl PoisonExitSink for PoisonExitFile {
+    fn record(&self, reason: PoisonReason) {
+        if self.recorded.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (Some(build), Some(boot), Some(now)) = (&self.build, &self.boot, (self.now_ms)())
+        else {
+            log::error!(
+                "poison exit not recorded: the build key, boot session or clock can't be read"
+            );
+            return;
+        };
+        let old = match read(&self.path) {
+            Ok(old) => old,
+            Err(e) => {
+                self.note_read_failure("unreadable, starting over", &e);
+                None
+            }
+        };
+        let rec = appended(old, build, boot, now, reason);
+        if let Err(e) = write(&self.path, &rec) {
+            log::error!("poison exit not recorded: {e}");
+        }
+    }
+}
+
+fn wall_ms() -> Option<u64> {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis(),
+    )
+    .ok()
+}
+
+/// True for an entry at most `POISON_EXIT_WINDOW` old. An entry dated after
+/// `now_ms` is out. A clock that moved back drops such entries.
+fn in_window(e: &Entry, now_ms: u64) -> bool {
+    let window = u64::try_from(POISON_EXIT_WINDOW.as_millis()).unwrap_or(u64::MAX);
+    e.at_unix_ms <= now_ms && now_ms - e.at_unix_ms <= window
+}
+
+fn same_key(rec: &Record, build: &BuildKey, boot: &str) -> bool {
+    rec.version == RECORD_VERSION && rec.build == *build && rec.boot_session == boot
+}
+
+/// `old` without its entries outside the window, plus `reason` at `now_ms`.
+/// A record for another build, boot session or version starts over.
+fn appended(
+    old: Option<Record>,
+    build: &BuildKey,
+    boot: &str,
+    now_ms: u64,
+    reason: PoisonReason,
+) -> Record {
+    let mut exits = match old {
+        Some(rec) if same_key(&rec, build, boot) => rec.exits,
+        _ => Vec::new(),
+    };
+    exits.retain(|e| in_window(e, now_ms));
+    exits.push(Entry {
+        at_unix_ms: now_ms,
+        reason,
+    });
+    Record {
+        version: RECORD_VERSION,
+        build: build.clone(),
+        boot_session: boot.to_owned(),
+        exits,
+    }
+}
+
+/// `Ok(None)` for a missing file. `Err` for a file that can't be read or parsed.
+fn read(path: &Path) -> Result<Option<Record>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("unparsable: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Write through a 0600 temp file and a rename. A reader never sees half a record.
+fn write(path: &Path, rec: &Record) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec(rec).map_err(std::io::Error::other)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+/// A sink that records nothing, for tests of the routing alone.
+#[cfg(test)]
+pub(crate) struct NoSink;
+
+#[cfg(test)]
+impl PoisonExitSink for NoSink {
+    fn record(&self, _: PoisonReason) {}
+}
+
+/// A sink that keeps every reason it is handed.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct SeenSink(pub(crate) std::sync::Mutex<Vec<PoisonReason>>);
+
+#[cfg(test)]
+impl PoisonExitSink for SeenSink {
+    fn record(&self, reason: PoisonReason) {
+        self.0.lock().unwrap().push(reason);
+    }
+}
+
+/// A record file with a fixed build key, boot session and clock.
+#[cfg(test)]
+pub(crate) fn fixed_file(path: PathBuf, boot: &str, now_ms: u64) -> PoisonExitFile {
+    PoisonExitFile::new(path, Some(test_key("a")), Some(boot.to_owned()))
+        .with_clock(move || Some(now_ms))
+}
+
+/// How many entries the file at `path` holds. 0 for a missing or bad file.
+#[cfg(test)]
+pub(crate) fn entries(path: &Path) -> usize {
+    read(path).ok().flatten().map_or(0, |r| r.exits.len())
+}
+
+#[cfg(test)]
+fn test_key(build_number: &str) -> BuildKey {
+    BuildKey {
+        pkg_version: "0.0.0".into(),
+        build_number: build_number.into(),
+        exe_size: 1,
+        exe_mtime_ns: 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_767_225_600_000;
+    const MIN: u64 = 60_000;
+
+    fn path_in(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join(RECORD_NAME)
+    }
+
+    #[test]
+    fn append_prunes_old_entries() {
+        let old = Record {
+            version: RECORD_VERSION,
+            build: test_key("a"),
+            boot_session: "B1".into(),
+            exits: vec![
+                Entry {
+                    at_unix_ms: NOW - 11 * MIN,
+                    reason: PoisonReason::StartPoisoned,
+                },
+                Entry {
+                    at_unix_ms: NOW - MIN,
+                    reason: PoisonReason::StopPoisoned,
+                },
+            ],
+        };
+        let rec = appended(
+            Some(old),
+            &test_key("a"),
+            "B1",
+            NOW,
+            PoisonReason::StartPoisoned,
+        );
+        let ats: Vec<u64> = rec.exits.iter().map(|e| e.at_unix_ms).collect();
+        assert_eq!(ats, vec![NOW - MIN, NOW]);
+    }
+
+    #[test]
+    fn append_for_another_build_or_boot_starts_over() {
+        let old = appended(
+            None,
+            &test_key("a"),
+            "B1",
+            NOW - MIN,
+            PoisonReason::StartPoisoned,
+        );
+        let other_build = appended(
+            Some(old.clone()),
+            &test_key("b"),
+            "B1",
+            NOW,
+            PoisonReason::StartPoisoned,
+        );
+        let other_boot = appended(
+            Some(old),
+            &test_key("a"),
+            "B2",
+            NOW,
+            PoisonReason::StartPoisoned,
+        );
+        assert_eq!(other_build.exits.len(), 1);
+        assert_eq!(other_boot.exits.len(), 1);
+    }
+
+    #[test]
+    fn append_over_corrupt_writes_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        std::fs::write(&path, b"{not json").unwrap();
+        fixed_file(path.clone(), "B1", NOW).record(PoisonReason::StartPoisoned);
+        assert_eq!(entries(&path), 1);
+    }
+
+    #[test]
+    fn unwritable_dir_logs_and_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join(RECORD_NAME);
+        fixed_file(path.clone(), "B1", NOW).record(PoisonReason::StopPoisoned);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn file_mode_is_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        fixed_file(path.clone(), "B1", NOW).record(PoisonReason::StartPoisoned);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "the temp file is renamed away"
+        );
+    }
+
+    #[test]
+    fn write_replaces_the_file_through_a_rename() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+
+        fixed_file(path.clone(), "B1", NOW).record(PoisonReason::StartPoisoned);
+
+        let after = std::fs::metadata(&path).unwrap();
+        assert_ne!(after.ino(), before, "a rename puts a new file in place");
+        assert_eq!(after.permissions().mode() & 0o777, 0o600);
+        assert_eq!(entries(&path), 1);
+    }
+
+    #[test]
+    fn second_record_in_a_process_is_a_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        let file = fixed_file(path.clone(), "B1", NOW);
+        file.record(PoisonReason::StopPoisoned);
+        file.record(PoisonReason::StopPoisoned);
+        assert_eq!(entries(&path), 1);
+    }
+
+    #[test]
+    fn missing_build_key_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        PoisonExitFile::new(path.clone(), None, Some("B1".into()))
+            .record(PoisonReason::StartPoisoned);
+        PoisonExitFile::new(path.clone(), Some(test_key("a")), None)
+            .record(PoisonReason::StartPoisoned);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn build_key_reads_the_compiled_build_number() {
+        let key = BuildKey::current().expect("the test binary has a size and mtime");
+        assert_eq!(key.build_number, env!("CHRONICLE_BUILD_NUMBER"));
+        // Only make-app.sh sets CHRONICLE_BUILD_NUMBER. That script runs no tests.
+        // A test build gets the dev default.
+        assert_eq!(key.build_number, "0");
+        assert_eq!(key.pkg_version, env!("CARGO_PKG_VERSION"));
+        assert!(key.exe_size > 0);
+    }
+}

@@ -2833,6 +2833,7 @@ mod tests {
             &mut mic_generation,
             &mut start_retry,
             &retry_tx,
+            &crate::poison_exit_record::NoSink,
         )
         .await;
 
@@ -2879,6 +2880,7 @@ mod tests {
             &mut mic_generation,
             &mut start_retry,
             &retry_tx,
+            &crate::poison_exit_record::NoSink,
             &mut lock_recheck,
         )
         .await;
@@ -2897,6 +2899,7 @@ mod tests {
             &mut mic_generation,
             &mut start_retry,
             &retry_tx,
+            &crate::poison_exit_record::NoSink,
             &mut lock_recheck,
         )
         .await;
