@@ -450,7 +450,7 @@ const JUDGED_HOURS: i64 = 720;
 
 /// One line per measure with its ratio and its mark against N4, and the
 /// verdict. A run shorter than `JUDGED_HOURS` gets its marks but no verdict.
-fn judge(hours: i64, stills: &[f64], video: &[f64]) -> (Vec<String>, Verdict) {
+fn judge(hours: i64, stills: &[f64; 7], video: &[f64; 7]) -> (Vec<String>, Verdict) {
     let mut within = true;
     let mut lines = Vec::new();
     for (((name, limit), s), v) in NAMES.iter().zip(LIMITS).zip(stills).zip(video) {
@@ -476,9 +476,15 @@ fn judge(hours: i64, stills: &[f64], video: &[f64]) -> (Vec<String>, Verdict) {
     (lines, verdict)
 }
 
+/// One p95 for each of the seven measures, or an error for any other count.
+fn seven(p95s: Vec<f64>) -> Fallible<[f64; 7]> {
+    p95s.try_into()
+        .map_err(|p95s: Vec<f64>| format!("a store gave {} measures, not 7", p95s.len()).into())
+}
+
 async fn run(folder: &Path, hours: i64) -> Fallible<Verdict> {
-    let stills = measure(folder, &STILLS, hours).await?;
-    let video = measure(folder, &VIDEO, hours).await?;
+    let stills = seven(measure(folder, &STILLS, hours).await?)?;
+    let video = seven(measure(folder, &VIDEO, hours).await?)?;
     let (lines, verdict) = judge(hours, &stills, &video);
     for line in lines {
         println!("{line}");
@@ -532,15 +538,14 @@ async fn main() -> Fallible<()> {
 mod tests {
     use super::*;
 
-    /// The p95s of the full run at a73d7a8, in the order of `NAMES`.
+    /// The p95s of CHR-315's recorded 30-day run, in the order of `NAMES`.
     const STILLS_30_DAYS: [f64; 7] = [7.5, 1278.1, 68.9, 23.6, 15.3, 0.2, 297.6];
     const VIDEO_30_DAYS: [f64; 7] = [3.9, 1670.4, 229.1, 24.3, 10.7, 0.1, 87.4];
 
-    fn verdict(hours: i64, stills: &[f64], video: &[f64]) -> Verdict {
+    fn verdict(hours: i64, stills: &[f64; 7], video: &[f64; 7]) -> Verdict {
         judge(hours, stills, video).1
     }
 
-    /// The video p95s with one measure changed.
     fn video_with(at: usize, p95: f64) -> [f64; 7] {
         let mut video = VIDEO_30_DAYS;
         video[at] = p95;
@@ -592,12 +597,15 @@ mod tests {
 
     #[test]
     fn a_run_shorter_than_30_days_is_never_judged() {
-        let video = [1e6; 7];
+        let over = [1e6; 7];
         for hours in [8, 719] {
-            let (lines, verdict) = judge(hours, &STILLS_30_DAYS, &video);
-            assert_eq!(verdict, Verdict::NotJudged, "{hours} hours");
+            for video in [VIDEO_30_DAYS, over] {
+                let (lines, verdict) = judge(hours, &STILLS_30_DAYS, &video);
+                assert_eq!(verdict, Verdict::NotJudged, "{hours} hours");
+                assert_eq!(lines.last().unwrap(), "short run: not judged against N4");
+            }
+            let (lines, _) = judge(hours, &STILLS_30_DAYS, &over);
             assert!(lines[2].ends_with("MISSED"), "{}", lines[2]);
-            assert_eq!(lines.last().unwrap(), "short run: not judged against N4");
         }
     }
 }
