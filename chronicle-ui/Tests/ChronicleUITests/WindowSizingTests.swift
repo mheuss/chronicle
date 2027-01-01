@@ -49,6 +49,19 @@ struct WindowSizingTests {
         #expect(frame.maxX <= side.maxX)
         #expect(frame.minY >= side.minY)
     }
+
+    @Test func movesRightOnlyAsFarAsTheLeftEdge() {
+        let current = NSRect(x: -200, y: 300, width: 480, height: 400)
+        let frame = WindowSizing.frame(current: current, wanted: current.size, visible: visible)
+        #expect(frame.minX == visible.minX)
+    }
+
+    @Test func aWideWindowTakesTheVisibleWidth() {
+        let current = NSRect(x: 100, y: 300, width: 480, height: 400)
+        let frame = WindowSizing.frame(current: current, wanted: NSSize(width: 2000, height: 400), visible: visible)
+        #expect(frame.width == visible.width)
+        #expect(frame.minX == visible.minX)
+    }
 }
 
 /// Reports its content height the way the onboarding pages do.
@@ -71,12 +84,19 @@ private struct ReportingContent: View {
 @MainActor
 private final class Reported { var height: CGFloat? }
 
+/// The height `sizeNewWindow` is given for its last fit.
+private enum LastReport {
+    case real
+    case fixed(CGFloat)
+    case none
+}
+
 @Suite(.watchdog) @MainActor
 struct NewWindowSizingTests {
     private let visible = NSRect(x: 0, y: 0, width: 1440, height: 800)
 
     /// Builds a window the way both presenters do, with a fit on every report.
-    private func makeWindow(lines: Int, override: CGFloat? = nil) -> (NSWindow, Reported) {
+    private func makeWindow(lines: Int, lastReport: LastReport = .real) -> (NSWindow, Reported) {
         let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable],
                               backing: .buffered, defer: false)
         let reported = Reported()
@@ -87,8 +107,13 @@ struct NewWindowSizingTests {
             WindowSizing.fit(window, contentHeight: height, visible: visible)
         })
         window.contentView = hosting
-        WindowSizing.sizeNewWindow(window, content: hosting, reportedHeight: { override ?? reported.height },
-                                   visible: visible)
+        WindowSizing.sizeNewWindow(window, content: hosting, reportedHeight: {
+            switch lastReport {
+            case .real: reported.height
+            case .fixed(let height): height
+            case .none: nil
+            }
+        }, visible: visible)
         return (window, reported)
     }
 
@@ -111,7 +136,13 @@ struct NewWindowSizingTests {
 
     /// The last fit uses the reported height, not the hosting view's own size.
     @Test func theLastFitUsesTheReportedHeight() {
-        let (window, _) = makeWindow(lines: 5, override: 300)
+        let (window, _) = makeWindow(lines: 5, lastReport: .fixed(300))
         #expect(abs(window.contentLayoutRect.height - 300) < 1)
+    }
+
+    /// With no report, the last fit leaves the window as setContentSize sized it.
+    @Test func noReportLeavesTheFirstSize() {
+        let (window, _) = makeWindow(lines: 60, lastReport: .none)
+        #expect(window.frame.height > visible.height - WindowSizing.screenMargin)
     }
 }

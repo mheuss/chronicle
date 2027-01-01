@@ -8,7 +8,8 @@ protocol OnboardingDaemon: AnyObject {
     func requestStatus() async throws -> StatusResponse
     /// Try to connect now, unless connected or an attempt is running.
     func nudgeReconnect()
-    /// The retention setting from the current Status, or nil with none.
+    /// The retention setting from the current Status. Nil with no current
+    /// Status, or when it carries no storage block or no retention.
     var currentRetention: Retention? { get }
 }
 

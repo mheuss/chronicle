@@ -189,6 +189,29 @@ struct DaemonConnectionMethodsTests {
         #expect(conn.lastStatus?.data.storage?.retention == .days(30))
     }
 
+    @Test("currentRetention reads only the current Status")
+    func currentRetentionFollowsTheCurrentStatus() async throws {
+        let pair = try SocketPairHelper.make()
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let serverFD = pair.serverFD
+        let noStorage = #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"t"}}"#
+        let withStorage = #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"t","storage":{"db_size_bytes":0,"total_disk_usage_bytes":0,"screenshot_count":0,"audio_segment_count":0,"oldest_entry_ms":null,"retention":{"kind":"days","value":30}}}}"#
+        let daemonTask = blockingServer {
+            respondToOneRequest(on: serverFD, with: noStorage)
+            respondToOneRequest(on: serverFD, with: withStorage)
+        }
+        #expect(conn.currentRetention == nil, "no Status yet")
+        _ = try await conn.requestStatus()
+        #expect(conn.currentRetention == nil, "a Status with no storage block")
+        _ = try await conn.requestStatus()
+        #expect(conn.currentRetention == .days(30))
+        _ = await daemonTask.value
+        conn.disconnect()
+        Darwin.close(serverFD)
+        #expect(conn.lastStatus?.data.storage?.retention == .days(30), "the old Status is kept")
+        #expect(conn.currentRetention == nil, "but it isn't current")
+    }
+
     @Test("replacingRetention changes the period and nothing else")
     func replacingRetentionKeepsEveryOtherField() {
         func status(_ retention: Retention) -> StatusResponse {

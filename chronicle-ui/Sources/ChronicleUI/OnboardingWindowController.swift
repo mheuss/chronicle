@@ -9,18 +9,20 @@ protocol OnboardingPresenter: AnyObject {
     /// Closes the window if it is open. That close calls `didClose()`
     /// before returning.
     func close()
-    /// Sizes the open window to content of this height. Does nothing with no window.
+    /// Sizes the window, open or closed, to content of this height. Does
+    /// nothing with no window.
     func fit(contentHeight: CGFloat)
 }
 
-/// Owns the onboarding key and decides when the window opens (CHR-94
-/// design §1, §2.1).
+/// Owns the onboarding key, decides when the window opens (CHR-94 design
+/// §1, §2.1) and sets which page it shows (CHR-184 design §1).
 @MainActor @Observable
 final class OnboardingWindowController {
     private static let logger = Logger(subsystem: "dev.heuss.chronicle", category: "ui")
 
     private(set) var state: OnboardingState?
     private(set) var isOpen = false
+    /// Every route that opens the window sets it. A close leaves it as it is.
     private(set) var page: OnboardingPage = .steps
     let model: OnboardingModel
 
