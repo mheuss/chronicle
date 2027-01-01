@@ -33,8 +33,4 @@ struct PauseShortcutCopyTests {
         #expect(info[.announcement] as? String == "Pause shortcut: macOS already uses this shortcut")
         #expect(info[.priority] as? Int == NSAccessibilityPriorityLevel.high.rawValue)
     }
-
-    @Test func helpWarnsAboutPasswordFields() {
-        #expect(PauseShortcutCopy.secureInput == "It may not work while a password field has focus.")
-    }
 }

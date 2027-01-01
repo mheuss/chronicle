@@ -9,7 +9,6 @@ enum PauseShortcutCopy {
     static let recording = "Type a shortcut…"
     static let clear = "Clear"
     static let help = "Pauses and resumes capture, like the Pause Capture button. Works while Chronicle's menu bar app is running."
-    static let secureInput = "It may not work while a password field has focus."
 
     static func message(_ error: PauseShortcutError) -> String {
         switch error {
@@ -62,7 +61,7 @@ struct PauseShortcutRow: View {
             if let error = shortcut.error {
                 Text(PauseShortcutCopy.message(error)).font(.caption).foregroundStyle(.red)
             }
-            Text(PauseShortcutCopy.help + " " + PauseShortcutCopy.secureInput)
+            Text(PauseShortcutCopy.help)
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
