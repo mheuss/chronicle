@@ -277,14 +277,16 @@ struct SettingsScrollCueTests {
         #expect(!SettingsView.hasMoreBelow(contentHeight: 440, visibleBottom: 440))
     }
 
-    @Test("a sub-point remainder from rounding hides the More button")
+    @Test("only the bottom padding and a sub-point remainder left hides the More button")
     func roundingSlack() {
-        #expect(!SettingsView.hasMoreBelow(contentHeight: 440.5, visibleBottom: 440))
+        let padding = Double(FocusScrollerView.margin)
+        #expect(!SettingsView.hasMoreBelow(contentHeight: 440 + padding + 0.5, visibleBottom: 440))
     }
 
-    @Test("exactly one point left hides the button; just over one shows it")
+    @Test("the padding plus exactly one point left hides the button; just over shows it")
     func slackEdge() {
-        #expect(!SettingsView.hasMoreBelow(contentHeight: 441, visibleBottom: 440))
-        #expect(SettingsView.hasMoreBelow(contentHeight: 441.01, visibleBottom: 440))
+        let padding = Double(FocusScrollerView.margin)
+        #expect(!SettingsView.hasMoreBelow(contentHeight: 440 + padding + 1, visibleBottom: 440))
+        #expect(SettingsView.hasMoreBelow(contentHeight: 440 + padding + 1.01, visibleBottom: 440))
     }
 }

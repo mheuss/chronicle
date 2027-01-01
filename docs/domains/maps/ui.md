@@ -59,6 +59,7 @@
 - chronicle-ui/Sources/ChronicleUI/DesktopConfigWriter.swift
 - chronicle-ui/Sources/ChronicleUI/DisplayChoice.swift
 - chronicle-ui/Sources/ChronicleUI/ExcludedAppsModel.swift
+- chronicle-ui/Sources/ChronicleUI/FocusScroller.swift
 - chronicle-ui/Sources/ChronicleUI/FrameList.swift
 - chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
 - chronicle-ui/Sources/ChronicleUI/Info.plist

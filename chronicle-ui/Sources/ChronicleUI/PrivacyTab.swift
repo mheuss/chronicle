@@ -62,6 +62,8 @@ struct PrivacyTab: View {
                 }
                 .padding(6)
             }
+            // Tab finishes the list before it reaches the add buttons.
+            .focusSection()
             .frame(minHeight: 160)
             .border(Color.secondary.opacity(0.3))
             .accessibilityElement(children: .contain)

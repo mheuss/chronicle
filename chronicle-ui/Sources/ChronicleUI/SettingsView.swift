@@ -27,6 +27,7 @@ struct SettingsView: View {
             #endif
             PrivacyTab().tabItem { Label("Privacy", systemImage: "hand.raised") }
         }
+        .background(FocusScroller())
         .padding(20)
         .task {
             // A rejection describes one attempt. `.onChange` below catches the
@@ -105,10 +106,13 @@ struct SettingsView: View {
             VStack(spacing: 0) {
                 ScrollView(.vertical) {
                     VStack(spacing: 0) {
-                        generalRows
+                        // A scroll stops at the content's edge, so the edge rows need room for the focus ring.
+                        generalRows.padding(.vertical, FocusScrollerView.margin)
                         Color.clear.frame(height: 0).id(Self.scrollEndID)
                     }
                 }
+                // Tab finishes the rows before it reaches the footer buttons.
+                .focusSection()
                 .scrollIndicatorsFlash(onAppear: true)
                 .onScrollGeometryChange(for: Bool.self) { geometry in
                     Self.hasMoreBelow(
@@ -621,11 +625,13 @@ struct SettingsView: View {
         (a == .held ? [CaptureAvailabilityCopy.heldHint] : []) + PipelineLossCopy.lines(losing)
     }
 
-    /// Whether rows sit below the scroll view's visible edge. The 1-point
-    /// slack absorbs layout rounding, which would otherwise leave the More
-    /// button showing when the user has scrolled to the end.
+    /// Whether rows sit below the scroll view's visible edge. The rows' bottom
+    /// padding is not a row. The 1-point slack absorbs layout rounding, which
+    /// would otherwise leave the More button showing when the user has
+    /// scrolled to the end.
     nonisolated static func hasMoreBelow(contentHeight: Double, visibleBottom: Double) -> Bool {
-        contentHeight - visibleBottom > 1
+        let bottomPadding = Double(FocusScrollerView.margin)
+        return contentHeight - visibleBottom > bottomPadding + 1
     }
 
     private var isPaused: Bool {
