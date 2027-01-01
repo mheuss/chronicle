@@ -64,6 +64,7 @@
 - chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
 - chronicle-ui/Sources/ChronicleUI/Info.plist
 - chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift
+- chronicle-ui/Sources/ChronicleUI/KeyLabel.swift
 - chronicle-ui/Sources/ChronicleUI/LookbackClock.swift
 - chronicle-ui/Sources/ChronicleUI/LookbackCopy.swift
 - chronicle-ui/Sources/ChronicleUI/LookbackModel.swift
