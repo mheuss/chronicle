@@ -1094,8 +1094,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // a nudge from an incident that already ended.
     let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<u64>(4);
     let mut start_retry = StartRetry::new();
-    // Written before every poison exit. The next boot uses it to spot a Mac
-    // that keeps poisoning capture (ADR-034).
+    // Written when a reconcile outcome is poisoned, before the exit (ADR-034).
     let poison_sink = Arc::new(poison_exit_record::PoisonExitFile::new(
         storage.base_dir().join(poison_exit_record::RECORD_NAME),
         poison_exit_record::BuildKey::current(),

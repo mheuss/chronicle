@@ -1,9 +1,9 @@
-//! Counts poison exits across relaunches. A Mac that keeps poisoning
-//! capture then comes up held (ADR-034).
+//! Records poison exits across relaunches, keyed by build and boot session
+//! (ADR-034).
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "at most one line per failure kind per process: one read failure, one write failure, one clear failure"
+    reason = "at most one line per failure kind per process: one read failure and one failure to record"
 )]
 
 use std::io::Write as _;
