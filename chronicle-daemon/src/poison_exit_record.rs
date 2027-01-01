@@ -67,7 +67,7 @@ struct Record {
     exits: Vec<Entry>,
 }
 
-/// Records a poison exit before the shutdown begins.
+/// Records a poison exit before its exit watchdog starts.
 pub(crate) trait PoisonExitSink: Send + Sync {
     fn record(&self, reason: PoisonReason);
 }
