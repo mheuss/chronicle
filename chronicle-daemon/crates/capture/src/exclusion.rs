@@ -4395,23 +4395,25 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_path_lookup_with_a_listed_sck_id_relabels_after_a_refresh() {
         // Pid 30 has an identity, but its path can't be read.
+        let cases = [(false, HoldKind::FilterFailed), (true, HoldKind::NotListed)];
         for known_before in [true, false] {
-            let (state, sys, s) = gated(0);
-            sys.starts.lock().unwrap().insert(30, [5].into());
-            *sys.owners.lock().unwrap() = vec![30];
-            state.set_excluded(["com.qt".to_string()]);
-            let apps: &[(i32, &str)] = if known_before { &[(30, "com.qt")] } else { &[] };
-            state.target_for(&[], apps, Instant::now());
-            state.check_frame(s, 1, host_now());
-            state.target_for(&[], &[(30, "com.qt")], Instant::now());
-            state.after_refresh(false);
-            let hold = state.hold().unwrap();
-            assert_eq!(
-                hold.kind,
-                HoldKind::FilterFailed,
-                "known before: {known_before}"
-            );
-            assert_eq!(hold.bundle_id.as_deref(), Some("com.qt"));
+            for (settled, want) in cases {
+                let (state, sys, s) = gated(0);
+                sys.starts.lock().unwrap().insert(30, [5].into());
+                *sys.owners.lock().unwrap() = vec![30];
+                state.set_excluded(["com.qt".to_string()]);
+                let apps: &[(i32, &str)] = if known_before { &[(30, "com.qt")] } else { &[] };
+                state.target_for(&[], apps, Instant::now());
+                state.check_frame(s, 1, host_now());
+                state.target_for(&[], &[(30, "com.qt")], Instant::now());
+                state.after_refresh(settled);
+                let hold = state.hold().unwrap();
+                assert_eq!(
+                    hold.kind, want,
+                    "known before: {known_before}, settled: {settled}"
+                );
+                assert_eq!(hold.bundle_id.as_deref(), Some("com.qt"));
+            }
         }
     }
 
