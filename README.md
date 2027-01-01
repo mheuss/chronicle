@@ -98,7 +98,7 @@ macOS Control Center won't register a menu bar icon for a loose executable.
    that copy.
 2. Grant Screen Recording. On first launch Chronicle opens a Set Up Chronicle
    window. Its first page says what Chronicle saves, where and for how long.
-   Click Continue, then Open System Settings, then turn on Chronicle under
+   Click Continue. Then click Open System Settings. Turn on Chronicle under
    Privacy & Security → Screen & System Audio Recording. If Chronicle isn't in
    the list, click +, then choose Chronicle.app in Applications. If you press
    Open System Settings again, macOS may say Chronicle would like to record

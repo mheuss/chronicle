@@ -157,13 +157,13 @@ final class OnboardingWindowController {
         if isOpen && pendingOpen == nil { presenter.present(self) }
     }
 
-    /// Moves from Welcome to the steps. The focus stays on the step the open picked.
+    /// The focus stays on the step the open picked.
     func continueToSteps() {
         page = .steps
     }
 
-    /// Done saves the key and sets the page to `closing`. The window stays open.
-    /// A finish while an open still waits to present ends that open instead.
+    /// The window stays open on the Closing page. A finish while an open still
+    /// waits to present ends that open instead.
     func finish() {
         let waiting = pendingOpen != nil
         pendingOpen = nil
@@ -185,7 +185,6 @@ final class OnboardingWindowController {
         model.requestFocus()
     }
 
-    /// Passes a view's content height to the presenter.
     func contentHeightChanged(_ height: CGFloat) {
         presenter.fit(contentHeight: height)
     }

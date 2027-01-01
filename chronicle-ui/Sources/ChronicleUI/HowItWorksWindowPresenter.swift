@@ -1,10 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// Hosts `HowItWorksView`, brought forward in the CHR-94 AD2 order. A press
-/// while the window is open brings that window forward. After a close, the
-/// next press builds a new window, so the old scroll position is gone. With
-/// Keyboard navigation on, Close takes focus and the window scrolls to it.
+/// Hosts `HowItWorksView`, brought forward in the CHR-94 AD2 order. A close
+/// drops the scroll position. With Keyboard navigation on, Close takes focus
+/// and the window scrolls to it.
 @MainActor
 final class HowItWorksWindowPresenter: NSObject, HowItWorksPresenter, NSWindowDelegate {
     private var window: NSWindow?

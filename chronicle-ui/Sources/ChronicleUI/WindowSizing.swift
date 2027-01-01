@@ -16,7 +16,6 @@ enum WindowSizing {
         return NSRect(x: left, y: top - height, width: width, height: height)
     }
 
-    /// Moves `window` to the frame its content height wants.
     @MainActor
     static func fit(_ window: NSWindow, contentHeight: CGFloat, visible: NSRect) {
         let content = NSRect(x: 0, y: 0, width: window.contentLayoutRect.width, height: contentHeight)
@@ -26,10 +25,8 @@ enum WindowSizing {
         window.setFrame(frame, display: true)
     }
 
-    /// Sizes a new window to its content, no taller than the cap, then centers
-    /// it. SwiftUI reports the content height during setContentSize, before the
-    /// window has that size, and may not report again. So this fits once more
-    /// to the last height reported.
+    /// SwiftUI reports the content height during setContentSize, before the window
+    /// has that size, and may not report again. So this fits to that height again.
     @MainActor
     static func sizeNewWindow(_ window: NSWindow, content: NSView, reportedHeight: () -> CGFloat?,
                               visible: NSRect) {
@@ -41,7 +38,6 @@ enum WindowSizing {
         window.center()
     }
 
-    /// The visible frame of the window's screen.
     @MainActor
     static func visibleFrame(of window: NSWindow) -> NSRect {
         (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame

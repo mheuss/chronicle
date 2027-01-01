@@ -120,7 +120,6 @@ enum OnboardingCopy {
         }
     }
 
-    /// One row of the Closing legend.
     struct LegendRow: Equatable, Sendable {
         let availability: CaptureAvailability
         let symbol: String
@@ -138,9 +137,8 @@ enum OnboardingCopy {
 
     static let welcomeTitle = "Welcome to Chronicle"
     static let welcomeIntro = "Chronicle keeps a searchable record of what you see and hear on this Mac."
-    /// Holds while Capture in the background is on (the default) and the login
-    /// items are registered, as they are for an app in an Applications folder
-    /// (design §7.4).
+    /// True while Capture in the background is on (the default) and the login
+    /// items are registered (design §7.4).
     static let welcomeStartsRecording = "Chronicle starts recording as soon as you allow Screen Recording."
     static let savesHeading = "What Chronicle saves"
     static let savesItems = [

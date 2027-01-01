@@ -100,8 +100,6 @@ struct NewWindowSizingTests {
         #expect(window.frame.height == visible.height - WindowSizing.screenMargin)
     }
 
-    /// Short content gets the reported height, and the same report again
-    /// doesn't change the window's size.
     @Test func aNewShortWindowTakesTheReportedHeight() throws {
         let (window, reported) = makeWindow(lines: 5)
         let height = try #require(reported.height)
