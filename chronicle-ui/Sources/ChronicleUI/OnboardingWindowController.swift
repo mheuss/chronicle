@@ -21,6 +21,7 @@ final class OnboardingWindowController {
 
     private(set) var state: OnboardingState?
     private(set) var isOpen = false
+    private(set) var page: OnboardingPage = .steps
     let model: OnboardingModel
 
     @ObservationIgnored private let reader: ScreenRecordingPermission
@@ -70,7 +71,9 @@ final class OnboardingWindowController {
         switch OnboardingLaunch.decide(state: saved, read: read) {
         case .stay: break
         case .markDone: save(.done)
-        case .open: await open(.firstUnsettled(screenRecordingDone: read == .authorized), read: read)
+        case .open:
+            page = saved == nil ? .welcome : .steps
+            await open(.firstUnsettled(screenRecordingDone: read == .authorized), read: read)
         }
     }
 
@@ -78,10 +81,12 @@ final class OnboardingWindowController {
     /// window is closed, so this takes a fresh one.
     func resume() async {
         let read = await reader.read()
+        page = .steps
         await open(.firstUnsettled(screenRecordingDone: read == .authorized), read: read)
     }
 
     func show(_ step: OnboardingStep, read: HelperPermission? = nil) {
+        page = .steps
         presentNow(step, read: read)
     }
 
@@ -152,10 +157,16 @@ final class OnboardingWindowController {
         if isOpen && pendingOpen == nil { presenter.present(self) }
     }
 
+    /// Moves from Welcome to the steps. The focus stays on the step the open picked.
+    func continueToSteps() {
+        page = .steps
+    }
+
+    /// Done saves the key and sets the page to `closing`. The window stays open.
     func finish() {
         pendingOpen = nil
         save(.done)
-        presenter.close()
+        page = .closing
     }
 
     /// Close: leaves the key as it is.
