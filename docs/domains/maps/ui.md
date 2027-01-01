@@ -102,6 +102,7 @@
 - chronicle-ui/Sources/ChronicleUI/SearchPanel.swift
 - chronicle-ui/Sources/ChronicleUI/SearchPopoverView.swift
 - chronicle-ui/Sources/ChronicleUI/SettingsView.swift
+- chronicle-ui/Sources/ChronicleUI/ShortcutRules.swift
 - chronicle-ui/Sources/ChronicleUI/SnippetAttributedString.swift
 - chronicle-ui/Sources/ChronicleUI/StartupAlertState.swift
 - chronicle-ui/Sources/ChronicleUI/StripScale.swift
