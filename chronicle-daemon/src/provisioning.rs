@@ -367,6 +367,8 @@ pub async fn download_model(
         std::fs::create_dir_all(parent)?;
     }
     let result: anyhow::Result<()> = async {
+        // Chronicle's only network client. OnboardingCopy.internetLine in
+        // chronicle-ui says so. A new client makes that line false.
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(30))
             // `rustls-tls` selects the TLS backend; it does not forbid

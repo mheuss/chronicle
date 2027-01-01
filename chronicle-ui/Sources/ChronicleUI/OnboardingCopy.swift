@@ -133,4 +133,66 @@ enum OnboardingCopy {
             legendText(a).map { LegendRow(availability: a, symbol: a.menuBarSymbol, tint: a.tint, text: $0) }
         }
     }
+
+    // MARK: - Welcome (CHR-184 design §7.1)
+
+    static let welcomeTitle = "Welcome to Chronicle"
+    static let welcomeIntro = "Chronicle keeps a searchable record of what you see and hear on this Mac."
+    /// True while Capture in the background is on, the default (design §7.4).
+    static let welcomeStartsRecording = "Chronicle starts recording as soon as you allow Screen Recording."
+    static let savesHeading = "What Chronicle saves"
+    static let savesItems = [
+        "Regular pictures of each screen, and the text Chronicle reads from them on this Mac",
+        "The name and window title of the app in front",
+        "Sound your Mac plays",
+        "Your microphone, only if you turn it on",
+    ]
+    /// The Privacy tab owns what exclusion covers.
+    static let exclusionLine = "In Settings › Privacy, you can exclude apps. " + ExcludedAppsCopy.explanation
+
+    static func folderLine(_ folder: String) -> String { "It's all saved on this Mac, in \(folder)." }
+
+    /// The client in chronicle-daemon/src/provisioning.rs is Chronicle's only
+    /// network client. A second one makes this line false.
+    #if CHRONICLE_ASSISTANTS
+    static let internetLine =
+        "Chronicle's only internet use is downloading a speech model when you ask. "
+            + "Assistant apps you connect in Settings › Assistants can read your record, "
+            + "and may send what they read to their own service."
+    #else
+    static let internetLine = "Chronicle's only internet use is downloading a speech model when you ask."
+    #endif
+
+    static let continueButton = "Continue"
+
+    // MARK: - Closing (CHR-184 design §7.2)
+
+    static let closingTitle = "You're Set Up"
+    static let iconHeading = "The menu bar icon"
+    static let otherShapesLine =
+        "Other shapes show Chronicle starting, recovering or stopped. "
+            + "The Status row in Settings › General says which."
+    #if CHRONICLE_ASSISTANTS
+    /// `AssistantSign.recentReadWindowMs` is the minute this names.
+    static let sparklesLine =
+        "Sparkles on the icon mean an assistant app is reading your record, or read it in the last minute."
+    #endif
+    static let iconClickLine = "Click the icon to search what you've seen, or to open Look Back and Settings."
+    static let backgroundHeading = "Capture runs in the background"
+    static let backgroundBody =
+        "Capture runs as its own process, apart from the menu bar app. "
+            + "While Capture in the background is on, both start when you log in. "
+            + "macOS may ask you to allow them in Login Items. "
+            + "To stop, turn off Capture in the background in Settings › General. "
+            + "To stop for a while, click Pause Capture there instead."
+    static let transcriptionHeading = "Transcription"
+    static let transcriptionBody =
+        "To make speech searchable, Chronicle needs a speech model downloaded from Hugging Face. "
+            + "Click Download in the search panel's banner, or next to Transcription in Settings › General. "
+            + "Audio is recorded with or without it."
+
+    // MARK: - How Chronicle Works window
+
+    static let howItWorksTitle = "How Chronicle Works"
+    static let howItWorksButton = "How Chronicle Works…"
 }
