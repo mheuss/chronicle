@@ -27,7 +27,7 @@ pub(crate) const CLEANUP_BATCH_SIZE: usize = 500;
 const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(170);
 const _: () = assert!(BATCH_PAUSE.as_millis() > 100);
 
-/// Descriptor for a media table's columns. Parameterizes generic cleanup/sweep.
+/// The columns that `cleanup_media` reads, and the media folder the sweep walks.
 struct MediaTable {
     table: &'static str,
     timestamp_col: &'static str,
@@ -35,12 +35,8 @@ struct MediaTable {
     subdir: &'static str,
 }
 
-const SCREENSHOT_TABLE: MediaTable = MediaTable {
-    table: "screenshots",
-    timestamp_col: "timestamp",
-    path_col: "image_path",
-    subdir: "screenshots",
-};
+/// The media folder of screenshots, for the sweep.
+const SCREENSHOT_SUBDIR: &str = "screenshots";
 
 const AUDIO_TABLE: MediaTable = MediaTable {
     table: "audio_segments",
@@ -837,7 +833,7 @@ pub(crate) fn sweep_orphans(
 
     // Walk before reading the rows. A file goes on disk before its row, so rows
     // read first would miss the row of a file that lands before the walk ends.
-    let mut files = media_mgr.walk_files(SCREENSHOT_TABLE.subdir)?;
+    let mut files = media_mgr.walk_files(SCREENSHOT_SUBDIR)?;
     files.extend(media_mgr.walk_files(AUDIO_TABLE.subdir)?);
     if files.is_empty() {
         return Ok(0);
