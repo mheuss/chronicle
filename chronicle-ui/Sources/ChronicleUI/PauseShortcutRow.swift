@@ -18,6 +18,20 @@ enum PauseShortcutCopy {
         case .registrationFailed(let status): "Couldn't set this shortcut (error \(status))"
         }
     }
+
+    /// The recorder's VoiceOver value. It carries the error while one shows,
+    /// because VoiceOver re-reads the value when recording ends and that read
+    /// can drown out an announcement posted at the same moment.
+    static func recorderValue(_ title: String, error: PauseShortcutError?) -> String {
+        guard let error else { return title }
+        return title + ", " + message(error)
+    }
+
+    /// The error announcement, at high priority so a re-read doesn't drop it.
+    static func announcement(_ error: PauseShortcutError) -> [NSAccessibility.NotificationUserInfoKey: Any] {
+        [.announcement: label + ": " + message(error),
+         .priority: NSAccessibilityPriorityLevel.high.rawValue]
+    }
 }
 
 /// The recorder on the General tab. While recording it takes every keyDown
@@ -38,7 +52,7 @@ struct PauseShortcutRow: View {
                     if shortcut.isRecording { shortcut.cancelRecording() } else { begin() }
                 }
                 .accessibilityLabel(PauseShortcutCopy.label)
-                .accessibilityValue(title)
+                .accessibilityValue(PauseShortcutCopy.recorderValue(title, error: shortcut.error))
                 if shortcut.combo != nil, !shortcut.isRecording {
                     Button(PauseShortcutCopy.clear) { shortcut.clear() }
                 }
@@ -55,7 +69,8 @@ struct PauseShortcutRow: View {
         }
         .onChange(of: shortcut.error) { _, error in
             if let error {
-                AccessibilityNotification.Announcement(PauseShortcutCopy.label + ": " + PauseShortcutCopy.message(error)).post()
+                NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                                     userInfo: PauseShortcutCopy.announcement(error))
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in

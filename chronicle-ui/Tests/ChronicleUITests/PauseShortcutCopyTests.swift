@@ -1,3 +1,4 @@
+import AppKit
 import Testing
 @testable import ChronicleUI
 
@@ -17,6 +18,20 @@ struct PauseShortcutCopyTests {
 
     @Test func helpNamesTheButtonAndTheMenuBarApp() {
         #expect(PauseShortcutCopy.help == "Pauses and resumes capture, like the Pause Capture button. Works while Chronicle's menu bar app is running.")
+    }
+
+    @Test func recorderValueCarriesTheErrorWhileItShows() {
+        #expect(PauseShortcutCopy.recorderValue("Not set", error: .needsTwoModifiers) == "Not set, Use two of ⌃, ⌥ and ⌘")
+    }
+
+    @Test func recorderValueDropsTheErrorOnceCleared() {
+        #expect(PauseShortcutCopy.recorderValue("⌃⌥P", error: nil) == "⌃⌥P")
+    }
+
+    @Test func announcementIsHighPriorityAndNamesTheRow() {
+        let info = PauseShortcutCopy.announcement(.reservedBySystem)
+        #expect(info[.announcement] as? String == "Pause shortcut: macOS already uses this shortcut")
+        #expect(info[.priority] as? Int == NSAccessibilityPriorityLevel.high.rawValue)
     }
 
     @Test func helpWarnsAboutPasswordFields() {
