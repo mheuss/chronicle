@@ -1102,7 +1102,8 @@ mod tests {
         "SELECT image_path FROM screenshots",
     ];
 
-    /// Reads of the screenshots table whose SQL migration 008 leaves as it is.
+    /// Four screenshots reads whose SQL this ticket leaves as it is, copied
+    /// from `Storage::status` and from `count_expired` and `newest_stamp`.
     const UNCHANGED_READS: [&str; 4] = [
         "SELECT COUNT(*) FROM screenshots",
         "SELECT MIN(timestamp) FROM screenshots",
@@ -1119,10 +1120,11 @@ mod tests {
         line.starts_with("SCAN ") && !line.contains("COVERING INDEX") && line != "SCAN CONSTANT ROW"
     }
 
-    /// The pending, `needs_ocr`, sweep, status, expiry-count and newest-stamp
-    /// reads use an index on the current schema, as on main. None scans a table
-    /// without a covering index. Run with `--nocapture` to print both sets of
-    /// plans.
+    /// The pending, `needs_ocr`, OCR-write, `names_file`, sweep, status,
+    /// expiry-count and newest-stamp reads use an index on the current schema,
+    /// as on main. None scans a table without a covering index. A lookup by id
+    /// reads the primary key. Writes are out of scope. Run with `--nocapture`
+    /// to print both sets of plans.
     #[test]
     fn still_row_reads_use_an_index_as_on_main() {
         let main = Connection::open_in_memory().unwrap();
@@ -1146,6 +1148,8 @@ mod tests {
         crate::screenshots::pending_ocr(&conn, 0, i64::MAX, 10).unwrap();
         crate::screenshots::needs_ocr(&conn, 1, path, 0).unwrap();
         crate::screenshots::record_failed_ocr(&conn, 1, path).unwrap();
+        crate::screenshots::give_up_ocr(&conn, 1, path).unwrap();
+        crate::screenshots::complete_ocr(&conn, 1, path, "").unwrap();
         crate::screenshots::names_file(&conn, path).unwrap();
         for (_, sql) in crate::retention::KNOWN_PATHS {
             conn.prepare(sql)
@@ -1174,6 +1178,45 @@ mod tests {
                 "{line} in {branch_plans:#?}"
             );
         }
+        assert!(
+            !branch_plans.iter().any(|p| p.contains("TEMP B-TREE")),
+            "{branch_plans:#?}"
+        );
+        // Each traced read is planned on its own, so none drops out unseen:
+        // pending, needs_ocr, the three OCR writes' reads, names_file and the
+        // three sweep reads on screenshots and audio_segments.
+        let planned: Vec<(&String, Vec<String>)> = ran
+            .iter()
+            .map(|sql| (sql, plans(&conn, std::slice::from_ref(sql))))
+            .filter(|(_, p)| !p.is_empty())
+            .collect();
+        assert_eq!(planned.len(), 9, "{planned:#?}");
+        for (sql, p) in &planned {
+            if sql.contains("WHERE id = ?1") {
+                for line in p.iter().filter(|l| l.contains("screenshots")) {
+                    assert!(line.contains("INTEGER PRIMARY KEY"), "{line} for {sql}");
+                }
+            }
+        }
+        let by_path = plans(
+            &conn,
+            &[planned
+                .iter()
+                .find(|(sql, _)| sql.contains("ocr_still_path = ?1"))
+                .map(|(sql, _)| sql.to_string())
+                .unwrap()],
+        )
+        .into_iter()
+        .filter(|line| line.contains("screenshots"))
+        .collect::<Vec<_>>();
+        assert_eq!(
+            by_path,
+            [
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_path_time (image_path=?)",
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_ocr_still (ocr_still_path=?)",
+            ],
+            "names_file searches both indexes"
+        );
         let pending = plans(&conn, &[crate::screenshots::PENDING_QUERY.to_string()]);
         assert_eq!(
             pending,
