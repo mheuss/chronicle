@@ -5,6 +5,15 @@ import Testing
 @Suite("Pause shortcut press", .timeLimit(.minutes(1)), .watchdog)
 @MainActor
 struct PauseShortcutPressTests {
+    @Test func aRegistrarPressRunsThePressPath() async {
+        let daemon = FakePauseDaemon()
+        let registrar = FakeRegistrar()
+        let shortcut = makeShortcut(daemon: daemon, registrar: registrar)
+        registrar.onPress?()
+        await shortcut.lastPress?.value
+        #expect(daemon.calls == ["pause"])
+    }
+
     @Test func pressWhileRunningSendsPause() async {
         let daemon = FakePauseDaemon()
         let beeps = BeepCount()
@@ -112,6 +121,7 @@ struct PauseShortcutPressTests {
         let beeps = BeepCount()
         let shortcut = makeShortcut(daemon: conn, beeps: beeps)
         shortcut.pressed()
+        #expect(shortcut.inFlight)
         await shortcut.lastPress?.value
         await ahead.value
         #expect(!shortcut.inFlight)
