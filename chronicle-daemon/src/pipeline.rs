@@ -130,16 +130,38 @@ where
 
     // encode_heif takes references that aren't Send, so we call it directly.
     // The capture loop is the only consumer and frames arrive at ~0.5 fps,
-    // so blocking the task is acceptable. The allocated path already holds an
-    // empty file, so a failed write deletes it, as a failed harden does.
-    let written = crate::qos::at_utility(|| {
-        encode_heif(frame.sample_buffer.inner(), &image_path, HEIF_QUALITY)
-    })
-    .map_err(anyhow::Error::from)
-    // encode_heif writes directly, bypassing MediaManager.
-    .and_then(|()| Ok(storage.media_manager().harden_file(&image_path)?));
+    // so blocking the task is acceptable.
+    write_screenshot(storage, counters, &image_path, || {
+        crate::qos::at_utility(|| {
+            encode_heif(frame.sample_buffer.inner(), &image_path, HEIF_QUALITY)
+        })
+        .map_err(Into::into)
+    })?;
+
+    let record = screenshot_record(
+        frame.timestamp,
+        display_id,
+        image_path.to_string_lossy().into_owned(),
+        resolution,
+        metadata,
+        hides,
+    );
+
+    insert_and_enqueue(record, image_path, storage.as_ref(), ocr, counters).await
+}
+
+/// Write a new screenshot to `path` with `encode`, then harden it, since the
+/// encoder bypasses MediaManager. The allocation created the file empty, so a
+/// failed write or harden deletes it.
+fn write_screenshot(
+    storage: &Storage,
+    counters: &crate::pipeline::counters::PipelineCounters,
+    path: &Path,
+    encode: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let written = encode().and_then(|()| Ok(storage.media_manager().harden_file(path)?));
     if let Err(e) = written {
-        match storage.media_manager().delete_file(&image_path) {
+        match storage.media_manager().delete_file(path) {
             Ok(_) => counters
                 .logs
                 .staged_delete
@@ -154,17 +176,7 @@ where
         }
         return Err(e);
     }
-
-    let record = screenshot_record(
-        frame.timestamp,
-        display_id,
-        image_path.to_string_lossy().into_owned(),
-        resolution,
-        metadata,
-        hides,
-    );
-
-    insert_and_enqueue(record, image_path, storage.as_ref(), ocr, counters).await
+    Ok(())
 }
 
 /// The row to store for one frame. The app fields are judged here, at store
@@ -1089,6 +1101,34 @@ mod tests {
     use chronicle_storage::{MAX_OCR_ATTEMPTS, StorageConfig};
     use std::time::{Duration, Instant};
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn a_failed_screenshot_write_deletes_the_empty_file() {
+        use crate::pipeline::counters::PipelineCounters;
+        let (storage, _dir) = temp_storage().await;
+        let counters = PipelineCounters::new();
+        let path = storage
+            .allocate_screenshot_path(1_700_000_000_000, "display1")
+            .await
+            .unwrap();
+        assert!(path.exists());
+        let written = write_screenshot(&storage, &counters, &path, || {
+            Err(anyhow::anyhow!("no encoder"))
+        });
+        assert!(written.is_err());
+        assert!(!path.exists());
+
+        let path = storage
+            .allocate_screenshot_path(1_700_000_001_000, "display1")
+            .await
+            .unwrap();
+        let written = write_screenshot(&storage, &counters, &path, || {
+            std::fs::write(&path, b"made-up picture")?;
+            Ok(())
+        });
+        assert!(written.is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), b"made-up picture");
+    }
 
     /// Every file under `dir`, in any folder.
     fn walkdir_files(dir: &Path) -> Vec<PathBuf> {

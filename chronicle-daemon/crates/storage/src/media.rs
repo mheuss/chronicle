@@ -618,6 +618,10 @@ mod tests {
             move || tx.send(mgr.allocate_path("audio", 1_000, "mic", "opus").unwrap())
         });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(
+            !dir.path().join("audio/1970/01/01/1000_mic.opus").exists(),
+            "the file is created only once its folder is recorded"
+        );
         drop(deleting);
 
         let path = rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -769,7 +773,7 @@ mod tests {
                     if e.kind() == std::io::ErrorKind::AlreadyExists),
                 "{refused}"
             );
-            assert!(!refused.for_log().contains('/'));
+            assert!(!refused.to_string().contains('/'), "{refused}");
             std::fs::write(&path, b"x").unwrap();
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"x");

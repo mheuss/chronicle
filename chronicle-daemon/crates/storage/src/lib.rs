@@ -232,7 +232,8 @@ impl Storage {
 
     // --- Screenshot operations ---
 
-    /// Reserve a unique file path for a new screenshot image.
+    /// Reserve a unique file path for a new screenshot image. The file exists,
+    /// empty, until the caller writes over it.
     pub async fn allocate_screenshot_path(
         &self,
         timestamp: i64,
@@ -449,7 +450,8 @@ impl Storage {
 
     // --- Audio operations ---
 
-    /// Reserve a unique file path for a new audio segment.
+    /// Reserve a unique file path for a new audio segment. The file exists,
+    /// empty, until the caller writes over it.
     pub async fn allocate_audio_path(&self, timestamp: i64, source: &str) -> Result<PathBuf> {
         let media_mgr = self.media_mgr.clone();
         let source = source.to_string();

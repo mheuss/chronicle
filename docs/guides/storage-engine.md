@@ -685,8 +685,8 @@ A file is deleted only if all of these hold:
   it opens is kept, by device and inode. This covers a row that goes through a
   link outside the media folders.
 - **This process has not captured into its folder.** `MediaManager::allocate_path`
-  records the day folder before it returns a path, and every media file is
-  written to such a path. `delete_orphan` holds the same lock while it checks
+  records the day folder before it creates the file at a new path, and every
+  media file is written to such a path. `delete_orphan` holds the same lock while it checks
   the folder and deletes the file. So capture can't start writing there in
   between. The check is on the folder and not the name, because ImageIO writes a
   hidden file with another name first.
