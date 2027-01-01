@@ -14,7 +14,8 @@ use crate::media::MediaManager;
 use crate::models::{CleanupOutcome, CleanupStats};
 use crate::trusted_clock::{self, Assessment, ClockReading, ClockState, ReadClock, Stored};
 
-/// Rows per batch. Changing this invalidates `CLEANUP_GRACE` in
+/// Rows picked per batch. A screenshot batch rounds up to whole files, so it
+/// can delete more. Changing this invalidates `CLEANUP_GRACE` in
 /// `chronicle-daemon/src/main.rs`, which is four times a measured batch at this
 /// size, and the row counts quoted in the `measure_one_*` tests below. Nothing
 /// gates that — re-run the measurements.

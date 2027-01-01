@@ -442,8 +442,8 @@ rather than restarting it.
    The batch rounds up to whole files. For each file, delete it and the
    temporary stills of its rows from disk. Then DELETE all the rows that name
    it and its `video_files` entry, and commit. A still row is its own file, so
-   for stills this is one row at a time, as before. Repeat until no expired
-   rows remain, or until the daemon begins shutting down. A run cut short reports `CleanupOutcome::StopObserved` and
+   for stills this is one file per row, as before. Repeat until no file is
+   left whose rows have all expired, or until the daemon begins shutting down. A run cut short reports `CleanupOutcome::StopObserved` and
    leaves `last_cleanup_ms` alone. That makes the next boot clean early instead
    of waiting out a full period.
    Once it has the lock, each batch works out the cutoff again from the current
@@ -468,8 +468,9 @@ rather than restarting it.
    logged and retried by the next run.
 
 Batching at 500 rows keeps SQLite transactions short, and the DELETE triggers
-clean up FTS entries automatically. It also bounds how much work a shutdown leaves
-in flight. After `cancel.cancel()`, a run can still take one batch and one pause.
+clean up FTS entries automatically. It also bounds how much work a shutdown
+leaves in flight. A screenshot batch picks 500 rows and rounds up to whole
+files, so a batch over long videos deletes more. After `cancel.cancel()`, a run can still take one batch and one pause.
 It can also take one connection checkout, one `busy_timeout` and the reconcile. Those
 terms are small in the ordinary case, but a run blocked in `pool.get()` waits
 r2d2's 30 second default. The reconcile waits for the playback cache lock. A
@@ -617,9 +618,11 @@ not limits. Purging the 20,000 screenshots took 19 to 20 seconds, up from 12.
 
 ### Stranded rows repair themselves
 
-`cleanup_media` selects `WHERE {timestamp_col} < cutoff`, and a row stranded by
-a crash is expired by definition — that is how it was selected in the first
-place. The next scheduled run re-selects it, `delete_file` returns `Ok(0)` for
+Audio cleanup (`cleanup_media`) selects `WHERE {timestamp_col} < cutoff`.
+Screenshot cleanup (`cleanup_screenshots`) picks a file again once all its rows
+are older than the cutoff. A row stranded by a crash is expired by definition,
+and so are the other rows of its file, since that is how they were picked in
+the first place. The next scheduled run picks them again, `delete_file` returns `Ok(0)` for
 the already-missing file without erroring, and the `DELETE` commits. So the
 crash window costs at most one cleanup period of stale rows, not permanent
 ones.
