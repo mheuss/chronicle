@@ -422,8 +422,8 @@ enum Note {
 
 /// How long after the first read that lacks an owner a second read must begin
 /// to check it. SCK can list a new app later than its first window shows. It
-/// is a minimum, not a schedule. A drop or a recheck waits for the refresh
-/// backoff, and other triggers can read sooner.
+/// is a minimum, not a schedule. A recheck, or a drop that names no new
+/// process, waits for the refresh backoff. Other triggers can read sooner.
 const FOLLOW_UP: Duration = Duration::from_secs(1);
 
 /// The most hold changes kept for the log. Past it the oldest is dropped.
@@ -1417,9 +1417,10 @@ impl ExclusionState {
         let sck = inner.sck_view();
         let (v, blocker) =
             judge_owners(snapshot.read_at, owners, &inner.excluded, &inner.book, sck);
-        // While a hold is up, a blocker the SCK reads haven't settled asks for
-        // a read, since a still screen sends no frames to ask. A listed or
-        // checked blocker never asks.
+        // While a hold is up, a blocker held only because the SCK reads haven't
+        // settled it asks for a read, since a still screen sends no frames to
+        // ask. A listed or checked blocker, or one whose lookup failed, never
+        // asks.
         let unsettled_blocker = matches!(
             v,
             Verdict::Drop {
