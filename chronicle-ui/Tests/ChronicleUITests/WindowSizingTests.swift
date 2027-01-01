@@ -76,7 +76,7 @@ struct NewWindowSizingTests {
     private let visible = NSRect(x: 0, y: 0, width: 1440, height: 800)
 
     /// Builds a window the way both presenters do, with a fit on every report.
-    private func makeWindow(lines: Int) -> (NSWindow, Reported) {
+    private func makeWindow(lines: Int, override: CGFloat? = nil) -> (NSWindow, Reported) {
         let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable],
                               backing: .buffered, defer: false)
         let reported = Reported()
@@ -87,7 +87,8 @@ struct NewWindowSizingTests {
             WindowSizing.fit(window, contentHeight: height, visible: visible)
         })
         window.contentView = hosting
-        WindowSizing.sizeNewWindow(window, content: hosting, reportedHeight: { reported.height }, visible: visible)
+        WindowSizing.sizeNewWindow(window, content: hosting, reportedHeight: { override ?? reported.height },
+                                   visible: visible)
         return (window, reported)
     }
 
@@ -108,5 +109,11 @@ struct NewWindowSizingTests {
         let before = window.frame
         WindowSizing.fit(window, contentHeight: height, visible: visible)
         #expect(window.frame.size == before.size)
+    }
+
+    /// The last fit uses the reported height, not the hosting view's own size.
+    @Test func theLastFitUsesTheReportedHeight() {
+        let (window, _) = makeWindow(lines: 5, override: 300)
+        #expect(abs(window.contentLayoutRect.height - 300) < 1)
     }
 }
