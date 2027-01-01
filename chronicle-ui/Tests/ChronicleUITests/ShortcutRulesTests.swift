@@ -51,13 +51,21 @@ struct ShortcutRulesTests {
         #expect(ShortcutRules.parse(entry) == SymbolicHotKey(keyCode: 20, carbonModifiers: Self.commandShift, enabled: true))
     }
 
+    @Test func carbonValueWithTheFnBitStaysCarbon() {
+        #expect(ShortcutRules.carbonBits(0x21800) == UInt32(controlKey | optionKey))
+    }
+
     @Test func entryWithoutKeyCodeIsSkipped() {
         #expect(ShortcutRules.parse(["kHISymbolicHotKeyModifiers": NSNumber(value: 0)]) == nil)
     }
 
     /// Report only. A user can remap ⌘⇧3, so the two pure sample tests above
-    /// pin the encoding.
-    @Test func liveListIsReported() {
+    /// pin the encoding. The raw values show which encoding this Mac uses.
+    @Test @MainActor func liveListIsReported() {
+        let raw = ShortcutRules.systemSymbolicHotKeyEntries()
+            .filter { ($0["kHISymbolicHotKeyCode"] as? NSNumber)?.intValue == 20 }
+            .map { String((($0["kHISymbolicHotKeyModifiers"] as? NSNumber)?.uint32Value ?? 0), radix: 16) }
+        print("ShortcutRulesTests: raw key code 20 modifier values on this Mac, hex: \(raw)")
         let threes = ShortcutRules.systemSymbolicHotKeys().filter { $0.keyCode == 20 }
         print("ShortcutRulesTests: key code 20 entries on this Mac: \(threes)")
         if !threes.contains(where: { $0.carbonModifiers == Self.commandShift }) {

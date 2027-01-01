@@ -23,7 +23,7 @@ enum ShortcutRules {
     }
 
     /// One `CopySymbolicHotKeys` entry. The header doesn't name the modifier
-    /// encoding, so a value above 0xFFFF is read as NSEvent flags.
+    /// encoding, so `carbonBits` reads either one.
     static func parse(_ entry: [String: Any]) -> SymbolicHotKey? {
         guard let code = (entry["kHISymbolicHotKeyCode"] as? NSNumber)?.uint32Value,
               let raw = (entry["kHISymbolicHotKeyModifiers"] as? NSNumber)?.uint32Value else { return nil }
@@ -31,16 +31,27 @@ enum ShortcutRules {
         return SymbolicHotKey(keyCode: code, carbonModifiers: carbonBits(raw), enabled: enabled)
     }
 
+    /// A value with any of the ⌃⌥⇧⌘ Carbon bits is Carbon, even above 0xFFFF,
+    /// where Carbon keeps its num lock and fn bits.
     static func carbonBits(_ raw: UInt32) -> UInt32 {
-        guard raw > 0xFFFF else { return raw & UInt32(controlKey | optionKey | shiftKey | cmdKey) }
+        let carbon = UInt32(controlKey | optionKey | shiftKey | cmdKey)
+        guard raw > 0xFFFF, raw & carbon == 0 else { return raw & carbon }
         return PauseShortcutCombo.carbonModifiers(NSEvent.ModifierFlags(rawValue: UInt(raw)))
     }
 
-    /// The system shortcuts, or an empty list when the call fails.
-    static func systemSymbolicHotKeys() -> [SymbolicHotKey] {
+    /// The raw `CopySymbolicHotKeys` entries, or none when the call fails. Main
+    /// actor, because the header marks the call not thread safe.
+    @MainActor
+    static func systemSymbolicHotKeyEntries() -> [[String: Any]] {
         var array: Unmanaged<CFArray>?
         guard CopySymbolicHotKeys(&array) == noErr,
-              let list = array?.takeRetainedValue() as? [[String: Any]] else { return [] }
-        return list.compactMap(parse)
+              let list = array?.takeRetainedValue() as? [Any] else { return [] }
+        return list.compactMap { $0 as? [String: Any] }
+    }
+
+    /// The system shortcuts, or an empty list when the call fails.
+    @MainActor
+    static func systemSymbolicHotKeys() -> [SymbolicHotKey] {
+        systemSymbolicHotKeyEntries().compactMap(parse)
     }
 }

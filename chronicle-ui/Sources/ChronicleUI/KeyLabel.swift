@@ -1,9 +1,11 @@
 import Carbon.HIToolbox
 import Foundation
 
-/// The name a key has on the current keyboard layout.
+/// The name a key has on the current keyboard layout. Main actor, because the
+/// TIS calls behind `currentLayout` are.
+@MainActor
 enum KeyLabel {
-    typealias Translate = (UInt32) -> String?
+    typealias Translate = @MainActor (UInt32) -> String?
 
     /// Keys that print nothing, or print something that isn't a name.
     static let fixed: [Int: String] = [
@@ -14,7 +16,8 @@ enum KeyLabel {
         kVK_LeftArrow: "←", kVK_RightArrow: "→", kVK_UpArrow: "↑", kVK_DownArrow: "↓",
         kVK_Space: "Space", kVK_Return: "↩", kVK_Tab: "⇥", kVK_Delete: "⌫",
         kVK_ForwardDelete: "⌦", kVK_Home: "↖", kVK_End: "↘", kVK_PageUp: "⇞",
-        kVK_PageDown: "⇟", kVK_Escape: "⎋",
+        kVK_PageDown: "⇟", kVK_Escape: "⎋", kVK_ANSI_KeypadEnter: "⌤", kVK_Help: "Help",
+        kVK_ANSI_KeypadClear: "⌧",
     ]
 
     static func name(keyCode: UInt32, stored: String, translate: Translate = currentLayout) -> String {
@@ -50,6 +53,7 @@ enum KeyLabel {
 
 extension PauseShortcutCombo {
     /// The modifier glyphs in the order ⌃⌥⇧⌘, then the key's name.
+    @MainActor
     func displayString(translate: KeyLabel.Translate = KeyLabel.currentLayout) -> String {
         var text = ""
         if carbonModifiers & UInt32(controlKey) != 0 { text += "⌃" }

@@ -3,6 +3,7 @@ import Testing
 @testable import ChronicleUI
 
 @Suite("Key label", .watchdog)
+@MainActor
 struct KeyLabelTests {
     private let p = UInt32(kVK_ANSI_P)
 
@@ -12,6 +13,11 @@ struct KeyLabelTests {
             return nil
         }
         #expect(name == "F5")
+    }
+
+    @Test(arguments: [(kVK_ANSI_KeypadEnter, "⌤"), (kVK_Help, "Help"), (kVK_ANSI_KeypadClear, "⌧")])
+    func keypadAndHelpKeysHaveFixedNames(_ key: Int, _ expected: String) {
+        #expect(KeyLabel.name(keyCode: UInt32(key), stored: "\u{3}") { _ in "\u{3}" } == expected)
     }
 
     @Test func translatedLetterIsUppercased() {
