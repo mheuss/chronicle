@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 /// The record's file name in the data root, beside `ipc.sock`.
 pub(crate) const RECORD_NAME: &str = "poison-exits.json";
-/// How long an entry counts.
+/// How long an append keeps an entry.
 pub(crate) const POISON_EXIT_WINDOW: Duration = Duration::from_secs(10 * 60);
 const RECORD_VERSION: u32 = 1;
 
@@ -28,8 +28,8 @@ pub(crate) enum PoisonReason {
     StopPoisoned,
 }
 
-/// Tells one daemon build from another. A new build starts with a fresh
-/// budget. Dev builds share build number 0. The executable's size and
+/// Tells one daemon build from another. A record for another build starts
+/// over. Dev builds share build number 0. The executable's size and
 /// modification time tell them apart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BuildKey {
@@ -311,14 +311,25 @@ mod tests {
             PoisonReason::StartPoisoned,
         );
         let other_boot = appended(
-            Some(old),
+            Some(old.clone()),
             &test_key("a"),
             "B2",
             NOW,
             PoisonReason::StartPoisoned,
         );
+        let other_version = appended(
+            Some(Record {
+                version: RECORD_VERSION + 1,
+                ..old
+            }),
+            &test_key("a"),
+            "B1",
+            NOW,
+            PoisonReason::StartPoisoned,
+        );
         assert_eq!(other_build.exits.len(), 1);
         assert_eq!(other_boot.exits.len(), 1);
+        assert_eq!(other_version.exits.len(), 1);
     }
 
     #[test]
@@ -326,16 +337,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = path_in(&dir);
         std::fs::write(&path, b"{not json").unwrap();
+        let log = crate::test_log::start();
         fixed_file(path.clone(), "B1", NOW).record(PoisonReason::StartPoisoned);
         assert_eq!(entries(&path), 1);
+        let lines = log.take();
+        let reads = lines
+            .iter()
+            .filter(|l| l.level == log::Level::Error)
+            .filter(|l| l.text.starts_with("poison-exit record unreadable"))
+            .count();
+        assert_eq!(reads, 1, "{lines:?}");
+        crate::test_log::assert_no_path(&lines);
     }
 
     #[test]
     fn unwritable_dir_logs_and_returns() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing").join(RECORD_NAME);
+        let log = crate::test_log::start();
         fixed_file(path.clone(), "B1", NOW).record(PoisonReason::StopPoisoned);
         assert!(!path.exists());
+        let lines = log.take();
+        let writes = lines
+            .iter()
+            .filter(|l| l.level == log::Level::Error)
+            .filter(|l| l.text.starts_with("poison exit not recorded"))
+            .count();
+        assert_eq!(writes, 1, "{lines:?}");
+        crate::test_log::assert_no_path(&lines);
     }
 
     #[test]
