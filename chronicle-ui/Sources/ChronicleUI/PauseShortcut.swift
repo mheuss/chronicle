@@ -15,12 +15,21 @@ extension DaemonConnection: PauseShortcutDaemon {
     var currentCapturePaused: Bool? { currentStatus?.data.capture?.paused }
 }
 
-/// What a press of the pause shortcut does (design §2.2).
+enum PauseShortcutError: Equatable {
+    case needsTwoModifiers, reservedBySystem
+    case registrationFailed(OSStatus)
+}
+
+/// The pause shortcut: the saved combo, its registration, and what a press
+/// does (design §2.2).
 @MainActor @Observable
 final class PauseShortcut {
     private static let logger = Logger(subsystem: "dev.heuss.chronicle", category: "ui")
 
     private(set) var inFlight = false
+    private(set) var combo: PauseShortcutCombo?
+    private(set) var error: PauseShortcutError?
+    private(set) var isRecording = false
 
     @ObservationIgnored private let daemon: PauseShortcutDaemon
     @ObservationIgnored private let registrar: HotKeyRegistering
@@ -48,6 +57,73 @@ final class PauseShortcut {
         case .pause: send(pause: true)
         case .resume: send(pause: false)
         }
+    }
+
+    /// Loads the saved combo and registers it if it still passes the rules.
+    func launch() {
+        combo = PauseShortcutCombo.load(from: defaults)
+        registerSaved()
+    }
+
+    func beginRecording() {
+        guard !isRecording else { return }
+        isRecording = true
+        error = nil
+        registrar.unregister()
+    }
+
+    func finishRecording(_ candidate: PauseShortcutCombo) {
+        guard isRecording else { return }
+        isRecording = false
+        let result = ShortcutRules.check(candidate, symbolic: symbolic())
+        guard result == .ok else {
+            registerSaved()
+            error = result == .needsTwoModifiers ? .needsTwoModifiers : .reservedBySystem
+            return
+        }
+        candidate.save(to: defaults)
+        combo = candidate
+        register(candidate)
+    }
+
+    /// A key with no ⌃, ⌥ or ⌘. Recording goes on.
+    func showBareKeyError() {
+        error = .needsTwoModifiers
+    }
+
+    func cancelRecording() {
+        guard isRecording else { return }
+        isRecording = false
+        registerSaved()
+    }
+
+    func windowResignedKey() {
+        cancelRecording()
+    }
+
+    func clear() {
+        isRecording = false
+        registrar.unregister()
+        PauseShortcutCombo.remove(from: defaults)
+        combo = nil
+        error = nil
+    }
+
+    private func registerSaved() {
+        guard let combo else {
+            error = nil
+            return
+        }
+        switch ShortcutRules.check(combo, symbolic: symbolic()) {
+        case .ok: register(combo)
+        case .needsTwoModifiers: error = .needsTwoModifiers
+        case .reservedBySystem: error = .reservedBySystem
+        }
+    }
+
+    private func register(_ combo: PauseShortcutCombo) {
+        let status = registrar.register(combo)
+        error = status == noErr ? nil : .registrationFailed(status)
     }
 
     /// The request refreshes status itself on `ok`. The guard covers that
