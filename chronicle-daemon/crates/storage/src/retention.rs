@@ -796,8 +796,8 @@ pub(crate) fn prune_assist(
 /// The most files that one sweep deletes. A crash leaves at most a file or two
 /// per display and audio source. More than this is a power cut that lost rows, a
 /// cleanup that couldn't delete its files, temporary stills that OCR couldn't
-/// delete, or rows that are wrong, as after a
-/// restored database. The sweep can't tell which. A fixed number and not a share
+/// delete, or rows that are wrong, as after a restored database. The sweep can't
+/// tell which. A fixed number and not a share
 /// of the store, which new captures would dilute until the old files went after
 /// all.
 const MAX_ORPHANS: usize = 20;
@@ -819,8 +819,8 @@ const KNOWN_PATHS: [(&str, &str); 4] = [
 /// [`MediaManager::delete_orphan`].
 ///
 /// Deletes nothing if a folder can't be listed in full, a file with no row can't
-/// be read, or a known path can't be read or matched with a file. Nor does it if `stop`
-/// turns true before the first delete. A listing that has begun runs to the end.
+/// be read, or a known path can't be read or matched with a file. Nor does it if
+/// `stop` turns true before the first delete. A listing that has begun runs to the end.
 ///
 /// Safe beside a cleanup too. A cleanup only removes files and rows, and no
 /// row is ever added for an old file, so an old file with no row never gets one.
@@ -1533,7 +1533,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let video = file_in(&dir, "v.mov");
         conn.execute(
-            "INSERT INTO video_files (path, display_id, opened_at) VALUES (?1, 'd', 1)",
+            "INSERT INTO video_files (path, display_id, opened_at, closed_at)
+             VALUES (?1, 'd', 1, 2)",
             [video.to_string_lossy()],
         )
         .unwrap();

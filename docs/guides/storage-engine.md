@@ -676,8 +676,8 @@ a reason to look, not a conclusion on its own.
 
 The sweep deletes media files that no database row names. A crash leaves them
 behind, and so does a cleanup that can't delete a file, or a temporary still
-that OCR is done with but couldn't delete. It runs once per start,
-in the background, while capture runs.
+that OCR is done with but couldn't delete. It runs once per start, in the
+background, while capture runs.
 
 `sweep_orphans` lists the files under `screenshots/` and `audio/`, then reads
 every path a row names, one query per source. The sources are `image_path`,
@@ -723,13 +723,13 @@ can stay until a start on a later day.
 **A sweep that finds more than 20 such files deletes none.** It logs an error
 with the count and one path instead, at every start. A crash leaves a few files.
 More than that is a power cut that lost rows, a cleanup that couldn't delete its
-files, temporary stills that OCR couldn't delete, or rows that are wrong, such as
-after a restored database. The sweep can't tell which, so someone has to look and remove the files by hand. The limit is a
-fixed number. A share of the store would let new captures dilute the count, and
-the old files would go at a later start.
-The count uses every file that passes the other rules, before the trusted-time
-check. So a hold can only keep files. It can't turn a refused sweep into one
-that deletes.
+files, temporary stills that OCR couldn't delete, or rows that are wrong, such
+as after a restored database. The sweep can't tell which, so someone has to look
+and remove the files by hand. The limit is a fixed number. A share of the store
+would let new captures dilute the count, and the old files would go at a later
+start. The count uses every file that passes the other rules, before the
+trusted-time check. So a hold can only keep files. It can't turn a refused sweep
+into one that deletes.
 
 A cleanup can run at the same time. It only removes files and rows, and no row is
 ever added for an old file. So an old file with no row never gets one.
