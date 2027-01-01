@@ -20,8 +20,8 @@
 -- row 1404 `[Music] [Music] [Music]`, is spared here because the whole string
 -- is not one bracketed token. That row predates the runtime filter. Each
 -- whole `[Music]` segment is now dropped, but split fragments can still join
--- into that shape. Aggressive: if whisper splits one
--- marker across segments -- `" [Motor"` then `"]"` -- neither fragment is a
+-- into that shape. Aggressive: if whisper splits one marker across
+-- segments -- `" [Motor"` then `"]"` -- neither fragment is a
 -- marker on its own, so the runtime rule keeps both; `concat_segment_text`
 -- joins them with NO separator and trims, and the resulting `[Motor]` is
 -- cleared here. (Segment boundaries are not recoverable from a stored
@@ -36,11 +36,11 @@
 -- keeps matching all six on their words: `music` (1404, 1453), `silence`
 -- (1060), `inaudible` (1147), `distant` and `wind` (1326), `報告` (1427).
 --
--- The CHR-35 runtime rule drops all six shapes but edits no stored row. These
--- rows stay as they are. No cleanup is planned (decided 2026-12-31).
--- Loosening the clauses below to catch them would also clear live row 1501,
--- `[ Background noise ]` wrapped around ordinary conversation. (Transcript
--- text is captured audio, so rows are cited by id and shape, never quoted.)
+-- The CHR-35 runtime rule drops all six shapes as whole segments (see
+-- `is_whisper_marker` for the trade it accepts) but edits no stored row, so
+-- these rows stay as they are. No cleanup is planned (decided 2026-12-31).
+-- Dropping the space or ASCII clause below would also clear live row 1501,
+-- markers wrapped around conversation. (Rows are cited by shape, not quoted.)
 --
 -- INTERNAL whitespace: the Rust rule before CHR-35 rejected any
 -- `char::is_whitespace`; SQL has no such predicate, so the clauses below name
@@ -51,7 +51,7 @@
 -- or form feed would be cleared here and spared by that rule. Those are the
 -- only aggressive divergences from the whitespace clauses. The granularity
 -- split above is another, from a different cause. No such row exists in the
--- live database and whisper has no path to producing one, so it is noted.
+-- live database and whisper has no path to producing one: recorded, not closed.
 --
 -- LEADING/TRAILING whitespace: SQLite's `trim(X)` with no second argument
 -- strips U+0020 only -- not tab, CR or LF. So "<TAB>[BLANK_AUDIO]" is spared
