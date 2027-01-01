@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Environment(TranscriptionAlertState.self) private var transcriptionAlert
     @Environment(BackgroundService.self) private var background
     @Environment(OnboardingWindowController.self) private var onboarding
+    @Environment(HowItWorksWindowController.self) private var howItWorks
     @Environment(MicController.self) private var mic
     @State private var isPauseInFlight: Bool = false
     /// The variant the picker is showing. Tracks the daemon's `variant` unless
@@ -198,6 +199,9 @@ struct SettingsView: View {
                 }
             }
             row("Microphone") { microphoneRow }
+            row("Help") {
+                Button(OnboardingCopy.howItWorksButton) { howItWorks.show() }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
