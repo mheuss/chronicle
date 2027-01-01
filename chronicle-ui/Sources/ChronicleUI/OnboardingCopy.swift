@@ -75,8 +75,8 @@ enum OnboardingCopy {
     static let retentionNeutral =
         "Choose how long Chronicle keeps data in Settings › General › Retention."
 
-    /// The live setting from Status. The daemon deletes only for a day count,
-    /// so an invalid setting deletes nothing.
+    /// The live setting from Status. Retention cleanup deletes only for a day
+    /// count, so an invalid setting deletes nothing.
     static func retentionLine(_ retention: Retention?) -> String {
         switch retention {
         case .days(let n) where n > 0:
