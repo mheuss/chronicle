@@ -89,6 +89,7 @@
 - chronicle-ui/Sources/ChronicleUI/PauseShortcut.swift
 - chronicle-ui/Sources/ChronicleUI/PauseShortcutCombo.swift
 - chronicle-ui/Sources/ChronicleUI/PauseShortcutDecision.swift
+- chronicle-ui/Sources/ChronicleUI/PauseShortcutRow.swift
 - chronicle-ui/Sources/ChronicleUI/PipelineLoss.swift
 - chronicle-ui/Sources/ChronicleUI/PlaybackController.swift
 - chronicle-ui/Sources/ChronicleUI/PlayerBar.swift

@@ -198,6 +198,7 @@ struct SettingsView: View {
                 }
             }
             row("Microphone") { microphoneRow }
+            row(PauseShortcutCopy.label) { PauseShortcutRow() }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

@@ -1,0 +1,110 @@
+import AppKit
+import Carbon.HIToolbox
+import SwiftUI
+
+/// What the pause shortcut row says (design §3).
+enum PauseShortcutCopy {
+    static let label = "Pause shortcut"
+    static let notSet = "Not set"
+    static let recording = "Type a shortcut…"
+    static let clear = "Clear"
+    static let help = "Pauses and resumes capture, like the Pause Capture button. Works while Chronicle's menu bar app is running."
+    static let secureInput = "It may not work while a password field has focus."
+
+    static func message(_ error: PauseShortcutError) -> String {
+        switch error {
+        case .needsTwoModifiers: "Use two of ⌃, ⌥ and ⌘"
+        case .reservedBySystem: "macOS already uses this shortcut"
+        case .registrationFailed(let status): "Couldn't set this shortcut (error \(status))"
+        }
+    }
+}
+
+/// The recorder on the General tab. While recording it takes every keyDown
+/// in the app, so no other control acts on it.
+struct PauseShortcutRow: View {
+    @Environment(PauseShortcut.self) private var shortcut
+    @State private var monitor: Any?
+    @State private var recordingWindow: NSWindow?
+    /// Bumped on a keyboard layout change so the key name is drawn again.
+    @State private var layoutGeneration = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Button(title) {
+                    if shortcut.isRecording { shortcut.cancelRecording() } else { begin() }
+                }
+                .accessibilityLabel(PauseShortcutCopy.label)
+                .accessibilityValue(title)
+                if shortcut.combo != nil, !shortcut.isRecording {
+                    Button(PauseShortcutCopy.clear) { shortcut.clear() }
+                }
+            }
+            if let error = shortcut.error {
+                Text(PauseShortcutCopy.message(error)).font(.caption).foregroundStyle(.red)
+            }
+            Text(PauseShortcutCopy.help + " " + PauseShortcutCopy.secureInput)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onChange(of: shortcut.isRecording) { _, recording in
+            if !recording { removeMonitor() }
+        }
+        .onChange(of: shortcut.error) { _, error in
+            if let error {
+                AccessibilityNotification.Announcement(PauseShortcutCopy.label + ": " + PauseShortcutCopy.message(error)).post()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            guard let window = note.object as? NSWindow, window === recordingWindow else { return }
+            shortcut.windowResignedKey()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSTextInputContext.keyboardSelectionDidChangeNotification)) { _ in
+            layoutGeneration += 1
+        }
+        .onDisappear {
+            shortcut.cancelRecording()
+            removeMonitor()
+        }
+    }
+
+    private var title: String {
+        _ = layoutGeneration
+        if shortcut.isRecording { return PauseShortcutCopy.recording }
+        return shortcut.combo?.displayString() ?? PauseShortcutCopy.notSet
+    }
+
+    private func begin() {
+        removeMonitor()
+        recordingWindow = NSApp.keyWindow
+        shortcut.beginRecording()
+        let model = shortcut
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            MainActor.assumeIsolated { Self.handle(event, model) }
+            return nil
+        }
+    }
+
+    private func removeMonitor() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        recordingWindow = nil
+    }
+
+    /// Esc cancels, a bare Delete clears, other bare keys show the rule, and
+    /// the first key with ⌃, ⌥ or ⌘ is checked and saved.
+    @MainActor
+    private static func handle(_ event: NSEvent, _ shortcut: PauseShortcut) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.intersection([.command, .control, .option]).isEmpty else {
+            shortcut.finishRecording(PauseShortcutCombo(event: event))
+            return
+        }
+        switch Int(event.keyCode) {
+        case kVK_Escape: shortcut.cancelRecording()
+        case kVK_Delete: shortcut.clear()
+        default: shortcut.showBareKeyError()
+        }
+    }
+}
