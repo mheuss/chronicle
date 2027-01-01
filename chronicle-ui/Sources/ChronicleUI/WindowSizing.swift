@@ -28,12 +28,16 @@ enum WindowSizing {
 
     /// Sizes a new window to its content, no taller than the cap, then centers
     /// it. SwiftUI reports the content height during setContentSize, before the
-    /// window has that size, and may not report again. So this fits once more.
+    /// window has that size, and may not report again. So this fits once more
+    /// to the last height reported.
     @MainActor
-    static func sizeNewWindow(_ window: NSWindow, content: NSView, visible: NSRect) {
+    static func sizeNewWindow(_ window: NSWindow, content: NSView, reportedHeight: () -> CGFloat?,
+                              visible: NSRect) {
         window.setContentSize(content.fittingSize)
         content.layoutSubtreeIfNeeded()
-        fit(window, contentHeight: content.fittingSize.height, visible: visible)
+        if let height = reportedHeight() {
+            fit(window, contentHeight: height, visible: visible)
+        }
         window.center()
     }
 

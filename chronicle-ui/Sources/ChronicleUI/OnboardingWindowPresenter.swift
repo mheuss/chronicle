@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 final class OnboardingWindowPresenter: NSObject, OnboardingPresenter, NSWindowDelegate {
     private var window: NSWindow?
+    private var reportedHeight: CGFloat?
     private weak var controller: OnboardingWindowController?
 
     func present(_ controller: OnboardingWindowController) {
@@ -37,11 +38,13 @@ final class OnboardingWindowPresenter: NSObject, OnboardingPresenter, NSWindowDe
         window.title = OnboardingCopy.windowTitle
         window.isReleasedWhenClosed = false
         window.delegate = self
-        WindowSizing.sizeNewWindow(window, content: hosting, visible: WindowSizing.visibleFrame(of: window))
+        WindowSizing.sizeNewWindow(window, content: hosting, reportedHeight: { [weak self] in self?.reportedHeight },
+                                   visible: WindowSizing.visibleFrame(of: window))
         return window
     }
 
     func fit(contentHeight: CGFloat) {
+        reportedHeight = contentHeight
         guard let window else { return }
         WindowSizing.fit(window, contentHeight: contentHeight, visible: WindowSizing.visibleFrame(of: window))
     }

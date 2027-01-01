@@ -7,6 +7,7 @@ import SwiftUI
 @MainActor
 final class HowItWorksWindowPresenter: NSObject, HowItWorksPresenter, NSWindowDelegate {
     private var window: NSWindow?
+    private var reportedHeight: CGFloat?
     private weak var controller: HowItWorksWindowController?
     private let connection: DaemonConnection
 
@@ -27,10 +28,12 @@ final class HowItWorksWindowPresenter: NSObject, HowItWorksPresenter, NSWindowDe
     }
 
     func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
         controller?.didClose()
     }
 
     private func fit(contentHeight: CGFloat) {
+        reportedHeight = contentHeight
         guard let window else { return }
         WindowSizing.fit(window, contentHeight: contentHeight, visible: WindowSizing.visibleFrame(of: window))
     }
@@ -39,6 +42,7 @@ final class HowItWorksWindowPresenter: NSObject, HowItWorksPresenter, NSWindowDe
         let window = HowItWorksWindow(contentRect: .zero, styleMask: [.titled, .closable],
                                       backing: .buffered, defer: false)
         self.window = window
+        reportedHeight = nil
         let root = HowItWorksView(
             close: { [weak controller] in controller?.close() },
             heightChanged: { [weak self] in self?.fit(contentHeight: $0) })
@@ -48,7 +52,8 @@ final class HowItWorksWindowPresenter: NSObject, HowItWorksPresenter, NSWindowDe
         window.title = OnboardingCopy.howItWorksTitle
         window.isReleasedWhenClosed = false
         window.delegate = self
-        WindowSizing.sizeNewWindow(window, content: hosting, visible: WindowSizing.visibleFrame(of: window))
+        WindowSizing.sizeNewWindow(window, content: hosting, reportedHeight: { [weak self] in self?.reportedHeight },
+                                   visible: WindowSizing.visibleFrame(of: window))
         return window
     }
 }
