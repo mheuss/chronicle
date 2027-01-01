@@ -56,7 +56,9 @@ fn decide(should_run: bool, running: bool) -> ReconcileAction {
 
 /// The result of a `reconcile()` call. `route_reconcile_outcome` in `main.rs`
 /// exits with code 3 on `StopPoisoned` and on `StartFailed { partial_teardown:
-/// true }`, at any time. Callers log and retry every other failure.
+/// true }`, at any time. A failed start right after a Screen Recording grant,
+/// with no stream left, exits with code 4 instead (`exit_after_grant`).
+/// Callers log and retry every other failure.
 ///
 /// `must_use`: discarding an outcome silently skips the StartRetry arm/reset
 /// bookkeeping (`note_reconcile_outcome`) — exactly the bug class CHR-136

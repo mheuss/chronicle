@@ -246,13 +246,14 @@ OCR.
 
 ### Shutdown
 
-`SIGINT` (Ctrl-C) or `SIGTERM` triggers it. So does a poisoned start or stop,
-or a first start after a grant that fails with no stream left. The permission
-monitor or `ocr_loop` stopping also triggers it (item 15). Each enters the
-same ordered teardown that cascades through the system. After such a failed
-first start, an exit watchdog ends the process with status 4 if the teardown
-takes longer than 15 s. After a poisoned start or stop, it ends the process
-with status 3.
+`SIGINT` (Ctrl-C) or `SIGTERM` triggers it. So does a poisoned stop, a
+poisoned start after boot, or a first start after a grant that fails with no
+stream left. The permission monitor or `ocr_loop` stopping also triggers it
+(item 15). Each enters the same ordered teardown that cascades through the
+system. After such a failed first start, an exit watchdog ends the process
+with status 4 if the teardown takes longer than 15 s. After a poisoned start
+or stop, it ends the process with status 3. A poisoned start at boot exits
+with status 3 at once, with no teardown.
 
 The mic goes off first, before any shutdown wait (CHR-217). The saved mic
 setting stays, so the next start applies it again. The main steps then run in
