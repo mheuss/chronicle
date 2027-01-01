@@ -830,8 +830,8 @@ impl DaemonHandler {
         }
     }
 
-    /// The exclusion hold for Status. Left out while the stream-failure budget
-    /// holds capture, since that hold is the one in effect.
+    /// The exclusion hold for Status. Left out while capture is held, since
+    /// that hold is the one in effect.
     fn exclusion_hold(&self, phase: CapturePhase) -> Option<chronicle_ipc::ExclusionHold> {
         use chronicle_capture::exclusion::HoldKind as K;
         use chronicle_ipc::ExclusionHoldKind as W;

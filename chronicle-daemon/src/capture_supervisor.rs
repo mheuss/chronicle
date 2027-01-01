@@ -139,7 +139,8 @@ impl HoldReason {
 }
 
 /// The phase mirror's value. The low four bits hold the phase. The bits
-/// above hold the reason while held. `Status` reads both in one load.
+/// above hold the reason while held, so one load can carry both.
+/// `CapturePhase::from_u8` drops the reason.
 pub(crate) fn phase_mirror_value(phase: CapturePhase, reason: Option<HoldReason>) -> u8 {
     let bits = match (phase, reason) {
         (CapturePhase::Held, Some(r)) => r.bits(),
@@ -1107,7 +1108,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
 
     /// Clear the hold and the death budget on a pause, a sleep, a lock or a
     /// Screen Recording denial. Only a `PoisonExits` hold deletes the
-    /// poison-exit record. Every other count expires by its window.
+    /// poison-exit record. Otherwise its entries expire by their window.
     fn clear_failure(&mut self) {
         if self.hold_reason == Some(HoldReason::PoisonExits) {
             self.clear_poison_record();
