@@ -10,17 +10,20 @@
 //! under /private/tmp, and never in the app group container. The program makes
 //! the folder, builds one store at a time in it, and deletes the folder at the
 //! end. It also deletes the folder after an error, a panic, Ctrl-C or SIGTERM.
-//! A signal stops the program at the next hour of building or the next timed run. A kill
-//! by any other signal leaves the folder. The program prints the folder's path
-//! at the start.
+//! A signal stops the program at the next hour of building or the next timed
+//! run. A kill by any other signal leaves the folder. The program prints the
+//! folder's path at the start.
 //!
 //! `hours` sets how many hours of capture are made up. It is 720 by default,
-//! which is 30 days. A short run estimates the time of a full one.
+//! which is 30 days. A short run prints its build times, from which to
+//! estimate a full one.
 //!
 //! Search, a 5-minute frames read and the pending OCR read are timed through
 //! `Storage`. So is one retention batch. Its time runs from the stop signal's
-//! call before the batch to its call after the commit. The program exits with an error when
-//! a p95 on the video store is above twice the one on the stills store.
+//! call before the batch to its call after the commit. A batch picks 500 rows
+//! and rounds up to whole files, so a video batch deletes about 1,200 rows and
+//! a stills batch 500. The program exits with an error when a p95 on the video
+//! store is above twice the one on the stills store.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -260,7 +263,7 @@ fn build(db: &Path, shape: &Shape, start: i64, hours: i64) -> Fallible<i64> {
     Ok(rows)
 }
 
-/// The p95 of each measure on one store, in the order of `NAMES`.
+/// What each measure is called, in the order `measure` returns them.
 const NAMES: [&str; 7] = [
     "search zyzzyva (rare text)",
     "search harbor (all text)",
@@ -271,6 +274,7 @@ const NAMES: [&str; 7] = [
     "one retention batch",
 ];
 
+/// The p95 of each measure on one store, in the order of `NAMES`.
 async fn measure(folder: &Path, shape: &Shape, hours: i64) -> Fallible<Vec<f64>> {
     std::fs::create_dir(folder)?;
     let storage = Storage::open(StorageConfig {
