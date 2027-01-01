@@ -1090,7 +1090,7 @@ mod tests {
         }
     }
 
-    /// The still-row reads of the code before migration 008, copied from
+    /// Three still-row reads of the code before migration 008, copied from
     /// d3ab71e: the pending query, `needs_ocr` and the sweep's image paths.
     const MAIN_READS: [&str; 3] = [
         "SELECT id, image_path FROM screenshots
@@ -1113,15 +1113,16 @@ mod tests {
              UNION ALL SELECT MAX(end_timestamp) FROM capture_spans)",
     ];
 
-    /// A plan line that reads a whole table with no index. `SCAN CONSTANT ROW`
+    /// A plan line that scans a table without a covering index. `SCAN CONSTANT ROW`
     /// is the row of a `SELECT EXISTS(...)`, not a table.
     fn bare_scan(line: &str) -> bool {
         line.starts_with("SCAN ") && !line.contains("COVERING INDEX") && line != "SCAN CONSTANT ROW"
     }
 
-    /// Every still-row read from before migration 008 uses an index on the
-    /// current schema. None scans a table without an index. Run with `--nocapture` to
-    /// print both sets of plans.
+    /// The pending, `needs_ocr`, sweep, status, expiry-count and newest-stamp
+    /// reads use an index on the current schema, as on main. None scans a table
+    /// without a covering index. Run with `--nocapture` to print both sets of
+    /// plans.
     #[test]
     fn still_row_reads_use_an_index_as_on_main() {
         let main = Connection::open_in_memory().unwrap();
