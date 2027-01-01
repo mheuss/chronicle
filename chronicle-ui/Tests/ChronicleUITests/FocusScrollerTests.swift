@@ -98,6 +98,8 @@ struct FocusScrollerTests {
         await drain()
         #expect(f.visible.contains(target.frame))
         #expect(f.originY == 800)
+        // The margin can't pass the document's edge, so the content must pad its edges.
+        #expect(!f.visible.contains(f.withMargin(target.frame)))
     }
 
     @Test func aTargetOutsideAScrollViewScrollsNothing() async {

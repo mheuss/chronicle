@@ -106,7 +106,8 @@ struct SettingsView: View {
             VStack(spacing: 0) {
                 ScrollView(.vertical) {
                     VStack(spacing: 0) {
-                        generalRows
+                        // A scroll stops at the content's edge, so the edge rows need room for the focus ring.
+                        generalRows.padding(.vertical, FocusScrollerView.margin)
                         Color.clear.frame(height: 0).id(Self.scrollEndID)
                     }
                 }
