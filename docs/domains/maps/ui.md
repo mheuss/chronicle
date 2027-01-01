@@ -10,6 +10,7 @@
 - inside: what the menu bar item shows about capture health — `chronicle-ui/Sources/ChronicleUI/MenuBarIcon.swift` — `MenuBarIcon`
 - inside: the classifier the menu bar, the Settings badge and the popover read — `chronicle-ui/Sources/ChronicleUI/CaptureAvailability.swift` — `CaptureAvailability`
 - inside: when the onboarding window opens, its saved progress, and its two steps — `chronicle-ui/Sources/ChronicleUI/OnboardingWindowController.swift` — `OnboardingWindowController`
+- inside: where a window goes when its content changes height — `chronicle-ui/Sources/ChronicleUI/WindowSizing.swift` — `WindowSizing`
 - inside: the search field, its filter, its result list and its keys — `chronicle-ui/Sources/ChronicleUI/SearchPanel.swift` — `SearchPanel`
 - inside: the menu bar popover that holds the search panel, and the banners above it — `chronicle-ui/Sources/ChronicleUI/SearchPopoverView.swift` — `SearchPopoverView`
 - inside: which page of search results to ask for next, and which replies to show — `chronicle-ui/Sources/ChronicleUI/SearchPaging.swift` — `SearchPaging`
@@ -112,6 +113,7 @@
 - chronicle-ui/Sources/ChronicleUI/TranscriptFollow.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptionAlertState.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptionBannerCopy.swift
+- chronicle-ui/Sources/ChronicleUI/WindowSizing.swift
 
 ## Depends On
 

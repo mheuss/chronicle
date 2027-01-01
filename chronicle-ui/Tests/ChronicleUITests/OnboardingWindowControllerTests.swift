@@ -20,6 +20,12 @@ final class FakePresenter: OnboardingPresenter {
         closes += 1
         controller?.didClose()
     }
+
+    var fits: [CGFloat] = []
+
+    func fit(contentHeight: CGFloat) {
+        fits.append(contentHeight)
+    }
 }
 
 /// A clock that moves only when a test moves it.

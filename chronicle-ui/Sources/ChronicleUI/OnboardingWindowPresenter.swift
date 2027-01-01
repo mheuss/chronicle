@@ -11,7 +11,6 @@ final class OnboardingWindowPresenter: NSObject, OnboardingPresenter, NSWindowDe
     func present(_ controller: OnboardingWindowController) {
         self.controller = controller
         let window = self.window ?? makeWindow(controller)
-        self.window = window
         window.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
@@ -32,13 +31,25 @@ final class OnboardingWindowPresenter: NSObject, OnboardingPresenter, NSWindowDe
     private func makeWindow(_ controller: OnboardingWindowController) -> NSWindow {
         let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable],
                               backing: .buffered, defer: false)
+        self.window = window
         let hosting = NSHostingView(rootView: OnboardingView(controller: controller))
         window.contentView = hosting
         window.setContentSize(hosting.fittingSize)
         window.title = OnboardingCopy.windowTitle
         window.isReleasedWhenClosed = false
         window.delegate = self
+        hosting.layoutSubtreeIfNeeded()
         window.center()
         return window
+    }
+
+    func fit(contentHeight: CGFloat) {
+        guard let window else { return }
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
+        let content = NSRect(x: 0, y: 0, width: window.contentLayoutRect.width, height: contentHeight)
+        let wanted = window.frameRect(forContentRect: content).size
+        let frame = WindowSizing.frame(current: window.frame, wanted: wanted, visible: visible)
+        guard WindowSizing.moves(window.frame, to: frame) else { return }
+        window.setFrame(frame, display: true)
     }
 }

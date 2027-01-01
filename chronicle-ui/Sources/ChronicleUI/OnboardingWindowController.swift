@@ -9,6 +9,8 @@ protocol OnboardingPresenter: AnyObject {
     /// Closes the window if it is open. That close calls `didClose()`
     /// before returning.
     func close()
+    /// Sizes the open window to content of this height. Does nothing with no window.
+    func fit(contentHeight: CGFloat)
 }
 
 /// Owns the onboarding key and decides when the window opens (CHR-94
@@ -167,6 +169,11 @@ final class OnboardingWindowController {
         guard refocusOnKey else { return }
         refocusOnKey = false
         model.requestFocus()
+    }
+
+    /// Passes a view's content height to the presenter.
+    func contentHeightChanged(_ height: CGFloat) {
+        presenter.fit(contentHeight: height)
     }
 
     func didClose() {

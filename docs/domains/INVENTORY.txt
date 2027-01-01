@@ -188,3 +188,4 @@ chronicle-ui/Sources/ChronicleUI/TranscriptDetailView.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptFollow.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptionAlertState.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptionBannerCopy.swift
+chronicle-ui/Sources/ChronicleUI/WindowSizing.swift
