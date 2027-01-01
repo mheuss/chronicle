@@ -27,8 +27,9 @@ enum PauseShortcutCopy {
         return title + ", " + message(error)
     }
 
-    /// The error announcement, at high priority to keep a re-read from
-    /// dropping it.
+    /// The error announcement, at high priority. In the VM, VoiceOver still
+    /// didn't speak it when recording ended, so the recorder's value carries
+    /// the error too.
     static func announcement(_ error: PauseShortcutError) -> [NSAccessibility.NotificationUserInfoKey: Any] {
         [.announcement: label + ": " + message(error),
          .priority: NSAccessibilityPriorityLevel.high.rawValue]
