@@ -161,6 +161,7 @@ chronicle-ui/Sources/ChronicleUI/OnboardingSteps.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingView.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingWindowController.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingWindowPresenter.swift
+chronicle-ui/Sources/ChronicleUI/PauseShortcut.swift
 chronicle-ui/Sources/ChronicleUI/PauseShortcutCombo.swift
 chronicle-ui/Sources/ChronicleUI/PauseShortcutDecision.swift
 chronicle-ui/Sources/ChronicleUI/PipelineLoss.swift

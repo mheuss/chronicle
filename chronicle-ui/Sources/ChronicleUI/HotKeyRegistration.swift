@@ -42,13 +42,15 @@ final class HotKeyRegistration: HotKeyRegistering {
 
     /// The app has one hot key, so the handler doesn't read the event's ID.
     /// The handler passes this object's address into its Task as an integer,
-    /// which is Sendable. The owner must keep this object for the app's life,
-    /// or that address goes stale.
+    /// which is Sendable.
     /// Returns the install status, or `noErr` when the handler is already installed.
     private func installHandlerOnce() -> OSStatus {
         guard handler == nil else { return noErr }
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        let address = UInt(bitPattern: Unmanaged.passUnretained(self).toOpaque())
+        // Retained for the app's life on purpose, so the handler's address can't
+        // go stale. Once the handler is in, the leak is intended: don't release it.
+        let retained = Unmanaged.passRetained(self)
+        let address = UInt(bitPattern: retained.toOpaque())
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
             { _, _, userData in
@@ -62,6 +64,7 @@ final class HotKeyRegistration: HotKeyRegistering {
             },
             1, &spec, UnsafeMutableRawPointer(bitPattern: address), &handler)
         if status != noErr {
+            retained.release()
             Self.logger.error("pause shortcut handler install failed: \(status, privacy: .public)")
         }
         return status
