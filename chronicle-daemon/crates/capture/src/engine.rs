@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -960,6 +960,8 @@ pub(crate) struct Shareable<A = Retained<SCRunningApplication>> {
     pub ui_apps: Vec<AppEntry<A>>,
     /// Every app in the snapshot, ChronicleUI included.
     pub apps: Vec<AppEntry<A>>,
+    /// Taken before the lookup was asked for.
+    pub read_at: Instant,
 }
 
 /// One lookup's filter. `apps` are the apps to leave out, with ChronicleUI
@@ -987,7 +989,7 @@ pub(crate) fn plan_filter<A: Clone>(
         .iter()
         .map(|e| (e.pid, e.sck_id.as_str()))
         .collect();
-    let targets = exclusion.target_for(&ui_pids, &keys);
+    let targets = exclusion.target_for(&ui_pids, &keys, shareable.read_at);
     let ui: Vec<A> = shareable.ui_apps.iter().map(|e| e.object.clone()).collect();
     let all: Vec<A> = shareable.apps.iter().map(|e| e.object.clone()).collect();
     let apps = filter_apps(&ui, &all, &targets.listed);
@@ -1203,6 +1205,7 @@ pub(crate) fn refresh_shareable() -> Result<Shareable> {
 /// As [`enumerate_shareable`], giving up after `timeout`.
 fn enumerate_shareable_within(timeout: Duration) -> Result<Shareable> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<std::result::Result<Shareable, String>>(1);
+    let read_at = Instant::now();
 
     let block = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -1244,6 +1247,7 @@ fn enumerate_shareable_within(timeout: Duration) -> Result<Shareable> {
                 displays: result,
                 ui_apps,
                 apps: entries,
+                read_at,
             }));
         },
     );
@@ -1801,6 +1805,7 @@ mod tests {
             displays: Vec::new(),
             ui_apps,
             apps,
+            read_at: Instant::now(),
         }
     }
 
@@ -1895,6 +1900,7 @@ mod tests {
                 displays: Vec::new(),
                 ui_apps: Vec::new(),
                 apps: Vec::new(),
+                read_at: Instant::now(),
             })
         }
         fn unreachable_start(_: &SCStream) -> std::result::Result<(), StartStreamError> {
@@ -2108,6 +2114,7 @@ mod tests {
             displays: Vec::new(),
             ui_apps: Vec::new(),
             apps: Vec::new(),
+            read_at: Instant::now(),
         })
     }
 
@@ -2337,7 +2344,7 @@ mod tests {
         assert!(settle_refresh(&state, &resolved, &fake, WAIT));
         assert!(state.settled());
         // Pid 99 has no identity, so its ChronicleUI entry is unresolved.
-        let unresolved = state.target_for(&[99], &[]);
+        let unresolved = state.target_for(&[99], &[], Instant::now());
         assert!(unresolved.ui_unresolved);
         assert!(!settle_refresh(&state, &unresolved, &fake, WAIT));
     }
