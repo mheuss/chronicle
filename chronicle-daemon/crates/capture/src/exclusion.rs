@@ -400,7 +400,31 @@ struct Inner {
     hold_log: VecDeque<HoldLogEntry>,
     /// Entries dropped from a full `hold_log` since it was last taken.
     hold_log_dropped: u64,
+    /// Each app's SCK bundle id from the last SCK read, by process. `None`
+    /// until the first read, which runs before any stream starts.
+    sck_ids: Option<HashMap<ProcessId, String>>,
+    /// Window owners the last SCK read lacked, and how far each is checked.
+    /// An owner with no entry is unchecked.
+    unknown: HashMap<ProcessId, Note>,
 }
+
+/// How far the SCK reads have checked a window owner they lack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Note {
+    /// The gate first saw it at this time.
+    Seen(Instant),
+    /// A read begun at this time, after the gate saw it, lacked it.
+    Lacked(Instant),
+    /// A read begun `FOLLOW_UP` or more after that one lacked it too. It is
+    /// judged by path only.
+    Checked,
+}
+
+/// How long after the first read that lacks an owner a second read must begin
+/// to check it. SCK can list a new app later than its first window shows. It
+/// is a minimum, not a schedule. A recheck, or a drop that names no new
+/// process, waits for the refresh backoff. Other triggers can read sooner.
+const FOLLOW_UP: Duration = Duration::from_secs(1);
 
 /// The most hold changes kept for the log. Past it the oldest is dropped.
 const HOLD_LOG_CAP: usize = 32;
@@ -415,6 +439,34 @@ pub struct HoldLogEntry {
 }
 
 impl Inner {
+    fn sck_view(&self) -> SckView<'_> {
+        SckView {
+            ids: self.sck_ids.as_ref(),
+            unknown: Some(&self.unknown),
+        }
+    }
+
+    /// Note each owner in `owners` the last SCK read lacked and no note has,
+    /// as first seen now. A full table evicts an entry, which makes that
+    /// owner unchecked again.
+    fn note_unknown(&mut self, owners: &[(Option<ProcessId>, BundleOf)]) {
+        let Some(ids) = &self.sck_ids else {
+            return;
+        };
+        let now = Instant::now();
+        for p in owners.iter().filter_map(|(id, _)| *id) {
+            if ids.contains_key(&p) || self.unknown.contains_key(&p) {
+                continue;
+            }
+            if self.unknown.len() >= UNKNOWN_CAP
+                && let Some(evict) = self.unknown.keys().next().copied()
+            {
+                self.unknown.remove(&evict);
+            }
+            self.unknown.insert(p, Note::Seen(now));
+        }
+    }
+
     fn log_hold(&mut self, started: bool, kind: HoldKind, held_ms: i64) {
         if self.hold_log.len() == HOLD_LOG_CAP {
             self.hold_log.pop_front();
@@ -467,6 +519,34 @@ enum HoldChange {
 /// The most processes `Inner::blamed` keeps. Past it, no process counts as
 /// new, which means fewer refreshes. The hold still drops frames.
 const BLAMED_CAP: usize = 64;
+
+/// The most entries `Inner::unknown` keeps.
+const UNKNOWN_CAP: usize = 256;
+
+/// What the last SCK read says about window owners.
+#[derive(Clone, Copy, Default)]
+struct SckView<'a> {
+    ids: Option<&'a HashMap<ProcessId, String>>,
+    unknown: Option<&'a HashMap<ProcessId, Note>>,
+}
+
+impl<'a> SckView<'a> {
+    /// The owner's SCK id, when it is on `excluded` and isn't ChronicleUI's.
+    fn listed(&self, id: Option<ProcessId>, excluded: &BTreeSet<String>) -> Option<&'a str> {
+        let sck_id = self.ids?.get(&id?)?;
+        (sck_id != crate::engine::UI_BUNDLE_ID && excluded.contains(sck_id))
+            .then_some(sck_id.as_str())
+    }
+
+    /// Whether the owner is still unknown: an SCK read exists, the last one
+    /// lacked it, and the reads haven't checked it yet.
+    fn unsettled(&self, id: ProcessId) -> bool {
+        self.ids.is_some_and(|ids| !ids.contains_key(&id))
+            && !self
+                .unknown
+                .is_some_and(|u| u.get(&id) == Some(&Note::Checked))
+    }
+}
 
 /// Why capture is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,7 +605,7 @@ pub(crate) fn verdict(
     excluded: &BTreeSet<String>,
     book: &CoverageBook,
 ) -> Verdict {
-    judge(frame_at, snapshot, excluded, book).0
+    judge(frame_at, snapshot, excluded, book, SckView::default()).0
 }
 
 /// What the gate does with one frame (see `verdict`), with the process whose
@@ -535,6 +615,7 @@ fn judge(
     snapshot: Option<&Snapshot>,
     excluded: &BTreeSet<String>,
     book: &CoverageBook,
+    sck: SckView,
 ) -> (Verdict, Option<ProcessId>) {
     let check_slow = Verdict::Drop {
         kind: HoldKind::CheckSlow,
@@ -546,35 +627,42 @@ fn judge(
     else {
         return (check_slow, None);
     };
-    judge_owners(frame_at, owners, excluded, book)
+    judge_owners(frame_at, owners, excluded, book, sck)
 }
 
-/// `judge` for owners already read, with no check of when.
+/// `judge` for owners already read, with no check of when. An owner is
+/// listed by its path or its SCK id, even when its path lookup failed. An
+/// unlisted owner with a failed or incomplete lookup drops as `LookupFailed`.
+/// An unlisted owner with a full lookup, which `sck` calls unsettled, drops as
+/// `Launching` with no app, so it waits for the SCK reads to check it.
 fn judge_owners(
     frame_at: HostNs,
     owners: &[(Option<ProcessId>, BundleOf)],
     excluded: &BTreeSet<String>,
     book: &CoverageBook,
+    sck: SckView,
 ) -> (Verdict, Option<ProcessId>) {
     let streams = book.stream_ids();
     for (id, bundle) in owners {
-        let failure = match bundle {
-            BundleOf::LookupFailed => Verdict::Drop {
-                kind: HoldKind::LookupFailed,
-                bundle_id: None,
+        let failure = match bundle
+            .listed_in(excluded)
+            .or_else(|| sck.listed(*id, excluded))
+        {
+            Some(listed) => Verdict::Drop {
+                kind: HoldKind::Launching,
+                bundle_id: Some(listed.to_string()),
             },
-            b @ (BundleOf::App(_) | BundleOf::Incomplete(_)) => match b.listed_in(excluded) {
-                Some(listed) => Verdict::Drop {
-                    kind: HoldKind::Launching,
-                    bundle_id: Some(listed.to_string()),
-                },
-                None if matches!(b, BundleOf::Incomplete(_)) => Verdict::Drop {
+            None if matches!(bundle, BundleOf::LookupFailed | BundleOf::Incomplete(_)) => {
+                Verdict::Drop {
                     kind: HoldKind::LookupFailed,
                     bundle_id: None,
-                },
-                None => continue,
+                }
+            }
+            None if id.is_some_and(|p| sck.unsettled(p)) => Verdict::Drop {
+                kind: HoldKind::Launching,
+                bundle_id: None,
             },
-            _ => continue,
+            None => continue,
         };
         let covered = id.is_some_and(|p| {
             !streams.is_empty()
@@ -717,6 +805,8 @@ impl ExclusionState {
                 last_refresh_settled: None,
                 hold_log: VecDeque::new(),
                 hold_log_dropped: 0,
+                sck_ids: None,
+                unknown: HashMap::new(),
             }),
             sys,
             next_stream: AtomicU64::new(1),
@@ -836,7 +926,16 @@ impl ExclusionState {
                 if let Some(v) = self.unreadable_drop(&mut inner, stream, display_id, at) {
                     return v;
                 }
-                let (v, blocker) = judge(t, snapshot.as_deref(), &inner.excluded, &inner.book);
+                if let Some(owners) = snapshot.as_deref().and_then(|s| s.owners.as_deref()) {
+                    inner.note_unknown(owners);
+                }
+                let (v, blocker) = judge(
+                    t,
+                    snapshot.as_deref(),
+                    &inner.excluded,
+                    &inner.book,
+                    inner.sck_view(),
+                );
                 let change = self.note(&mut inner, stream, display_id, &v, at);
                 if let Some(p) = blocker
                     && !inner.blamed.contains(&p)
@@ -1070,17 +1169,24 @@ impl ExclusionState {
     }
 
     /// Whether a stored screenshot must leave out process `pid`'s app name,
-    /// bundle id and window title: its app is listed, or its lookup failed. An
-    /// empty list hides nothing (design section 5).
+    /// bundle id and window title: its app is listed by path or SCK id, its
+    /// lookup failed, or no SCK read has settled it yet. An empty list hides
+    /// nothing (design section 5).
     pub fn hides_process(&self, pid: i32) -> bool {
         let excluded = self.lock().excluded.clone();
         if excluded.is_empty() {
             return false;
         }
-        match BundleCache::default().lookup(&*self.sys, pid).1 {
+        let (id, bundle) = BundleCache::default().lookup(&*self.sys, pid);
+        match bundle {
             BundleOf::LookupFailed | BundleOf::Incomplete(_) => true,
-            b @ BundleOf::App(_) => b.listed_in(&excluded).is_some(),
-            BundleOf::NoApp => false,
+            b => {
+                let inner = self.lock();
+                let sck = inner.sck_view();
+                b.listed_in(&excluded).is_some()
+                    || sck.listed(id, &excluded).is_some()
+                    || id.is_some_and(|p| sck.unsettled(p))
+            }
         }
     }
 
@@ -1185,13 +1291,42 @@ impl ExclusionState {
         self.wake.notify_one();
     }
 
-    /// After a successful lookup, relabels an uncovered app's hold as
-    /// `FilterFailed` or `NotListed`. A missing snapshot or failed read counts
-    /// as uncovered (design section 3.1).
+    /// After a successful lookup, relabels an app's hold as `FilterFailed`
+    /// when the refresh didn't settle, or `NotListed` when the app is still
+    /// uncovered. While the list is non-empty, a `Launching` or `LookupFailed`
+    /// hold that names no app first takes the latest windows' current cause,
+    /// which can name one.
+    /// A missing snapshot or failed read counts as uncovered (design section
+    /// 3.1).
     pub fn after_refresh(&self, settled: bool) {
         let latest = self.check_lock().latest.clone();
         let mut inner = self.lock();
         inner.last_refresh_settled = Some(settled);
+        // A hold on an owner the last read lacked, or whose lookup failed, and
+        // that its path doesn't list, names no app. Judge the latest windows
+        // with this read's SCK ids, so it can name a listed app that isn't
+        // covered yet.
+        if !inner.excluded.is_empty()
+            && let Some(snapshot) = latest.as_deref()
+            && let Some(owners) = &snapshot.owners
+            && inner.hold.as_ref().is_some_and(|h| {
+                matches!(h.kind, HoldKind::Launching | HoldKind::LookupFailed)
+                    && h.bundle_id.is_none()
+            })
+        {
+            inner.note_unknown(owners);
+            let v = judge_owners(
+                snapshot.read_at,
+                owners,
+                &inner.excluded,
+                &inner.book,
+                inner.sck_view(),
+            )
+            .0;
+            if let (Verdict::Drop { kind, bundle_id }, Some(h)) = (v, inner.hold.as_mut()) {
+                follow_cause(h, kind, &bundle_id);
+            }
+        }
         let Some(app) = inner
             .hold
             .as_ref()
@@ -1207,7 +1342,7 @@ impl ExclusionState {
         };
         let kind = if !settled {
             HoldKind::FilterFailed
-        } else if still_uncovered(latest.as_deref(), &app, &inner.book) {
+        } else if still_uncovered(latest.as_deref(), &app, &inner.book, inner.sck_view()) {
             HoldKind::NotListed
         } else {
             // The refresh covered the app. The next frame or recheck clears
@@ -1282,7 +1417,22 @@ impl ExclusionState {
         let Some(owners) = &snapshot.owners else {
             return;
         };
-        match judge_owners(snapshot.read_at, owners, &inner.excluded, &inner.book).0 {
+        inner.note_unknown(owners);
+        let sck = inner.sck_view();
+        let (v, blocker) =
+            judge_owners(snapshot.read_at, owners, &inner.excluded, &inner.book, sck);
+        // While a hold is up, a blocker held only because the SCK reads haven't
+        // settled it asks for a read, since a still screen sends no frames to
+        // ask. A listed or checked blocker, or one whose lookup failed, never
+        // asks.
+        let unsettled_blocker = matches!(
+            v,
+            Verdict::Drop {
+                kind: HoldKind::Launching,
+                bundle_id: None
+            }
+        ) && blocker.is_some_and(|p| sck.unsettled(p));
+        match v {
             Verdict::Safe => {
                 self.clear_hold(&mut inner);
             }
@@ -1292,6 +1442,10 @@ impl ExclusionState {
                 }
             }
             Verdict::Retired => {}
+        }
+        drop(inner);
+        if unsettled_blocker {
+            self.request_refresh();
         }
     }
 
@@ -1362,31 +1516,68 @@ impl ExclusionState {
         self.lock().excluded.iter().cloned().collect()
     }
 
-    /// Targets for `ui_pids` and `apps`, given as (pid, SCK bundle id). An app is
-    /// listed by its path's bundle ids or by its SCK id, and ChronicleUI by
-    /// neither. No lock held.
-    pub fn target_for(&self, ui_pids: &[i32], apps: &[(i32, &str)]) -> Targets {
+    /// Store an SCK read's ids. Notes on owners it shows go, and so do notes
+    /// whose pid now names another process. An owner it lacks, first seen
+    /// before `read_at`, is lacked once. One it lacked once, in a read begun
+    /// `FOLLOW_UP` or more before `read_at`, is checked.
+    fn settle_unknown(&self, sck_ids: HashMap<ProcessId, String>, read_at: Instant) {
+        let noted: Vec<ProcessId> = self.lock().unknown.keys().copied().collect();
+        let gone: HashSet<ProcessId> = noted
+            .into_iter()
+            .filter(|p| self.sys.process_identity(p.pid) != Some(*p))
+            .collect();
+        let mut inner = self.lock();
+        inner
+            .unknown
+            .retain(|p, _| !gone.contains(p) && !sck_ids.contains_key(p));
+        for note in inner.unknown.values_mut() {
+            *note = match *note {
+                Note::Seen(at) if at < read_at => Note::Lacked(read_at),
+                Note::Lacked(at) if read_at >= at + FOLLOW_UP => Note::Checked,
+                n => n,
+            };
+        }
+        inner.sck_ids = Some(sck_ids);
+    }
+
+    /// Targets for `ui_pids` and `apps`, given as (pid, SCK bundle id) from one
+    /// SCK read begun at `read_at`. An app is listed by its path's bundle ids
+    /// or by its SCK id, and ChronicleUI by neither. Keeps every app's SCK id
+    /// for the gate. An owner the gate has seen, which two later reads lack,
+    /// the second begun `FOLLOW_UP` or more after the first, counts as checked
+    /// until a later read shows it.
+    /// No lock held during lookups.
+    pub fn target_for(&self, ui_pids: &[i32], apps: &[(i32, &str)], read_at: Instant) -> Targets {
         let excluded = self.lock().excluded.clone();
         let mut targets = Targets::default();
+        let mut sck_ids = HashMap::new();
         #[cfg(debug_assertions)]
         let hidden = self.debug_lookup_hidden();
         #[cfg(not(debug_assertions))]
         let hidden = false;
-        if !excluded.is_empty() && !hidden {
-            let mut cache = BundleCache::default();
-            for (i, (pid, sck_id)) in apps.iter().enumerate() {
-                let (id, bundle) = cache.lookup(&*self.sys, *pid);
-                let by_path = bundle.listed_in(&excluded).is_some()
-                    && bundle.own_id() != Some(crate::engine::UI_BUNDLE_ID);
-                let by_sck = *sck_id != crate::engine::UI_BUNDLE_ID && excluded.contains(*sck_id);
-                if by_path || by_sck {
-                    targets.listed.push(i);
-                    if let Some(id) = id {
-                        targets.set.insert(id);
-                    }
+        let mut cache = BundleCache::default();
+        for (i, (pid, sck_id)) in apps.iter().enumerate() {
+            if excluded.is_empty() || hidden {
+                if let Some(id) = self.sys.process_identity(*pid) {
+                    sck_ids.insert(id, sck_id.to_string());
+                }
+                continue;
+            }
+            let (id, bundle) = cache.lookup(&*self.sys, *pid);
+            if let Some(id) = id {
+                sck_ids.insert(id, sck_id.to_string());
+            }
+            let by_path = bundle.listed_in(&excluded).is_some()
+                && bundle.own_id() != Some(crate::engine::UI_BUNDLE_ID);
+            let by_sck = *sck_id != crate::engine::UI_BUNDLE_ID && excluded.contains(*sck_id);
+            if by_path || by_sck {
+                targets.listed.push(i);
+                if let Some(id) = id {
+                    targets.set.insert(id);
                 }
             }
         }
+        self.settle_unknown(sck_ids, read_at);
         for pid in ui_pids {
             match self.sys.process_identity(*pid) {
                 Some(id) => {
@@ -1427,19 +1618,24 @@ fn unix_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// Whether `snapshot` shows a window of `app` that `book` doesn't cover on
-/// every stream. No snapshot counts as uncovered.
-fn still_uncovered(snapshot: Option<&Snapshot>, app: &str, book: &CoverageBook) -> bool {
+/// Whether `snapshot` shows a window of `app`, by path or SCK id, that
+/// `book` doesn't cover on every stream. No snapshot counts as uncovered.
+fn still_uncovered(
+    snapshot: Option<&Snapshot>,
+    app: &str,
+    book: &CoverageBook,
+    sck: SckView,
+) -> bool {
     let Some(owners) = snapshot.and_then(|s| s.owners.as_ref()) else {
         return true;
     };
     let excluded = BTreeSet::from([app.to_string()]);
     let mine: Vec<_> = owners
         .iter()
-        .filter(|(_, b)| b.listed_in(&excluded).is_some())
+        .filter(|(id, b)| b.listed_in(&excluded).is_some() || sck.listed(*id, &excluded).is_some())
         .cloned()
         .collect();
-    judge_owners(HostNs::MAX, &mine, &excluded, book).0 != Verdict::Safe
+    judge_owners(HostNs::MAX, &mine, &excluded, book, sck).0 != Verdict::Safe
 }
 
 /// Follow a hold to a new cause (design section 3.1). A `Launching` cause
@@ -2269,7 +2465,7 @@ pub(crate) mod tests {
     #[test]
     fn target_set_holds_listed_apps_and_their_helpers() {
         let state = state_with(&["com.foo"]);
-        let t = state.target_for(&[], &[(10, ""), (11, ""), (12, "")]);
+        let t = state.target_for(&[], &[(10, ""), (11, ""), (12, "")], Instant::now());
         assert_eq!(t.listed, vec![0, 1]);
         assert_eq!(t.set, BTreeSet::from([ident(10), ident(11)]));
     }
@@ -2277,7 +2473,7 @@ pub(crate) mod tests {
     #[test]
     fn target_set_holds_chronicle_ui_processes() {
         let state = state_with(&[]);
-        let t = state.target_for(&[20], &[(10, ""), (12, ""), (20, "")]);
+        let t = state.target_for(&[20], &[(10, ""), (12, ""), (20, "")], Instant::now());
         assert!(t.listed.is_empty());
         assert_eq!(t.set, BTreeSet::from([ident(20)]));
     }
@@ -2285,7 +2481,7 @@ pub(crate) mod tests {
     #[test]
     fn target_set_never_holds_unlisted_apps() {
         let state = state_with(&["com.bar"]);
-        let t = state.target_for(&[], &[(10, ""), (11, "")]);
+        let t = state.target_for(&[], &[(10, ""), (11, "")], Instant::now());
         assert!(t.listed.is_empty());
         assert!(t.set.is_empty());
     }
@@ -2335,7 +2531,7 @@ pub(crate) mod tests {
             .insert(13, "/Applications/Foo.app/Contents/MacOS/Foo2".into());
         let state = ExclusionState::new(Arc::new(sys));
         state.set_excluded(["com.foo".to_string()]);
-        let targets = state.target_for(&[20], &[(10, ""), (12, "")]);
+        let targets = state.target_for(&[20], &[(10, ""), (12, "")], Instant::now());
         let mut run = StartRun::new(&state, 0);
         let s = run.register();
         assert!(run.record(&[(s, 1)], &targets.set));
@@ -2415,7 +2611,7 @@ pub(crate) mod tests {
     #[test]
     fn target_set_never_holds_chronicle_ui_through_the_list() {
         let state = state_with(&["dev.heuss.chronicle.ui"]);
-        let t = state.target_for(&[], &[(20, "")]);
+        let t = state.target_for(&[], &[(20, "")], Instant::now());
         assert!(t.listed.is_empty());
         assert!(t.set.is_empty());
     }
@@ -2433,7 +2629,7 @@ pub(crate) mod tests {
     #[test]
     fn a_lookup_failed_app_with_a_listed_sck_id_is_in_both_outputs() {
         let state = failing_state(&["com.qt"]);
-        let t = state.target_for(&[], &[(12, "com.bar"), (30, "com.qt")]);
+        let t = state.target_for(&[], &[(12, "com.bar"), (30, "com.qt")], Instant::now());
         assert_eq!(t.listed, vec![1]);
         assert_eq!(t.set, BTreeSet::from([ident(30)]));
     }
@@ -2443,7 +2639,7 @@ pub(crate) mod tests {
         // Pid 11 runs from H.app inside Foo.app. H.app's id can't be read, so
         // its lookup is incomplete and names only com.foo.
         let state = failing_state(&["com.h"]);
-        let t = state.target_for(&[], &[(11, "com.h")]);
+        let t = state.target_for(&[], &[(11, "com.h")], Instant::now());
         assert_eq!(t.listed, vec![0]);
         assert_eq!(t.set, BTreeSet::from([ident(11)]));
     }
@@ -2451,7 +2647,7 @@ pub(crate) mod tests {
     #[test]
     fn an_unreadable_identity_with_a_listed_sck_id_goes_in_listed_only() {
         let state = failing_state(&["com.qt"]);
-        let t = state.target_for(&[], &[(31, "com.qt")]);
+        let t = state.target_for(&[], &[(31, "com.qt")], Instant::now());
         assert_eq!(t.listed, vec![0]);
         assert!(t.set.is_empty());
     }
@@ -2460,7 +2656,7 @@ pub(crate) mod tests {
     fn an_empty_or_unlisted_sck_id_leaves_a_failed_app_out() {
         let state = failing_state(&["com.qt"]);
         for sck_id in ["", "com.other"] {
-            let t = state.target_for(&[], &[(30, sck_id), (31, sck_id)]);
+            let t = state.target_for(&[], &[(30, sck_id), (31, sck_id)], Instant::now());
             assert!(t.listed.is_empty() && t.set.is_empty(), "{sck_id:?}");
         }
     }
@@ -2469,7 +2665,7 @@ pub(crate) mod tests {
     fn the_ui_id_never_lists_through_the_sck_source() {
         let ui = crate::engine::UI_BUNDLE_ID;
         let state = failing_state(&[ui]);
-        let t = state.target_for(&[], &[(30, ui), (12, ui)]);
+        let t = state.target_for(&[], &[(30, ui), (12, ui)], Instant::now());
         assert!(t.listed.is_empty() && t.set.is_empty());
     }
 
@@ -2481,7 +2677,7 @@ pub(crate) mod tests {
         let state = ExclusionState::new(Arc::new(sys));
         state.set_excluded(["com.foo".to_string()]);
         // Pid 12's path names only com.bar. Pid 40 runs from no bundle.
-        let t = state.target_for(&[], &[(12, "com.foo"), (40, "com.foo")]);
+        let t = state.target_for(&[], &[(12, "com.foo"), (40, "com.foo")], Instant::now());
         assert_eq!(t.listed, vec![0, 1]);
         assert_eq!(t.set, BTreeSet::from([ident(12), ident(40)]));
     }
@@ -2508,14 +2704,14 @@ pub(crate) mod tests {
         }
         let state = ExclusionState::new(Arc::new(sys));
         state.set_excluded(["com.outer".to_string()]);
-        let t = state.target_for(&[], &[(41, crate::engine::UI_BUNDLE_ID)]);
+        let t = state.target_for(&[], &[(41, crate::engine::UI_BUNDLE_ID)], Instant::now());
         assert!(t.listed.is_empty() && t.set.is_empty());
     }
 
     #[test]
     fn a_listed_path_with_a_ui_sck_id_is_still_listed() {
         let state = failing_state(&["com.foo"]);
-        let t = state.target_for(&[], &[(10, crate::engine::UI_BUNDLE_ID)]);
+        let t = state.target_for(&[], &[(10, crate::engine::UI_BUNDLE_ID)], Instant::now());
         assert_eq!(t.listed, vec![0]);
         assert_eq!(t.set, BTreeSet::from([ident(10)]));
     }
@@ -2525,7 +2721,7 @@ pub(crate) mod tests {
     fn debug_hide_from_lookup_hides_the_sck_source_too() {
         let state = failing_state(&["com.qt"]);
         state.debug_hide_from_lookup();
-        let t = state.target_for(&[], &[(30, "com.qt")]);
+        let t = state.target_for(&[], &[(30, "com.qt")], Instant::now());
         assert!(t.listed.is_empty() && t.set.is_empty());
     }
 
@@ -3100,8 +3296,8 @@ pub(crate) mod tests {
     #[test]
     fn an_unresolved_chronicle_ui_pid_is_reported() {
         let state = state_with(&[]);
-        assert!(state.target_for(&[99], &[]).ui_unresolved);
-        assert!(!state.target_for(&[20], &[]).ui_unresolved);
+        assert!(state.target_for(&[99], &[], Instant::now()).ui_unresolved);
+        assert!(!state.target_for(&[20], &[], Instant::now()).ui_unresolved);
     }
 
     type Events = tokio::sync::mpsc::UnboundedReceiver<HoldEvent>;
@@ -3354,7 +3550,7 @@ pub(crate) mod tests {
     #[test]
     fn a_covered_lookup_failed_owner_ends_its_hold() {
         let (state, _sys, _rx) = held_on_a_failed_lookup();
-        let t = state.target_for(&[], &[(30, "com.qt")]);
+        let t = state.target_for(&[], &[(30, "com.qt")], Instant::now());
         let (stream, generation, _) = state.plan_refresh(&t.set, Instant::now())[0].clone();
         let done = 1_000_000_000;
         state.finish_update(stream, generation, None, Some(done));
@@ -3368,7 +3564,7 @@ pub(crate) mod tests {
     #[test]
     fn an_uncovered_lookup_failed_owner_stays_held() {
         let (state, _sys, _rx) = held_on_a_failed_lookup();
-        let t = state.target_for(&[], &[(30, "com.other")]);
+        let t = state.target_for(&[], &[(30, "com.other")], Instant::now());
         assert!(state.plan_refresh(&t.set, Instant::now()).is_empty());
         state.recheck(&Snapshot {
             read_at: host_now().unwrap() + SETTLE,
@@ -3380,7 +3576,7 @@ pub(crate) mod tests {
     #[test]
     fn a_lookup_failed_owner_with_no_identity_stays_held() {
         let (state, _sys, _rx) = held_on_a_failed_lookup();
-        let t = state.target_for(&[], &[(30, "com.qt"), (31, "com.qt")]);
+        let t = state.target_for(&[], &[(30, "com.qt"), (31, "com.qt")], Instant::now());
         assert_eq!(t.listed, vec![0, 1]);
         let (stream, generation, _) = state.plan_refresh(&t.set, Instant::now())[0].clone();
         let done = 1_000_000_000;
@@ -3910,7 +4106,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn hides_process_hides_a_listed_app_and_a_failed_lookup_only() {
+    fn hides_process_with_no_sck_read_hides_a_listed_app_and_a_failed_lookup_only() {
         let sys = apps_sys();
         sys.paths.lock().unwrap().insert(40, "/usr/bin/tool".into());
         sys.starts.lock().unwrap().insert(40, [5].into());
@@ -3923,6 +4119,355 @@ pub(crate) mod tests {
         assert!(!state.hides_process(12), "not listed");
         assert!(!state.hides_process(40), "outside any app");
         assert!(state.hides_process(99), "lookup failed");
+    }
+
+    /// A gated state listing `com.wrap`, with Bar (pid 12) the only window
+    /// owner. Bar's path names only `com.bar`, so only its SCK id can list it.
+    /// `running` is the SCK read at capture start, as (pid, SCK id).
+    fn wrapped(running: &[(i32, &str)]) -> (Arc<ExclusionState>, Arc<FakeSys>, StreamId) {
+        let (state, sys, s) = gated(0);
+        *sys.owners.lock().unwrap() = vec![12];
+        state.set_excluded(["com.wrap".to_string()]);
+        state.target_for(&[], running, Instant::now());
+        (state, sys, s)
+    }
+
+    /// Point every stream at `set`, and complete each update before now.
+    fn cover(state: &ExclusionState, set: &BTreeSet<ProcessId>) {
+        let done = host_now().map(|t| t - SETTLE);
+        for (s, generation, _) in state.plan_refresh(set, Instant::now()) {
+            state.finish_update(s, generation, None, done);
+        }
+    }
+
+    fn by_sck() -> Verdict {
+        Verdict::Drop {
+            kind: HoldKind::Launching,
+            bundle_id: Some("com.wrap".into()),
+        }
+    }
+
+    fn unknown() -> Verdict {
+        Verdict::Drop {
+            kind: HoldKind::Launching,
+            bundle_id: None,
+        }
+    }
+
+    #[test]
+    fn an_app_listed_only_by_its_sck_id_is_hidden_from_metadata() {
+        let (state, _sys, _s) = wrapped(&[(10, "com.foo"), (12, "com.wrap")]);
+        assert!(state.hides_process(12));
+        assert!(!state.hides_process(10), "the read shows it, unlisted");
+    }
+
+    #[test]
+    fn an_app_listed_only_by_its_sck_id_holds_frames_until_covered() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo"), (12, "com.wrap")]);
+        assert_eq!(state.check_frame(s, 1, host_now()), by_sck());
+        cover(&state, &BTreeSet::from([ident(12)]));
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+    }
+
+    #[test]
+    fn an_app_launched_after_the_last_sck_read_holds_until_a_refresh_lists_it() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        assert!(state.hides_process(12), "unknown until a read shows it");
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        assert!(
+            state.take_new_blocker(),
+            "the drop brings a refresh at once"
+        );
+        let t = state.target_for(&[], &[(10, "com.foo"), (12, "com.wrap")], Instant::now());
+        assert_eq!(state.check_frame(s, 1, host_now()), by_sck());
+        cover(&state, &t.set);
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        assert!(state.hides_process(12));
+    }
+
+    /// Two reads that lack pid 12, the second `FOLLOW_UP` after the first.
+    fn check_out(state: &ExclusionState) {
+        let first = Instant::now();
+        state.target_for(&[], &[(10, "com.foo")], first);
+        state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP);
+    }
+
+    #[test]
+    fn an_owner_no_sck_read_shows_holds_until_one_follow_up_read() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        assert_eq!(state.refresh_notifies(), 1);
+        let first = Instant::now();
+        state.target_for(&[], &[(10, "com.foo")], first);
+        assert!(state.take_refresh_request());
+        assert_eq!(
+            state.check_frame(s, 1, host_now()),
+            unknown(),
+            "one read isn't enough"
+        );
+        assert!(state.hides_process(12));
+        assert_eq!(
+            state.refresh_notifies(),
+            2,
+            "the drop asks for the follow-up"
+        );
+        state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP);
+        assert!(state.take_refresh_request());
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        assert_eq!(state.refresh_notifies(), 2, "no third refresh");
+        assert!(!state.hides_process(12));
+    }
+
+    #[test]
+    fn a_recheck_asks_for_the_follow_up_read_on_a_still_screen() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        let first = Instant::now();
+        state.target_for(&[], &[(10, "com.foo")], first);
+        assert!(state.take_refresh_request());
+        let bar = (Some(ident(12)), BundleOf::App(vec!["com.bar".to_string()]));
+        let snapshot = Snapshot {
+            read_at: host_now().unwrap(),
+            owners: Some(vec![bar]),
+        };
+        state.recheck(&snapshot);
+        assert!(
+            state.take_refresh_request(),
+            "no frame came, so the recheck asks"
+        );
+        state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP);
+        state.recheck(&snapshot);
+        assert_eq!(state.hold(), None);
+        assert!(!state.take_refresh_request(), "checked, so no more");
+    }
+
+    /// A recheck of the windows in `owners`, read now.
+    fn recheck_with(state: &ExclusionState, owners: Vec<(Option<ProcessId>, BundleOf)>) {
+        state.recheck(&Snapshot {
+            read_at: host_now().unwrap(),
+            owners: Some(owners),
+        });
+    }
+
+    #[test]
+    fn a_recheck_asks_for_a_read_of_an_owner_it_sees_first() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        state.check_frame(s, 1, host_now());
+        check_out(&state);
+        assert!(state.take_refresh_request());
+        // Pid 40 runs from no bundle, and no frame showed it.
+        recheck_with(&state, vec![(Some(ident(40)), BundleOf::NoApp)]);
+        assert_eq!(kind(&state), Some(HoldKind::Launching));
+        assert!(state.take_refresh_request());
+    }
+
+    #[test]
+    fn a_recheck_never_asks_for_a_listed_or_checked_blocker() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        state.set_excluded(["com.wrap".to_string(), "com.bar".to_string()]);
+        let bar = || vec![(Some(ident(12)), BundleOf::App(vec!["com.bar".to_string()]))];
+        assert_eq!(
+            state.check_frame(s, 1, host_now()),
+            Verdict::Drop {
+                kind: HoldKind::Launching,
+                bundle_id: Some("com.bar".into()),
+            }
+        );
+        assert!(state.take_refresh_request());
+        recheck_with(&state, bar());
+        assert!(!state.take_refresh_request(), "listed by path, unsettled");
+        check_out(&state);
+        recheck_with(&state, bar());
+        assert!(!state.take_refresh_request(), "listed by path, checked");
+        assert_eq!(kind(&state), Some(HoldKind::Launching));
+    }
+
+    #[test]
+    fn a_read_begun_before_the_sighting_does_not_count() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        let before = Instant::now();
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        state.target_for(&[], &[(10, "com.foo")], before);
+        state.target_for(&[], &[(10, "com.foo")], before + FOLLOW_UP / 2);
+        state.target_for(&[], &[(10, "com.foo")], before + FOLLOW_UP);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+    }
+
+    #[test]
+    fn the_follow_up_gap_counts_from_the_first_read_not_the_sighting() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        let first = Instant::now();
+        let seen = first - 2 * FOLLOW_UP;
+        state.lock().unknown.insert(ident(12), Note::Seen(seen));
+        state.target_for(&[], &[(10, "com.foo")], first);
+        state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP / 2);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+    }
+
+    #[test]
+    fn a_follow_up_read_begun_too_soon_does_not_check_it() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        let first = Instant::now();
+        state.target_for(&[], &[(10, "com.foo")], first);
+        state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP / 2);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+    }
+
+    #[test]
+    fn a_reused_pid_gets_its_own_check() {
+        let (state, sys, s) = wrapped(&[(10, "com.foo")]);
+        state.check_frame(s, 1, host_now());
+        check_out(&state);
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        sys.starts.lock().unwrap().insert(12, [6].into());
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        state.target_for(&[], &[(10, "com.foo")], Instant::now());
+        assert!(
+            !state.lock().unknown.contains_key(&ident(12)),
+            "the exited process's note is gone"
+        );
+    }
+
+    #[test]
+    fn owners_first_seen_together_are_all_checked_by_the_same_reads() {
+        let (state, sys, s) = wrapped(&[(10, "com.foo")]);
+        sys.starts.lock().unwrap().insert(40, [5].into());
+        sys.paths.lock().unwrap().insert(40, "/usr/bin/say".into());
+        *sys.owners.lock().unwrap() = vec![12, 40];
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        let first = Instant::now();
+        state.target_for(&[], &[(10, "com.foo")], first);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP);
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        assert_eq!(
+            state.refresh_notifies(),
+            1,
+            "one refresh request, not one each"
+        );
+    }
+
+    #[test]
+    fn a_checked_owner_a_read_shows_is_unchecked_once_a_read_lacks_it_again() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        state.check_frame(s, 1, host_now());
+        check_out(&state);
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        state.target_for(&[], &[(10, "com.foo"), (12, "com.bar")], Instant::now());
+        state.target_for(&[], &[(10, "com.foo")], Instant::now());
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+    }
+
+    #[test]
+    fn a_read_while_the_list_is_empty_keeps_the_sck_ids() {
+        let (state, sys, s) = gated(0);
+        *sys.owners.lock().unwrap() = vec![12];
+        state.set_excluded(Vec::<String>::new());
+        state.target_for(&[], &[(10, "com.foo"), (12, "com.wrap")], Instant::now());
+        state.set_excluded(["com.wrap".to_string()]);
+        assert_eq!(state.check_frame(s, 1, host_now()), by_sck());
+    }
+
+    #[test]
+    fn the_ui_sck_id_never_lists_an_owner_at_the_gate() {
+        let ui = crate::engine::UI_BUNDLE_ID;
+        let (state, _sys, s) = wrapped(&[(10, "com.foo"), (12, ui)]);
+        state.set_excluded([ui.to_string()]);
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        assert!(!state.hides_process(12));
+    }
+
+    #[test]
+    fn a_hold_on_an_app_launched_after_the_last_read_relabels_after_a_refresh() {
+        for (settled, want) in [(false, HoldKind::FilterFailed), (true, HoldKind::NotListed)] {
+            let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+            assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+            state.target_for(&[], &[(10, "com.foo"), (12, "com.wrap")], Instant::now());
+            state.after_refresh(settled);
+            let hold = state.hold().unwrap();
+            assert_eq!(hold.kind, want, "settled: {settled}");
+            assert_eq!(hold.bundle_id.as_deref(), Some("com.wrap"));
+        }
+    }
+
+    #[test]
+    fn a_failed_path_lookup_with_a_listed_sck_id_relabels_after_a_refresh() {
+        // Pid 30 has an identity, but its path can't be read.
+        let cases = [(false, HoldKind::FilterFailed), (true, HoldKind::NotListed)];
+        for known_before in [true, false] {
+            for (settled, want) in cases {
+                let (state, sys, s) = gated(0);
+                sys.starts.lock().unwrap().insert(30, [5].into());
+                *sys.owners.lock().unwrap() = vec![30];
+                state.set_excluded(["com.qt".to_string()]);
+                let apps: &[(i32, &str)] = if known_before { &[(30, "com.qt")] } else { &[] };
+                state.target_for(&[], apps, Instant::now());
+                state.check_frame(s, 1, host_now());
+                state.target_for(&[], &[(30, "com.qt")], Instant::now());
+                state.after_refresh(settled);
+                let hold = state.hold().unwrap();
+                assert_eq!(
+                    hold.kind, want,
+                    "known before: {known_before}, settled: {settled}"
+                );
+                assert_eq!(hold.bundle_id.as_deref(), Some("com.qt"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_refresh_with_an_empty_list_leaves_an_unnamed_hold_alone() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        state.check_lock().latest = Some(Arc::new(Snapshot {
+            read_at: host_now().unwrap(),
+            owners: Some(vec![(None, BundleOf::LookupFailed)]),
+        }));
+        // The race the recheck comment names: the list emptied, but a hold
+        // is still up.
+        state.lock().excluded.clear();
+        state.after_refresh(true);
+        assert_eq!(kind(&state), Some(HoldKind::Launching));
+    }
+
+    #[test]
+    fn a_full_note_table_sends_an_evicted_owner_back_to_unchecked() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        let checked: Vec<_> = (1_000..1_000 + UNKNOWN_CAP as i32).map(ident).collect();
+        state.lock().unknown = checked.iter().map(|p| (*p, Note::Checked)).collect();
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        let inner = state.lock();
+        assert_eq!(inner.unknown.len(), UNKNOWN_CAP);
+        assert!(
+            matches!(inner.unknown[&ident(12)], Note::Seen(_)),
+            "the new owner is unchecked"
+        );
+        let evicted: Vec<_> = checked
+            .iter()
+            .filter(|p| !inner.unknown.contains_key(p))
+            .collect();
+        assert_eq!(evicted.len(), 1);
+        assert!(
+            inner.sck_view().unsettled(*evicted[0]),
+            "evicted means unchecked"
+        );
+    }
+
+    #[test]
+    fn a_hold_on_an_app_listed_only_by_its_sck_id_relabels_after_a_refresh() {
+        // Pid 11's H.app id can't be read, so its path lookup is incomplete.
+        let (state, sys, s) = gated(0);
+        *sys.owners.lock().unwrap() = vec![11];
+        state.set_excluded(["com.h".to_string()]);
+        state.target_for(&[], &[(11, "com.h")], Instant::now());
+        state.check_frame(s, 1, host_now());
+        assert_eq!(kind(&state), Some(HoldKind::Launching));
+        state.after_refresh(false);
+        assert_eq!(kind(&state), Some(HoldKind::FilterFailed));
+        state.after_refresh(true);
+        assert_eq!(kind(&state), Some(HoldKind::NotListed), "still uncovered");
     }
 
     #[test]
@@ -3957,7 +4502,10 @@ pub(crate) mod tests {
         let state = ExclusionState::new(Arc::new(sys));
         state.set_excluded(["com.example.game".to_string()]);
         assert!(state.hides_process(60));
-        assert_eq!(state.target_for(&[], &[(60, "")]).listed, vec![0]);
+        assert_eq!(
+            state.target_for(&[], &[(60, "")], Instant::now()).listed,
+            vec![0]
+        );
     }
 
     #[test]
@@ -3984,7 +4532,14 @@ pub(crate) mod tests {
         assert_eq!(owner.1, BundleOf::App(vec!["com.example.acme".into()]));
         let excluded = BTreeSet::from(["com.foo".to_string()]);
         assert_eq!(
-            judge_owners(0, &[owner], &excluded, &CoverageBook::default()).0,
+            judge_owners(
+                0,
+                &[owner],
+                &excluded,
+                &CoverageBook::default(),
+                SckView::default()
+            )
+            .0,
             Verdict::Safe
         );
     }
@@ -4024,12 +4579,19 @@ pub(crate) mod tests {
         state.set_excluded(["com.foo.sim".to_string()]);
         assert!(state.hides_process(50));
         assert!(!state.hides_process(10), "its outer app isn't listed");
-        let t = state.target_for(&[], &[(10, ""), (50, "")]);
+        let t = state.target_for(&[], &[(10, ""), (50, "")], Instant::now());
         assert_eq!(t.listed, vec![1]);
         let excluded = BTreeSet::from(["com.foo.sim".to_string()]);
         let owner = BundleCache::default().lookup(&nested_sys(), 50);
         assert_eq!(
-            judge_owners(0, &[owner], &excluded, &CoverageBook::default()).0,
+            judge_owners(
+                0,
+                &[owner],
+                &excluded,
+                &CoverageBook::default(),
+                SckView::default()
+            )
+            .0,
             Verdict::Drop {
                 kind: HoldKind::Launching,
                 bundle_id: Some("com.foo.sim".into()),
@@ -4045,14 +4607,21 @@ pub(crate) mod tests {
         assert!(state.hides_process(50));
         assert_eq!(
             state
-                .target_for(&[], &[(11, ""), (50, ""), (12, "")])
+                .target_for(&[], &[(11, ""), (50, ""), (12, "")], Instant::now())
                 .listed,
             vec![0, 1]
         );
         let excluded = BTreeSet::from(["com.foo".to_string()]);
         let owner = BundleCache::default().lookup(&nested_sys(), 50);
         assert_eq!(
-            judge_owners(0, &[owner], &excluded, &CoverageBook::default()).0,
+            judge_owners(
+                0,
+                &[owner],
+                &excluded,
+                &CoverageBook::default(),
+                SckView::default()
+            )
+            .0,
             Verdict::Drop {
                 kind: HoldKind::Launching,
                 bundle_id: Some("com.foo".into()),
@@ -4201,7 +4770,10 @@ pub(crate) mod tests {
         );
         let state = ExclusionState::new(Arc::new(sys));
         state.set_excluded(["com.foo".to_string()]);
-        assert_eq!(state.target_for(&[], &[(50, "")]).listed, vec![0]);
+        assert_eq!(
+            state.target_for(&[], &[(50, "")], Instant::now()).listed,
+            vec![0]
+        );
     }
 
     #[test]
@@ -4222,7 +4794,12 @@ pub(crate) mod tests {
         let state = ExclusionState::new(Arc::new(nested_sys()));
         state.set_excluded(["com.foo".to_string()]);
         assert!(!state.hides_process(51));
-        assert!(state.target_for(&[], &[(51, "")]).listed.is_empty());
+        assert!(
+            state
+                .target_for(&[], &[(51, "")], Instant::now())
+                .listed
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4289,7 +4866,7 @@ pub(crate) mod tests {
     fn debug_hide_from_lookup_gives_not_listed() {
         let (state, _sys, _rx) = held_with(Duration::from_secs(60));
         state.debug_hide_from_lookup();
-        let t = state.target_for(&[], &[(10, "")]);
+        let t = state.target_for(&[], &[(10, "")], Instant::now());
         assert!(t.listed.is_empty() && t.set.is_empty());
         let a = stream_on(&state, 1, 3);
         state.check_frame(a, 1, host_now());
