@@ -485,13 +485,20 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self
     }
 
-    /// Start held when the poison-exit budget is spent (ADR-034). A paused
-    /// boot counts as the pause that clears the hold.
+    /// Start held when the poison-exit budget is spent (ADR-034). A boot that
+    /// is paused, locked or Screen-Recording-denied counts as the pause, lock
+    /// or denial that clears the hold, so it deletes the record and holds
+    /// nothing. Call it after `with_poison_record`, `with_lock_reader` and
+    /// `with_screen_recording_gate`.
     pub fn with_poison_hold(mut self, spent: bool) -> Self {
         if !spent {
             return self;
         }
-        if self.user_paused {
+        debug_assert!(
+            self.poison_record.is_some(),
+            "with_poison_record runs before with_poison_hold"
+        );
+        if self.user_paused || self.screen_locked || self.sr_denied {
             self.clear_poison_record();
             return self;
         }
@@ -4157,6 +4164,10 @@ mod tests {
         .with_poison_record(record.clone())
         .with_poison_hold(true);
 
+        assert!(
+            !supervisor.should_run(),
+            "the hold blocks a start before any reconcile"
+        );
         assert_eq!(
             supervisor.reconcile(&audio).await,
             ReconcileOutcome::NoChange
@@ -4260,6 +4271,59 @@ mod tests {
         assert!(
             record.exists(),
             "a sleep, lock or pause with no poison hold keeps the count"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_locked_boot_clears_a_spent_budget() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let record = poison_record_in(&dir);
+        let (_lock, reader) = lock_cell(LockReading::Locked);
+        let supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_lock_reader(reader)
+        .with_poison_record(record.clone())
+        .with_poison_hold(true);
+
+        assert!(supervisor.gates().screen_locked);
+        assert!(!supervisor.gates().hold);
+        assert!(
+            !record.exists(),
+            "a locked boot is the lock that clears the hold"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_denied_boot_clears_a_spent_budget() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let record = poison_record_in(&dir);
+        let supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_screen_recording_gate(true)
+        .with_poison_record(record.clone())
+        .with_poison_hold(true);
+
+        assert!(supervisor.gates().sr_denied);
+        assert!(!supervisor.gates().hold);
+        assert!(
+            !record.exists(),
+            "a denied boot is the denial that clears the hold"
         );
     }
 
