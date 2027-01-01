@@ -1,9 +1,10 @@
-//! Records poison exits across relaunches, keyed by build and boot session
-//! (ADR-034).
+//! Records poison exits across relaunches, keyed by build and boot session.
+//! After `POISON_EXIT_BUDGET` of them in the window, a Mac that keeps
+//! poisoning capture comes up held (ADR-034).
 
 #![allow(
     clippy::disallowed_macros,
-    reason = "at most one line per failure kind per process: one read failure and one failure to record"
+    reason = "at most one line per failure kind per process: one read failure, one failure to record, one failed clear"
 )]
 
 use std::io::Write as _;
@@ -210,6 +211,46 @@ fn write(path: &Path, rec: &Record) -> std::io::Result<()> {
     file.write_all(&bytes)?;
     file.sync_all()?;
     std::fs::rename(&tmp, path)
+}
+
+/// This many entries in the window, for one build and boot session, hold capture.
+pub(crate) const POISON_EXIT_BUDGET: usize = 3;
+
+fn spent(rec: &Record, build: &BuildKey, boot: &str, now_ms: u64) -> bool {
+    same_key(rec, build, boot)
+        && rec.exits.iter().filter(|e| in_window(e, now_ms)).count() >= POISON_EXIT_BUDGET
+}
+
+impl PoisonExitFile {
+    /// True when this build and boot session have `POISON_EXIT_BUDGET` entries
+    /// in the window. A record that can't be read never holds.
+    pub(crate) fn budget_spent(&self) -> bool {
+        let (Some(build), Some(boot), Some(now)) = (&self.build, &self.boot, (self.now_ms)())
+        else {
+            return false;
+        };
+        match read(&self.path) {
+            Ok(Some(rec)) => spent(&rec, build, boot, now),
+            Ok(None) => false,
+            Err(e) => {
+                self.note_read_failure("ignored", &e);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Delete the record. A missing file is fine.
+pub(crate) fn clear(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::error!("poison-exit record not deleted: {e}"),
+    }
 }
 
 /// A sink that records nothing, for tests of the routing alone.
@@ -428,5 +469,153 @@ mod tests {
         assert_eq!(key.build_number, "0");
         assert_eq!(key.pkg_version, env!("CARGO_PKG_VERSION"));
         assert!(key.exe_size > 0);
+    }
+
+    fn rec(build: &str, boot: &str, version: u32, ats: &[u64]) -> Record {
+        Record {
+            version,
+            build: test_key(build),
+            boot_session: boot.into(),
+            exits: ats
+                .iter()
+                .map(|&at| Entry {
+                    at_unix_ms: at,
+                    reason: PoisonReason::StartPoisoned,
+                })
+                .collect(),
+        }
+    }
+
+    fn spent_with(r: &Record, boot: &str) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        write(&path, r).unwrap();
+        fixed_file(path, boot, NOW).budget_spent()
+    }
+
+    #[test]
+    fn spent_at_budget() {
+        assert!(spent_with(
+            &rec("a", "B1", RECORD_VERSION, &[NOW - 2 * MIN, NOW - MIN, NOW]),
+            "B1"
+        ));
+    }
+
+    #[test]
+    fn not_spent_below_budget() {
+        assert!(!spent_with(
+            &rec("a", "B1", RECORD_VERSION, &[NOW - MIN, NOW]),
+            "B1"
+        ));
+    }
+
+    #[test]
+    fn entries_outside_window_ignored() {
+        assert!(!spent_with(
+            &rec("a", "B1", RECORD_VERSION, &[NOW - 11 * MIN, NOW - MIN, NOW]),
+            "B1"
+        ));
+    }
+
+    #[test]
+    fn future_entry_dropped() {
+        assert!(!spent_with(
+            &rec("a", "B1", RECORD_VERSION, &[NOW + 5 * MIN, NOW - MIN, NOW]),
+            "B1"
+        ));
+    }
+
+    #[test]
+    fn build_change_resets() {
+        assert!(!spent_with(
+            &rec("b", "B1", RECORD_VERSION, &[NOW - 2 * MIN, NOW - MIN, NOW]),
+            "B1"
+        ));
+    }
+
+    #[test]
+    fn reboot_resets() {
+        assert!(!spent_with(
+            &rec("a", "B1", RECORD_VERSION, &[NOW - 2 * MIN, NOW - MIN, NOW]),
+            "B2"
+        ));
+    }
+
+    #[test]
+    fn wrong_version_never_holds() {
+        assert!(!spent_with(
+            &rec(
+                "a",
+                "B1",
+                RECORD_VERSION + 1,
+                &[NOW - 2 * MIN, NOW - MIN, NOW]
+            ),
+            "B1"
+        ));
+    }
+
+    #[test]
+    fn corrupt_file_never_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(!fixed_file(path, "B1", NOW).budget_spent());
+    }
+
+    #[test]
+    fn missing_boot_session_never_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        write(
+            &path,
+            &rec("a", "B1", RECORD_VERSION, &[NOW - 2 * MIN, NOW - MIN, NOW]),
+        )
+        .unwrap();
+        let reader = PoisonExitFile::new(path, Some(test_key("a")), None).with_clock(|| Some(NOW));
+        assert!(!reader.budget_spent());
+    }
+
+    #[test]
+    fn start_stop_poison_cycles_spend_the_budget() {
+        // Three processes that each started capture, then exited on a
+        // poisoned stop. Nothing between them deletes the record.
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        for minute in 0..3 {
+            let process = fixed_file(path.clone(), "B1", NOW + minute * MIN);
+            assert!(!process.budget_spent(), "process {minute} boots unheld");
+            process.record(PoisonReason::StopPoisoned);
+        }
+        assert!(fixed_file(path, "B1", NOW + 3 * MIN).budget_spent());
+    }
+
+    #[test]
+    fn clear_removes_the_file_and_ignores_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        fixed_file(path.clone(), "B1", NOW).record(PoisonReason::StartPoisoned);
+        clear(&path);
+        assert!(!path.exists());
+        clear(&path);
+    }
+
+    #[test]
+    fn bad_record_logs_its_read_failure_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        std::fs::write(&path, b"{not json").unwrap();
+        let log = crate::test_log::start();
+
+        let file = fixed_file(path, "B1", NOW);
+        assert!(!file.budget_spent());
+        file.record(PoisonReason::StopPoisoned);
+
+        let lines = log.take();
+        let reads = lines
+            .iter()
+            .filter(|l| l.text.starts_with("poison-exit record "))
+            .count();
+        assert_eq!(reads, 1, "{lines:?}");
+        crate::test_log::assert_no_path(&lines);
     }
 }

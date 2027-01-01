@@ -1259,6 +1259,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     .with_span_updates(span_tx)
     .with_lock_reader(Box::new(session_lock::read))
     .with_exclusion(Arc::clone(&exclusion_state), hold_rx)
+    .with_poison_record(poison_sink.path().to_path_buf())
+    .with_poison_hold(poison_sink.budget_spent())
     .with_phase_mirror(Arc::clone(&capture_phase_mirror));
     // Before the first start, so its filters leave out the listed apps.
     let mut excluded_loaded = load_excluded_apps(storage.base_dir(), &supervisor.exclusion());
