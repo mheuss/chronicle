@@ -28,9 +28,12 @@ writes.
 1. **Allocate path.** The caller asks for a file path via
    `allocate_screenshot_path()` or `allocate_audio_path()`. The crate builds a
    date-bucketed path (`screenshots/2026/03/21/1774094400000_display1.heif`) and
-   creates the parent directories.
+   creates the parent directories. It also creates the file. The file is empty
+   and owner-only. `allocate_path` refuses a path where anything exists. So no
+   two callers get one path while its file exists. A stored file is never handed
+   out to be written again.
 2. **Caller writes the file.** The capture or audio crate writes the actual
-   image or audio data to the path it received.
+   image or audio data over the empty file. A write that fails deletes it.
 3. **Insert metadata.** The caller calls `insert_screenshot()` or
    `insert_audio_segment()` with a metadata struct. This runs an INSERT into the
    main table.
@@ -43,8 +46,13 @@ writes.
 Screenshots are often inserted before OCR finishes. Audio segments are inserted
 before transcription completes. The crate handles this with update methods:
 
-1. `complete_ocr(id, image_path, text)` stores the text and the completion time
-   on the `screenshots` table.
+1. `complete_ocr(id, ocr_path, text)` stores the text and the completion time
+   on the `screenshots` table. `ocr_path` is the file OCR read. That is
+   `COALESCE(ocr_still_path, image_path)`. `pending_ocr` returns it too. The
+   same write clears `ocr_still_path` and returns the still it cleared.
+   `give_up_ocr` and the last failed attempt in `record_failed_ocr` clear it
+   the same way. The daemon then calls `Storage::delete_ocr_still`. It deletes
+   the still, unless a row still names it.
 2. The `screenshots_au` trigger fires, deletes the old FTS entry, and inserts
    the new one.
 3. The same pattern applies for
@@ -66,6 +74,10 @@ updates correctly once the real text arrives.
 | Given up | NULL | NULL | 3 or more |
 | Completed, no text found | Set | NULL | Any |
 | Completed, with text | Set, or NULL on a row from before migration 005 | Set | Any |
+| Skipped on purpose (`ocr_skipped` = 1) | Set at insert | NULL | 0 |
+
+A skipped row is a video picture that gets no OCR. Its app and window title
+stay in `screenshots_fts`. A search on them finds it.
 
 `pending_ocr` returns the pending rows. The daemon's OCR backfill runs them.
 Only a failed attempt adds to `ocr_attempts`. A job that was dropped or cancelled
@@ -87,10 +99,12 @@ If the folder was moved, first move the old images back into the current
 pending again. Run this on `chronicle.db`:
 
     UPDATE screenshots SET ocr_attempts = 0
-    WHERE ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts >= 3;
+    WHERE ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts >= 3
+      AND media_offset_ms IS NULL;
 
 The query can't tell a missing file from three failures. The next pass gives up
-the rows whose files are still missing.
+the rows whose files are still missing. It leaves video rows alone. A given-up
+video row has lost its temporary still. So OCR would read the video file.
 
 ## Module structure
 
@@ -112,6 +126,7 @@ chronicle-daemon/crates/storage/src/
 ├── line_repeats.rs    Pure rules for which screen lines are repeats
 ├── media.rs           Path allocation, canonicalization, recursive walk, delete
 ├── retention.rs       Batch cleanup, orphan file sweep
+├── trusted_clock.rs   Pure rules for the present that deletes by age may trust (ADR-032)
 ├── playback_cache.rs  Decoded WAV cache for playback: segments and mixed ranges, a 64 MB cap, wipe, reconcile
 ├── playback_timeline.rs  Pure playback rules: runs, range plans, silence, mixing, fingerprints (ADR-026)
 ├── assistants.rs      Rows of the assistant and read-log tables (migration 007)
@@ -122,7 +137,8 @@ chronicle-daemon/crates/storage/src/
     ├── 004_transcribe_attempts.sql
     ├── 005_ocr_completion.sql
     ├── 006_capture_spans.sql
-    └── 007_assistants.sql
+    ├── 007_assistants.sql
+    └── 008_live_video.sql
 ```
 
 `lib.rs` is the public API surface. Every method that reads or writes the database is
@@ -133,10 +149,12 @@ the caller.
 The inner modules (`screenshots`, `audio`, `search`, `retention`, `files`,
 `schema`, `playback_cache`, `capture_spans`, `screen_rows`, `assist_reader`,
 `read_text`) are all `pub(crate)`. Callers interact through the `Storage` struct.
-Beside `error`, `media`, and `models`, four more modules are public.
+Beside `error`, `media`, and `models`, five more modules are public.
 `playback_timeline`, `screen_timeline` and `line_repeats` hold pure rules and no
 I/O. The daemon reads the types of the first two when it converts a result to a
 wire reply. `assistants` holds the assistant tables' types and queries.
+`trusted_clock` holds the pure rules for the present that deletes by age may
+trust.
 
 Connection pooling uses `r2d2`. A `ConnectionCustomizer` runs
 `setup_connection()` on every new pool connection to set PRAGMAs: `journal_mode=WAL`,
@@ -421,19 +439,22 @@ rather than restarting it.
    logs the offending value at `warn`. The next scheduled run retries. Grep the
    log for `retention_days is not a usable value`. There is no error-level
    line.
-3. For screenshots: take the write lock and select up to 500 rows older than the
-   cutoff, oldest first. Delete each file from disk, then DELETE the rows and
-   commit. Repeat until no expired rows remain, or until the daemon begins
-   shutting down. A run cut short reports `CleanupOutcome::StopObserved` and
-   leaves `last_cleanup_ms` alone. That makes the next boot clean early instead
-   of waiting out a full period.
-   Once it has the lock, each batch works out the cutoff again from the current
-   setting and the trusted time. It uses the earliest cutoff the run has seen. A longer
+3. For screenshots: take the write lock and pick up to 500 rows older than the
+   cutoff, oldest first. A file with any row at or after the cutoff is skipped.
+   So a video goes only once its newest row has expired. The batch rounds up to
+   whole files. For each file, delete it and the temporary stills of its rows
+   from disk. Then DELETE all the rows that name it and its `video_files` entry,
+   and commit. A still row is its own file. So for stills this is one file per
+   row, as before. Repeat until no file is left whose rows have all expired, or
+   until the daemon begins shutting down. A run cut short reports
+   `CleanupOutcome::StopObserved` and leaves `last_cleanup_ms` alone. That makes
+   the next boot clean early instead of waiting out a full period. Once it has
+   the lock, each batch works out the cutoff again from the current setting and
+   the trusted time. It uses the earliest cutoff the run has seen. A longer
    period therefore applies from the next batch. "Keep forever" or an invalid
    value ends the run. Such a run still counts as completed and writes
-   `last_cleanup_ms`. For an invalid value it also logs
-   `retention_days became unusable during a cleanup run`. A shorter period
-   waits for the next run.
+   `last_cleanup_ms`. For an invalid value it also logs `retention_days became
+   unusable during a cleanup run`. A shorter period waits for the next run.
    Before every batch except its first, the run sleeps for 170 ms and holds no
    lock. That includes the first audio batch and the first span batch. See
    "Changing the period" below for why.
@@ -449,16 +470,21 @@ rather than restarting it.
    logged and retried by the next run.
 
 Batching at 500 rows keeps SQLite transactions short, and the DELETE triggers
-clean up FTS entries automatically. It also bounds how much work a shutdown leaves
-in flight. After `cancel.cancel()`, a run can still take one batch and one pause.
-It can also take one connection checkout, one `busy_timeout` and the reconcile. Those
+clean up FTS entries automatically. It also bounds how much work a shutdown
+leaves in flight. A screenshot batch picks 500 rows and rounds up to whole
+files. So a batch over long videos deletes more. Rows are picked oldest first.
+So only the files that straddle the 500th row add rows. That is at most one file
+per display. A batch is bounded by about 500 plus displays × rows per file.
+Capture's file rotation sets rows per file. Storage does not cap it.
+`measure_one_video_batch` times the case of two displays with 600 rows each.
+After `cancel.cancel()`, a run can still take one batch and one pause. It can
+also take one connection checkout, one `busy_timeout` and the reconcile. Those
 terms are small in the ordinary case, but a run blocked in `pool.get()` waits
 r2d2's 30 second default. The reconcile waits for the playback cache lock. A
 prepare holds that lock through its decode. A range prepare also holds it
 through its resume scan, which can take over a second. The reconcile then walks
-the cache folder.
-`CLEANUP_GRACE` in the daemon is derived from a measured batch of 500 rows.
-Changing the batch size means re-measuring it.
+the cache folder. `CLEANUP_GRACE` in the daemon is derived from a measured batch
+of 500 rows. Changing the batch size means re-measuring it.
 
 **Files are deleted before rows.** The two
 ways a batch can fail leave different wreckage, and it is worth being precise
@@ -472,6 +498,10 @@ about which:
   sweep — the orphan sweep only walks the filesystem looking for untracked
   files, never rows looking for missing ones — but these rows are not
   permanent. See "Stranded rows repair themselves" below.
+
+A video keeps the same order. Its file and stills go first, then all its rows
+in the same transaction. A crash in between leaves rows that name a missing
+file until the next run. It never leaves an orphan file.
 
 A batch that can't get the lock fails before it deletes a file.
 
@@ -595,12 +625,14 @@ not limits. Purging the 20,000 screenshots took 19 to 20 seconds, up from 12.
 
 ### Stranded rows repair themselves
 
-`cleanup_media` selects `WHERE {timestamp_col} < cutoff`, and a row stranded by
-a crash is expired by definition — that is how it was selected in the first
-place. The next scheduled run re-selects it, `delete_file` returns `Ok(0)` for
-the already-missing file without erroring, and the `DELETE` commits. So the
-crash window costs at most one cleanup period of stale rows, not permanent
-ones.
+Audio cleanup (`cleanup_media`) selects `WHERE {timestamp_col} < cutoff`.
+Screenshot cleanup (`cleanup_screenshots`) picks a file again once all its rows
+are older than the cutoff. A row stranded by a crash is expired by definition.
+So are the other rows of its file. That is how they were picked in the first
+place. The next scheduled run picks them again. `delete_file` returns `Ok(0)`
+for the already-missing file without erroring. Then the `DELETE` commits.
+So the crash window costs at most one cleanup period of stale rows, not
+permanent ones.
 
 The exceptions are settings where cleanup never re-selects the row:
 
@@ -646,14 +678,16 @@ a reason to look, not a conclusion on its own.
 ### Startup orphan sweep (`sweep_orphans`)
 
 The sweep deletes media files that no database row names. A crash leaves them
-behind, and so does a cleanup that can't delete a file. It runs once per start,
-in the background, while capture runs.
+behind. So does a cleanup that can't delete a file. So does a temporary still
+that OCR is done with but couldn't delete. It runs once per start, in the
+background, while capture runs.
 
 `sweep_orphans` lists the files under `screenshots/` and `audio/`, then reads
-every path in each media table with one query. Covering indexes on the two path
-columns (migration 002) keep the queries off the tables themselves. All of that
-comes before the first delete. The sweep fails with an error in the log, and
-deletes nothing, in these cases:
+every path a row names, one query per source. The sources are `image_path`,
+every non-NULL `ocr_still_path`, every `video_files` path and `audio_path`.
+Indexes on those columns (migrations 002 and 008) keep the queries off the
+tables themselves. All of that comes before the first delete. The sweep fails
+with an error in the log, and deletes nothing, in these cases:
 
 - A folder can't be listed, or a file with no row can't be read.
 - There is a symlink in a media folder. A row may name a file through it.
@@ -662,7 +696,7 @@ deletes nothing, in these cases:
 
 A file is deleted only if all of these hold:
 
-- **No row in either table has its file name.** Names are compared and not paths,
+- **No known path has its file name.** Names are compared and not paths,
   so a row whose path is written another way still protects its file. ASCII case
   is ignored. A name that isn't plain ASCII is kept, because the daemon never
   writes one. So is `.DS_Store`.
@@ -670,8 +704,8 @@ A file is deleted only if all of these hold:
   it opens is kept, by device and inode. This covers a row that goes through a
   link outside the media folders.
 - **This process has not captured into its folder.** `MediaManager::allocate_path`
-  records the day folder before it returns a path, and every media file is
-  written to such a path. `delete_orphan` holds the same lock while it checks
+  records the day folder before it creates the file at a new path. Every
+  media file is written to such a path. `delete_orphan` holds the same lock while it checks
   the folder and deletes the file. So capture can't start writing there in
   between. The check is on the folder and not the name, because ImageIO writes a
   hidden file with another name first.
@@ -691,14 +725,15 @@ can stay until a start on a later day.
 
 **A sweep that finds more than 20 such files deletes none.** It logs an error
 with the count and one path instead, at every start. A crash leaves a few files.
-More than that is a power cut that lost rows, a cleanup that couldn't delete its
-files, or rows that are wrong, such as after a restored database. The sweep can't
-tell which, so someone has to look and remove the files by hand. The limit is a
-fixed number. A share of the store would let new captures dilute the count, and
-the old files would go at a later start.
-The count uses every file that passes the other rules, before the trusted-time
-check. So a hold can only keep files. It can't turn a refused sweep into one
-that deletes.
+More than that has another cause. It may be a power cut that lost rows, or a
+cleanup that couldn't delete its files. It may be temporary stills that OCR
+couldn't delete. Or the rows may be wrong, such as after a restored database.
+The sweep can't tell which, so someone has to look
+and remove the files by hand. The limit is a fixed number. A share of the store
+would let new captures dilute the count, and the old files would go at a later
+start. The count uses every file that passes the other rules, before the
+trusted-time check. So a hold can only keep files. It can't turn a refused sweep
+into one that deletes.
 
 A cleanup can run at the same time. It only removes files and rows, and no row is
 ever added for an old file. So an old file with no row never gets one.
@@ -721,14 +756,21 @@ or to a value that isn't valid, it deletes nothing.
 media folders. Measuring that total means reading the size of every stored file,
 so a walk is rare.
 
-- **Each insert adds the size of its file.** A file that can't be read adds
-  nothing, and the insert still succeeds.
-- **Deletes are not subtracted.** The total is stale when the daemon starts, and
-  every cleanup run marks it stale again. So does an orphan sweep that deleted
-  something. The next
+- **A still row adds the size of its file when it is inserted.** A temporary
+  still made for OCR adds its own size with its row. A row that names a video
+  adds nothing. That is because many rows name one video. A video's growth is counted
+  through `Storage::add_media_bytes`. Nothing calls it yet. A file that can't be
+  read adds nothing, and the insert still succeeds.
+- **Some deletes are subtracted.** A temporary still that OCR is done with is
+  subtracted when it is deleted. A cleanup run that succeeds subtracts the
+  bytes it freed. A walk may have counted a deleted file, or left it out. So the
+  subtraction marks the total stale after any walk that overlapped the delete.
+  That is one under way just before the delete, or one that began after it. The
+  total is still stale when the daemon starts. Every cleanup run also marks it
+  stale again. So does an orphan sweep that deleted something. The next
   `Storage::refresh_media_total()` walks the folders and replaces it. Cleanup
   runs every six hours, even with retention off. The daemon calls the refresh
-  every 30 seconds, and it does nothing when the total isn't stale.
+  every 30 seconds. The refresh does nothing when the total isn't stale.
 - **A file stored during a walk is added to the result.** The walk may have
   passed its folder already. If it hadn't, the file counts twice until the next
   walk.

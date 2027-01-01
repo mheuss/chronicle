@@ -51,9 +51,9 @@ pub use capture_spans::SpanWrite;
 pub use error::{Result, StorageError};
 pub use models::{
     APP_GROUP_ID, AudioSegment, AudioSegmentMetadata, CleanupOutcome, CleanupStats, DataRootError,
-    PendingAudio, PendingOcr, PendingTranscription, RetentionChange, Screenshot,
-    ScreenshotMetadata, SearchFilter, SearchResult, SearchSource, StorageConfig, StorageStatus,
-    data_root,
+    FailedOcr, OcrWrite, PendingAudio, PendingOcr, PendingTranscription, RetentionChange,
+    Screenshot, ScreenshotMetadata, SearchFilter, SearchResult, SearchSource, StorageConfig,
+    StorageStatus, data_root,
 };
 pub use playback_cache::{PreparedPlayback, PreparedRange, RangeFile};
 /// Largest accepted `retention_days`. Exposed so a caller can validate or
@@ -232,7 +232,8 @@ impl Storage {
 
     // --- Screenshot operations ---
 
-    /// Reserve a unique file path for a new screenshot image.
+    /// Reserve a unique file path for a new screenshot image. The file exists,
+    /// empty, until the caller writes over it.
     pub async fn allocate_screenshot_path(
         &self,
         timestamp: i64,
@@ -246,16 +247,29 @@ impl Storage {
         .await?
     }
 
-    /// Insert a screenshot record and return the assigned row ID.
+    /// Insert a screenshot record and return the assigned row ID. A still row
+    /// adds its file to the disk use, and a temporary still adds its own. A
+    /// video counts through [`Storage::add_media_bytes`] instead.
     pub async fn insert_screenshot(&self, meta: ScreenshotMetadata) -> Result<i64> {
         let pool = self.pool.clone();
         let media_total = Arc::clone(&self.media_total);
         tokio::task::spawn_blocking(move || {
             let id = screenshots::insert(&*pool.get()?, &meta)?;
-            media_total.add_file(Path::new(&meta.image_path));
+            if meta.media_offset_ms.is_none() {
+                media_total.add_file(Path::new(&meta.image_path));
+            }
+            if let Some(still) = &meta.ocr_still_path {
+                media_total.add_file(Path::new(still));
+            }
             Ok(id)
         })
         .await?
+    }
+
+    /// Add `len` bytes that a video grew by to the disk use. Many rows name one
+    /// video, so its rows add nothing. It has no production caller yet.
+    pub fn add_media_bytes(&self, len: u64) {
+        self.media_total.add(len);
     }
 
     /// Return screenshots within a time range, optionally filtered by display.
@@ -273,40 +287,40 @@ impl Storage {
         .await?
     }
 
-    /// Record that OCR finished for the row at `id` holding `image_path`.
-    /// Blank text means OCR found none. Returns false when nothing changed: the
-    /// row is gone, holds another image, or already has a result that stays.
-    pub async fn complete_ocr(&self, id: i64, image_path: &Path, text: String) -> Result<bool> {
+    /// Record that OCR finished for the row at `id` that reads `ocr_path`.
+    /// Blank text means OCR found none. [`OcrWrite::Unchanged`] when the row is
+    /// gone, reads another file, or already has a result that stays.
+    pub async fn complete_ocr(&self, id: i64, ocr_path: &Path, text: String) -> Result<OcrWrite> {
         let pool = self.pool.clone();
-        let image_path = image_path.to_path_buf();
+        let ocr_path = ocr_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            screenshots::complete_ocr(&conn, id, &image_path, &text)
+            screenshots::complete_ocr(&conn, id, &ocr_path, &text)
         })
         .await?
     }
 
-    /// Count one failed OCR attempt against the row at `id` holding
-    /// `image_path`. Returns false when nothing changed: the row is gone, holds
-    /// another image, or already has a result.
-    pub async fn record_failed_ocr(&self, id: i64, image_path: &Path) -> Result<bool> {
+    /// Count one failed OCR attempt against the row at `id` that reads
+    /// `ocr_path`. The last attempt gives the row up and clears its still.
+    pub async fn record_failed_ocr(&self, id: i64, ocr_path: &Path) -> Result<FailedOcr> {
         let pool = self.pool.clone();
-        let image_path = image_path.to_path_buf();
+        let ocr_path = ocr_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            screenshots::record_failed_ocr(&conn, id, &image_path)
+            screenshots::record_failed_ocr(&conn, id, &ocr_path)
         })
         .await?
     }
 
-    /// Stop trying OCR on the row at `id` holding `image_path`. Returns false
-    /// in the same cases as [`Storage::record_failed_ocr`].
-    pub async fn give_up_ocr(&self, id: i64, image_path: &Path) -> Result<bool> {
+    /// Stop trying OCR on the row at `id` that reads `ocr_path`, and clear its
+    /// still. [`OcrWrite::Unchanged`] when the row is gone, reads another file,
+    /// or already has a result.
+    pub async fn give_up_ocr(&self, id: i64, ocr_path: &Path) -> Result<OcrWrite> {
         let pool = self.pool.clone();
-        let image_path = image_path.to_path_buf();
+        let ocr_path = ocr_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            screenshots::give_up_ocr(&conn, id, &image_path)
+            screenshots::give_up_ocr(&conn, id, &ocr_path)
         })
         .await?
     }
@@ -329,13 +343,31 @@ impl Storage {
     }
 
     /// Whether `pending_ocr` would still return the row at `id` for `attempts`,
-    /// with the same `image_path`.
-    pub async fn needs_ocr(&self, id: i64, image_path: &Path, attempts: u32) -> Result<bool> {
+    /// with the same `ocr_path`.
+    pub async fn needs_ocr(&self, id: i64, ocr_path: &Path, attempts: u32) -> Result<bool> {
         let pool = self.pool.clone();
-        let image_path = image_path.to_path_buf();
+        let ocr_path = ocr_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let conn = pool.get()?;
-            screenshots::needs_ocr(&conn, id, &image_path, attempts)
+            screenshots::needs_ocr(&conn, id, &ocr_path, attempts)
+        })
+        .await?
+    }
+
+    /// Delete the temporary still at `path` and subtract its size from the disk
+    /// use. Keeps the file if any row names it as an image or a temporary still.
+    /// Call it after the OCR write that cleared it has committed. Returns the
+    /// bytes freed: 0 when a row names the file or it is gone.
+    pub async fn delete_ocr_still(&self, path: &Path) -> Result<u64> {
+        let pool = self.pool.clone();
+        let media_mgr = self.media_mgr.clone();
+        let media_total = Arc::clone(&self.media_total);
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            if screenshots::names_file(&*pool.get()?, &path)? {
+                return Ok(0);
+            }
+            media_total.delete_counted(&media_mgr, &path)
         })
         .await?
     }
@@ -418,7 +450,8 @@ impl Storage {
 
     // --- Audio operations ---
 
-    /// Reserve a unique file path for a new audio segment.
+    /// Reserve a unique file path for a new audio segment. The file exists,
+    /// empty, until the caller writes over it.
     pub async fn allocate_audio_path(&self, timestamp: i64, source: &str) -> Result<PathBuf> {
         let media_mgr = self.media_mgr.clone();
         let source = source.to_string();
@@ -906,6 +939,8 @@ impl Storage {
         let startup = self.startup_clock.get().cloned();
         // On every outcome, because a run that failed may have deleted files.
         let stale = StaleOnDrop(Arc::clone(&self.media_total));
+        let media_total = Arc::clone(&self.media_total);
+        let walks = media_total.walk_mark();
         tokio::task::spawn_blocking(move || {
             let _stale = stale;
             // The block drops `conn` before the reconcile, which takes the
@@ -990,6 +1025,9 @@ impl Storage {
             };
             if let Err(e) = cache.reconcile(&pool, cutoff) {
                 log::warn!("playback cache reconcile failed: {}", e.for_log());
+            }
+            if let Ok(stats) = &result {
+                media_total.remove(stats.bytes_freed, walks);
             }
             result
         })
@@ -1368,6 +1406,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap();
@@ -1736,8 +1777,8 @@ mod tests {
     ///
     /// A `*_deleted == 0` assertion against an empty table also holds for an
     /// implementation that deletes everything, so the rows are what give the
-    /// zero counts meaning. Both tables are seeded because `cleanup_media` runs
-    /// separately over the screenshot and audio tables — a screenshot-only
+    /// zero counts meaning. Both tables are seeded because `cleanup_screenshots`
+    /// and `cleanup_media` run separately over the two tables — a screenshot-only
     /// fixture cannot catch an audio-only regression.
     async fn seed_one_expired_row_per_table(
         storage: &Storage,
@@ -1758,6 +1799,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap();
@@ -2119,6 +2163,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap();
@@ -2174,6 +2221,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap();
@@ -2515,6 +2565,9 @@ mod tests {
             ocr_text: None,
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         };
         storage.insert_screenshot(screenshot_meta).await.unwrap();
 
@@ -2604,6 +2657,9 @@ mod tests {
                     ocr_text: None,
                     phash: None,
                     resolution: None,
+                    media_offset_ms: None,
+                    ocr_still_path: None,
+                    ocr_skipped: false,
                 })
                 .await
                 .unwrap();
@@ -2792,6 +2848,9 @@ mod tests {
                 ocr_text: None,
                 phash: None,
                 resolution: None,
+                media_offset_ms: None,
+                ocr_still_path: None,
+                ocr_skipped: false,
             })
             .await
             .unwrap();
@@ -2825,6 +2884,126 @@ mod tests {
 
         insert_picture(&storage, 4_000, Path::new("/no/such/file")).await;
         assert_eq!(media_bytes(&storage).await, 130);
+    }
+
+    /// A video row naming `video`, with `still` as its temporary still.
+    async fn insert_video_row(
+        storage: &Storage,
+        timestamp: i64,
+        video: &Path,
+        still: Option<&Path>,
+    ) -> i64 {
+        storage
+            .insert_screenshot(ScreenshotMetadata {
+                timestamp,
+                display_id: "1".into(),
+                app_name: None,
+                app_bundle_id: None,
+                window_title: None,
+                image_path: video.to_string_lossy().into_owned(),
+                ocr_text: None,
+                phash: None,
+                resolution: None,
+                media_offset_ms: Some(timestamp),
+                ocr_still_path: still.map(|s| s.to_string_lossy().into_owned()),
+                ocr_skipped: still.is_none(),
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Design section 1.8: a growing video counts once.
+    #[tokio::test]
+    async fn a_growing_video_counts_its_growth_once() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        assert_eq!(media_bytes(&storage).await, 0);
+        let video = storage
+            .media_manager()
+            .allocate_path("screenshots", 1_000, "1", "mov")
+            .unwrap();
+        std::fs::write(&video, [0u8; 100]).unwrap();
+        storage.add_media_bytes(100);
+        for at in [0, 500, 1_000] {
+            insert_video_row(&storage, at, &video, None).await;
+        }
+        assert_eq!(media_bytes(&storage).await, 100);
+
+        std::fs::write(&video, [0u8; 250]).unwrap();
+        storage.add_media_bytes(150);
+        insert_video_row(&storage, 1_500, &video, None).await;
+        assert_eq!(media_bytes(&storage).await, 250);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_still_counts_when_its_row_is_inserted() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        assert_eq!(media_bytes(&storage).await, 0);
+        let video = storage
+            .media_manager()
+            .allocate_path("screenshots", 1_000, "1", "mov")
+            .unwrap();
+        std::fs::write(&video, [0u8; 100]).unwrap();
+        let still = write_picture(&storage, 1_000, 40).await;
+        insert_video_row(&storage, 1_000, &video, Some(&still)).await;
+        assert_eq!(
+            media_bytes(&storage).await,
+            40,
+            "the video counts by its growth"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_takes_what_it_freed_off_the_total_at_once() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        for (timestamp, len) in [(1_000, 100), (now, 7)] {
+            let path = write_picture(&storage, timestamp, len).await;
+            insert_picture(&storage, timestamp, &path).await;
+        }
+        assert_eq!(media_bytes(&storage).await, 107);
+        storage
+            .run_cleanup(crate::test_support::trusted_reading(&storage).await)
+            .await
+            .unwrap();
+        assert_eq!(media_bytes(&storage).await, 7, "before any walk");
+    }
+
+    #[tokio::test]
+    async fn a_still_goes_only_once_no_row_names_it() {
+        let dir = tempdir().unwrap();
+        let storage = open_in(&dir).await;
+        assert_eq!(media_bytes(&storage).await, 0);
+        let video = storage
+            .media_manager()
+            .allocate_path("screenshots", 1_000, "1", "mov")
+            .unwrap();
+        std::fs::write(&video, [0u8; 100]).unwrap();
+        let still = write_picture(&storage, 1_000, 40).await;
+        let row = insert_video_row(&storage, 1_000, &video, Some(&still)).await;
+        let picture = write_picture(&storage, 2_000, 60).await;
+        insert_picture(&storage, 2_000, &picture).await;
+        assert_eq!(media_bytes(&storage).await, 100);
+
+        assert_eq!(storage.delete_ocr_still(&still).await.unwrap(), 0);
+        assert_eq!(storage.delete_ocr_still(&picture).await.unwrap(), 0);
+        assert!(still.exists() && picture.exists());
+
+        let write = storage
+            .complete_ocr(row, &still, "kettle".into())
+            .await
+            .unwrap();
+        let cleared = write.into_cleared_still().unwrap();
+        assert_eq!(storage.delete_ocr_still(&cleared).await.unwrap(), 40);
+        assert!(!still.exists());
+        assert!(video.exists());
+        assert_eq!(
+            media_bytes(&storage).await,
+            60,
+            "after OCR deleted the still"
+        );
     }
 
     #[tokio::test]

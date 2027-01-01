@@ -19,9 +19,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "signal"] }
 tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [features]
 test-support = []
+
+# The example's unit tests pin how it judges N4, so `cargo test` runs them.
+[[example]]
+name = "measure_live_video_rows"
+test = true

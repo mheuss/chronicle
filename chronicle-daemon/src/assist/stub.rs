@@ -393,6 +393,9 @@ pub async fn insert_shot(storage: &Storage, at_ms: i64, text: Option<&str>) -> i
             ocr_text: text.map(str::to_owned),
             phash: None,
             resolution: None,
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         })
         .await
         .unwrap()

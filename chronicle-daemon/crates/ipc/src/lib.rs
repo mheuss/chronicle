@@ -673,8 +673,8 @@ pub struct StorageStats {
     pub media_served: u64,
     /// Of those, how many had no file on disk.
     ///
-    /// A non-zero value is not by itself an alarm. `cleanup_media` deletes
-    /// files before rows within each batch, so a search served during a
+    /// A non-zero value is not by itself an alarm. Cleanup deletes files
+    /// before rows within each batch, so a search served during a
     /// cleanup legitimately sees rows whose files are already gone.
     ///
     /// This counter cannot distinguish that from a real problem: it only ever

@@ -960,6 +960,61 @@ mod tests {
         }
     }
 
+    /// Design section 1.4: a skipped row waits for nothing and holds no text.
+    /// A search on its window title still finds it.
+    #[test]
+    fn a_skipped_row_counts_nowhere_and_is_found_by_its_title() {
+        let s = Store::new();
+        screenshots::insert(
+            &s.db,
+            &crate::models::ScreenshotMetadata {
+                timestamp: T0,
+                display_id: "1".into(),
+                app_name: Some("App".into()),
+                app_bundle_id: None,
+                window_title: Some("kettle".into()),
+                image_path: "/v.mov".into(),
+                ocr_text: None,
+                phash: None,
+                resolution: None,
+                media_offset_ms: Some(0),
+                ocr_still_path: None,
+                ocr_skipped: true,
+            },
+        )
+        .unwrap();
+        for attempts in 0..MAX_OCR_ATTEMPTS {
+            assert!(
+                screenshots::pending_ocr(&s.db, attempts, i64::MAX, 10)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let to = T0 + MINUTE;
+        let found = s
+            .reader
+            .search_at(&find("words", T0, to), &scope(PLENTY), NOW)
+            .unwrap();
+        let text = s
+            .reader
+            .read_text_at(&read(T0, to, T0), &scope(PLENTY), NOW)
+            .unwrap();
+        for r in [&found, &text] {
+            assert_eq!(r.not_ready, NotReady::default());
+        }
+        assert_eq!(text.items, [], "no text read and no waiting picture");
+        // A read that starts after the row, while it still stands on screen,
+        // reaches the waiting flag of read_text.
+        let later = T0 + SECOND;
+        let standing = s
+            .reader
+            .read_text_at(&read(later, to, later), &scope(PLENTY), NOW)
+            .unwrap();
+        assert_eq!(standing.not_ready, NotReady::default());
+        let hits = crate::search::search(&s.db, "kettle", &SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+
     #[test]
     fn the_connection_cannot_write() {
         let s = Store::new();

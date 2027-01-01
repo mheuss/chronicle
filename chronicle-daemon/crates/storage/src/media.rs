@@ -28,11 +28,20 @@ fn date_parts(timestamp_millis: i64) -> (i32, u32, u32) {
 /// unreadable would otherwise cost a full walk on every status refresh.
 const FAILED_WALK_RETRY: Duration = Duration::from_secs(10 * 60);
 
+/// The walks as [`MediaTotal::walk_mark`] saw them before a delete.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WalkMark {
+    begun: u64,
+    walking: bool,
+}
+
 /// The size of the media folders, kept so that reading it needs no walk.
 ///
-/// Each insert adds its file. Deletes are not subtracted. A cleanup, or an orphan
-/// sweep that deleted something, marks the total stale instead, and the next walk
-/// replaces it.
+/// A still or a temporary still adds its file when its row is inserted. A video
+/// is counted by the growth its writer reports. A deleted temporary still and
+/// the files a successful cleanup freed are subtracted. Every cleanup also
+/// marks the total stale. So does an orphan sweep that deleted something. The
+/// next walk replaces a stale total.
 #[derive(Default)]
 pub(crate) struct MediaTotal {
     state: Mutex<TotalState>,
@@ -44,9 +53,14 @@ struct TotalState {
     /// `None` until a walk or a saved total gives a number.
     bytes: Option<u64>,
     stale: bool,
-    /// Bytes inserted since the current walk began. The walk may have passed
+    /// Bytes added since the current walk began. The walk may have passed
     /// their folder already.
     added_during_walk: u64,
+    /// True from a `begin_walk` that returned true until that walk ends.
+    walking: bool,
+    /// How many walks have begun. A deleter notes it, in a [`WalkMark`], before
+    /// it deletes.
+    walks_begun: u64,
     retry_at: Option<Instant>,
     failure_logged: bool,
 }
@@ -57,6 +71,8 @@ impl Default for TotalState {
             bytes: None,
             stale: true,
             added_during_walk: 0,
+            walking: false,
+            walks_begun: 0,
             retry_at: None,
             failure_logged: false,
         }
@@ -84,10 +100,45 @@ impl MediaTotal {
         }
     }
 
-    fn add(&self, len: u64) {
+    pub(crate) fn add(&self, len: u64) {
         let mut state = self.state();
         state.bytes = state.bytes.map(|b| b.saturating_add(len));
         state.added_during_walk = state.added_during_walk.saturating_add(len);
+    }
+
+    /// Note the walks, before deleting any file. Pass the mark to
+    /// [`MediaTotal::remove`].
+    pub(crate) fn walk_mark(&self) -> WalkMark {
+        let state = self.state();
+        WalkMark {
+            begun: state.walks_begun,
+            walking: state.walking,
+        }
+    }
+
+    /// Take a deleted file's bytes off the total. `mark` is what
+    /// [`MediaTotal::walk_mark`] gave before the file was deleted. Any walk that
+    /// overlapped the time from the mark to now may have counted the file or
+    /// left it out. That is a walk under way at the mark, or one that began
+    /// since. Walks never overlap, so a walk under way now is one of the two.
+    /// After any of them the total is marked stale, and the next refresh walks
+    /// again.
+    pub(crate) fn remove(&self, len: u64, mark: WalkMark) {
+        let mut state = self.state();
+        state.bytes = state.bytes.map(|b| b.saturating_sub(len));
+        if mark.walking || state.walks_begun != mark.begun {
+            state.stale = true;
+        }
+    }
+
+    /// Delete one file through `media` and take its bytes off the total. The
+    /// walk mark is taken before the delete, as [`MediaTotal::remove`] needs.
+    /// Returns the bytes freed: 0 when the file is gone.
+    pub(crate) fn delete_counted(&self, media: &MediaManager, path: &Path) -> Result<u64> {
+        let mark = self.walk_mark();
+        let freed = media.delete_file(path)?;
+        self.remove(freed, mark);
+        Ok(freed)
     }
 
     pub(crate) fn mark_stale(&self) {
@@ -110,7 +161,7 @@ impl MediaTotal {
         self.finish_walk(walked, Instant::now())
     }
 
-    /// The mark is cleared here and not in `finish_walk`, so a cleanup that
+    /// The stale flag is cleared here and not in `finish_walk`, so a cleanup that
     /// ends during the walk leaves the total stale.
     fn begin_walk(&self, now: Instant) -> bool {
         let mut state = self.state();
@@ -118,6 +169,8 @@ impl MediaTotal {
             return false;
         }
         state.stale = false;
+        state.walking = true;
+        state.walks_begun = state.walks_begun.wrapping_add(1);
         state.added_during_walk = 0;
         true
     }
@@ -126,6 +179,7 @@ impl MediaTotal {
     /// Leaving it out could drop it.
     fn finish_walk(&self, walked: DirSize, now: Instant) -> Option<u64> {
         let mut state = self.state();
+        state.walking = false;
         let total = walked.bytes.saturating_add(state.added_during_walk);
         if let Some(error) = walked.error {
             // With no total to keep, the part that could be read beats a zero.
@@ -143,6 +197,7 @@ impl MediaTotal {
     /// keep, counting starts at 0. Returns whether it logged the failure.
     pub(crate) fn walk_failed(&self, error: &str) -> bool {
         let mut state = self.state();
+        state.walking = false;
         state.bytes.get_or_insert(0);
         Self::record_failure(&mut state, error, Instant::now())
     }
@@ -447,7 +502,10 @@ impl MediaManager {
 
     /// Allocate a canonical file path under base_dir/subdir/YYYY/MM/DD/.
     /// Creates parent directories with mode 0o700. From here on, the orphan
-    /// sweep deletes nothing in that folder.
+    /// sweep deletes nothing in that folder. Creates the file itself, empty and
+    /// owner-only, and refuses a path where anything exists. So no two calls
+    /// get one path while its file exists, and a stored file is never handed
+    /// out to be written again. The caller writes over the empty file.
     pub fn allocate_path(
         &self,
         subdir: &str,
@@ -476,6 +534,11 @@ impl MediaManager {
         }
         let path = canonical_parent.join(format!("{}_{}.{}", timestamp, id, ext));
         self.write_folders().insert(canonical_parent);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE)
+            .open(&path)?;
         Ok(path)
     }
 }
@@ -555,6 +618,10 @@ mod tests {
             move || tx.send(mgr.allocate_path("audio", 1_000, "mic", "opus").unwrap())
         });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(
+            !dir.path().join("audio/1970/01/01/1000_mic.opus").exists(),
+            "the file is created only once its folder is recorded"
+        );
         drop(deleting);
 
         let path = rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -683,6 +750,37 @@ mod tests {
         assert!(path.starts_with(&canonical_base));
     }
 
+    /// Design section 1.9: a path and an offset always name one picture. The
+    /// file is created with the path, so two calls can never share it while
+    /// the file exists.
+    #[test]
+    fn allocate_path_never_shares_a_path_while_its_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let ts: i64 = 1774094400000;
+        let path = mgr.allocate_path("screenshots", ts, "d", "mov").unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.len(), 0);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        for _ in 0..2 {
+            let refused = mgr
+                .allocate_path("screenshots", ts, "d", "mov")
+                .unwrap_err();
+            assert!(
+                matches!(&refused, crate::error::StorageError::Io(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists),
+                "{refused}"
+            );
+            assert!(!refused.to_string().contains('/'), "{refused}");
+            std::fs::write(&path, b"x").unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+        let other = mgr.allocate_path("screenshots", ts, "e", "mov").unwrap();
+        assert_ne!(other, path);
+    }
+
     #[test]
     fn walk_files_collects_recursively() {
         let dir = tempfile::tempdir().unwrap();
@@ -777,6 +875,87 @@ mod tests {
         assert!(total.begin_walk(now), "a new walk is due");
         total.finish_walk(read(40), now);
         assert!(!total.begin_walk(now), "nothing is stale now");
+    }
+
+    #[test]
+    fn a_walk_that_ends_before_the_subtraction_leads_to_another_walk() {
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        let before_the_delete = total.walk_mark();
+        assert!(total.begin_walk(now));
+        total.finish_walk(read(60), now);
+        total.remove(40, before_the_delete);
+        assert!(
+            total.begin_walk(now),
+            "the walk may already have left the deleted file out"
+        );
+    }
+
+    #[test]
+    fn a_walk_under_way_at_the_mark_leads_to_another_walk() {
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        assert!(total.begin_walk(now));
+        let before_the_delete = total.walk_mark();
+        total.finish_walk(read(60), now);
+        total.remove(40, before_the_delete);
+        assert!(
+            total.begin_walk(now),
+            "the walk may have left the deleted file out"
+        );
+    }
+
+    #[test]
+    fn a_counted_delete_during_a_walk_leads_to_another_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = MediaManager::new(dir.path().to_path_buf()).unwrap();
+        let path = mgr
+            .allocate_path("screenshots", 1_000, "1", "heif")
+            .unwrap();
+        std::fs::write(&path, [0u8; 40]).unwrap();
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        total.start_from(100);
+        assert!(total.begin_walk(now));
+        assert_eq!(total.delete_counted(&mgr, &path).unwrap(), 40);
+        assert!(!path.exists());
+        total.finish_walk(read(100), now);
+        assert!(
+            total.begin_walk(now),
+            "the walk may have counted the deleted file"
+        );
+    }
+
+    #[test]
+    fn a_failed_walk_is_no_longer_under_way() {
+        let total = MediaTotal::default();
+        assert!(total.begin_walk(Instant::now()));
+        total.walk_failed("gone");
+        assert!(!total.state().walking);
+    }
+
+    /// A walk that counted a file must not undo that file's delete for good.
+    #[test]
+    fn a_delete_during_a_walk_leads_to_another_walk() {
+        let total = MediaTotal::default();
+        let now = Instant::now();
+        assert!(total.begin_walk(now));
+        total.finish_walk(read(100), now);
+        total.remove(40, total.walk_mark());
+        assert_eq!(total.bytes(), Some(60));
+        assert!(
+            !total.begin_walk(now),
+            "a delete with no walk under way marks nothing"
+        );
+
+        total.mark_stale();
+        assert!(total.begin_walk(now));
+        total.remove(10, total.walk_mark());
+        total.finish_walk(read(60), now);
+        assert!(
+            total.begin_walk(now),
+            "the walk may have counted the deleted file"
+        );
     }
 
     #[test]

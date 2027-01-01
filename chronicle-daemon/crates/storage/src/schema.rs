@@ -10,6 +10,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/005_ocr_completion.sql"),
     include_str!("migrations/006_capture_spans.sql"),
     include_str!("migrations/007_assistants.sql"),
+    include_str!("migrations/008_live_video.sql"),
 ];
 
 /// Configure connection-level PRAGMAs. Call on every new connection that can
@@ -61,8 +62,8 @@ pub(crate) fn migrate_with(conn: &Connection, migrations: &[&str]) -> Result<()>
             // predicate NULL (asserted by
             // `migration_003_nulls_marker_transcripts_only`). 004 and 005 use
             // `ALTER TABLE ADD COLUMN`, which has no idempotent form. 006 and 007
-            // create their tables without `IF NOT EXISTS`. All four fail on
-            // replay, so only this transaction protects them.
+            // create their tables without `IF NOT EXISTS`, and 008 does both.
+            // All five fail on replay, so only this transaction protects them.
             //
             // Announce before running. 003 is the first migration that mutates
             // existing user data rather than only shaping the schema, and it
@@ -534,7 +535,7 @@ mod tests {
 
         let indexes = index_names(&conn);
         assert!(
-            indexes.contains(&"idx_screenshots_image_path".to_string()),
+            indexes.contains(&"idx_screenshots_path_time".to_string()),
             "missing screenshots path index, got: {indexes:?}"
         );
         assert!(
@@ -563,7 +564,7 @@ mod tests {
             MIGRATIONS.len() as u32,
             "migrate() must advance user_version to the latest migration"
         );
-        assert!(index_names(&conn).contains(&"idx_screenshots_image_path".to_string()));
+        assert!(index_names(&conn).contains(&"idx_screenshots_path_time".to_string()));
     }
 
     /// The same upgrade, but on a real file-backed WAL database — the path that
@@ -603,7 +604,7 @@ mod tests {
 
         let indexes = index_names(&conn);
         assert!(
-            indexes.contains(&"idx_screenshots_image_path".to_string()),
+            indexes.contains(&"idx_screenshots_path_time".to_string()),
             "missing screenshots path index after on-disk upgrade, got: {indexes:?}"
         );
         assert!(
@@ -744,6 +745,142 @@ mod tests {
         );
     }
 
+    #[test]
+    fn live_video_is_the_eighth_migration() {
+        assert!(MIGRATIONS[7].contains("CREATE TABLE video_files"));
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate_with(&conn, &MIGRATIONS[..8]).unwrap();
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 8);
+        let indexes = index_names(&conn);
+        assert!(indexes.contains(&"idx_screenshots_path_time".to_string()));
+        assert!(indexes.contains(&"idx_screenshots_ocr_still".to_string()));
+        assert!(!indexes.contains(&"idx_screenshots_image_path".to_string()));
+        assert!(
+            conn.execute_batch(MIGRATIONS[7]).is_err(),
+            "008 fails on replay, so only migrate's transaction protects it"
+        );
+    }
+
+    #[test]
+    fn migration_008_leaves_old_rows_as_stills() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate_with(&conn, &MIGRATIONS[..7]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO screenshots (id, timestamp, display_id, image_path, ocr_text, ocr_attempts)
+             VALUES (1, 1, 'd', '/a.heif', 'old text', 2)",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        type Row = (Option<i64>, Option<String>, i64, Option<String>, i64);
+        let row: Row = conn
+            .query_row(
+                "SELECT media_offset_ms, ocr_still_path, ocr_skipped, ocr_text, ocr_attempts
+                 FROM screenshots WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None, 0, Some("old text".into()), 2));
+        let files: i64 = conn
+            .query_row("SELECT count(*) FROM video_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(files, 0);
+    }
+
+    /// Design section 1.3: the check binds inserts only.
+    #[test]
+    fn a_video_row_is_refused_at_insert_without_a_still_or_the_skip_mark() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let insert = |still: Option<&str>, skipped: i64| {
+            conn.execute(
+                "INSERT INTO screenshots (timestamp, display_id, image_path, media_offset_ms,
+                     ocr_still_path, ocr_skipped)
+                 VALUES (1, 'd', '/v.mov', 0, ?1, ?2)",
+                rusqlite::params![still, skipped],
+            )
+        };
+        let refused = insert(None, 0).unwrap_err();
+        assert!(refused.to_string().contains("temporary still"), "{refused}");
+        insert(Some("/s.heif"), 0).unwrap();
+        insert(None, 1).unwrap();
+        conn.execute(
+            "UPDATE screenshots SET ocr_still_path = NULL WHERE ocr_still_path IS NOT NULL",
+            [],
+        )
+        .unwrap();
+        let mixed: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM screenshots
+                 WHERE media_offset_ms IS NOT NULL AND ocr_still_path IS NULL AND ocr_skipped = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mixed, 1, "an update may leave that shape");
+    }
+
+    /// Non-functional requirement N12 of CHR-309.
+    #[test]
+    fn a_build_without_008_inserts_still_rows_into_a_version_8_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("chronicle.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            setup_connection(&conn).unwrap();
+            migrate(&conn).unwrap();
+        }
+
+        let conn = Connection::open(&db_path).unwrap();
+        setup_connection(&conn).unwrap();
+        migrate_with(&conn, &MIGRATIONS[..7]).unwrap();
+        // The insert of a build from before migration 008, word for word.
+        conn.execute(
+            "INSERT INTO screenshots (timestamp, display_id, app_name, app_bundle_id, window_title, image_path, ocr_text, phash, resolution)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                1_700_000_000_000i64,
+                "1",
+                None::<String>,
+                None::<String>,
+                None::<String>,
+                "/a.heif",
+                Some("kubernetes deployment"),
+                None::<Vec<u8>>,
+                None::<String>,
+            ],
+        )
+        .unwrap();
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 8, "an older build must not move the version back");
+        let row: (Option<i64>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT media_offset_ms, ocr_still_path, ocr_skipped FROM screenshots",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (None, None, 0),
+            "a still row, so the trigger never fires"
+        );
+        let hits =
+            crate::search::search(&conn, "kubernetes", &crate::SearchFilter::All, 10, 0).unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+
     /// Business requirement 9 of CHR-261.
     #[test]
     fn a_build_without_007_opens_and_searches_a_version_7_database() {
@@ -753,19 +890,10 @@ mod tests {
             let conn = Connection::open(&db_path).unwrap();
             setup_connection(&conn).unwrap();
             migrate_with(&conn, &MIGRATIONS[..7]).unwrap();
-            crate::screenshots::insert(
-                &conn,
-                &crate::models::ScreenshotMetadata {
-                    timestamp: 1_700_000_000_000,
-                    display_id: "1".into(),
-                    app_name: None,
-                    app_bundle_id: None,
-                    window_title: None,
-                    image_path: "/a.heif".into(),
-                    ocr_text: Some("kubernetes deployment".into()),
-                    phash: None,
-                    resolution: None,
-                },
+            conn.execute(
+                "INSERT INTO screenshots (timestamp, display_id, image_path, ocr_text)
+                 VALUES (1700000000000, '1', '/a.heif', 'kubernetes deployment')",
+                [],
             )
             .unwrap();
             conn.execute(
@@ -931,17 +1059,25 @@ mod tests {
 
         // Asserting the index exists in sqlite_master proves nothing about
         // whether the planner uses it, and "the planner uses it" is the entire
-        // point of migration 002. Without this, dropping the index or changing
-        // the sweep's query shape can slow the sweep down with every test still
-        // green. See CHR-54.
+        // point of migrations 002 and 008. Without this, dropping the index or
+        // changing the sweep's query shape can slow the sweep down with every
+        // test still green. See CHR-54.
         for (sql, index) in [
             (
                 "SELECT image_path FROM screenshots",
-                "idx_screenshots_image_path",
+                "idx_screenshots_path_time",
             ),
             (
                 "SELECT audio_path FROM audio_segments",
                 "idx_audio_segments_audio_path",
+            ),
+            (
+                "SELECT ocr_still_path FROM screenshots WHERE ocr_still_path IS NOT NULL",
+                "idx_screenshots_ocr_still",
+            ),
+            (
+                "SELECT path FROM video_files",
+                "sqlite_autoindex_video_files_1",
             ),
         ] {
             let plan: String = conn
@@ -952,6 +1088,141 @@ mod tests {
                 "planner ignored {index} for `{sql}`: {plan}"
             );
         }
+    }
+
+    /// Three still-row reads of the code before migration 008, copied from
+    /// d3ab71e: the pending query, `needs_ocr` and the sweep's image paths.
+    const MAIN_READS: [&str; 3] = [
+        "SELECT id, image_path FROM screenshots
+     WHERE ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts = ?1 AND id < ?2
+     ORDER BY id DESC LIMIT ?3",
+        "SELECT EXISTS(SELECT 1 FROM screenshots
+         WHERE id = ?1 AND image_path = ?2 AND ocr_completed_at IS NULL
+           AND ocr_text IS NULL AND ocr_attempts = ?3)",
+        "SELECT image_path FROM screenshots",
+    ];
+
+    /// Four screenshots reads whose SQL this ticket leaves as it is, copied
+    /// from `Storage::status` and from `count_expired` and `newest_stamp`.
+    const UNCHANGED_READS: [&str; 4] = [
+        "SELECT COUNT(*) FROM screenshots",
+        "SELECT MIN(timestamp) FROM screenshots",
+        "SELECT COUNT(*) FROM screenshots WHERE timestamp < ?1",
+        "SELECT MAX(t) FROM (
+             SELECT MAX(timestamp) AS t FROM screenshots
+             UNION ALL SELECT MAX(start_timestamp) FROM audio_segments
+             UNION ALL SELECT MAX(end_timestamp) FROM capture_spans)",
+    ];
+
+    /// A plan line that scans a table without a covering index. `SCAN CONSTANT ROW`
+    /// is the row of a `SELECT EXISTS(...)`, not a table.
+    fn bare_scan(line: &str) -> bool {
+        line.starts_with("SCAN ") && !line.contains("COVERING INDEX") && line != "SCAN CONSTANT ROW"
+    }
+
+    /// The pending, `needs_ocr`, OCR-write, `names_file`, sweep, status,
+    /// expiry-count and newest-stamp reads use an index on the current schema,
+    /// as on main. None scans a table without a covering index. A lookup by id
+    /// reads the primary key. Writes are out of scope. Run with `--nocapture`
+    /// to print both sets of plans.
+    #[test]
+    fn still_row_reads_use_an_index_as_on_main() {
+        let main = Connection::open_in_memory().unwrap();
+        setup_connection(&main).unwrap();
+        migrate_with(&main, &MIGRATIONS[..7]).unwrap();
+        let main_reads: Vec<String> = MAIN_READS.iter().map(|s| s.to_string()).collect();
+        let unchanged: Vec<String> = UNCHANGED_READS.iter().map(|s| s.to_string()).collect();
+        let mut main_plans = plans(&main, &main_reads);
+        main_plans.extend(plans(&main, &unchanged));
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO screenshots (timestamp, display_id, image_path) VALUES (1, 'd', '/a.heif')",
+            [],
+        )
+        .unwrap();
+        let seen = trace(&mut conn);
+        let path = std::path::Path::new("/a.heif");
+        crate::screenshots::pending_ocr(&conn, 0, i64::MAX, 10).unwrap();
+        crate::screenshots::needs_ocr(&conn, 1, path, 0).unwrap();
+        crate::screenshots::record_failed_ocr(&conn, 1, path).unwrap();
+        crate::screenshots::give_up_ocr(&conn, 1, path).unwrap();
+        crate::screenshots::complete_ocr(&conn, 1, path, "").unwrap();
+        crate::screenshots::names_file(&conn, path).unwrap();
+        for (_, sql) in crate::retention::KNOWN_PATHS {
+            conn.prepare(sql)
+                .unwrap()
+                .query([])
+                .unwrap()
+                .next()
+                .unwrap();
+        }
+        let ran = seen.lock().unwrap().clone();
+        let mut branch_plans = plans(&conn, &ran);
+        branch_plans.extend(plans(&conn, &unchanged));
+
+        println!("main plans: {main_plans:#?}");
+        println!("branch plans: {branch_plans:#?}");
+        let scans_screenshots = |plans: &[String]| {
+            plans
+                .iter()
+                .any(|p| p.contains("screenshots") && bare_scan(p))
+        };
+        assert!(!scans_screenshots(&main_plans), "{main_plans:#?}");
+        assert!(!scans_screenshots(&branch_plans), "{branch_plans:#?}");
+        for line in branch_plans.iter().filter(|p| p.contains("screenshots")) {
+            assert!(
+                line.contains("INDEX") || line.contains("PRIMARY KEY"),
+                "{line} in {branch_plans:#?}"
+            );
+        }
+        assert!(
+            !branch_plans.iter().any(|p| p.contains("TEMP B-TREE")),
+            "{branch_plans:#?}"
+        );
+        // Each traced read is planned on its own, so none drops out unseen:
+        // pending, needs_ocr, the three OCR writes' reads, names_file and the
+        // three sweep reads on screenshots and audio_segments.
+        let planned: Vec<(&String, Vec<String>)> = ran
+            .iter()
+            .map(|sql| (sql, plans(&conn, std::slice::from_ref(sql))))
+            .filter(|(_, p)| !p.is_empty())
+            .collect();
+        assert_eq!(planned.len(), 9, "{planned:#?}");
+        for (sql, p) in &planned {
+            if sql.contains("WHERE id = ?1") {
+                for line in p.iter().filter(|l| l.contains("screenshots")) {
+                    assert!(line.contains("INTEGER PRIMARY KEY"), "{line} for {sql}");
+                }
+            }
+        }
+        let by_path = plans(
+            &conn,
+            &[planned
+                .iter()
+                .find(|(sql, _)| sql.contains("ocr_still_path = ?1"))
+                .map(|(sql, _)| sql.to_string())
+                .unwrap()],
+        )
+        .into_iter()
+        .filter(|line| line.contains("screenshots"))
+        .collect::<Vec<_>>();
+        assert_eq!(
+            by_path,
+            [
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_path_time (image_path=?)",
+                "SEARCH screenshots USING COVERING INDEX idx_screenshots_ocr_still (ocr_still_path=?)",
+            ],
+            "names_file searches both indexes"
+        );
+        let pending = plans(&conn, &[crate::screenshots::PENDING_QUERY.to_string()]);
+        assert_eq!(
+            pending,
+            plans(&main, &main_reads[..1]),
+            "the same pending plan"
+        );
     }
 
     #[test]

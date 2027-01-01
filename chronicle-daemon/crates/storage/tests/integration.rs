@@ -62,6 +62,9 @@ async fn full_workflow() {
             ocr_text: None,
             phash: None,
             resolution: Some("2560x1440".into()),
+            media_offset_ms: None,
+            ocr_still_path: None,
+            ocr_skipped: false,
         })
         .await
         .unwrap();
@@ -74,7 +77,7 @@ async fn full_workflow() {
         )
         .await
         .unwrap();
-    assert!(stored);
+    assert!(stored.changed());
 
     // 5. Insert audio segment metadata with transcript
     let audio_id = storage
@@ -119,7 +122,7 @@ async fn full_workflow() {
         )
         .await
         .unwrap();
-    assert!(!stored);
+    assert!(!stored.changed());
 
     // 9. Verify the first text is still the one search finds
     for (word, hits) in [("pipeline", 1), ("grafana", 0)] {

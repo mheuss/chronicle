@@ -24,7 +24,7 @@ pub struct PipelineCounters {
     /// no ordering between them, so a snapshot can briefly show absent > served.
     pub media_served: AtomicU64,
     /// Of those, how many had no file. A non-zero value is not by itself an
-    /// alarm — `cleanup_media` deletes files before rows, so a search served
+    /// alarm — cleanup deletes files before rows, so a search served
     /// during a cleanup sees rows whose files are already gone. This counter
     /// only increments and resets at process start, so it cannot tell that
     /// apart from a real fault within one lifetime; compare across restarts.

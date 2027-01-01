@@ -258,7 +258,7 @@ impl OcrBackfill {
         if !self
             .storage
             .media_manager()
-            .is_screenshot_path(&row.image_path)
+            .is_screenshot_path(&row.ocr_path)
         {
             return Some(OcrOutcome::Skipped);
         }
@@ -276,7 +276,7 @@ impl OcrBackfill {
             }
             match self
                 .storage
-                .needs_ocr(row.id, &row.image_path, attempts)
+                .needs_ocr(row.id, &row.ocr_path, attempts)
                 .await
             {
                 Ok(true) => {}
@@ -306,8 +306,8 @@ impl OcrBackfill {
             }
             return Some(OcrOutcome::Stop);
         }
-        let result = self.ocr.extract(&row.image_path).await;
-        Some(record_ocr(&self.storage, &self.logs, row.id, &row.image_path, result).await)
+        let result = self.ocr.extract(&row.ocr_path).await;
+        Some(record_ocr(&self.storage, &self.logs, row.id, &row.ocr_path, result).await)
     }
 }
 
@@ -321,7 +321,9 @@ mod tests {
     use crate::ocr_worker;
     use crate::pipeline::ocr_loop;
     use crate::pipeline::sinks::{OcrJob, OcrSink, TokioOcrSink};
-    use crate::pipeline::tests::{insert_test_screenshot, ocr_state, store_image, temp_storage};
+    use crate::pipeline::tests::{
+        insert_test_screenshot, ocr_state, store_image, store_video, temp_storage,
+    };
 
     const LONG: Duration = Duration::from_secs(600);
 
@@ -380,9 +382,15 @@ done"#;
 
     /// Stores one image per item, oldest first. Returns the row ids.
     async fn store_all(storage: &Storage, contents: &[&[u8]]) -> Vec<i64> {
+        store_all_from(storage, 1_700_000_000_000, contents).await
+    }
+
+    /// Like `store_all`, from `start`. Each call needs its own times, since a
+    /// path is refused while its file exists.
+    async fn store_all_from(storage: &Storage, start: i64, contents: &[&[u8]]) -> Vec<i64> {
         let mut rows = Vec::new();
         for (i, bytes) in contents.iter().enumerate() {
-            let (row, _) = store_image(storage, 1_700_000_000_000 + i as i64, bytes).await;
+            let (row, _) = store_image(storage, start + i as i64, bytes).await;
             rows.push(row);
         }
         rows
@@ -668,7 +676,7 @@ done"#;
         let (storage, _dir) = temp_storage().await;
         let old = store_all(&storage, &[b"a", b"bad"]).await;
         let (done, path) = store_image(&storage, 1_800_000_000_000, b"b").await;
-        store_all(&storage, &[b"bad", b"bad"]).await;
+        store_all_from(&storage, 1_900_000_000_000, &[b"bad", b"bad"]).await;
         let live = Arc::new(LiveOcr::new());
         let mut backfill = OcrBackfill {
             live: Arc::clone(&live),
@@ -732,7 +740,7 @@ done"#;
         let (_, gone) = store_image(&storage, 1_800_000_000_000, b"b").await;
         std::fs::remove_file(gone).unwrap();
         insert_test_screenshot(&storage, "/outside.heif", 1).await;
-        store_all(&storage, &[b"bad", b"bad"]).await;
+        store_all_from(&storage, 1_900_000_000_000, &[b"bad", b"bad"]).await;
         let report = backfill(&storage, SCRIPT).pass().await;
         assert_eq!(
             report,
@@ -1338,5 +1346,59 @@ done"#;
         let mut minutes = checks.lock().unwrap().clone();
         minutes.dedup();
         assert_eq!(minutes, [0, 10, 30, 70, 130, 190]);
+    }
+
+    /// Business requirement B3 of CHR-309: the backfill reads the still, and
+    /// never hands a skipped row to OCR.
+    #[tokio::test]
+    async fn a_video_is_read_through_its_still_and_its_skipped_rows_never() {
+        let (storage, _dir) = temp_storage().await;
+        let (rows, still, video) = store_video(&storage, 1_700_000_000_000, b"zebra").await;
+        let report = backfill(&storage, SCRIPT).pass().await;
+        assert_eq!(
+            report,
+            PassReport {
+                completed: 1,
+                ..PassReport::default()
+            }
+        );
+        assert_eq!(
+            ocr_state(&storage, rows[0]),
+            (true, Some("saw zebra".into()), 0)
+        );
+        for &row in &rows[1..] {
+            assert_eq!(
+                ocr_state(&storage, row),
+                (true, None, 0),
+                "no attempt counted"
+            );
+        }
+        assert!(!still.exists());
+        assert!(video.exists());
+    }
+
+    /// Business requirement B12 of CHR-309: still rows and video rows side by
+    /// side.
+    #[tokio::test]
+    async fn still_rows_and_a_video_are_read_side_by_side() {
+        let (storage, _dir) = temp_storage().await;
+        let (still_row, image) = store_image(&storage, 1_700_000_000_000, b"walrus").await;
+        let (rows, still, video) = store_video(&storage, 1_700_000_001_000, b"zebra").await;
+        let report = backfill(&storage, SCRIPT).pass().await;
+        assert_eq!(report.completed, 2);
+        assert_eq!(
+            ocr_state(&storage, still_row),
+            (true, Some("saw walrus".into()), 0)
+        );
+        assert_eq!(
+            ocr_state(&storage, rows[0]),
+            (true, Some("saw zebra".into()), 0)
+        );
+        for &row in &rows[1..] {
+            assert_eq!(ocr_state(&storage, row), (true, None, 0));
+        }
+        assert!(image.exists(), "a still row keeps its image");
+        assert!(!still.exists());
+        assert!(video.exists());
     }
 }

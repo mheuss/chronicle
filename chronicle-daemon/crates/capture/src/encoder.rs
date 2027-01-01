@@ -320,6 +320,20 @@ mod tests {
         assert!(write_cgimage_as_heif(&image, &dir.path().join("one.heif"), 1.0).is_ok());
     }
 
+    /// The storage crate creates each path empty before it is written.
+    #[test]
+    fn write_heif_fills_an_empty_file_already_at_the_path() {
+        let (data, w, h, bpr) = make_test_pixel_data();
+        let image = create_cgimage_from_bgra(&data, w, h, bpr).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("placed.heif");
+        fs::write(&path, b"").unwrap();
+        write_cgimage_as_heif(&image, &path, 0.65).unwrap();
+        let written = fs::read(&path).unwrap();
+        assert!(written.len() > 8);
+        assert_eq!(&written[4..8], b"ftyp");
+    }
+
     #[test]
     fn write_heif_invalid_path_returns_error() {
         let (data, w, h, bpr) = make_test_pixel_data();

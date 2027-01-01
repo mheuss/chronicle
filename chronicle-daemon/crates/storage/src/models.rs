@@ -45,7 +45,7 @@ pub struct ScreenshotMetadata {
     pub app_bundle_id: Option<String>,
     /// Title of the frontmost window.
     pub window_title: Option<String>,
-    /// Path to the HEIF image file on disk.
+    /// The still's HEIF file, or the video file when `media_offset_ms` is set.
     pub image_path: String,
     /// OCR-extracted text from the screenshot.
     pub ocr_text: Option<String>,
@@ -53,6 +53,14 @@ pub struct ScreenshotMetadata {
     pub phash: Option<Vec<u8>>,
     /// Display resolution as a string, e.g. "2560x1440".
     pub resolution: Option<String>,
+    /// The picture's place in its video, in ms. `None` for a still row.
+    pub media_offset_ms: Option<i64>,
+    /// A temporary HEIF still that OCR reads instead of `image_path`. `None`
+    /// for a still row.
+    pub ocr_still_path: Option<String>,
+    /// True for a row that gets no OCR on purpose. Its insert also sets the
+    /// OCR completion time, so no OCR query or count sees it as waiting.
+    pub ocr_skipped: bool,
 }
 
 /// A screenshot record as stored in the database.
@@ -70,7 +78,7 @@ pub struct Screenshot {
     pub app_bundle_id: Option<String>,
     /// Title of the frontmost window.
     pub window_title: Option<String>,
-    /// Path to the HEIF image file on disk.
+    /// The still's HEIF file, or the video file of a video row.
     pub image_path: String,
     /// OCR-extracted text from the screenshot.
     pub ocr_text: Option<String>,
@@ -149,8 +157,58 @@ pub struct PendingAudio {
 pub struct PendingOcr {
     /// Database row ID.
     pub id: i64,
-    /// Path to the image, exactly as stored.
-    pub image_path: PathBuf,
+    /// The file OCR reads: the row's temporary still, or its image when it has
+    /// none. Exactly as stored.
+    pub ocr_path: PathBuf,
+}
+
+/// What a write of an OCR result or a give-up changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OcrWrite {
+    /// The row is gone, reads another file, or keeps the result it has.
+    Unchanged,
+    /// The row changed. `cleared_still` is the temporary still the write took
+    /// off it, for the caller to delete once the write has committed.
+    Changed { cleared_still: Option<PathBuf> },
+}
+
+impl OcrWrite {
+    pub fn changed(&self) -> bool {
+        matches!(self, Self::Changed { .. })
+    }
+
+    pub fn into_cleared_still(self) -> Option<PathBuf> {
+        match self {
+            Self::Unchanged => None,
+            Self::Changed { cleared_still } => cleared_still,
+        }
+    }
+}
+
+/// What one failed OCR attempt changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailedOcr {
+    /// The row is gone, reads another file, or already has a result.
+    Unchanged,
+    /// The attempt was counted, and the row still waits for OCR.
+    Counted,
+    /// The count reached [`MAX_OCR_ATTEMPTS`](crate::MAX_OCR_ATTEMPTS), so the
+    /// row is given up. `cleared_still` is the temporary still the write took
+    /// off it, for the caller to delete once the write has committed.
+    GaveUp { cleared_still: Option<PathBuf> },
+}
+
+impl FailedOcr {
+    pub fn changed(&self) -> bool {
+        !matches!(self, Self::Unchanged)
+    }
+
+    pub fn into_cleared_still(self) -> Option<PathBuf> {
+        match self {
+            Self::GaveUp { cleared_still } => cleared_still,
+            Self::Unchanged | Self::Counted => None,
+        }
+    }
 }
 
 // --- Search types ---
