@@ -25,3 +25,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [features]
 test-support = []
+
+# The example's unit tests pin how it judges N4, so `cargo test` runs them.
+[[example]]
+name = "measure_live_video_rows"
+test = true

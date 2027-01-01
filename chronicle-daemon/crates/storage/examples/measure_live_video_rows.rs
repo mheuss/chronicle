@@ -23,8 +23,13 @@
 //! `Storage`. So is one retention batch. Its time runs from the stop signal's
 //! call before the batch to its call after the commit. A batch picks 500 rows
 //! and rounds up to whole files, so a video batch deletes about 1,200 rows and
-//! a stills batch 500. The program exits with an error when a p95 on the video
-//! store is above twice the one on the stills store.
+//! a stills batch 500.
+//!
+//! Each measure is marked against N4, as amended on 2027-01-01. App-name and
+//! window-title search have a 250 ms ceiling, and common-text search one of
+//! 2.5 s. The other measures must stay within twice the stills store's p95. A
+//! 720-hour run exits with an error when a measure misses. A shorter run is a
+//! report only, and exits 0.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -411,17 +416,74 @@ async fn batch_p95(storage: &Storage, seed: i64) -> Fallible<f64> {
     Ok(p95(times))
 }
 
-async fn run(folder: &Path, hours: i64) -> Fallible<bool> {
+/// The outcome of one run against N4.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Pass,
+    Fail,
+    NotJudged,
+}
+
+/// N4's limit for one measure, as the 2027-01-01 amendment to the CHR-309
+/// design sets it.
+#[derive(Clone, Copy)]
+enum Limit {
+    /// At most this many times the stills p95.
+    Ratio(f64),
+    /// A video p95 under this many ms.
+    Ceiling(f64),
+}
+
+/// The limit for each measure, in the order of `NAMES`.
+const LIMITS: [Limit; 7] = [
+    Limit::Ratio(2.0),
+    Limit::Ceiling(2_500.0),
+    Limit::Ceiling(250.0),
+    Limit::Ceiling(250.0),
+    Limit::Ratio(2.0),
+    Limit::Ratio(2.0),
+    Limit::Ratio(2.0),
+];
+
+/// N4 is stated at 30 days, so only a run of this many hours is judged.
+const JUDGED_HOURS: i64 = 720;
+
+/// One line per measure with its ratio and its mark against N4, and the
+/// verdict. A run shorter than `JUDGED_HOURS` gets its marks but no verdict.
+fn judge(hours: i64, stills: &[f64], video: &[f64]) -> (Vec<String>, Verdict) {
+    let mut within = true;
+    let mut lines = Vec::new();
+    for (((name, limit), s), v) in NAMES.iter().zip(LIMITS).zip(stills).zip(video) {
+        let ratio = v / s;
+        let (ok, rule) = match limit {
+            Limit::Ratio(most) => (ratio <= most, format!("limit {most}x")),
+            Limit::Ceiling(under) => (*v < under, format!("ceiling {under} ms")),
+        };
+        within &= ok;
+        let mark = if ok { "ok" } else { "MISSED" };
+        lines.push(format!(
+            "{name}: stills p95 {s:.1} ms, video p95 {v:.1} ms, {ratio:.2}x, {rule} {mark}"
+        ));
+    }
+    let verdict = if hours < JUDGED_HOURS {
+        lines.push("short run: not judged against N4".into());
+        Verdict::NotJudged
+    } else if within {
+        Verdict::Pass
+    } else {
+        Verdict::Fail
+    };
+    (lines, verdict)
+}
+
+async fn run(folder: &Path, hours: i64) -> Fallible<Verdict> {
     let stills = measure(folder, &STILLS, hours).await?;
     let video = measure(folder, &VIDEO, hours).await?;
-    let mut within = true;
-    for ((name, s), v) in NAMES.iter().zip(&stills).zip(&video) {
-        let ratio = v / s;
-        let mark = if ratio > 2.0 { "MISSED" } else { "ok" };
-        within &= ratio <= 2.0;
-        println!("{name}: stills p95 {s:.1} ms, video p95 {v:.1} ms, {ratio:.2}x {mark}");
+    let (lines, verdict) = judge(hours, &stills, &video);
+    for line in lines {
+        println!("{line}");
     }
-    Ok(within)
+    Ok(verdict)
 }
 
 #[tokio::main]
@@ -460,8 +522,82 @@ async fn main() -> Fallible<()> {
     if folder.exists() {
         return Err(format!("{} is still there", folder.display()).into());
     }
-    if !outcome? {
-        return Err("a p95 on the video store is above twice the stills store".into());
+    if outcome? == Verdict::Fail {
+        return Err("a p95 on the video store is over its N4 limit".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The p95s of the full run at a73d7a8, in the order of `NAMES`.
+    const STILLS_30_DAYS: [f64; 7] = [7.5, 1278.1, 68.9, 23.6, 15.3, 0.2, 297.6];
+    const VIDEO_30_DAYS: [f64; 7] = [3.9, 1670.4, 229.1, 24.3, 10.7, 0.1, 87.4];
+
+    fn verdict(hours: i64, stills: &[f64], video: &[f64]) -> Verdict {
+        judge(hours, stills, video).1
+    }
+
+    /// The video p95s with one measure changed.
+    fn video_with(at: usize, p95: f64) -> [f64; 7] {
+        let mut video = VIDEO_30_DAYS;
+        video[at] = p95;
+        video
+    }
+
+    #[test]
+    fn the_recorded_full_run_passes_n4() {
+        // App name is 3.33x its stills p95 but under its 250 ms ceiling.
+        assert_eq!(verdict(720, &STILLS_30_DAYS, &VIDEO_30_DAYS), Verdict::Pass);
+    }
+
+    #[test]
+    fn three_searches_are_judged_by_a_ceiling_and_the_rest_by_2x() {
+        let cases = [
+            (0, 15.0, Verdict::Pass),
+            (0, 15.1, Verdict::Fail),
+            (1, 2_499.9, Verdict::Pass),
+            (1, 2_500.0, Verdict::Fail),
+            (2, 249.9, Verdict::Pass),
+            (2, 250.0, Verdict::Fail),
+            (3, 249.9, Verdict::Pass),
+            (3, 250.0, Verdict::Fail),
+            (4, 30.0, Verdict::Pass),
+            (4, 31.0, Verdict::Fail),
+            (5, 0.39, Verdict::Pass),
+            (5, 0.41, Verdict::Fail),
+            (6, 590.0, Verdict::Pass),
+            (6, 600.0, Verdict::Fail),
+        ];
+        for (at, p95, expected) in cases {
+            let video = video_with(at, p95);
+            assert_eq!(
+                verdict(720, &STILLS_30_DAYS, &video),
+                expected,
+                "{} at {p95} ms",
+                NAMES[at]
+            );
+        }
+    }
+
+    #[test]
+    fn a_30_day_run_with_a_miss_fails() {
+        let video = video_with(4, 100.0);
+        let (lines, verdict) = judge(720, &STILLS_30_DAYS, &video);
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(lines[4].ends_with("MISSED"), "{}", lines[4]);
+    }
+
+    #[test]
+    fn a_run_shorter_than_30_days_is_never_judged() {
+        let video = [1e6; 7];
+        for hours in [8, 719] {
+            let (lines, verdict) = judge(hours, &STILLS_30_DAYS, &video);
+            assert_eq!(verdict, Verdict::NotJudged, "{hours} hours");
+            assert!(lines[2].ends_with("MISSED"), "{}", lines[2]);
+            assert_eq!(lines.last().unwrap(), "short run: not judged against N4");
+        }
+    }
 }
