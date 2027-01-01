@@ -46,6 +46,16 @@ enum CaptureAvailabilityCopy {
     static let heldHint = "Pause, then resume to try again."
     static let heldBanner = "Capture stopped after repeated failures. In Settings, pause, then resume to try again."
 
+    /// The Held row's caption for a hold reason this UI knows. Nil keeps `heldHint`.
+    static func heldDetail(reason: String?) -> String? {
+        switch reason {
+        case "poison_exits":
+            "Capture stopped: it failed to start or stop cleanly several times in a row. Pause and resume to try again."
+        default:
+            nil
+        }
+    }
+
     /// Shown for `check_slow`, `lookup_failed`, an app kind with no app, and
     /// any kind this UI doesn't know.
     static let exclusionChecking =

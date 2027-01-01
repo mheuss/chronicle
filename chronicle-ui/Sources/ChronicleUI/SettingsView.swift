@@ -251,7 +251,11 @@ struct SettingsView: View {
                         .accessibilityLabel(CaptureAvailabilityCopy.fixButtonAccessibilityLabel)
                 }
             }
-            ForEach(Self.statusCaptions(availability, losing: connection.pipelineLoss.losing), id: \.self) { line in
+            ForEach(Self.statusCaptions(
+                availability,
+                heldReason: connection.currentStatus?.data.capture?.heldReason,
+                losing: connection.pipelineLoss.losing
+            ), id: \.self) { line in
                 Text(line).font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -620,9 +624,10 @@ struct SettingsView: View {
     }
 
     nonisolated static func statusCaptions(
-        _ a: CaptureAvailability, losing: [LossPipeline: UInt64]
+        _ a: CaptureAvailability, heldReason: String? = nil, losing: [LossPipeline: UInt64]
     ) -> [String] {
-        (a == .held ? [CaptureAvailabilityCopy.heldHint] : []) + PipelineLossCopy.lines(losing)
+        let held = CaptureAvailabilityCopy.heldDetail(reason: heldReason) ?? CaptureAvailabilityCopy.heldHint
+        return (a == .held ? [held] : []) + PipelineLossCopy.lines(losing)
     }
 
     /// Whether rows sit below the scroll view's visible edge. The rows' bottom

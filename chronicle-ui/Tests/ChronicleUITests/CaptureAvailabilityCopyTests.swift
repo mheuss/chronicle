@@ -80,4 +80,13 @@ struct CaptureAvailabilityCopyTests {
         let with = try decoder.decode(StatusData.self, from: Data(held.utf8))
         #expect(with.exclusionHold == ExclusionHold(kind: "new_kind", bundleId: nil, sinceMs: 3))
     }
+
+    @Test func poison_exits_shows_reason_line() {
+        let line = "Capture stopped: it failed to start or stop cleanly several times in a row. Pause and resume to try again."
+        #expect(CaptureAvailabilityCopy.heldDetail(reason: "poison_exits") == line)
+        #expect(CaptureAvailabilityCopy.heldDetail(reason: "stream_deaths") == nil)
+        #expect(CaptureAvailabilityCopy.heldDetail(reason: nil) == nil)
+        #expect(SettingsView.statusCaptions(.held, heldReason: "poison_exits", losing: [:]) == [line])
+        #expect(SettingsView.statusCaptions(.recovering, heldReason: "poison_exits", losing: [:]).isEmpty)
+    }
 }

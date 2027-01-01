@@ -835,4 +835,20 @@ struct CodableTests {
         #expect(audio.segmentsPersisted == 5, "sibling field still decodes")
         #expect(resp.data.version == "0.1.0", "rest of the payload intact")
     }
+
+    @Test func decode_status_without_held_reason() throws {
+        let response = try decodeStatus(#"{"type":"status","ok":true,"data":{"uptime_secs":0,"version":"t","capture":{"state":"held","active_displays":0,"frames_captured":0,"frames_dropped":0,"frames_processed":0,"frames_failed":0,"paused":false}}}"#)
+        let capture = try #require(response.data.capture)
+        #expect(capture.heldReason == nil)
+        #expect(SettingsView.statusCaptions(.held, heldReason: capture.heldReason, losing: [:])
+                == [CaptureAvailabilityCopy.heldHint])
+    }
+
+    @Test func decode_status_with_unknown_held_reason() throws {
+        let response = try decodeStatus(#"{"type":"status","ok":true,"data":{"uptime_secs":0,"version":"t","capture":{"state":"held","active_displays":0,"frames_captured":0,"frames_dropped":0,"frames_processed":0,"frames_failed":0,"paused":false,"held_reason":"something_new"}}}"#)
+        let capture = try #require(response.data.capture)
+        #expect(capture.heldReason == "something_new")
+        #expect(SettingsView.statusCaptions(.held, heldReason: capture.heldReason, losing: [:])
+                == [CaptureAvailabilityCopy.heldHint])
+    }
 }
