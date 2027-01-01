@@ -1823,8 +1823,7 @@ mod tests {
     /// loop — that implementation passes all of them while taking minutes on a real
     /// database. This is the guard that actually fails.
     ///
-    /// Drives the full `sweep_orphans` so every query in `KNOWN_PATHS` runs. A
-    /// bad one would be invisible to a screenshots-only test.
+    /// Drives the full `sweep_orphans` so every query in `KNOWN_PATHS` runs.
     #[test]
     fn sweep_issues_one_query_per_known_path_source() {
         // Two fixtures an order of magnitude apart. Asserting a constant against

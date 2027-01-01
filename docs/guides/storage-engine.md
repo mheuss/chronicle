@@ -723,8 +723,8 @@ can stay until a start on a later day.
 **A sweep that finds more than 20 such files deletes none.** It logs an error
 with the count and one path instead, at every start. A crash leaves a few files.
 More than that is a power cut that lost rows, a cleanup that couldn't delete its
-files, or rows that are wrong, such as after a restored database. The sweep can't
-tell which, so someone has to look and remove the files by hand. The limit is a
+files, temporary stills that OCR couldn't delete, or rows that are wrong, such as
+after a restored database. The sweep can't tell which, so someone has to look and remove the files by hand. The limit is a
 fixed number. A share of the store would let new captures dilute the count, and
 the old files would go at a later start.
 The count uses every file that passes the other rules, before the trusted-time
