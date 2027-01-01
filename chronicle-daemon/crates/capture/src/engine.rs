@@ -2609,10 +2609,8 @@ mod tests {
 
     #[test]
     fn repeated_poisoned_rollbacks_leave_simulated_survivors() {
-        // Each round is one poisoned start. One display starts and a later one
-        // fails. The rollback cannot stop the first. The handles are simulated.
-        // This shows the rollback leaves its survivor with nothing to stop it.
-        // It does not show that a real SCStream survives.
+        // Simulated handles. This shows the rollback leaves its survivor with
+        // nothing to stop it, not that a real SCStream survives.
         let live = std::cell::RefCell::new(std::collections::BTreeSet::new());
         for round in 1..=3usize {
             live.borrow_mut().insert(round);

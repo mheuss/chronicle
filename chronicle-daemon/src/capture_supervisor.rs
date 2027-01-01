@@ -55,11 +55,9 @@ fn decide(should_run: bool, running: bool) -> ReconcileAction {
     }
 }
 
-/// The result of a `reconcile()` call. `route_reconcile_outcome` in `main.rs`
-/// exits with code 3 on `StopPoisoned` and on `StartFailed { partial_teardown:
-/// true }`, at any time. A failed start right after a Screen Recording grant,
-/// with no stream left, exits with code 4 instead (`exit_after_grant`).
-/// Callers log and retry every other failure.
+/// The result of a `reconcile()` call. A poisoned outcome exits
+/// (`route_reconcile_outcome`), as does a clean start failure right after a
+/// Screen Recording grant (`exit_after_grant`). Callers retry other failures.
 ///
 /// `must_use`: discarding an outcome silently skips the StartRetry arm/reset
 /// bookkeeping (`note_reconcile_outcome`) — exactly the bug class CHR-136
@@ -158,9 +156,8 @@ pub fn held_reason(raw: u8) -> Option<HoldReason> {
     }
 }
 
-/// The phase mirror's value. The low four bits hold the phase. The bits
-/// above hold the reason while held. `Status` reads both in one load:
-/// `CapturePhase::from_u8` drops the reason and `held_reason` reads it.
+/// The phase mirror's value: the phase in the low four bits, the hold reason
+/// above them. One value, so `Status` reads both in one load.
 pub(crate) fn phase_mirror_value(phase: CapturePhase, reason: Option<HoldReason>) -> u8 {
     let bits = match (phase, reason) {
         (CapturePhase::Held, Some(r)) => r.bits(),
@@ -498,18 +495,15 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         self
     }
 
-    /// Give the supervisor the poison-exit record. Clearing a `PoisonExits`
-    /// hold deletes it.
+    /// Clearing a `PoisonExits` hold deletes the record at `path`.
     pub fn with_poison_record(mut self, path: PathBuf) -> Self {
         self.poison_record = Some(path);
         self
     }
 
-    /// Start held when the poison-exit budget is spent (ADR-034). A boot that
-    /// is paused, locked or Screen-Recording-denied counts as the pause, lock
-    /// or denial that clears the hold, so it deletes the record and holds
-    /// nothing. Call it after `with_poison_record`, `with_lock_reader` and
-    /// `with_screen_recording_gate`.
+    /// Start held when the poison-exit budget is spent (ADR-034). A paused,
+    /// locked or denied boot deletes the record instead. Call it after the
+    /// poison record, lock reader and Screen Recording gate are set.
     pub fn with_poison_hold(mut self, spent: bool) -> Self {
         if !spent {
             return self;

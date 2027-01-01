@@ -29,9 +29,8 @@ pub(crate) enum PoisonReason {
     StopPoisoned,
 }
 
-/// Tells one daemon build from another. A record for another build starts
-/// over. Dev builds share build number 0. The executable's size and
-/// modification time tell them apart.
+/// Tells one daemon build from another. Dev builds share build number 0, so
+/// the executable's size and modification time tell them apart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BuildKey {
     pkg_version: String,
@@ -149,8 +148,7 @@ fn wall_ms() -> Option<u64> {
     .ok()
 }
 
-/// True for an entry at most `POISON_EXIT_WINDOW` old. An entry dated after
-/// `now_ms` is out. A clock that moved back drops such entries.
+/// An entry dated after `now_ms` is out, so a clock that moved back drops it.
 fn in_window(e: &Entry, now_ms: u64) -> bool {
     let window = u64::try_from(POISON_EXIT_WINDOW.as_millis()).unwrap_or(u64::MAX);
     e.at_unix_ms <= now_ms && now_ms - e.at_unix_ms <= window
@@ -160,7 +158,6 @@ fn same_key(rec: &Record, build: &BuildKey, boot: &str) -> bool {
     rec.version == RECORD_VERSION && rec.build == *build && rec.boot_session == boot
 }
 
-/// `old` without its entries outside the window, plus `reason` at `now_ms`.
 /// A record for another build, boot session or version starts over.
 fn appended(
     old: Option<Record>,
@@ -262,7 +259,6 @@ impl PoisonExitSink for NoSink {
     fn record(&self, _: PoisonReason) {}
 }
 
-/// A sink that keeps every reason it is handed.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct SeenSink(pub(crate) std::sync::Mutex<Vec<PoisonReason>>);
