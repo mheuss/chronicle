@@ -422,7 +422,8 @@ enum Note {
 
 /// How long after the first read that lacks an owner a second read must begin
 /// to check it. SCK can list a new app later than its first window shows. It
-/// is a minimum: the refresh backoff sets when the second read runs.
+/// is a minimum, not a schedule. A drop or a recheck waits for the refresh
+/// backoff, and other triggers can read sooner.
 const FOLLOW_UP: Duration = Duration::from_secs(1);
 
 /// The most hold changes kept for the log. Past it the oldest is dropped.
@@ -1416,10 +1417,16 @@ impl ExclusionState {
         let sck = inner.sck_view();
         let (v, blocker) =
             judge_owners(snapshot.read_at, owners, &inner.excluded, &inner.book, sck);
-        // A still screen sends the gate no frames, so no drop asks for the
-        // follow-up read of an owner one read lacked. Ask for it here.
-        let follow_up =
-            blocker.is_some_and(|p| matches!(inner.unknown.get(&p), Some(Note::Lacked(_))));
+        // While a hold is up, a blocker the SCK reads haven't settled asks for
+        // a read, since a still screen sends no frames to ask. A listed or
+        // checked blocker never asks.
+        let unsettled_blocker = matches!(
+            v,
+            Verdict::Drop {
+                kind: HoldKind::Launching,
+                bundle_id: None
+            }
+        ) && blocker.is_some_and(|p| sck.unsettled(p));
         match v {
             Verdict::Safe => {
                 self.clear_hold(&mut inner);
@@ -1432,7 +1439,7 @@ impl ExclusionState {
             Verdict::Retired => {}
         }
         drop(inner);
-        if follow_up {
+        if unsettled_blocker {
             self.request_refresh();
         }
     }
@@ -4208,8 +4215,49 @@ pub(crate) mod tests {
         assert!(!state.take_refresh_request(), "checked, so no more");
     }
 
+    /// A recheck of the windows in `owners`, read now.
+    fn recheck_with(state: &ExclusionState, owners: Vec<(Option<ProcessId>, BundleOf)>) {
+        state.recheck(&Snapshot {
+            read_at: host_now().unwrap(),
+            owners: Some(owners),
+        });
+    }
+
     #[test]
-    fn reads_begun_before_the_owner_was_seen_do_not_check_it() {
+    fn a_recheck_asks_for_a_read_of_an_owner_it_sees_first() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        state.check_frame(s, 1, host_now());
+        check_out(&state);
+        assert!(state.take_refresh_request());
+        // Pid 40 runs from no bundle, and no frame showed it.
+        recheck_with(&state, vec![(Some(ident(40)), BundleOf::NoApp)]);
+        assert_eq!(kind(&state), Some(HoldKind::Launching));
+        assert!(state.take_refresh_request());
+    }
+
+    #[test]
+    fn a_recheck_never_asks_for_a_listed_or_checked_blocker() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        state.set_excluded(["com.wrap".to_string(), "com.bar".to_string()]);
+        let bar = || vec![(Some(ident(12)), BundleOf::App(vec!["com.bar".to_string()]))];
+        assert_eq!(
+            state.check_frame(s, 1, host_now()),
+            Verdict::Drop {
+                kind: HoldKind::Launching,
+                bundle_id: Some("com.bar".into()),
+            }
+        );
+        assert!(state.take_refresh_request());
+        recheck_with(&state, bar());
+        assert!(!state.take_refresh_request(), "listed by path, unsettled");
+        check_out(&state);
+        recheck_with(&state, bar());
+        assert!(!state.take_refresh_request(), "listed by path, checked");
+        assert_eq!(kind(&state), Some(HoldKind::Launching));
+    }
+
+    #[test]
+    fn a_read_begun_before_the_sighting_does_not_count() {
         let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
         let before = Instant::now();
         assert_eq!(state.check_frame(s, 1, host_now()), unknown());
