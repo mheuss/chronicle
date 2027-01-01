@@ -30,6 +30,7 @@ struct PauseShortcutRow: View {
     @State private var layoutGeneration = 0
 
     var body: some View {
+        let title = title
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Button(title) {
@@ -63,6 +64,11 @@ struct PauseShortcutRow: View {
         .onReceive(NotificationCenter.default.publisher(for: NSTextInputContext.keyboardSelectionDidChangeNotification)) { _ in
             layoutGeneration += 1
         }
+        // AppKit may not post the selection change with no text field, or while
+        // another app is in front, so coming back to the app redraws too.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            layoutGeneration += 1
+        }
         .onDisappear {
             shortcut.cancelRecording()
             removeMonitor()
@@ -80,9 +86,15 @@ struct PauseShortcutRow: View {
         recordingWindow = NSApp.keyWindow
         shortcut.beginRecording()
         let model = shortcut
+        // A monitor that outlives recording passes keys through, so a late key
+        // can't clear or change the saved combo.
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            MainActor.assumeIsolated { Self.handle(event, model) }
-            return nil
+            let consumed = MainActor.assumeIsolated { () -> Bool in
+                guard model.isRecording else { return false }
+                Self.handle(event, model)
+                return true
+            }
+            return consumed ? nil : event
         }
     }
 
