@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import ChronicleUI
@@ -49,5 +50,21 @@ struct HowItWorksWindowControllerTests {
         controller.show()
         controller.close()
         #expect(UserDefaults.standard.string(forKey: OnboardingState.key) == before)
+    }
+}
+
+@Suite(.watchdog) @MainActor
+struct HowItWorksWindowKeyTests {
+    /// A window that isn't key leaves ⌘W to the rest of the app.
+    @Test func commandWSkipsAWindowThatIsNotKey() throws {
+        let window = HowItWorksWindow(contentRect: .zero, styleMask: [.titled, .closable],
+                                      backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let event = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+            windowNumber: 0, context: nil, characters: "w", charactersIgnoringModifiers: "w",
+            isARepeat: false, keyCode: 13))
+        #expect(!window.isKeyWindow)
+        #expect(!window.performKeyEquivalent(with: event))
     }
 }

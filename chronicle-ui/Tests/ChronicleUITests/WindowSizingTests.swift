@@ -47,6 +47,7 @@ struct WindowSizingTests {
         let current = NSRect(x: 2300, y: 300, width: 480, height: 300)
         let frame = WindowSizing.frame(current: current, wanted: NSSize(width: 480, height: 300), visible: side)
         #expect(frame.maxX <= side.maxX)
+        #expect(frame.minX == side.maxX - 480)
         #expect(frame.minY >= side.minY)
     }
 
@@ -140,7 +141,7 @@ struct NewWindowSizingTests {
         #expect(abs(window.contentLayoutRect.height - 300) < 1)
     }
 
-    /// With no report, the last fit leaves the window as setContentSize sized it.
+    /// With no report, the last fit doesn't cap the window.
     @Test func noReportLeavesTheFirstSize() {
         let (window, _) = makeWindow(lines: 60, lastReport: .none)
         #expect(window.frame.height > visible.height - WindowSizing.screenMargin)
