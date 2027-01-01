@@ -826,7 +826,9 @@ final class OnboardingWindowControllerTests {
     }
 
     @Test func theFinishRowOpensAtTheSteps() async {
-        let (controller, _, _) = make(state: .started, read: "denied")
+        let (controller, _, _) = make(read: "denied")
+        await controller.launchCheck()
+        #expect(controller.page == .welcome)
         await controller.resume()
         #expect(controller.page == .steps)
         controller.close()
