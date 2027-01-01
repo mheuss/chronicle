@@ -495,6 +495,11 @@ pub struct CaptureStats {
     /// True when capture has been paused via PauseCapture (persists across
     /// daemon restarts via the settings file).
     pub paused: bool,
+    /// Why capture is held, while `state` is "held": "stream_deaths" or
+    /// "poison_exits". Absent otherwise. A client shows a value it doesn't
+    /// know as a plain hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1261,6 +1266,7 @@ mod tests {
             frames_processed: 97,
             frames_failed: 0,
             paused: false,
+            held_reason: None,
         };
         let json = serde_json::to_string(&stats).unwrap();
         let parsed: CaptureStats = serde_json::from_str(&json).unwrap();
@@ -1942,6 +1948,26 @@ mod tests {
     }
 
     #[test]
+    fn held_reason_is_omitted_when_absent_and_round_trips_when_set() {
+        let mut stats = CaptureStats {
+            state: "held".into(),
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::to_value(&stats).unwrap();
+        assert!(v.get("held_reason").is_none());
+
+        for reason in ["poison_exits", "stream_deaths"] {
+            stats.held_reason = Some(reason.into());
+            let json = serde_json::to_string(&stats).unwrap();
+            assert!(
+                json.contains(&format!(r#""held_reason":"{reason}""#)),
+                "{json}"
+            );
+            assert_eq!(serde_json::from_str::<CaptureStats>(&json).unwrap(), stats);
+        }
+    }
+
+    #[test]
     fn capture_stats_includes_paused_field() {
         let stats = CaptureStats {
             state: "running".into(),
@@ -1951,6 +1977,7 @@ mod tests {
             frames_processed: 0,
             frames_failed: 0,
             paused: false,
+            held_reason: None,
         };
         let json = serde_json::to_string(&stats).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();

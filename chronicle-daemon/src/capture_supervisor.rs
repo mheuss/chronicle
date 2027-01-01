@@ -136,11 +136,31 @@ impl HoldReason {
             Self::PoisonExits => 2,
         }
     }
+
+    /// The `held_reason` word in `Status`.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::StreamDeaths => "stream_deaths",
+            Self::PoisonExits => "poison_exits",
+        }
+    }
+}
+
+/// The hold reason in a phase mirror value, while the phase is `Held`.
+pub fn held_reason(raw: u8) -> Option<HoldReason> {
+    if CapturePhase::from_u8(raw) != CapturePhase::Held {
+        return None;
+    }
+    match raw >> 4 {
+        1 => Some(HoldReason::StreamDeaths),
+        2 => Some(HoldReason::PoisonExits),
+        _ => None,
+    }
 }
 
 /// The phase mirror's value. The low four bits hold the phase. The bits
-/// above hold the reason while held, so one load can carry both.
-/// `CapturePhase::from_u8` drops the reason.
+/// above hold the reason while held. `Status` reads both in one load:
+/// `CapturePhase::from_u8` drops the reason and `held_reason` reads it.
 pub(crate) fn phase_mirror_value(phase: CapturePhase, reason: Option<HoldReason>) -> u8 {
     let bits = match (phase, reason) {
         (CapturePhase::Held, Some(r)) => r.bits(),
@@ -4389,6 +4409,23 @@ mod tests {
             assert!(!supervisor.gates().hold, "{clear}");
             assert!(!record.exists(), "{clear} deletes the record");
         }
+    }
+
+    #[test]
+    fn held_reason_reads_back_only_while_held() {
+        use CapturePhase as P;
+        for r in [HoldReason::StreamDeaths, HoldReason::PoisonExits] {
+            assert_eq!(held_reason(phase_mirror_value(P::Held, Some(r))), Some(r));
+            assert_eq!(held_reason(phase_mirror_value(P::Live, Some(r))), None);
+        }
+        assert_eq!(held_reason(phase_mirror_value(P::Held, None)), None);
+        assert_eq!(
+            held_reason(P::Live as u8 | 2 << 4),
+            None,
+            "a reason outside Held reads as none"
+        );
+        assert_eq!(HoldReason::PoisonExits.wire(), "poison_exits");
+        assert_eq!(HoldReason::StreamDeaths.wire(), "stream_deaths");
     }
 
     #[test]

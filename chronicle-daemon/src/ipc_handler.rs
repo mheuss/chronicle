@@ -1472,7 +1472,8 @@ impl RequestHandler for DaemonHandler {
     fn handle(&self, req: Request) -> Response {
         match req {
             Request::Status => {
-                let phase = CapturePhase::from_u8(self.capture_phase.load(Ordering::Acquire));
+                let raw_phase = self.capture_phase.load(Ordering::Acquire);
+                let phase = CapturePhase::from_u8(raw_phase);
                 let c = self.counters.snapshot();
                 let engine = self
                     .capture_probe
@@ -1502,6 +1503,8 @@ impl RequestHandler for DaemonHandler {
                             frames_processed: c.frames_processed,
                             frames_failed: c.frames_failed,
                             paused,
+                            held_reason: crate::capture_supervisor::held_reason(raw_phase)
+                                .map(|r| r.wire().to_owned()),
                         },
                         ocr: OcrStats {
                             enqueued: c.ocr_enqueued,
@@ -2102,6 +2105,34 @@ mod tests {
         ] {
             phase.store(p as u8, Ordering::Release);
             assert_eq!(capture_stats(&handler).state, expected, "{p:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn status_held_reason_comes_from_the_same_phase_load() {
+        use crate::capture_supervisor::{HoldReason, phase_mirror_value};
+        let (handler, _mic_rx, _mic_atom, _cap_rx, _cap_paused, _ss, _tcell, _dir) =
+            handler_with_full_channels(8, true).await;
+        let phase = Arc::new(AtomicU8::new(CapturePhase::Unset as u8));
+        let handler = handler.with_capture_phase(Arc::clone(&phase));
+
+        for (p, r, expected) in [
+            (
+                CapturePhase::Held,
+                Some(HoldReason::PoisonExits),
+                Some("poison_exits"),
+            ),
+            (
+                CapturePhase::Held,
+                Some(HoldReason::StreamDeaths),
+                Some("stream_deaths"),
+            ),
+            (CapturePhase::Held, None, None),
+            (CapturePhase::Paused, Some(HoldReason::PoisonExits), None),
+        ] {
+            phase.store(phase_mirror_value(p, r), Ordering::Release);
+            let stats = capture_stats(&handler);
+            assert_eq!(stats.held_reason.as_deref(), expected, "{p:?} {r:?}");
         }
     }
 
