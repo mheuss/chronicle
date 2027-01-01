@@ -55,7 +55,6 @@ struct HowItWorksWindowControllerTests {
 
 @Suite(.watchdog) @MainActor
 struct HowItWorksWindowKeyTests {
-    /// A window that isn't key leaves ⌘W to the rest of the app.
     @Test func commandWSkipsAWindowThatIsNotKey() throws {
         let window = HowItWorksWindow(contentRect: .zero, styleMask: [.titled, .closable],
                                       backing: .buffered, defer: true)
@@ -64,6 +63,8 @@ struct HowItWorksWindowKeyTests {
             with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
             windowNumber: 0, context: nil, characters: "w", charactersIgnoringModifiers: "w",
             isARepeat: false, keyCode: 13))
+        #expect(event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command)
+        #expect(event.charactersIgnoringModifiers == "w")
         #expect(!window.isKeyWindow)
         #expect(!window.performKeyEquivalent(with: event))
     }

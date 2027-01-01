@@ -141,7 +141,7 @@ struct NewWindowSizingTests {
         #expect(abs(window.contentLayoutRect.height - 300) < 1)
     }
 
-    /// With no report, the last fit doesn't cap the window.
+    /// With no report, no last fit runs, so the window stays uncapped.
     @Test func noReportLeavesTheFirstSize() {
         let (window, _) = makeWindow(lines: 60, lastReport: .none)
         #expect(window.frame.height > visible.height - WindowSizing.screenMargin)
