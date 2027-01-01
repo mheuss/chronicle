@@ -1,7 +1,7 @@
 import Carbon.HIToolbox
 import os
 
-/// Registers the one global hot key the app has. A fake stands in for tests.
+/// Registers the one global hot key the app has.
 @MainActor
 protocol HotKeyRegistering: AnyObject {
     var onPress: (@MainActor () -> Void)? { get set }
@@ -42,8 +42,8 @@ final class HotKeyRegistration: HotKeyRegistering {
 
     /// The app has one hot key, so the handler doesn't read the event's ID.
     /// The handler passes this object's address into its Task as an integer,
-    /// which is Sendable. The model owns this object for the app's life, so
-    /// that address stays valid.
+    /// which is Sendable. The owner must keep this object for the app's life,
+    /// or that address goes stale.
     /// Returns the install status, or `noErr` when the handler is already installed.
     private func installHandlerOnce() -> OSStatus {
         guard handler == nil else { return noErr }
