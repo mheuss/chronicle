@@ -6,7 +6,7 @@
 -- this migration was written against, `audio` matched 174 rows and `blank`
 -- matched 171, almost all of them silence.
 --
--- The predicate follows `is_whisper_marker` in the transcription crate: the
+-- The predicate follows `is_whisper_marker` as it stood before CHR-35: the
 -- ENTIRE trimmed transcript must be one bracketed ASCII token with no internal
 -- whitespace. Note SQLite's LIKE treats '[' as an ordinary character, so '[%]'
 -- means "starts with [ and ends with ]".
@@ -18,10 +18,10 @@
 -- The two rules therefore see different strings, and can disagree in both
 -- directions. Conservative: a stored string holding several markers, such as
 -- row 1404 `[Music] [Music] [Music]`, is spared here because the whole string
--- is not one bracketed token. That row predates the runtime filter -- with the
--- filter in place each `[Music]` segment is dropped before concatenation, so
--- nothing of that shape is written today. Aggressive: if whisper splits one
--- marker across segments -- `" [Motor"` then `"]"` -- neither fragment is a
+-- is not one bracketed token. That row predates the runtime filter. Each
+-- whole `[Music]` segment is now dropped, but split fragments can still join
+-- into that shape. Aggressive: if whisper splits one marker across
+-- segments -- `" [Motor"` then `"]"` -- neither fragment is a
 -- marker on its own, so the runtime rule keeps both; `concat_segment_text`
 -- joins them with NO separator and trims, and the resulting `[Motor]` is
 -- cleared here. (Segment boundaries are not recoverable from a stored
@@ -30,33 +30,33 @@
 --
 -- The conservative direction accounts for exactly TWO of the six pure-marker
 -- rows the migration leaves behind -- 1060 `[silence] [silence]` and 1404
--- `[Music] [Music] [Music]`. The other four (`[ Inaudible ]`,
--- `[Distant by the wind]`, `[sad music]`, `[報告 ]`) are single markers whose
--- internal whitespace or non-ASCII content spares them under BOTH rules, at
--- any granularity -- see CHR-35. `audio_fts` keeps matching all six on their
--- words: `music` (1404, 1453), `silence` (1060), `inaudible` (1147), `distant`
--- and `wind` (1326), `報告` (1427).
+-- `[Music] [Music] [Music]`. The other four are single markers. Their internal
+-- whitespace or non-ASCII content spares them here. They are `[ Inaudible ]`,
+-- `[Distant by the wind]`, `[sad music]` and `[報告 ]`. `audio_fts`
+-- keeps matching all six on their words: `music` (1404, 1453), `silence`
+-- (1060), `inaudible` (1147), `distant` and `wind` (1326), `報告` (1427).
 --
--- Not closable here either way: a rule loose enough to catch them also catches
--- live row 1501, which is `[ Background noise ]` wrapped around ordinary
--- conversation. (Transcript text is captured audio, so rows are cited by id and
--- shape here, never quoted.)
+-- The CHR-35 runtime rule drops all six shapes as whole segments. See
+-- `is_whisper_marker` for the trade it accepts. That rule edits no stored row,
+-- so these rows stay as they are. No cleanup is planned (decided 2026-12-31).
+-- The space clause below is what spares live row 1501, markers wrapped around
+-- conversation. (Conversation from rows is never quoted here.)
 --
--- INTERNAL whitespace: the Rust rule rejects any `char::is_whitespace`; SQL
--- has no such predicate, so the clauses below name the four characters
--- whisper actually emits (space, tab, CR, LF). Within ASCII that leaves
--- exactly vertical tab and form feed unnamed, and non-ASCII whitespace is
--- already excluded by the ASCII clause. So a transcript that is one bracketed
--- ASCII token whose ONLY internal whitespace is a form feed would be cleared
--- here and spared by the Rust rule. That is the only aggressive divergence the
--- whitespace clauses introduce -- the granularity split above is the other one,
--- from a different cause. No such row exists in the live database and whisper
--- has no path to producing one, so it is recorded rather than closed.
+-- INTERNAL whitespace: the Rust rule before CHR-35 rejected any
+-- `char::is_whitespace`; SQL has no such predicate, so the clauses below name
+-- the four characters whisper actually emits (space, tab, CR, LF). Within
+-- ASCII that leaves exactly vertical tab and form feed unnamed, and non-ASCII
+-- whitespace is already excluded by the ASCII clause. So a transcript that is
+-- one bracketed ASCII token whose ONLY internal whitespace is a vertical tab
+-- or form feed would be cleared here and spared by that rule. Those are the
+-- only aggressive divergences from the whitespace clauses. The granularity
+-- split above is another, from a different cause. No such row exists in the
+-- live database and whisper has no path to producing one: recorded, not closed.
 --
 -- LEADING/TRAILING whitespace: SQLite's `trim(X)` with no second argument
 -- strips U+0020 only -- not tab, CR or LF. So "<TAB>[BLANK_AUDIO]" is spared
--- here and cleared by the Rust rule, which trims all whitespace. This
--- divergence always runs toward SPARING, so it can never destroy speech.
+-- here and cleared by both Rust rules, old and new. Both trim all whitespace.
+-- This divergence runs toward SPARING, never destroying speech.
 --
 -- Each clause rules out a different way of destroying real speech:
 --
