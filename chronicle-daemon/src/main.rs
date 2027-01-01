@@ -370,6 +370,18 @@ fn spawn_poison_exit_watchdog(grace: std::time::Duration) {
     spawn_exit_watchdog(grace, 3);
 }
 
+/// The supervisor's stop-poisoned hook. It records the poison exit before the
+/// watchdog starts. A shutdown the watchdog cuts short still counts.
+fn stop_poisoned_hook(
+    sink: Arc<dyn poison_exit_record::PoisonExitSink>,
+    spawn_watchdog: impl Fn() + Send + Sync + 'static,
+) -> impl Fn() + Send + Sync + 'static {
+    move || {
+        sink.record(poison_exit_record::PoisonReason::StopPoisoned);
+        spawn_watchdog();
+    }
+}
+
 /// Exit with `code` after `grace` if the shutdown has not finished.
 #[allow(
     clippy::disallowed_macros,
@@ -1094,7 +1106,7 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // a nudge from an incident that already ended.
     let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<u64>(4);
     let mut start_retry = StartRetry::new();
-    // Written when a reconcile outcome is poisoned, before the exit (ADR-034).
+    // Written before every poison exit, by the router or the stop hook (ADR-034).
     let poison_sink = Arc::new(poison_exit_record::PoisonExitFile::new(
         storage.base_dir().join(poison_exit_record::RECORD_NAME),
         poison_exit_record::BuildKey::current(),
@@ -1238,7 +1250,10 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         storage.base_dir().to_path_buf(),
         Arc::clone(&capture_drops),
     )
-    .with_on_stop_poisoned(|| spawn_poison_exit_watchdog(POISON_EXIT_GRACE))
+    .with_on_stop_poisoned(stop_poisoned_hook(
+        Arc::clone(&poison_sink) as Arc<dyn poison_exit_record::PoisonExitSink>,
+        || spawn_poison_exit_watchdog(POISON_EXIT_GRACE),
+    ))
     .with_screen_recording_gate(boot.screen == permissions::ScreenRecordingStatus::Denied)
     .with_stop_notices(stop_tx)
     .with_span_updates(span_tx)
@@ -3982,6 +3997,48 @@ mod tests {
             clean.0.lock().unwrap().is_empty(),
             "a clean failure records nothing"
         );
+    }
+
+    #[test]
+    fn on_stop_poisoned_records_before_the_watchdog() {
+        struct OrderSink(Arc<std::sync::Mutex<Vec<&'static str>>>);
+        impl crate::poison_exit_record::PoisonExitSink for OrderSink {
+            fn record(&self, _: crate::poison_exit_record::PoisonReason) {
+                self.0.lock().unwrap().push("record");
+            }
+        }
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spawned = Arc::clone(&order);
+        let hook = stop_poisoned_hook(Arc::new(OrderSink(Arc::clone(&order))), move || {
+            spawned.lock().unwrap().push("watchdog");
+        });
+
+        hook();
+
+        assert_eq!(*order.lock().unwrap(), vec!["record", "watchdog"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_hook_then_router_records_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::poison_exit_record::RECORD_NAME);
+        let file = Arc::new(crate::poison_exit_record::fixed_file(
+            path.clone(),
+            "B1",
+            1_767_225_600_000,
+        ));
+        let hook = stop_poisoned_hook(
+            Arc::clone(&file) as Arc<dyn crate::poison_exit_record::PoisonExitSink>,
+            || {},
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
+        let mut retry = StartRetry::new();
+
+        hook();
+        let d = route_reconcile_outcome(&ReconcileOutcome::StopPoisoned, &mut retry, &tx, &*file);
+
+        assert_eq!(d, BootDisposition::Exit);
+        assert_eq!(crate::poison_exit_record::entries(&path), 1);
     }
 
     #[tokio::test(start_paused = true)]

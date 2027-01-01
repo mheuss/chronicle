@@ -339,7 +339,7 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// The excluded list and filter coverage that every engine this builds
     /// shares.
     exclusion: Arc<chronicle_capture::exclusion::ExclusionState>,
-    on_stop_poisoned: fn(),
+    on_stop_poisoned: Arc<dyn Fn() + Send + Sync>,
     /// Adds 1 on every start attempt. Every stop notice carries the run it
     /// came from.
     run: u64,
@@ -414,7 +414,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
                 ))
                 .with_hold_events(hold_tx),
             ),
-            on_stop_poisoned: || {},
+            on_stop_poisoned: Arc::new(|| {}),
             run: 0,
             // Closed until `with_stop_notices`, so a notice sent here is dropped.
             stop_notices: mpsc::channel(1).0,
@@ -436,8 +436,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
 
     /// Run `hook` as soon as a runtime stop is known to be poisoned, before
     /// the stop waits on the store loop.
-    pub fn with_on_stop_poisoned(mut self, hook: fn()) -> Self {
-        self.on_stop_poisoned = hook;
+    pub fn with_on_stop_poisoned(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_stop_poisoned = Arc::new(hook);
         self
     }
 
@@ -1051,7 +1051,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         let Some(rt) = self.detach_runtime() else {
             return false;
         };
-        match rt.stop(self.on_stop_poisoned).await {
+        let hook = Arc::clone(&self.on_stop_poisoned);
+        match rt.stop(move || hook()).await {
             Ok(()) => {
                 log::info!("capture runtime stopped cleanly");
                 false
@@ -1088,12 +1089,12 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     async fn stop_capture(&mut self, audio: &'a AudioPipeline) -> ReconcileOutcome {
         self.note_stopping(self.stop_reason());
         let runtime = self.detach_runtime();
-        let on_stop_poisoned = self.on_stop_poisoned;
+        let on_stop_poisoned = Arc::clone(&self.on_stop_poisoned);
         // ADR-010: stopping the SCStream doesn't release the mic. Only an
         // explicit mic-off does.
         let stopped = mic_gate::mic_off_then(audio, &self.mic_state_atom, async {
             match runtime {
-                Some(rt) => rt.stop(on_stop_poisoned).await,
+                Some(rt) => rt.stop(move || on_stop_poisoned()).await,
                 None => Ok(()),
             }
         })
