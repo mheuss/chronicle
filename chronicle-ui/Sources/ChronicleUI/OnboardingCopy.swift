@@ -138,8 +138,9 @@ enum OnboardingCopy {
 
     static let welcomeTitle = "Welcome to Chronicle"
     static let welcomeIntro = "Chronicle keeps a searchable record of what you see and hear on this Mac."
-    /// True while Capture in the background is on (the default) and the app
-    /// runs from an Applications folder (design §7.4).
+    /// Holds while Capture in the background is on (the default) and the login
+    /// items are registered, as they are for an app in an Applications folder
+    /// (design §7.4).
     static let welcomeStartsRecording = "Chronicle starts recording as soon as you allow Screen Recording."
     static let savesHeading = "What Chronicle saves"
     static let savesItems = [
@@ -153,14 +154,16 @@ enum OnboardingCopy {
 
     static func folderLine(_ folder: String) -> String { "It's all saved on this Mac, in \(folder)." }
 
+    #if CHRONICLE_ASSISTANTS
     /// The client in chronicle-daemon/src/provisioning.rs is Chronicle's only
     /// network client. A second one makes this line false.
-    #if CHRONICLE_ASSISTANTS
     static let internetLine =
         "Chronicle itself goes online only to download a speech model when you ask. "
             + "Assistant apps you connect in Settings › Assistants can read your record, "
             + "and may send what they read to their own service."
     #else
+    /// The client in chronicle-daemon/src/provisioning.rs is Chronicle's only
+    /// network client. A second one makes this line false.
     static let internetLine = "Chronicle itself goes online only to download a speech model when you ask."
     #endif
 

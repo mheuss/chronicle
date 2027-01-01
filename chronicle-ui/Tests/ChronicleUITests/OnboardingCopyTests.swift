@@ -75,6 +75,7 @@ struct OnboardingCopyTests {
 
     @Test func retentionLineForeverForm() {
         #expect(OnboardingCopy.retentionLine(.disabled) == OnboardingCopy.retentionForever)
+        #expect(OnboardingCopy.retentionLine(.days(0)) == OnboardingCopy.retentionForever)
         #expect(OnboardingCopy.retentionForever ==
             "Chronicle keeps everything until you pick a period in Settings › General › Retention.")
     }
