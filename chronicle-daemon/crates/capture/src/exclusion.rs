@@ -403,11 +403,26 @@ struct Inner {
     /// Each app's SCK bundle id from the last SCK read, by process. `None`
     /// until the first read, which runs before any stream starts.
     sck_ids: Option<HashMap<ProcessId, String>>,
-    /// Window owners the last SCK read lacked. Each has the time the gate
-    /// first saw it, or `None` once a read begun after that still lacked it.
+    /// Window owners the last SCK read lacked, and how far each is checked.
     /// An owner with no entry is unchecked.
-    unknown: HashMap<ProcessId, Option<Instant>>,
+    unknown: HashMap<ProcessId, Note>,
 }
+
+/// How far the SCK reads have checked a window owner they lack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Note {
+    /// The gate first saw it at this time.
+    Seen(Instant),
+    /// A read begun at this time, after the gate saw it, lacked it.
+    Lacked(Instant),
+    /// A read begun `FOLLOW_UP` or more after that one lacked it too. It is
+    /// judged by path only.
+    Checked,
+}
+
+/// How long after the first read that lacks an owner a second read must begin
+/// to check it. SCK can list a new app later than its first window shows.
+const FOLLOW_UP: Duration = Duration::from_secs(1);
 
 /// The most hold changes kept for the log. Past it the oldest is dropped.
 const HOLD_LOG_CAP: usize = 32;
@@ -446,7 +461,7 @@ impl Inner {
             {
                 self.unknown.remove(&evict);
             }
-            self.unknown.insert(p, Some(now));
+            self.unknown.insert(p, Note::Seen(now));
         }
     }
 
@@ -510,7 +525,7 @@ const UNKNOWN_CAP: usize = 256;
 #[derive(Clone, Copy, Default)]
 struct SckView<'a> {
     ids: Option<&'a HashMap<ProcessId, String>>,
-    unknown: Option<&'a HashMap<ProcessId, Option<Instant>>>,
+    unknown: Option<&'a HashMap<ProcessId, Note>>,
 }
 
 impl<'a> SckView<'a> {
@@ -521,14 +536,13 @@ impl<'a> SckView<'a> {
             .then_some(sck_id.as_str())
     }
 
-    /// Whether the owner is still unknown: an SCK read exists and the last
-    /// one lacked it, and no read that began after the gate first saw the
-    /// owner has lacked it too.
+    /// Whether the owner is still unknown: an SCK read exists, the last one
+    /// lacked it, and the reads haven't checked it yet.
     fn unsettled(&self, id: ProcessId) -> bool {
         self.ids.is_some_and(|ids| !ids.contains_key(&id))
             && !self
                 .unknown
-                .is_some_and(|u| matches!(u.get(&id), Some(None)))
+                .is_some_and(|u| u.get(&id) == Some(&Note::Checked))
     }
 }
 
@@ -1273,8 +1287,9 @@ impl ExclusionState {
         self.wake.notify_one();
     }
 
-    /// After a successful lookup, relabels an uncovered app's hold as
-    /// `FilterFailed` or `NotListed`. While the list is non-empty, a
+    /// After a successful lookup, relabels an app's hold as `FilterFailed`
+    /// when the refresh didn't settle, or `NotListed` when the app is still
+    /// uncovered. While the list is non-empty, a
     /// `Launching` hold that names no app first takes the latest windows'
     /// current cause, which can name one. A missing snapshot or failed read
     /// counts as uncovered (design section 3.1).
@@ -1480,7 +1495,8 @@ impl ExclusionState {
 
     /// Store an SCK read's ids. Notes on owners it shows go, and so do notes
     /// whose pid now names another process. An owner it lacks, first seen
-    /// before `read_at`, is checked.
+    /// before `read_at`, is lacked once. One it lacked once, in a read begun
+    /// `FOLLOW_UP` or more before `read_at`, is checked.
     fn settle_unknown(&self, sck_ids: HashMap<ProcessId, String>, read_at: Instant) {
         let noted: Vec<ProcessId> = self.lock().unknown.keys().copied().collect();
         let gone: HashSet<ProcessId> = noted
@@ -1491,10 +1507,12 @@ impl ExclusionState {
         inner
             .unknown
             .retain(|p, _| !gone.contains(p) && !sck_ids.contains_key(p));
-        for seen in inner.unknown.values_mut() {
-            if seen.is_some_and(|at| at < read_at) {
-                *seen = None;
-            }
+        for note in inner.unknown.values_mut() {
+            *note = match *note {
+                Note::Seen(at) if at < read_at => Note::Lacked(read_at),
+                Note::Lacked(at) if read_at >= at + FOLLOW_UP => Note::Checked,
+                n => n,
+            };
         }
         inner.sck_ids = Some(sck_ids);
     }
@@ -1502,9 +1520,9 @@ impl ExclusionState {
     /// Targets for `ui_pids` and `apps`, given as (pid, SCK bundle id) from one
     /// SCK read begun at `read_at`. An app is listed by its path's bundle ids
     /// or by its SCK id, and ChronicleUI by neither. Keeps every app's SCK id
-    /// for the gate. An owner the read lacks, first seen before `read_at`,
-    /// counts as checked until a later read shows it. No lock held during
-    /// lookups.
+    /// for the gate. An owner two reads lack, the second begun `FOLLOW_UP` or
+    /// more after the first, counts as checked until a later read shows it.
+    /// No lock held during lookups.
     pub fn target_for(&self, ui_pids: &[i32], apps: &[(i32, &str)], read_at: Instant) -> Targets {
         let excluded = self.lock().excluded.clone();
         let mut targets = Targets::default();
@@ -4121,16 +4139,48 @@ pub(crate) mod tests {
         assert!(state.hides_process(12));
     }
 
+    /// Two reads that lack pid 12, the second `FOLLOW_UP` after the first.
+    fn check_out(state: &ExclusionState) {
+        let first = Instant::now();
+        state.target_for(&[], &[(10, "com.foo")], first);
+        state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP);
+    }
+
     #[test]
-    fn an_owner_no_sck_read_shows_holds_for_one_refresh_only() {
+    fn an_owner_no_sck_read_shows_holds_until_one_follow_up_read() {
         let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
         assert_eq!(state.check_frame(s, 1, host_now()), unknown());
         assert_eq!(state.refresh_notifies(), 1);
-        state.target_for(&[], &[(10, "com.foo")], Instant::now());
+        let first = Instant::now();
+        state.target_for(&[], &[(10, "com.foo")], first);
+        assert!(state.take_refresh_request());
+        assert_eq!(
+            state.check_frame(s, 1, host_now()),
+            unknown(),
+            "one read isn't enough"
+        );
+        assert!(state.hides_process(12));
+        assert_eq!(
+            state.refresh_notifies(),
+            2,
+            "the drop asks for the follow-up"
+        );
+        state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP);
+        assert!(state.take_refresh_request());
         assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
         assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
-        assert_eq!(state.refresh_notifies(), 1, "no second refresh");
+        assert_eq!(state.refresh_notifies(), 2, "no third refresh");
         assert!(!state.hides_process(12));
+    }
+
+    #[test]
+    fn a_follow_up_read_begun_too_soon_does_not_check_it() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        let first = Instant::now();
+        state.target_for(&[], &[(10, "com.foo")], first);
+        state.target_for(&[], &[(10, "com.foo")], first + FOLLOW_UP / 2);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
     }
 
     #[test]
@@ -4146,7 +4196,7 @@ pub(crate) mod tests {
     fn a_reused_pid_gets_its_own_check() {
         let (state, sys, s) = wrapped(&[(10, "com.foo")]);
         state.check_frame(s, 1, host_now());
-        state.target_for(&[], &[(10, "com.foo")], Instant::now());
+        check_out(&state);
         assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
         sys.starts.lock().unwrap().insert(12, [6].into());
         assert_eq!(state.check_frame(s, 1, host_now()), unknown());
@@ -4158,22 +4208,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn owners_first_seen_together_are_all_checked_by_one_refresh() {
+    fn owners_first_seen_together_are_all_checked_by_the_same_reads() {
         let (state, sys, s) = wrapped(&[(10, "com.foo")]);
         sys.starts.lock().unwrap().insert(40, [5].into());
         sys.paths.lock().unwrap().insert(40, "/usr/bin/say".into());
         *sys.owners.lock().unwrap() = vec![12, 40];
         assert_eq!(state.check_frame(s, 1, host_now()), unknown());
-        state.target_for(&[], &[(10, "com.foo")], Instant::now());
+        check_out(&state);
         assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
-        assert_eq!(state.refresh_notifies(), 1, "one refresh, not one each");
+        assert_eq!(
+            state.refresh_notifies(),
+            1,
+            "one refresh request, not one each"
+        );
     }
 
     #[test]
     fn a_checked_owner_a_read_shows_is_unchecked_once_a_read_lacks_it_again() {
         let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
         state.check_frame(s, 1, host_now());
-        state.target_for(&[], &[(10, "com.foo")], Instant::now());
+        check_out(&state);
         assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
         state.target_for(&[], &[(10, "com.foo"), (12, "com.bar")], Instant::now());
         state.target_for(&[], &[(10, "com.foo")], Instant::now());
@@ -4231,12 +4285,12 @@ pub(crate) mod tests {
     fn a_full_note_table_sends_an_evicted_owner_back_to_unchecked() {
         let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
         let checked: Vec<_> = (1_000..1_000 + UNKNOWN_CAP as i32).map(ident).collect();
-        state.lock().unknown = checked.iter().map(|p| (*p, None)).collect();
+        state.lock().unknown = checked.iter().map(|p| (*p, Note::Checked)).collect();
         assert_eq!(state.check_frame(s, 1, host_now()), unknown());
         let inner = state.lock();
         assert_eq!(inner.unknown.len(), UNKNOWN_CAP);
         assert!(
-            inner.unknown[&ident(12)].is_some(),
+            matches!(inner.unknown[&ident(12)], Note::Seen(_)),
             "the new owner is unchecked"
         );
         let evicted: Vec<_> = checked
