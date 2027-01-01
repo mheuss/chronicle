@@ -1,7 +1,7 @@
 //! Owns the capture runtime and reconciles it against six stop reasons:
 //! user pause, system sleep, a locked screen, a missing Screen Recording
 //! grant, a stale Screen Recording read, and a hold after a spent stream
-//! death budget or spent poison exits.
+//! death budget or a spent poison-exit budget.
 //!
 //! Display sleep without a lock has no flag. macOS ends the stream with
 //! -3815, and StartRetry's fallback restarts capture once displays return.
@@ -84,7 +84,7 @@ pub struct Gates {
     pub screen_locked: bool,
     pub sr_denied: bool,
     pub sr_stale: bool,
-    /// Capture is held after a spent death budget or spent poison exits.
+    /// Capture is held after a spent death budget or a spent poison-exit budget.
     /// Only a pause, a sleep, a lock or a Screen Recording denial clears it.
     pub hold: bool,
     /// The supervisor's idle epoch (design §1.2).
@@ -145,7 +145,7 @@ impl HoldReason {
 }
 
 /// The hold reason in a phase mirror value, while the phase is `Held`.
-pub fn held_reason(raw: u8) -> Option<HoldReason> {
+pub(crate) fn held_reason(raw: u8) -> Option<HoldReason> {
     if CapturePhase::from_u8(raw) != CapturePhase::Held {
         return None;
     }
@@ -155,6 +155,11 @@ pub fn held_reason(raw: u8) -> Option<HoldReason> {
         _ => None,
     }
 }
+
+const _: () = assert!(
+    CapturePhase::Recovering as u8 <= 0x0F,
+    "a phase must fit in four bits"
+);
 
 /// The phase mirror's value: the phase in the low four bits, the hold reason
 /// above them. One value, so `Status` reads both in one load.
@@ -338,8 +343,8 @@ fn start_failure_level(quiet: bool, partial_teardown: bool) -> log::Level {
 
 /// Drives the capture runtime against six stop reasons: user pause, system
 /// sleep, a locked screen, a missing Screen Recording grant, a stale Screen
-/// Recording read, and a hold after a spent stream death budget or spent
-/// poison exits.
+/// Recording read, and a hold after a spent stream death budget or a spent
+/// poison-exit budget.
 ///
 /// `AudioPipeline` is deliberately NOT a field. `reconcile()` borrows it as
 /// `&'a AudioPipeline` so the borrow checker enforces ADR-009: the audio
@@ -513,6 +518,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             "with_poison_record runs before with_poison_hold"
         );
         if self.user_paused || self.screen_locked || self.sr_denied {
+            log::info!("poison-exit budget spent; cleared by a paused, locked or denied boot");
             self.clear_poison_record();
             return self;
         }
@@ -925,8 +931,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// the boot `reconcile` before the loop starts.
     ///
     /// Failures log and return `StartFailed`; this method never exits the
-    /// process. `route_reconcile_outcome` decides whether to escalate
-    /// `partial_teardown`.
+    /// process. `route_reconcile_outcome` escalates `partial_teardown` to
+    /// exit(3).
     fn start(&mut self, audio: &'a AudioPipeline, quiet: bool) -> ReconcileOutcome {
         let capture_config = self.start_config(audio.token(SAMPLE_RATE, CHANNEL_COUNT), quiet);
         let began = Moment::at(Instant::now());

@@ -806,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_failed_start_after_a_grant_exits() {
+    fn only_a_clean_failed_start_after_a_grant_exits() {
         let failed = ReconcileOutcome::StartFailed {
             partial_teardown: false,
         };

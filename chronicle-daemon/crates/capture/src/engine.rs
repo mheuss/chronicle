@@ -2609,22 +2609,25 @@ mod tests {
 
     #[test]
     fn repeated_poisoned_rollbacks_leave_simulated_survivors() {
-        // Simulated handles. This shows the rollback leaves its survivor with
-        // nothing to stop it, not that a real SCStream survives.
+        // Simulated handles. Each round starts a hung stream on display 1 and a
+        // healthy one on display 2. A stop removes only the healthy one, so the
+        // hung ones pile up. It does not show that a real SCStream survives.
         let live = std::cell::RefCell::new(std::collections::BTreeSet::new());
         for round in 1..=3usize {
-            live.borrow_mut().insert(round);
+            let (hung, healthy) = (round * 10, round * 10 + 1);
+            live.borrow_mut().extend([hung, healthy]);
             let err = rollback_started(
-                &[round],
-                &[1],
+                &[hung, healthy],
+                &[1, 2],
                 |s: &usize| {
-                    if live.borrow().contains(s) {
+                    if s.is_multiple_of(10) {
                         Err("hung".into())
                     } else {
+                        live.borrow_mut().remove(s);
                         Ok(())
                     }
                 },
-                CaptureError::ScreenCaptureKit("display 2 failed".into()),
+                CaptureError::ScreenCaptureKit("display 3 failed".into()),
             );
             match err {
                 CaptureError::PartialTeardown { survivors, .. } => {

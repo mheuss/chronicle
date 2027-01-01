@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn append_for_another_build_or_boot_starts_over() {
+    fn append_for_another_key_starts_over() {
         let old = appended(
             None,
             &test_key("a"),
@@ -556,6 +556,51 @@ mod tests {
         let path = path_in(&dir);
         std::fs::write(&path, b"{not json").unwrap();
         assert!(!fixed_file(path, "B1", NOW).budget_spent());
+    }
+
+    #[test]
+    fn append_keeps_a_window_old_entry_and_drops_a_future_one() {
+        let old = Record {
+            version: RECORD_VERSION,
+            build: test_key("a"),
+            boot_session: "B1".into(),
+            exits: vec![
+                Entry {
+                    at_unix_ms: NOW - POISON_EXIT_WINDOW.as_millis() as u64,
+                    reason: PoisonReason::StopPoisoned,
+                },
+                Entry {
+                    at_unix_ms: NOW + MIN,
+                    reason: PoisonReason::StopPoisoned,
+                },
+            ],
+        };
+        let r = appended(
+            Some(old),
+            &test_key("a"),
+            "B1",
+            NOW,
+            PoisonReason::StartPoisoned,
+        );
+        let ats: Vec<u64> = r.exits.iter().map(|e| e.at_unix_ms).collect();
+        assert_eq!(ats, vec![NOW - POISON_EXIT_WINDOW.as_millis() as u64, NOW]);
+    }
+
+    #[test]
+    fn missing_build_key_or_clock_never_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(&dir);
+        write(
+            &path,
+            &rec("a", "B1", RECORD_VERSION, &[NOW - 2 * MIN, NOW - MIN, NOW]),
+        )
+        .unwrap();
+        let no_key =
+            PoisonExitFile::new(path.clone(), None, Some("B1".into())).with_clock(|| Some(NOW));
+        let no_clock =
+            PoisonExitFile::new(path, Some(test_key("a")), Some("B1".into())).with_clock(|| None);
+        assert!(!no_key.budget_spent());
+        assert!(!no_clock.budget_spent());
     }
 
     #[test]

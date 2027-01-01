@@ -117,7 +117,9 @@ flowchart TD
    is built later, when the mic is first turned on.
 11. `CaptureSupervisor::reconcile()` — starts the capture runtime, unless
    capture is paused in settings or the screen is locked. A locked boot waits
-   for the unlock. The runtime is `CaptureEngine` plus
+   for the unlock. Capture also starts held when `poison-exits.json` in the
+   data root holds 3 poison exits from the last 10 minutes for this build and
+   boot (ADR-034). Pause and resume clears it. The runtime is `CaptureEngine` plus
    `capture_store_loop` (Task A), started and stopped as one unit. `ocr_loop`
    (Task B) and the span writer (`span_recorder::write_spans`) are spawned just
    before this step and run until shutdown. A failed start is retried five times
@@ -143,10 +145,10 @@ flowchart TD
     It also stops when the first capture start after a Screen Recording grant
     fails with no stream left. The daemon then runs the full teardown and exits
     with status 4. Under launchd, a fresh process starts and reads the grant at
-    boot (CHR-96). A start that may leave a stream running exits with status 3
-    instead, at any time. It also stops if the permission monitor task or `ocr_loop` ends.
-    The daemon then runs the full teardown and exits with status 3, and launchd
-    starts a fresh process. A daemon started from Terminal does not restart
+    boot (CHR-96). It also stops if the permission monitor task or `ocr_loop`
+    ends. The daemon then runs the full teardown and exits with status 3, and
+    launchd starts a fresh process. A start or stop that may leave a stream
+    running exits with status 3 the same way, at any time. A daemon started from Terminal does not restart
     after any of these exits. Start it again by hand.
 
 ### Channel Topology
@@ -252,8 +254,8 @@ stream left. The permission monitor or `ocr_loop` stopping also triggers it
 (item 15). Each enters the same ordered teardown that cascades through the
 system. After such a failed first start, an exit watchdog ends the process
 with status 4 if the teardown takes longer than 15 s. After a poisoned start
-or stop, it ends the process with status 3. A poisoned start at boot exits
-with status 3 at once, with no teardown.
+or stop, the same 15 s watchdog ends the process with status 3. A poisoned
+start at boot exits with status 3 at once, with no teardown.
 
 The mic goes off first, before any shutdown wait (CHR-217). The saved mic
 setting stays, so the next start applies it again. The main steps then run in

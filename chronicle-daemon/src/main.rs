@@ -1250,10 +1250,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         storage.base_dir().to_path_buf(),
         Arc::clone(&capture_drops),
     )
-    .with_on_stop_poisoned(stop_poisoned_hook(
-        Arc::clone(&poison_sink) as Arc<dyn poison_exit_record::PoisonExitSink>,
-        || spawn_poison_exit_watchdog(POISON_EXIT_GRACE),
-    ))
+    .with_on_stop_poisoned(stop_poisoned_hook(poison_sink.clone(), || {
+        spawn_poison_exit_watchdog(POISON_EXIT_GRACE)
+    }))
     .with_screen_recording_gate(boot.screen == permissions::ScreenRecordingStatus::Denied)
     .with_stop_notices(stop_tx)
     .with_span_updates(span_tx)
@@ -3798,7 +3797,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn boot_recoverable_failure_continues_and_arms_a_retry() {
+    async fn recoverable_failure_continues_and_arms_a_retry() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
 
@@ -3824,7 +3823,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn boot_poisoned_failure_exits_without_arming() {
+    async fn poisoned_failure_exits_without_arming() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
 
@@ -3866,7 +3865,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn poison_exits_after_the_budget_runs_out() {
+    async fn poison_after_exhausted_retries_exits() {
         let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(8);
         let mut retry = StartRetry::new();
 
@@ -3879,6 +3878,11 @@ mod tests {
             );
             assert_eq!(d, BootDisposition::Continue);
         }
+        assert_eq!(
+            retry.attempt(),
+            StartRetry::MAX_ATTEMPTS,
+            "the retries ran out"
+        );
         let d = route_reconcile_outcome(
             &poisoned(),
             &mut retry,
@@ -4022,8 +4026,8 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), vec!["record", "watchdog"]);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn stop_hook_then_router_records_once() {
+    #[test]
+    fn stop_hook_then_router_records_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(crate::poison_exit_record::RECORD_NAME);
         let file = Arc::new(crate::poison_exit_record::fixed_file(
@@ -4031,10 +4035,7 @@ mod tests {
             "B1",
             1_767_225_600_000,
         ));
-        let hook = stop_poisoned_hook(
-            Arc::clone(&file) as Arc<dyn crate::poison_exit_record::PoisonExitSink>,
-            || {},
-        );
+        let hook = stop_poisoned_hook(file.clone(), || {});
         let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
 
