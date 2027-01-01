@@ -2608,6 +2608,37 @@ mod tests {
     }
 
     #[test]
+    fn repeated_poisoned_rollbacks_leave_simulated_survivors() {
+        // Each round is one poisoned start. One display starts and a later one
+        // fails. The rollback cannot stop the first. The handles are simulated.
+        // This shows the rollback leaves its survivor with nothing to stop it.
+        // It does not show that a real SCStream survives.
+        let live = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        for round in 1..=3usize {
+            live.borrow_mut().insert(round);
+            let err = rollback_started(
+                &[round],
+                &[1],
+                |s: &usize| {
+                    if live.borrow().contains(s) {
+                        Err("hung".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                CaptureError::ScreenCaptureKit("display 2 failed".into()),
+            );
+            match err {
+                CaptureError::PartialTeardown { survivors, .. } => {
+                    assert_eq!(survivors, vec![1], "round {round}");
+                }
+                other => panic!("round {round}: expected PartialTeardown, got {other:?}"),
+            }
+            assert_eq!(live.borrow().len(), round, "round {round}");
+        }
+    }
+
+    #[test]
     fn unconfirmed_start_poisons_a_clean_rollback() {
         let err = mark_unconfirmed(
             CaptureError::ScreenCaptureKit("boom".into()),
