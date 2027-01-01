@@ -436,10 +436,14 @@ rather than restarting it.
    logs the offending value at `warn`. The next scheduled run retries. Grep the
    log for `retention_days is not a usable value`. There is no error-level
    line.
-3. For screenshots: take the write lock and select up to 500 rows older than the
-   cutoff, oldest first. Delete each file from disk, then DELETE the rows and
-   commit. Repeat until no expired rows remain, or until the daemon begins
-   shutting down. A run cut short reports `CleanupOutcome::StopObserved` and
+3. For screenshots: take the write lock and pick up to 500 rows older than the
+   cutoff, oldest first. A file with any row at or after the cutoff is
+   skipped. So a video goes only once its newest row has expired.
+   The batch rounds up to whole files. For each file, delete it and the
+   temporary stills of its rows from disk. Then DELETE all the rows that name
+   it and its `video_files` entry, and commit. A still row is its own file, so
+   for stills this is one row at a time, as before. Repeat until no expired
+   rows remain, or until the daemon begins shutting down. A run cut short reports `CleanupOutcome::StopObserved` and
    leaves `last_cleanup_ms` alone. That makes the next boot clean early instead
    of waiting out a full period.
    Once it has the lock, each batch works out the cutoff again from the current
@@ -482,6 +486,9 @@ about which:
 - **An unlink fails and the rows are deleted anyway** — the file survives with
   no row pointing at it. That is a plain orphan. The startup sweep below
   reclaims it, unless there are more than 20.
+- **A video keeps the same order.** Its file and stills go first, then all its
+  rows in the same transaction. A crash in between leaves rows that name a
+  missing file until the next run, never an orphan file.
 - **The unlinks succeed and the transaction then fails, or the process dies** —
   the rows survive with no files behind them. There is no dedicated reverse
   sweep — the orphan sweep only walks the filesystem looking for untracked

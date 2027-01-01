@@ -437,9 +437,8 @@ fn run_cleanup_with_pause(
         }
     };
 
-    let shots = cleanup_media(
+    let shots = cleanup_screenshots(
         conn,
-        &SCREENSHOT_TABLE,
         media_mgr,
         window,
         stop,
@@ -502,7 +501,116 @@ struct TableCleanup {
     stopped: bool,
 }
 
-/// Generic cleanup for one media table.
+/// Up to a batch of expired rows, oldest first, from files whose rows have all
+/// expired. `?1` is the cutoff and `?2` the batch size.
+const EXPIRED_ROWS_SQL: &str = "SELECT s.id, s.image_path FROM screenshots s
+     WHERE s.timestamp < ?1
+       AND NOT EXISTS (SELECT 1 FROM screenshots k
+                       WHERE k.image_path = s.image_path AND k.timestamp >= ?1)
+     ORDER BY s.timestamp, s.id LIMIT ?2";
+
+/// Cleanup for the screenshots table, by file. A file goes once its newest
+/// row has expired. All its rows, their temporary stills and its `video_files`
+/// entry go with it. A batch picks about [`CLEANUP_BATCH_SIZE`] rows and
+/// rounds up to whole files. So a file's rows never split across two batches.
+/// A still row is one file, so for stills this is the row-by-row cleanup of
+/// [`cleanup_media`].
+///
+/// Files go first, then rows, as in [`cleanup_media`]. The batch rules are the
+/// same too.
+fn cleanup_screenshots(
+    conn: &Connection,
+    media_mgr: &MediaManager,
+    window: &mut RunWindow,
+    stop: &StopSignal,
+    before_batch: &mut dyn FnMut(),
+    not_deleted: &mut usize,
+) -> Result<TableCleanup> {
+    let mut deleted = 0usize;
+    let mut freed = 0u64;
+
+    loop {
+        before_batch();
+        if stop() {
+            return Ok(TableCleanup {
+                deleted,
+                freed,
+                stopped: true,
+            });
+        }
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let Some(cutoff) = window.next_cutoff(&tx)? else {
+            break;
+        };
+
+        let picked: Vec<String> = {
+            let mut stmt = tx.prepare(EXPIRED_ROWS_SQL)?;
+            let rows = stmt.query_map(params![cutoff, CLEANUP_BATCH_SIZE as i64], |row| {
+                row.get::<_, String>(1)
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if picked.is_empty() {
+            break;
+        }
+        let selected = picked.len();
+        let mut seen = HashSet::new();
+        let paths: Vec<String> = picked
+            .into_iter()
+            .filter(|p| seen.insert(p.clone()))
+            .collect();
+
+        for path in &paths {
+            let stills: Vec<String> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT ocr_still_path FROM screenshots
+                     WHERE image_path = ?1 AND ocr_still_path IS NOT NULL",
+                )?;
+                let rows = stmt.query_map([path], |row| row.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for file in std::iter::once(path).chain(&stills) {
+                match media_mgr.delete_file(Path::new(file)) {
+                    Ok(bytes) => freed += bytes,
+                    Err(e) => {
+                        note_not_deleted(not_deleted, &e);
+                    }
+                }
+            }
+        }
+
+        let mut count = 0usize;
+        for path in &paths {
+            count += tx
+                .prepare_cached("DELETE FROM screenshots WHERE image_path = ?1")?
+                .execute([path])?;
+            tx.prepare_cached("DELETE FROM video_files WHERE path = ?1")?
+                .execute([path])?;
+        }
+        tx.commit()?;
+        deleted += count;
+
+        // The picked rows, not the deleted ones, tell whether more are left.
+        if selected < CLEANUP_BATCH_SIZE {
+            break;
+        }
+        if stop() {
+            return Ok(TableCleanup {
+                deleted,
+                freed,
+                stopped: true,
+            });
+        }
+    }
+
+    Ok(TableCleanup {
+        deleted,
+        freed,
+        stopped: false,
+    })
+}
+
+/// Cleanup for the audio table, row by row.
 ///
 /// `Storage::run_cleanup_interruptible` reconciles the playback cache after
 /// this runs. Any new path that deletes audio rows must do the same.
@@ -1305,8 +1413,8 @@ mod tests {
         std::fs::create_dir_all(&audio_dir).unwrap();
 
         // More tracked rows than CLEANUP_BATCH_SIZE. A set-building SELECT that
-        // borrowed `LIMIT CLEANUP_BATCH_SIZE` from cleanup_media (40 lines above
-        // in this file, a natural pattern to mirror) would drop this fixture's
+        // borrowed `LIMIT CLEANUP_BATCH_SIZE` from the cleanup batches (a
+        // natural pattern to mirror) would drop this fixture's
         // tail from the tracked set and delete real captures. A single tracked
         // row cannot see that class of bug at all.
         let tracked_shots: Vec<PathBuf> = (0..=CLEANUP_BATCH_SIZE)
@@ -1817,17 +1925,171 @@ mod tests {
         assert!(!audio_path.exists(), "audio file should be deleted");
     }
 
+    /// A video row `age_days` old at `offset`, naming `video`, with `still` as
+    /// its temporary still.
+    fn insert_video_row(
+        conn: &Connection,
+        video: &Path,
+        age_days: i64,
+        offset: i64,
+        still: Option<&Path>,
+    ) -> i64 {
+        let meta = ScreenshotMetadata {
+            timestamp: now_millis() - age_days * 86_400 * 1000 + offset,
+            display_id: "display1".into(),
+            app_name: None,
+            app_bundle_id: None,
+            window_title: Some("teapot".into()),
+            image_path: video.to_string_lossy().into_owned(),
+            ocr_text: None,
+            phash: None,
+            resolution: None,
+            media_offset_ms: Some(offset),
+            ocr_still_path: still.map(|s| s.to_string_lossy().into_owned()),
+            ocr_skipped: still.is_none(),
+        };
+        screenshots::insert(conn, &meta).unwrap()
+    }
+
+    fn write_media(mgr: &MediaManager, name: &str, len: usize) -> PathBuf {
+        let path = mgr.base_dir().join("screenshots").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        mgr.write_file(&path, &vec![0u8; len]).unwrap();
+        path
+    }
+
+    fn one_batch(conn: &Connection, mgr: &MediaManager) -> TableCleanup {
+        cleanup_screenshots(conn, mgr, &mut month(), &stop_after(1), &mut || (), &mut 0).unwrap()
+    }
+
+    /// Business requirement B7 of CHR-309.
+    #[test]
+    fn a_video_goes_only_once_its_newest_row_has_expired() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        let video = write_media(&mgr, "v.mov", 30);
+        let still = write_media(&mgr, "s.heif", 8);
+        conn.execute(
+            "INSERT INTO video_files (path, display_id, opened_at, closed_at)
+             VALUES (?1, 'display1', 1, 2)",
+            [video.to_string_lossy()],
+        )
+        .unwrap();
+        insert_video_row(&conn, &video, 100, 0, Some(&still));
+        insert_video_row(&conn, &video, 100, 500, None);
+        let fresh = insert_video_row(&conn, &video, 1, 0, None);
+
+        let out = one_batch(&conn, &mgr);
+        assert_eq!((out.deleted, out.freed), (0, 0));
+        assert!(video.exists() && still.exists());
+
+        conn.execute(
+            "UPDATE screenshots SET timestamp = timestamp - 99 * 86400000 WHERE id = ?1",
+            [fresh],
+        )
+        .unwrap();
+        let out = one_batch(&conn, &mgr);
+        assert_eq!(
+            (out.deleted, out.freed),
+            (3, 38),
+            "one batch, each file once"
+        );
+        assert!(!video.exists() && !still.exists());
+        assert_eq!(surviving_shots(&conn), 0);
+        let files: i64 = conn
+            .query_row("SELECT count(*) FROM video_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(files, 0);
+        let text: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM screenshots_fts WHERE screenshots_fts MATCH 'teapot'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(text, 0);
+    }
+
+    /// Design section 1.5: a path's rows never split across two batches.
+    #[test]
+    fn a_batch_takes_whole_files() {
+        let conn = setup_db();
+        let mgr = dummy_media_mgr();
+        for name in ["/tmp/a.mov", "/tmp/b.mov"] {
+            for i in 0..300 {
+                insert_video_row(&conn, Path::new(name), 100, i * 500, None);
+            }
+        }
+        let out = one_batch(&conn, &mgr);
+        assert_eq!(
+            out.deleted, 600,
+            "500 rows picked, rounded up to both files"
+        );
+        assert!(out.stopped);
+    }
+
+    /// Business requirement B12 of CHR-309.
+    #[test]
+    fn still_rows_and_a_video_expire_side_by_side() {
+        let conn = setup_db();
+        let (_dir, mgr) = temp_media_mgr();
+        for i in 0..2 {
+            insert_aged_shot_with_file(&conn, &mgr, i);
+        }
+        let video = write_media(&mgr, "v.mov", 30);
+        for i in 0..3 {
+            insert_video_row(&conn, &video, 100, i * 500, None);
+        }
+        let stats = run_cleanup(&conn, &mgr, 30).unwrap();
+        assert_eq!(stats.screenshots_deleted, 5);
+        assert_eq!(stats.bytes_freed, 2 * FIXTURE_BYTES.len() as u64 + 30);
+        assert!(!video.exists());
+    }
+
+    /// Non-functional requirement N4 of CHR-309: the batch walks the time
+    /// index. The probe for a newer row of the same file reads the
+    /// path-and-time index.
+    #[test]
+    fn the_expired_rows_are_found_through_their_indexes() {
+        let mut conn = setup_db();
+        let mgr = dummy_media_mgr();
+        insert_aged_shot(&conn, 100);
+        let seen = schema::trace(&mut conn);
+        one_batch(&conn, &mgr);
+        let ran = seen.lock().unwrap().clone();
+        let plans = schema::plans(&conn, &ran);
+        assert!(
+            plans
+                .iter()
+                .any(|p| p.starts_with("SEARCH s USING INDEX idx_screenshots_timestamp")),
+            "{plans:#?}"
+        );
+        assert!(
+            plans.iter().any(|p| p.contains(
+                "SEARCH k USING COVERING INDEX idx_screenshots_path_time (image_path=? AND timestamp>?)"
+            )),
+            "{plans:#?}"
+        );
+        assert!(!plans.iter().any(|p| p.starts_with("SCAN")), "{plans:#?}");
+        assert!(
+            !plans.iter().any(|p| p.contains("TEMP B-TREE")),
+            "{plans:#?}"
+        );
+    }
+
     // --- retention_days bounds (CHR-37) ---
 
-    /// Insert one screenshot `age_days` old.
+    /// Insert one screenshot `age_days` old, with a path of its own.
     fn insert_aged_shot(conn: &Connection, age_days: i64) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
         let meta = ScreenshotMetadata {
             timestamp: now_millis() - age_days * 86_400 * 1000,
             display_id: "display1".into(),
             app_name: None,
             app_bundle_id: None,
             window_title: None,
-            image_path: format!("/tmp/aged_{age_days}.heif"),
+            image_path: format!("/tmp/aged_{age_days}_{n}.heif"),
             ocr_text: None,
             phash: None,
             resolution: None,
@@ -1963,7 +2225,7 @@ mod tests {
         // accept `ORDER BY id DESC`, the wrong column, or a dropped tiebreak.
         let shot_selects: Vec<&String> = captured
             .iter()
-            .filter(|sql| sql.contains("SELECT id,") && sql.contains("FROM screenshots WHERE"))
+            .filter(|sql| sql.contains("SELECT s.id,") && sql.contains("FROM screenshots s"))
             .collect();
         assert!(
             !shot_selects.is_empty(),
@@ -1972,7 +2234,7 @@ mod tests {
         assert!(
             shot_selects
                 .iter()
-                .all(|sql| sql.contains("ORDER BY timestamp, id")),
+                .all(|sql| sql.contains("ORDER BY s.timestamp, s.id")),
             "screenshot batches must order by timestamp then id, got: {shot_selects:?}"
         );
 
@@ -2020,9 +2282,9 @@ mod tests {
         );
         assert_eq!(surviving_shots(&conn), 1, "and the fresh row must remain");
 
-        // Row counts only. Every *deleted* row shares one `/tmp/aged_100.heif`,
-        // outside `dummy_media_mgr`'s base, so every `delete_file` fails
-        // `validate_path` and is swallowed by the warn in `cleanup_media`.
+        // Row counts only. Every deleted row's file is under /tmp, outside
+        // dummy_media_mgr's base. So every delete_file fails validate_path, and
+        // cleanup_screenshots only logs a warning.
         // `bytes_freed` accumulating across batches is therefore still
         // uncovered — stats are CHR-29's, don't read this as covering them.
         assert_eq!(stats.bytes_freed, 0, "no file here is actually reclaimable");
@@ -2201,9 +2463,8 @@ mod tests {
             std::fs::create_dir_all(path.join("keep")).unwrap();
         }
         let mut not_deleted = 0;
-        let out = cleanup_media(
+        let out = cleanup_screenshots(
             &conn,
-            &SCREENSHOT_TABLE,
             &mgr,
             &mut up_to_now(),
             &stop_after(usize::MAX),
@@ -2641,7 +2902,7 @@ mod tests {
 
     #[test]
     fn a_short_final_batch_reports_completed_even_under_a_stop() {
-        // Drives `cleanup_media` directly rather than the whole run: the claim
+        // Drives `cleanup_screenshots` directly rather than the whole run: the claim
         // is about ONE table's exhaustion break winning over its own
         // post-commit check. Through `run_cleanup_interruptible` the audio
         // table's pre-batch check would consume the pending stop and report
@@ -2656,9 +2917,8 @@ mod tests {
 
         // True from the second call on. The first pre-batch check passes, the
         // batch commits, and the exhaustion break fires before any second check.
-        let out = cleanup_media(
+        let out = cleanup_screenshots(
             &conn,
-            &SCREENSHOT_TABLE,
             &mgr,
             &mut up_to_now(),
             &stop_after(1),
@@ -3201,19 +3461,11 @@ mod tests {
 
         let never: StopSignal = Arc::new(|| false);
         let start = std::time::Instant::now();
-        let out = cleanup_media(
-            &conn,
-            &SCREENSHOT_TABLE,
-            &mgr,
-            &mut up_to_now(),
-            &never,
-            &mut || (),
-            &mut 0,
-        )
-        .unwrap();
+        let out =
+            cleanup_screenshots(&conn, &mgr, &mut up_to_now(), &never, &mut || (), &mut 0).unwrap();
         let elapsed = start.elapsed();
 
-        // `freed` too: `cleanup_media` swallows unlink failures as warnings,
+        // `freed` too: `cleanup_screenshots` swallows unlink failures as warnings,
         // so a fixture whose paths fall outside the manager's base would print
         // an identical row count while measuring no file I/O at all.
         println!(

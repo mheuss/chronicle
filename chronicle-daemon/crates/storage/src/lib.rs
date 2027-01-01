@@ -1777,8 +1777,8 @@ mod tests {
     ///
     /// A `*_deleted == 0` assertion against an empty table also holds for an
     /// implementation that deletes everything, so the rows are what give the
-    /// zero counts meaning. Both tables are seeded because `cleanup_media` runs
-    /// separately over the screenshot and audio tables — a screenshot-only
+    /// zero counts meaning. Both tables are seeded because `cleanup_screenshots`
+    /// and `cleanup_media` run separately over the two tables — a screenshot-only
     /// fixture cannot catch an audio-only regression.
     async fn seed_one_expired_row_per_table(
         storage: &Storage,
