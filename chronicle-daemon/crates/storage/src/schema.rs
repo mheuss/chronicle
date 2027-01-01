@@ -1090,6 +1090,97 @@ mod tests {
         }
     }
 
+    /// The still-row reads of the code before migration 008, copied from
+    /// d3ab71e: the pending query, `needs_ocr` and the sweep's image paths.
+    const MAIN_READS: [&str; 3] = [
+        "SELECT id, image_path FROM screenshots
+     WHERE ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts = ?1 AND id < ?2
+     ORDER BY id DESC LIMIT ?3",
+        "SELECT EXISTS(SELECT 1 FROM screenshots
+         WHERE id = ?1 AND image_path = ?2 AND ocr_completed_at IS NULL
+           AND ocr_text IS NULL AND ocr_attempts = ?3)",
+        "SELECT image_path FROM screenshots",
+    ];
+
+    /// Reads of the screenshots table whose SQL migration 008 leaves as it is.
+    const UNCHANGED_READS: [&str; 4] = [
+        "SELECT COUNT(*) FROM screenshots",
+        "SELECT MIN(timestamp) FROM screenshots",
+        "SELECT COUNT(*) FROM screenshots WHERE timestamp < ?1",
+        "SELECT MAX(t) FROM (
+             SELECT MAX(timestamp) AS t FROM screenshots
+             UNION ALL SELECT MAX(start_timestamp) FROM audio_segments
+             UNION ALL SELECT MAX(end_timestamp) FROM capture_spans)",
+    ];
+
+    /// A plan line that reads a whole table with no index. `SCAN CONSTANT ROW`
+    /// is the row of a `SELECT EXISTS(...)`, not a table.
+    fn bare_scan(line: &str) -> bool {
+        line.starts_with("SCAN ") && !line.contains("COVERING INDEX") && line != "SCAN CONSTANT ROW"
+    }
+
+    /// Every still-row read from before migration 008 uses an index on the
+    /// current schema. None scans a table without an index. Run with `--nocapture` to
+    /// print both sets of plans.
+    #[test]
+    fn still_row_reads_use_an_index_as_on_main() {
+        let main = Connection::open_in_memory().unwrap();
+        setup_connection(&main).unwrap();
+        migrate_with(&main, &MIGRATIONS[..7]).unwrap();
+        let main_reads: Vec<String> = MAIN_READS.iter().map(|s| s.to_string()).collect();
+        let unchanged: Vec<String> = UNCHANGED_READS.iter().map(|s| s.to_string()).collect();
+        let mut main_plans = plans(&main, &main_reads);
+        main_plans.extend(plans(&main, &unchanged));
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        setup_connection(&conn).unwrap();
+        migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO screenshots (timestamp, display_id, image_path) VALUES (1, 'd', '/a.heif')",
+            [],
+        )
+        .unwrap();
+        let seen = trace(&mut conn);
+        let path = std::path::Path::new("/a.heif");
+        crate::screenshots::pending_ocr(&conn, 0, i64::MAX, 10).unwrap();
+        crate::screenshots::needs_ocr(&conn, 1, path, 0).unwrap();
+        crate::screenshots::record_failed_ocr(&conn, 1, path).unwrap();
+        crate::screenshots::names_file(&conn, path).unwrap();
+        for (_, sql) in crate::retention::KNOWN_PATHS {
+            conn.prepare(sql)
+                .unwrap()
+                .query([])
+                .unwrap()
+                .next()
+                .unwrap();
+        }
+        let ran = seen.lock().unwrap().clone();
+        let mut branch_plans = plans(&conn, &ran);
+        branch_plans.extend(plans(&conn, &unchanged));
+
+        println!("main plans: {main_plans:#?}");
+        println!("branch plans: {branch_plans:#?}");
+        let scans_screenshots = |plans: &[String]| {
+            plans
+                .iter()
+                .any(|p| p.contains("screenshots") && bare_scan(p))
+        };
+        assert!(!scans_screenshots(&main_plans), "{main_plans:#?}");
+        assert!(!scans_screenshots(&branch_plans), "{branch_plans:#?}");
+        for line in branch_plans.iter().filter(|p| p.contains("screenshots")) {
+            assert!(
+                line.contains("INDEX") || line.contains("PRIMARY KEY"),
+                "{line} in {branch_plans:#?}"
+            );
+        }
+        let pending = plans(&conn, &[crate::screenshots::PENDING_QUERY.to_string()]);
+        assert_eq!(
+            pending,
+            plans(&main, &main_reads[..1]),
+            "the same pending plan"
+        );
+    }
+
     #[test]
     fn setup_connection_enables_wal() {
         let dir = tempfile::tempdir().unwrap();

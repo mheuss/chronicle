@@ -804,7 +804,7 @@ const MAX_ORPHANS: usize = 20;
 
 /// Each query reads paths that rows name, and is paired with its table. The
 /// sweep keeps every file at those paths.
-const KNOWN_PATHS: [(&str, &str); 4] = [
+pub(crate) const KNOWN_PATHS: [(&str, &str); 4] = [
     ("screenshots", "SELECT image_path FROM screenshots"),
     (
         "screenshots",

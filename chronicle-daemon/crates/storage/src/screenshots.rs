@@ -141,7 +141,8 @@ pub(crate) fn complete_ocr(
 pub const MAX_OCR_ATTEMPTS: u32 = 3;
 
 /// `?1` is the attempt count, `?2` the id to stay below.
-const PENDING_QUERY: &str = "SELECT id, COALESCE(ocr_still_path, image_path) FROM screenshots
+pub(crate) const PENDING_QUERY: &str =
+    "SELECT id, COALESCE(ocr_still_path, image_path) FROM screenshots
      WHERE ocr_completed_at IS NULL AND ocr_text IS NULL AND ocr_attempts = ?1 AND id < ?2
      ORDER BY id DESC LIMIT ?3";
 
