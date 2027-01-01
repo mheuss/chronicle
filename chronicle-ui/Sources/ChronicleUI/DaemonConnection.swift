@@ -624,9 +624,14 @@ final class DaemonConnection {
 
     /// Pause screen + audio capture. Returns the `paused` value from the
     /// daemon's reply, which is a snapshot when the reply is `pending`.
-    /// Issues a status refresh on success so the menu bar icon, Settings,
-    /// and any banner observers see the new state immediately.
     func pauseCapture() async throws -> Bool {
+        try await pauseCaptureReply().paused
+    }
+
+    /// Pause capture and return the whole reply, `ok` and `pending` included.
+    /// Issues a status refresh when `ok` is true, so the menu bar icon,
+    /// Settings and any banner observers see the new state at once.
+    func pauseCaptureReply() async throws -> PauseResumeResponse {
         let response = try await sendRequest(
             IPCRequest(type: "pause_capture"),
             expecting: PauseResumeResponse.self
@@ -634,12 +639,17 @@ final class DaemonConnection {
         if response.ok {
             _ = try? await requestStatus()
         }
-        return response.paused
+        return response
     }
 
     /// Resume capture. Returns the `paused` value from the daemon's reply.
-    /// Issues a status refresh on success (see `pauseCapture`).
     func resumeCapture() async throws -> Bool {
+        try await resumeCaptureReply().paused
+    }
+
+    /// Resume capture and return the whole reply. Refreshes status on `ok`,
+    /// as `pauseCaptureReply` does.
+    func resumeCaptureReply() async throws -> PauseResumeResponse {
         let response = try await sendRequest(
             IPCRequest(type: "resume_capture"),
             expecting: PauseResumeResponse.self
@@ -647,7 +657,7 @@ final class DaemonConnection {
         if response.ok {
             _ = try? await requestStatus()
         }
-        return response.paused
+        return response
     }
 
     /// Generic request helper. Its `requestQueue` chain keeps one request
