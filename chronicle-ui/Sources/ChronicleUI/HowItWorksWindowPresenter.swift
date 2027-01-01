@@ -1,8 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// Hosts `HowItWorksView` in one reused window, brought forward in the
-/// CHR-94 AD2 order.
+/// Hosts `HowItWorksView`, brought forward in the CHR-94 AD2 order. A press
+/// while the window is open brings that window forward. After a close, the
+/// next press builds a new window, so it opens at the top.
 @MainActor
 final class HowItWorksWindowPresenter: NSObject, HowItWorksPresenter, NSWindowDelegate {
     private var window: NSWindow?
@@ -15,7 +16,7 @@ final class HowItWorksWindowPresenter: NSObject, HowItWorksPresenter, NSWindowDe
 
     func present(_ controller: HowItWorksWindowController) {
         self.controller = controller
-        let window = self.window ?? makeWindow(controller)
+        let window = self.window.flatMap { $0.isVisible ? $0 : nil } ?? makeWindow(controller)
         window.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
@@ -31,12 +32,7 @@ final class HowItWorksWindowPresenter: NSObject, HowItWorksPresenter, NSWindowDe
 
     private func fit(contentHeight: CGFloat) {
         guard let window else { return }
-        let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
-        let content = NSRect(x: 0, y: 0, width: window.contentLayoutRect.width, height: contentHeight)
-        let wanted = window.frameRect(forContentRect: content).size
-        let frame = WindowSizing.frame(current: window.frame, wanted: wanted, visible: visible)
-        guard WindowSizing.moves(window.frame, to: frame) else { return }
-        window.setFrame(frame, display: true)
+        WindowSizing.fit(window, contentHeight: contentHeight, visible: WindowSizing.visibleFrame(of: window))
     }
 
     private func makeWindow(_ controller: HowItWorksWindowController) -> NSWindow {
@@ -49,12 +45,10 @@ final class HowItWorksWindowPresenter: NSObject, HowItWorksPresenter, NSWindowDe
             .environment(connection)
         let hosting = NSHostingView(rootView: root)
         window.contentView = hosting
-        window.setContentSize(hosting.fittingSize)
         window.title = OnboardingCopy.howItWorksTitle
         window.isReleasedWhenClosed = false
         window.delegate = self
-        hosting.layoutSubtreeIfNeeded()
-        window.center()
+        WindowSizing.sizeNewWindow(window, content: hosting, visible: WindowSizing.visibleFrame(of: window))
         return window
     }
 }

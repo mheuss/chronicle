@@ -34,22 +34,15 @@ final class OnboardingWindowPresenter: NSObject, OnboardingPresenter, NSWindowDe
         self.window = window
         let hosting = NSHostingView(rootView: OnboardingView(controller: controller))
         window.contentView = hosting
-        window.setContentSize(hosting.fittingSize)
         window.title = OnboardingCopy.windowTitle
         window.isReleasedWhenClosed = false
         window.delegate = self
-        hosting.layoutSubtreeIfNeeded()
-        window.center()
+        WindowSizing.sizeNewWindow(window, content: hosting, visible: WindowSizing.visibleFrame(of: window))
         return window
     }
 
     func fit(contentHeight: CGFloat) {
         guard let window else { return }
-        let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
-        let content = NSRect(x: 0, y: 0, width: window.contentLayoutRect.width, height: contentHeight)
-        let wanted = window.frameRect(forContentRect: content).size
-        let frame = WindowSizing.frame(current: window.frame, wanted: wanted, visible: visible)
-        guard WindowSizing.moves(window.frame, to: frame) else { return }
-        window.setFrame(frame, display: true)
+        WindowSizing.fit(window, contentHeight: contentHeight, visible: WindowSizing.visibleFrame(of: window))
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Testing
 @testable import ChronicleUI
 
@@ -47,5 +48,42 @@ struct WindowSizingTests {
         let frame = WindowSizing.frame(current: current, wanted: NSSize(width: 480, height: 300), visible: side)
         #expect(frame.maxX <= side.maxX)
         #expect(frame.minY >= side.minY)
+    }
+}
+
+/// A tall view that reports its content height the way the onboarding pages do.
+private struct TallContent: View {
+    let report: (CGFloat) -> Void
+    var body: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(0..<60, id: \.self) { Text("Line \($0)") }
+            }
+            .padding(24)
+            .frame(width: 480, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { report($0) }
+        }
+        .frame(width: 480)
+    }
+}
+
+@Suite(.watchdog) @MainActor
+struct NewWindowSizingTests {
+    private let visible = NSRect(x: 0, y: 0, width: 1440, height: 800)
+
+    /// The height report comes during setContentSize, before the window has its
+    /// size, and no other report follows. The new window must still stop at the cap.
+    @Test func aNewTallWindowStopsAtTheCap() {
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable],
+                              backing: .buffered, defer: false)
+        let visible = visible
+        let hosting = NSHostingView(rootView: TallContent { [weak window] height in
+            guard let window else { return }
+            WindowSizing.fit(window, contentHeight: height, visible: visible)
+        })
+        window.contentView = hosting
+        WindowSizing.sizeNewWindow(window, content: hosting, visible: visible)
+        #expect(window.frame.height == visible.height - WindowSizing.screenMargin)
+        #expect(window.frame.minY >= visible.minY)
     }
 }
