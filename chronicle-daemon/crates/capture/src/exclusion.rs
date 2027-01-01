@@ -615,8 +615,10 @@ fn judge(
 }
 
 /// `judge` for owners already read, with no check of when. An owner is
-/// listed by its path or its SCK id. An owner `sck` calls unsettled drops as
-/// `Launching` with no app, so it waits for a refresh to read its SCK id.
+/// listed by its path or its SCK id. An owner with a full lookup that lists
+/// nothing, which `sck` calls unsettled, drops as `Launching` with no app, so
+/// it waits for a refresh to read its SCK id. A failed or incomplete lookup
+/// still drops as `LookupFailed`.
 fn judge_owners(
     frame_at: HostNs,
     owners: &[(Option<ProcessId>, BundleOf)],
@@ -1475,7 +1477,8 @@ impl ExclusionState {
     /// SCK read begun at `read_at`. An app is listed by its path's bundle ids
     /// or by its SCK id, and ChronicleUI by neither. Keeps every app's SCK id
     /// for the gate. An owner the read lacks, first seen before `read_at`,
-    /// counts as checked from then on. No lock held during lookups.
+    /// counts as checked until a later read shows it. No lock held during
+    /// lookups.
     pub fn target_for(&self, ui_pids: &[i32], apps: &[(i32, &str)], read_at: Instant) -> Targets {
         let excluded = self.lock().excluded.clone();
         let mut targets = Targets::default();
