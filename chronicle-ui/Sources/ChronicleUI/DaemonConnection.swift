@@ -1105,6 +1105,9 @@ struct CaptureStats: Codable, Sendable {
     let framesProcessed: UInt64
     let framesFailed: UInt64
     let paused: Bool
+    /// Why capture is held, while `state` is "held". Nil from a daemon that
+    /// doesn't send it.
+    var heldReason: String? = nil
 }
 
 struct OcrStats: Codable, Sendable {

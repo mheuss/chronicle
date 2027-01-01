@@ -1,6 +1,6 @@
 /// Every capture-state string (CHR-96/97 design §6.2), so views need not write
 /// their own. Switches over enums are exhaustive with no `default:`.
-/// `exclusionBanner` switches over a string, so it has one.
+/// `exclusionBanner` and `heldDetail` switch over a string, so they have one.
 enum CaptureAvailabilityCopy {
     /// Shared with the mic row's caption while not connected (BR14).
     static let notRunning = "Chronicle isn't running."
@@ -45,6 +45,16 @@ enum CaptureAvailabilityCopy {
     /// Resume alone doesn't clear a hold. Only a pause, sleep, lock or denial does.
     static let heldHint = "Pause, then resume to try again."
     static let heldBanner = "Capture stopped after repeated failures. In Settings, pause, then resume to try again."
+
+    /// The Held row's caption for a hold reason this UI knows. Nil keeps `heldHint`.
+    static func heldDetail(reason: String?) -> String? {
+        switch reason {
+        case "poison_exits":
+            "Capture stopped: it failed to start or stop cleanly several times in a few minutes. Pause and resume to try again."
+        default:
+            nil
+        }
+    }
 
     /// Shown for `check_slow`, `lookup_failed`, an app kind with no app, and
     /// any kind this UI doesn't know.

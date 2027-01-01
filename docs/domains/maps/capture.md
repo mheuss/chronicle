@@ -2,7 +2,7 @@
 
 **Status:** Decided 2026-09-16, revised 2026-09-18, revised 2026-11-21
 **Owns:** Turning connected displays into encoded frames, and deciding when that should be happening.
-**Code:** `chronicle-daemon/crates/capture/src/`, plus `src/capture_runtime.rs`, `src/capture_supervisor.rs`, `src/mic_gate.rs`, `src/permission_gate.rs`, `src/permission_monitor.rs`, `src/span_recorder.rs` and `src/stall_watch.rs`
+**Code:** `chronicle-daemon/crates/capture/src/`, plus `src/capture_runtime.rs`, `src/capture_supervisor.rs`, `src/mic_gate.rs`, `src/permission_gate.rs`, `src/permission_monitor.rs`, `src/poison_exit_record.rs`, `src/span_recorder.rs` and `src/stall_watch.rs`
 
 ## Boundary
 
@@ -12,6 +12,7 @@
 - inside: the foreground-app metadata attached to a frame — `chronicle-daemon/crates/capture/src/metadata.rs` — `get_frontmost_app`
 - inside: binding an engine's lifetime to the task that consumes its frames — `chronicle-daemon/src/capture_runtime.rs` — `CaptureRuntime`
 - inside: deciding whether capture should be running, and retrying a failed start — `chronicle-daemon/src/capture_supervisor.rs` — `CaptureSupervisor`
+- inside: counting poison exits across relaunches to hold capture on a Mac that keeps poisoning it — `chronicle-daemon/src/poison_exit_record.rs` — `PoisonExitFile`
 - inside: deciding whether a microphone start may go ahead on a fresh permission read — `chronicle-daemon/src/mic_gate.rs` — `apply_mic_intent`
 - inside: clearing the saved intent when a start is refused for a missing grant — `chronicle-daemon/src/mic_gate.rs` — `apply_mic_intent`
 - inside: clearing the saved intent when a user toggle finds no input device and the mic state was not already `no_device` — `chronicle-daemon/src/mic_gate.rs` — `toggle_mic`
@@ -44,6 +45,7 @@
 - chronicle-daemon/src/mic_gate.rs
 - chronicle-daemon/src/permission_gate.rs
 - chronicle-daemon/src/permission_monitor.rs
+- chronicle-daemon/src/poison_exit_record.rs
 - chronicle-daemon/src/span_recorder.rs
 - chronicle-daemon/src/stall_watch.rs
 

@@ -16,6 +16,7 @@ fn main() {
 
     let version = env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
     let build = env::var("CHRONICLE_BUILD_NUMBER").unwrap_or_else(|_| "0".to_string());
+    println!("cargo:rustc-env=CHRONICLE_BUILD_NUMBER={build}");
     let bundle_id = env::var("CHRONICLE_DAEMON_BUNDLE_ID")
         .ok()
         .filter(|id| !id.is_empty())

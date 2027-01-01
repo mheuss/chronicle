@@ -196,11 +196,19 @@ pub(crate) fn mic_tick_calls_gate(
     }
 }
 
-/// The exit code when the start right after a grant fails (design §4). The
-/// screen arm's reconcile is the only start that can follow a grant.
+/// The exit code when the start right after a grant fails with no stream left
+/// (design §4). A poisoned start falls through to `route_reconcile_outcome`,
+/// which exits with code 3. The screen arm's reconcile is the only start that
+/// can follow a grant.
 pub(crate) fn exit_after_grant(granted: bool, outcome: &ReconcileOutcome) -> Option<u8> {
-    (granted && matches!(outcome, ReconcileOutcome::StartFailed { .. }))
-        .then_some(EXIT_RESTART_FOR_PERMISSIONS)
+    (granted
+        && matches!(
+            outcome,
+            ReconcileOutcome::StartFailed {
+                partial_teardown: false
+            }
+        ))
+    .then_some(EXIT_RESTART_FOR_PERMISSIONS)
 }
 
 /// Exit code 4: restart for fresh permissions (design §4).
@@ -798,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_failed_start_after_a_grant_exits() {
+    fn only_a_clean_failed_start_after_a_grant_exits() {
         let failed = ReconcileOutcome::StartFailed {
             partial_teardown: false,
         };
@@ -806,6 +814,14 @@ mod tests {
         assert_eq!(exit_after_grant(true, &ReconcileOutcome::Started), None);
         assert_eq!(exit_after_grant(true, &ReconcileOutcome::NoChange), None);
         assert_eq!(exit_after_grant(true, &failed), Some(4));
+    }
+
+    #[test]
+    fn a_poisoned_start_after_a_grant_is_left_to_the_router() {
+        let poisoned = ReconcileOutcome::StartFailed {
+            partial_teardown: true,
+        };
+        assert_eq!(exit_after_grant(true, &poisoned), None);
     }
 
     fn held_gates() -> Gates {

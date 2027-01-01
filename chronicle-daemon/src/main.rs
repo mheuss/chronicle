@@ -19,6 +19,7 @@ mod permission_gate;
 mod permission_monitor;
 mod permissions;
 mod pipeline;
+mod poison_exit_record;
 mod power;
 mod provisioning;
 mod qos;
@@ -369,6 +370,18 @@ fn spawn_poison_exit_watchdog(grace: std::time::Duration) {
     spawn_exit_watchdog(grace, 3);
 }
 
+/// The supervisor's stop-poisoned hook. It records the poison exit before the
+/// watchdog starts. A shutdown the watchdog cuts short still counts.
+fn stop_poisoned_hook(
+    sink: Arc<dyn poison_exit_record::PoisonExitSink>,
+    spawn_watchdog: impl Fn() + Send + Sync + 'static,
+) -> impl Fn() + Send + Sync + 'static {
+    move || {
+        sink.record(poison_exit_record::PoisonReason::StopPoisoned);
+        spawn_watchdog();
+    }
+}
+
 /// Exit with `code` after `grace` if the shutdown has not finished.
 #[allow(
     clippy::disallowed_macros,
@@ -405,10 +418,10 @@ async fn finish_boot<T>(
 }
 
 /// The code the post-loop exit watchdog exits with, if one is needed. A
-/// poisoned engine and a failed start after a grant can both leave a stream
-/// running, and either can block the shutdown below. A stopped monitor or OCR
-/// loop leaves the engine healthy, so the normal teardown stops capture and none
-/// is armed.
+/// poisoned engine can leave a stream running that blocks the shutdown below.
+/// A failed start after a grant exits with code 4 under the same bound. A
+/// stopped monitor or OCR loop leaves the engine healthy. The normal teardown
+/// stops capture, and no watchdog is armed.
 fn exit_watchdog_code(loop_poisoned: bool, loop_exit: Option<u8>) -> Option<u8> {
     if loop_poisoned { Some(3) } else { loop_exit }
 }
@@ -639,30 +652,25 @@ enum BootDisposition {
     Exit,
 }
 
-/// A poisoned stop always exits, and a poisoned start exits until the first
-/// start succeeds: either may leave streams alive, so only a fresh process is
-/// safe. `boot_incident` outlives a retry-schedule reset; only `Started` clears it.
+/// A poisoned outcome exits at any time. A stream may still be running, and
+/// only a fresh process ends it (ADR-034). Every other outcome arms or resets
+/// the start retry.
 fn route_reconcile_outcome(
     outcome: &ReconcileOutcome,
-    boot_incident: &mut bool,
     start_retry: &mut StartRetry,
     retry_tx: &tokio::sync::mpsc::Sender<u64>,
+    sink: &dyn poison_exit_record::PoisonExitSink,
 ) -> BootDisposition {
-    if *outcome == ReconcileOutcome::StopPoisoned {
+    let reason = match outcome {
+        ReconcileOutcome::StopPoisoned => Some(poison_exit_record::PoisonReason::StopPoisoned),
+        ReconcileOutcome::StartFailed {
+            partial_teardown: true,
+        } => Some(poison_exit_record::PoisonReason::StartPoisoned),
+        _ => None,
+    };
+    if let Some(reason) = reason {
+        sink.record(reason);
         return BootDisposition::Exit;
-    }
-    if *boot_incident
-        && matches!(
-            outcome,
-            ReconcileOutcome::StartFailed {
-                partial_teardown: true
-            }
-        )
-    {
-        return BootDisposition::Exit;
-    }
-    if *outcome == ReconcileOutcome::Started {
-        *boot_incident = false;
     }
     note_reconcile_outcome(outcome, start_retry, retry_tx);
     BootDisposition::Continue
@@ -675,12 +683,12 @@ fn finish_stream_failure(
     gates: crate::capture_supervisor::Gates,
     mode_tx: &tokio::sync::watch::Sender<permission_gate::MonitorState>,
     mic_generation: u64,
-    boot_incident: &mut bool,
     start_retry: &mut StartRetry,
     retry_tx: &tokio::sync::mpsc::Sender<u64>,
+    sink: &dyn poison_exit_record::PoisonExitSink,
 ) -> BootDisposition {
     permission_gate::publish_state(mode_tx, gates, mic_generation);
-    route_reconcile_outcome(outcome, boot_incident, start_retry, retry_tx)
+    route_reconcile_outcome(outcome, start_retry, retry_tx, sink)
 }
 
 /// How often a locked screen's state is re-read, to catch a missed unlock post.
@@ -738,9 +746,9 @@ async fn reconcile_after_gate_change<'a, M>(
     audio: &'a AudioPipeline,
     mode_tx: &tokio::sync::watch::Sender<permission_gate::MonitorState>,
     mic_generation: &mut u64,
-    boot_incident: &mut bool,
     start_retry: &mut StartRetry,
     retry_tx: &tokio::sync::mpsc::Sender<u64>,
+    sink: &dyn poison_exit_record::PoisonExitSink,
 ) -> BootDisposition
 where
     M: crate::pipeline::sinks::AppMetadataProvider + 'static + ?Sized,
@@ -758,7 +766,7 @@ where
         *mic_generation += 1;
     }
     permission_gate::publish_state(mode_tx, supervisor.gates(), *mic_generation);
-    route_reconcile_outcome(&outcome, boot_incident, start_retry, retry_tx)
+    route_reconcile_outcome(&outcome, start_retry, retry_tx, sink)
 }
 
 /// The lock arm's work for one drained wake. A post that leaves the lock
@@ -770,9 +778,9 @@ async fn handle_lock_post<'a, M>(
     audio: &'a AudioPipeline,
     mode_tx: &tokio::sync::watch::Sender<permission_gate::MonitorState>,
     mic_generation: &mut u64,
-    boot_incident: &mut bool,
     start_retry: &mut StartRetry,
     retry_tx: &tokio::sync::mpsc::Sender<u64>,
+    sink: &dyn poison_exit_record::PoisonExitSink,
     lock_recheck: &mut tokio::time::Interval,
 ) -> BootDisposition
 where
@@ -789,9 +797,9 @@ where
         audio,
         mode_tx,
         mic_generation,
-        boot_incident,
         start_retry,
         retry_tx,
+        sink,
     )
     .await
 }
@@ -1098,6 +1106,12 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // a nudge from an incident that already ended.
     let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<u64>(4);
     let mut start_retry = StartRetry::new();
+    // Written before every poison exit, by the router or the stop hook (ADR-034).
+    let poison_sink = Arc::new(poison_exit_record::PoisonExitFile::new(
+        storage.base_dir().join(poison_exit_record::RECORD_NAME),
+        poison_exit_record::BuildKey::current(),
+        clock_reading::boot_session(),
+    ));
     // Stream stop notices from the capture engine's delegates (CHR-188).
     // Each notice carries its engine's run, so one channel serves every run.
     let (stop_tx, mut stop_rx) = tokio::sync::mpsc::channel::<chronicle_capture::StreamStopped>(64);
@@ -1236,12 +1250,18 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         storage.base_dir().to_path_buf(),
         Arc::clone(&capture_drops),
     )
-    .with_on_stop_poisoned(|| spawn_poison_exit_watchdog(POISON_EXIT_GRACE))
+    .with_on_stop_poisoned(stop_poisoned_hook(poison_sink.clone(), || {
+        spawn_poison_exit_watchdog(POISON_EXIT_GRACE)
+    }))
     .with_screen_recording_gate(boot.screen == permissions::ScreenRecordingStatus::Denied)
     .with_stop_notices(stop_tx)
     .with_span_updates(span_tx)
     .with_lock_reader(Box::new(session_lock::read))
     .with_exclusion(Arc::clone(&exclusion_state), hold_rx)
+    // After the Screen Recording gate and the lock reader, because
+    // `with_poison_hold` reads both.
+    .with_poison_record(poison_sink.path().to_path_buf())
+    .with_poison_hold(poison_sink.budget_spent())
     .with_phase_mirror(Arc::clone(&capture_phase_mirror));
     // Before the first start, so its filters leave out the listed apps.
     let mut excluded_loaded = load_excluded_apps(storage.base_dir(), &supervisor.exclusion());
@@ -1266,9 +1286,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
         );
     }
     let boot_entry = beacon.enter(LoopArm::Boot);
-    let mut boot_incident = true;
     let outcome = supervisor.reconcile(&audio_pipeline).await;
-    if route_reconcile_outcome(&outcome, &mut boot_incident, &mut start_retry, &retry_tx)
+    if route_reconcile_outcome(&outcome, &mut start_retry, &retry_tx, &*poison_sink)
         == BootDisposition::Exit
     {
         logging::fatal("capture start left streams possibly running; exiting with code 3");
@@ -1509,8 +1528,8 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
     // Set when the permission monitor or `ocr_loop` ends early. The daemon then
     // shuts down in full and exits with code 3.
     let mut stopped: Option<&'static str> = None;
-    // Set when the first start after a grant fails (design §4). The daemon
-    // then shuts down in full and exits with this code.
+    // Set when the first start after a grant fails with no stream left
+    // (design §4). The daemon then shuts down in full and exits with this code.
     let mut loop_exit: Option<u8> = None;
     let mut provision_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut stall_tick = stall_watch::stall_heartbeat(supervisor.stall_heartbeat_period());
@@ -1584,9 +1603,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     supervisor.gates(),
                     &mode_tx,
                     mic_generation,
-                    &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
+                    &*poison_sink,
                 );
                 if disposition == BootDisposition::Exit {
                     log::error!("capture engine poisoned; shutting down for a fresh process");
@@ -1619,9 +1638,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     }
                     let disposition = route_reconcile_outcome(
                         &outcome,
-                        &mut boot_incident,
                         &mut start_retry,
                         &retry_tx,
+                        &*poison_sink,
                     );
                     if disposition == BootDisposition::Exit {
                         log::error!("capture engine poisoned; shutting down for a fresh process");
@@ -1703,9 +1722,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     &audio_pipeline,
                     &mode_tx,
                     &mut mic_generation,
-                    &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
+                    &*poison_sink,
                 )
                 .await;
                 let (gates, running) = (supervisor.gates(), supervisor.is_running());
@@ -1764,9 +1783,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     &audio_pipeline,
                     &mode_tx,
                     &mut mic_generation,
-                    &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
+                    &*poison_sink,
                 )
                 .await
                     == BootDisposition::Exit
@@ -1792,9 +1811,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     &audio_pipeline,
                     &mode_tx,
                     &mut mic_generation,
-                    &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
+                    &*poison_sink,
                     &mut lock_recheck,
                 )
                 .await
@@ -1829,9 +1848,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                 permission_gate::publish_state(&mode_tx, supervisor.gates(), mic_generation);
                 let disposition = route_reconcile_outcome(
                     &outcome,
-                    &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
+                    &*poison_sink,
                 );
                 if disposition == BootDisposition::Exit {
                     log::error!("capture engine poisoned; shutting down for a fresh process");
@@ -1909,9 +1928,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                             supervisor.gates(),
                             &mode_tx,
                             mic_generation,
-                            &mut boot_incident,
                             &mut start_retry,
                             &retry_tx,
+                            &*poison_sink,
                         );
                         if disposition == BootDisposition::Exit {
                             log::error!("capture engine poisoned; shutting down for a fresh process");
@@ -1932,9 +1951,9 @@ async fn run(storage_config: StorageConfig, socket_path: std::path::PathBuf) -> 
                     &audio_pipeline,
                     &mode_tx,
                     &mut mic_generation,
-                    &mut boot_incident,
                     &mut start_retry,
                     &retry_tx,
+                    &*poison_sink,
                 )
                 .await
                     == BootDisposition::Exit
@@ -3168,16 +3187,15 @@ mod tests {
         let (mode_tx, mode_rx) =
             tokio::sync::watch::channel(crate::permission_gate::state_for(Default::default(), 0));
         let (retry_tx, _retry_rx) = tokio::sync::mpsc::channel(4);
-        let mut boot_incident = false;
         let mut start_retry = StartRetry::new();
         let disposition = finish_stream_failure(
             &ReconcileOutcome::StopPoisoned,
             gates,
             &mode_tx,
             3,
-            &mut boot_incident,
             &mut start_retry,
             &retry_tx,
+            &crate::poison_exit_record::NoSink,
         );
         assert_eq!(disposition, BootDisposition::Exit);
         assert_eq!(
@@ -3189,9 +3207,9 @@ mod tests {
             gates,
             &mode_tx,
             3,
-            &mut boot_incident,
             &mut start_retry,
             &retry_tx,
+            &crate::poison_exit_record::NoSink,
         );
         assert_eq!(disposition, BootDisposition::Continue);
     }
@@ -3230,8 +3248,8 @@ mod tests {
     fn a_loop_exit_arms_the_watchdog_with_its_code() {
         assert_eq!(exit_watchdog_code(false, None), None);
         assert_eq!(exit_watchdog_code(true, None), Some(3));
-        // A post-grant start can fail with a partial teardown. The graceful
-        // shutdown can then hang on a survivor stream, so it needs the bound.
+        // A post-grant start failure with no stream left exits through the
+        // same graceful shutdown, under the same bound.
         assert_eq!(exit_watchdog_code(false, Some(4)), Some(4));
     }
 
@@ -3779,18 +3797,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn boot_recoverable_failure_continues_and_arms_a_retry() {
+    async fn recoverable_failure_continues_and_arms_a_retry() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
-        let mut boot_incident = true;
 
-        let d = route_reconcile_outcome(&failed(), &mut boot_incident, &mut retry, &tx);
+        let d = route_reconcile_outcome(
+            &failed(),
+            &mut retry,
+            &tx,
+            &crate::poison_exit_record::NoSink,
+        );
 
         assert_eq!(d, BootDisposition::Continue);
-        assert!(
-            boot_incident,
-            "a recoverable failure keeps the boot incident open"
-        );
         assert_eq!(retry.attempt(), 1);
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(
@@ -3805,12 +3823,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn boot_poisoned_failure_exits_without_arming() {
+    async fn poisoned_failure_exits_without_arming() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
-        let mut boot_incident = true;
 
-        let d = route_reconcile_outcome(&poisoned(), &mut boot_incident, &mut retry, &tx);
+        let d = route_reconcile_outcome(
+            &poisoned(),
+            &mut retry,
+            &tx,
+            &crate::poison_exit_record::NoSink,
+        );
 
         assert_eq!(d, BootDisposition::Exit);
         assert_eq!(retry.attempt(), 0);
@@ -3819,7 +3841,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn boot_non_failure_outcomes_continue_without_arming() {
+    async fn non_failure_outcomes_continue_without_arming() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         for outcome in [
             ReconcileOutcome::Started,
@@ -3827,16 +3849,15 @@ mod tests {
             ReconcileOutcome::NoChange,
         ] {
             let mut retry = StartRetry::new();
-            let mut boot_incident = true;
 
-            let d = route_reconcile_outcome(&outcome, &mut boot_incident, &mut retry, &tx);
+            let d = route_reconcile_outcome(
+                &outcome,
+                &mut retry,
+                &tx,
+                &crate::poison_exit_record::NoSink,
+            );
 
             assert_eq!(d, BootDisposition::Continue, "{outcome:?}");
-            assert_eq!(
-                boot_incident,
-                outcome != ReconcileOutcome::Started,
-                "only Started may end the boot incident ({outcome:?})"
-            );
             assert_eq!(retry.attempt(), 0, "{outcome:?}");
         }
         tokio::time::sleep(Duration::from_secs(120)).await;
@@ -3844,121 +3865,211 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn boot_incident_survives_a_pause_before_any_start() {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
-        let mut retry = StartRetry::new();
-        let mut boot_incident = true;
-
-        let _ = route_reconcile_outcome(&failed(), &mut boot_incident, &mut retry, &tx);
-        let paused = route_reconcile_outcome(
-            &ReconcileOutcome::NoChange,
-            &mut boot_incident,
-            &mut retry,
-            &tx,
-        );
-        let resumed = route_reconcile_outcome(&poisoned(), &mut boot_incident, &mut retry, &tx);
-
-        assert_eq!(paused, BootDisposition::Continue);
-        assert!(boot_incident, "a pause is not a successful start");
-        assert_eq!(resumed, BootDisposition::Exit);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn boot_incident_poison_exits_after_the_budget_runs_out() {
+    async fn poison_after_exhausted_retries_exits() {
         let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(8);
         let mut retry = StartRetry::new();
-        let mut boot_incident = true;
 
         for _ in 0..=StartRetry::MAX_ATTEMPTS {
-            let d = route_reconcile_outcome(&failed(), &mut boot_incident, &mut retry, &tx);
+            let d = route_reconcile_outcome(
+                &failed(),
+                &mut retry,
+                &tx,
+                &crate::poison_exit_record::NoSink,
+            );
             assert_eq!(d, BootDisposition::Continue);
         }
-        assert_eq!(retry.attempt(), StartRetry::MAX_ATTEMPTS);
-        let d = route_reconcile_outcome(&poisoned(), &mut boot_incident, &mut retry, &tx);
-
-        assert_eq!(
-            d,
-            BootDisposition::Exit,
-            "an exhausted budget does not end the incident"
+        assert!(retry.in_fallback(), "the retries ran out");
+        let d = route_reconcile_outcome(
+            &poisoned(),
+            &mut retry,
+            &tx,
+            &crate::poison_exit_record::NoSink,
         );
+
+        assert_eq!(d, BootDisposition::Exit);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn boot_incident_poisoned_retry_exits() {
+    async fn poison_after_a_no_change_exits() {
         let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
-        let mut boot_incident = true;
 
-        let first = route_reconcile_outcome(&failed(), &mut boot_incident, &mut retry, &tx);
-        let second = route_reconcile_outcome(&poisoned(), &mut boot_incident, &mut retry, &tx);
+        let first = route_reconcile_outcome(
+            &ReconcileOutcome::NoChange,
+            &mut retry,
+            &tx,
+            &crate::poison_exit_record::NoSink,
+        );
+        let second = route_reconcile_outcome(
+            &poisoned(),
+            &mut retry,
+            &tx,
+            &crate::poison_exit_record::NoSink,
+        );
 
         assert_eq!(first, BootDisposition::Continue);
         assert_eq!(second, BootDisposition::Exit);
-        assert_eq!(retry.attempt(), 1, "the exit must not arm another retry");
+        assert_eq!(retry.attempt(), 0, "the exit must not arm a retry");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn wake_incident_poisoned_outcome_still_retries() {
+    async fn wake_incident_poisoned_outcome_exits() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
         let mut retry = StartRetry::new();
-        let mut boot_incident = false;
 
-        let d = route_reconcile_outcome(&poisoned(), &mut boot_incident, &mut retry, &tx);
-
-        assert_eq!(d, BootDisposition::Continue);
-        assert_eq!(retry.attempt(), 1);
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        assert!(
-            rx.try_recv().is_ok(),
-            "outside a boot incident the retry still arms"
+        let started = route_reconcile_outcome(
+            &ReconcileOutcome::Started,
+            &mut retry,
+            &tx,
+            &crate::poison_exit_record::NoSink,
         );
+        let d = route_reconcile_outcome(
+            &poisoned(),
+            &mut retry,
+            &tx,
+            &crate::poison_exit_record::NoSink,
+        );
+
+        assert_eq!(started, BootDisposition::Continue);
+        assert_eq!(
+            d,
+            BootDisposition::Exit,
+            "a poisoned start after a success exits"
+        );
+        assert_eq!(retry.attempt(), 0);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(rx.try_recv().is_err(), "an exit must not arm a retry");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_records_before_returning() {
+        use crate::poison_exit_record::{PoisonReason, SeenSink};
+        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(8);
+        for (outcome, expected) in [
+            (
+                ReconcileOutcome::StopPoisoned,
+                Some(PoisonReason::StopPoisoned),
+            ),
+            (poisoned(), Some(PoisonReason::StartPoisoned)),
+            (failed(), None),
+            (ReconcileOutcome::Started, None),
+            (ReconcileOutcome::Stopped, None),
+            (ReconcileOutcome::NoChange, None),
+        ] {
+            let sink = SeenSink::default();
+            let mut retry = StartRetry::new();
+            let d = route_reconcile_outcome(&outcome, &mut retry, &tx, &sink);
+            let seen = sink.0.lock().unwrap().clone();
+            assert_eq!(
+                seen,
+                expected.into_iter().collect::<Vec<_>>(),
+                "{outcome:?}"
+            );
+            let want = if expected.is_some() {
+                BootDisposition::Exit
+            } else {
+                BootDisposition::Continue
+            };
+            assert_eq!(d, want, "{outcome:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_poisoned_start_after_a_grant_exits_with_3_and_records() {
+        use crate::poison_exit_record::{PoisonReason, SeenSink};
+        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
+        let sink = SeenSink::default();
+        let mut retry = StartRetry::new();
+
+        assert_eq!(
+            crate::permission_gate::exit_after_grant(true, &poisoned()),
+            None
+        );
+        let d = route_reconcile_outcome(&poisoned(), &mut retry, &tx, &sink);
+
+        assert_eq!(d, BootDisposition::Exit);
+        assert_eq!(*sink.0.lock().unwrap(), vec![PoisonReason::StartPoisoned]);
+        assert_eq!(exit_watchdog_code(true, None), Some(3));
+        let clean = SeenSink::default();
+        assert_eq!(
+            crate::permission_gate::exit_after_grant(true, &failed()),
+            Some(4),
+            "a clean failure after a grant keeps code 4"
+        );
+        let _ = route_reconcile_outcome(&failed(), &mut StartRetry::new(), &tx, &clean);
+        assert!(
+            clean.0.lock().unwrap().is_empty(),
+            "a clean failure records nothing"
+        );
+    }
+
+    #[test]
+    fn on_stop_poisoned_records_before_the_watchdog() {
+        struct OrderSink(Arc<std::sync::Mutex<Vec<&'static str>>>);
+        impl crate::poison_exit_record::PoisonExitSink for OrderSink {
+            fn record(&self, _: crate::poison_exit_record::PoisonReason) {
+                self.0.lock().unwrap().push("record");
+            }
+        }
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spawned = Arc::clone(&order);
+        let hook = stop_poisoned_hook(Arc::new(OrderSink(Arc::clone(&order))), move || {
+            spawned.lock().unwrap().push("watchdog");
+        });
+
+        hook();
+
+        assert_eq!(*order.lock().unwrap(), vec!["record", "watchdog"]);
+    }
+
+    #[test]
+    fn stop_hook_then_router_records_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::poison_exit_record::RECORD_NAME);
+        let file = Arc::new(crate::poison_exit_record::fixed_file(
+            path.clone(),
+            "B1",
+            1_767_225_600_000,
+        ));
+        let hook = stop_poisoned_hook(file.clone(), || {});
+        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
+        let mut retry = StartRetry::new();
+
+        hook();
+        let d = route_reconcile_outcome(&ReconcileOutcome::StopPoisoned, &mut retry, &tx, &*file);
+
+        assert_eq!(d, BootDisposition::Exit);
+        assert_eq!(crate::poison_exit_record::entries(&path), 1);
     }
 
     #[tokio::test(start_paused = true)]
     async fn stop_poisoned_exits_at_any_time() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u64>(4);
-        for in_boot_incident in [true, false] {
+        for before in [None, Some(ReconcileOutcome::Started)] {
             let mut retry = StartRetry::new();
-            let mut boot_incident = in_boot_incident;
+            if let Some(outcome) = &before {
+                let _ = route_reconcile_outcome(
+                    outcome,
+                    &mut retry,
+                    &tx,
+                    &crate::poison_exit_record::NoSink,
+                );
+            }
 
             let d = route_reconcile_outcome(
                 &ReconcileOutcome::StopPoisoned,
-                &mut boot_incident,
                 &mut retry,
                 &tx,
+                &crate::poison_exit_record::NoSink,
             );
 
-            assert_eq!(d, BootDisposition::Exit, "boot_incident={in_boot_incident}");
+            assert_eq!(d, BootDisposition::Exit, "after {before:?}");
             assert_eq!(retry.attempt(), 0, "an exit must not consume an attempt");
         }
         tokio::time::sleep(Duration::from_secs(120)).await;
         assert!(
             rx.try_recv().is_err(),
             "an exit must not spawn a retry nudge"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn boot_incident_clears_on_recovery() {
-        let (tx, _rx) = tokio::sync::mpsc::channel::<u64>(4);
-        let mut retry = StartRetry::new();
-        let mut boot_incident = true;
-
-        let _ = route_reconcile_outcome(&failed(), &mut boot_incident, &mut retry, &tx);
-        let _ = route_reconcile_outcome(
-            &ReconcileOutcome::Started,
-            &mut boot_incident,
-            &mut retry,
-            &tx,
-        );
-        let later = route_reconcile_outcome(&poisoned(), &mut boot_incident, &mut retry, &tx);
-
-        assert!(!boot_incident);
-        assert_eq!(later, BootDisposition::Continue);
-        assert_eq!(
-            retry.attempt(),
-            1,
-            "a later poisoned start arms a wake-style retry"
         );
     }
 

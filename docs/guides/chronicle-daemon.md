@@ -117,14 +117,18 @@ flowchart TD
    is built later, when the mic is first turned on.
 11. `CaptureSupervisor::reconcile()` — starts the capture runtime, unless
    capture is paused in settings or the screen is locked. A locked boot waits
-   for the unlock. The runtime is `CaptureEngine` plus
-   `capture_store_loop` (Task A), started and stopped as one unit. `ocr_loop`
+   for the unlock. Capture also starts held after 3 poison exits in 10
+   minutes for the same build and boot (ADR-034). `poison-exits.json` in the
+   data root records them. A paused, locked or denied boot deletes the record
+   and holds nothing. A pause, a sleep, a lock or a Screen Recording denial
+   clears a hold. The runtime is `CaptureEngine` plus `capture_store_loop`
+   (Task A), started and stopped as one unit. `ocr_loop`
    (Task B) and the span writer (`span_recorder::write_spans`) are spawned just
    before this step and run until shutdown. A failed start is retried five times
    (`StartRetry::MAX_ATTEMPTS`) on a 5 to 30 second schedule. After that it is
    retried every 30 seconds until a start succeeds or a stop reason holds.
-   Before the first successful start, a failed start that may have left
-   streams running exits the daemon with status 3.
+   A failed start that may have left streams running exits the daemon with
+   status 3 at any time.
 12. Starts the audio bridge thread and spawns the drop reporter.
 13. `provisioning::boot()` — loads the configured whisper model. This step is
     awaited, so a slow model load delays everything after it, including
@@ -141,12 +145,14 @@ flowchart TD
     screen lock and unlock. While the screen is locked, it re-reads the lock
     state every 60 seconds to catch a missed unlock.
     It also stops when the first capture start after a Screen Recording grant
-    fails. The daemon then runs the full teardown and exits with status 4.
-    Under launchd, a fresh process starts and reads the grant at boot
-    (CHR-96). It also stops if the permission monitor task or `ocr_loop` ends.
-    The daemon then runs the full teardown and exits with status 3, and launchd
-    starts a fresh process. A daemon started from Terminal does not restart
-    after any of these exits. Start it again by hand.
+    fails with no stream left. The daemon then runs the full teardown and exits
+    with status 4. Under launchd, a fresh process starts and reads the grant at
+    boot (CHR-96). It also stops if the permission monitor task or `ocr_loop`
+    ends. The daemon then runs the full teardown and exits with status 3, and
+    launchd starts a fresh process. A start or stop that may leave a stream
+    running exits with status 3 at any time. Except at boot, the daemon runs the
+    full teardown first. A daemon started from Terminal does not restart after
+    any of these exits. Start it again by hand.
 
 ### Channel Topology
 
@@ -245,11 +251,14 @@ OCR.
 
 ### Shutdown
 
-Triggered by `SIGINT` (Ctrl-C) or `SIGTERM`, by a failed first start after a
-grant, or by the permission monitor or `ocr_loop` stopping (item 15). Each
-enters the same ordered teardown that cascades through the system. After a
-failed first start after a grant, an exit watchdog ends the process with status
-4 if the teardown takes longer than 15 s.
+`SIGINT` (Ctrl-C) or `SIGTERM` triggers it. So does a poisoned stop, a
+poisoned start after boot, or a first start after a grant that fails with no
+stream left. The permission monitor or `ocr_loop` stopping also triggers it
+(item 15). Each enters the same ordered teardown that cascades through the
+system. After such a failed first start, an exit watchdog ends the process
+with status 4 if the teardown takes longer than 15 s. After a poisoned start
+or stop, the same 15 s watchdog ends the process with status 3. A poisoned
+start at boot exits with status 3 at once, with no teardown.
 
 The mic goes off first, before any shutdown wait (CHR-217). The saved mic
 setting stays, so the next start applies it again. The main steps then run in

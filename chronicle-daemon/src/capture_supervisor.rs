@@ -1,6 +1,7 @@
 //! Owns the capture runtime and reconciles it against six stop reasons:
 //! user pause, system sleep, a locked screen, a missing Screen Recording
-//! grant, a stale Screen Recording read, and a spent stream death budget.
+//! grant, a stale Screen Recording read, and a hold after a spent stream
+//! death budget or a spent poison-exit budget.
 //!
 //! Display sleep without a lock has no flag. macOS ends the stream with
 //! -3815, and StartRetry's fallback restarts capture once displays return.
@@ -54,10 +55,9 @@ fn decide(should_run: bool, running: bool) -> ReconcileAction {
     }
 }
 
-/// The result of a `reconcile()` call. `route_reconcile_outcome` in `main.rs`
-/// escalates `StopPoisoned`, and `StartFailed { partial_teardown: true }`
-/// before the first successful start, to `exit(3)`; otherwise callers log and
-/// retry.
+/// The result of a `reconcile()` call. A poisoned outcome exits
+/// (`route_reconcile_outcome`), as does a clean start failure right after a
+/// Screen Recording grant (`exit_after_grant`). Callers retry other failures.
 ///
 /// `must_use`: discarding an outcome silently skips the StartRetry arm/reset
 /// bookkeeping (`note_reconcile_outcome`) — exactly the bug class CHR-136
@@ -84,14 +84,15 @@ pub struct Gates {
     pub screen_locked: bool,
     pub sr_denied: bool,
     pub sr_stale: bool,
-    /// The death budget is spent. Only a pause, a sleep, a lock or a Screen
-    /// Recording denial clears it.
+    /// Capture is held after a spent death budget or a spent poison-exit budget.
+    /// Only a pause, a sleep, a lock or a Screen Recording denial clears it.
     pub hold: bool,
     /// The supervisor's idle epoch (design §1.2).
     pub idle_epoch: u64,
 }
 
-/// What `Status` reports as the capture state.
+/// What `Status` reports as the capture state. The assert "a phase must fit
+/// in four bits" must name the last variant.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapturePhase {
@@ -106,7 +107,7 @@ pub enum CapturePhase {
 
 impl CapturePhase {
     pub fn from_u8(value: u8) -> Self {
-        match value {
+        match value & 0x0F {
             1 => Self::Live,
             2 => Self::Paused,
             3 => Self::PermissionDenied,
@@ -116,6 +117,59 @@ impl CapturePhase {
             _ => Self::Unset,
         }
     }
+}
+
+/// Why capture is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldReason {
+    /// The stream death budget is spent.
+    StreamDeaths,
+    /// The daemon exited poisoned `POISON_EXIT_BUDGET` times in the window (ADR-034).
+    PoisonExits,
+}
+
+impl HoldReason {
+    fn bits(self) -> u8 {
+        match self {
+            Self::StreamDeaths => 1,
+            Self::PoisonExits => 2,
+        }
+    }
+
+    /// The `held_reason` word in `Status`.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::StreamDeaths => "stream_deaths",
+            Self::PoisonExits => "poison_exits",
+        }
+    }
+}
+
+/// The hold reason in a phase mirror value, while the phase is `Held`.
+pub(crate) fn held_reason(raw: u8) -> Option<HoldReason> {
+    if CapturePhase::from_u8(raw) != CapturePhase::Held {
+        return None;
+    }
+    match raw >> 4 {
+        1 => Some(HoldReason::StreamDeaths),
+        2 => Some(HoldReason::PoisonExits),
+        _ => None,
+    }
+}
+
+const _: () = assert!(
+    CapturePhase::Recovering as u8 <= 0x0F,
+    "a phase must fit in four bits"
+);
+
+/// The phase mirror's value: the phase in the low four bits, the hold reason
+/// above them. One value, so `Status` reads both in one load.
+pub(crate) fn phase_mirror_value(phase: CapturePhase, reason: Option<HoldReason>) -> u8 {
+    let bits = match (phase, reason) {
+        (CapturePhase::Held, Some(r)) => r.bits(),
+        _ => 0,
+    };
+    phase as u8 | bits << 4
 }
 
 /// The first match wins. With no gate set and no runtime, capture waits on a
@@ -290,7 +344,8 @@ fn start_failure_level(quiet: bool, partial_teardown: bool) -> log::Level {
 
 /// Drives the capture runtime against six stop reasons: user pause, system
 /// sleep, a locked screen, a missing Screen Recording grant, a stale Screen
-/// Recording read, and a spent stream death budget.
+/// Recording read, and a hold after a spent stream death budget or a spent
+/// poison-exit budget.
 ///
 /// `AudioPipeline` is deliberately NOT a field. `reconcile()` borrows it as
 /// `&'a AudioPipeline` so the borrow checker enforces ADR-009: the audio
@@ -338,7 +393,7 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// The excluded list and filter coverage that every engine this builds
     /// shares.
     exclusion: Arc<chronicle_capture::exclusion::ExclusionState>,
-    on_stop_poisoned: fn(),
+    on_stop_poisoned: Arc<dyn Fn() + Send + Sync>,
     /// Adds 1 on every start attempt. Every stop notice carries the run it
     /// came from.
     run: u64,
@@ -347,9 +402,13 @@ pub struct CaptureSupervisor<'a, M: AppMetadataProvider + 'static + ?Sized> {
     /// When the last runtime started. A failure measures its run from here.
     started_at: Option<Instant>,
     deaths: DeathBudget,
-    /// Set when the death budget is spent. Only a pause, a sleep, a lock or a
-    /// Screen Recording denial clears it.
+    /// Set when the death budget or the poison-exit budget is spent. Only a
+    /// pause, a sleep, a lock or a Screen Recording denial clears it.
     hold: bool,
+    /// Why `hold` is set. `None` while it isn't.
+    hold_reason: Option<HoldReason>,
+    /// The poison-exit record. Clearing a `PoisonExits` hold deletes it.
+    poison_record: Option<PathBuf>,
     /// The engine's frame interval. Both the capture config and the stall
     /// timing read it.
     frame_interval_secs: f64,
@@ -413,13 +472,15 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
                 ))
                 .with_hold_events(hold_tx),
             ),
-            on_stop_poisoned: || {},
+            on_stop_poisoned: Arc::new(|| {}),
             run: 0,
             // Closed until `with_stop_notices`, so a notice sent here is dropped.
             stop_notices: mpsc::channel(1).0,
             started_at: None,
             deaths: DeathBudget::default(),
             hold: false,
+            hold_reason: None,
+            poison_record: None,
             frame_interval_secs,
             stall: StallWatch::new(stall_after),
             // Closed until `with_span_updates`, so an update sent here is dropped.
@@ -435,9 +496,49 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
 
     /// Run `hook` as soon as a runtime stop is known to be poisoned, before
     /// the stop waits on the store loop.
-    pub fn with_on_stop_poisoned(mut self, hook: fn()) -> Self {
-        self.on_stop_poisoned = hook;
+    pub fn with_on_stop_poisoned(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_stop_poisoned = Arc::new(hook);
         self
+    }
+
+    /// Clearing a `PoisonExits` hold deletes the record at `path`.
+    pub fn with_poison_record(mut self, path: PathBuf) -> Self {
+        self.poison_record = Some(path);
+        self
+    }
+
+    /// Start held when the poison-exit budget is spent (ADR-034). A paused,
+    /// locked or denied boot deletes the record instead. Call it after the
+    /// poison record, lock reader and Screen Recording gate are set.
+    pub fn with_poison_hold(mut self, spent: bool) -> Self {
+        if !spent {
+            return self;
+        }
+        debug_assert!(
+            self.poison_record.is_some(),
+            "with_poison_record runs before with_poison_hold"
+        );
+        if self.user_paused || self.screen_locked || self.sr_denied {
+            log::info!("poison-exit budget spent; clearing it for a paused, locked or denied boot");
+            self.clear_poison_record();
+            return self;
+        }
+        self.hold = true;
+        self.hold_reason = Some(HoldReason::PoisonExits);
+        log::error!(
+            "capture held: the daemon exited poisoned {} times within {} min for this build; \
+             pause and resume to try again",
+            crate::poison_exit_record::POISON_EXIT_BUDGET,
+            crate::poison_exit_record::POISON_EXIT_WINDOW.as_secs() / 60
+        );
+        self.publish_phase();
+        self
+    }
+
+    fn clear_poison_record(&self) {
+        if let Some(path) = &self.poison_record {
+            crate::poison_exit_record::clear(path);
+        }
     }
 
     pub fn with_screen_recording_gate(mut self, denied: bool) -> Self {
@@ -645,7 +746,10 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
 
     fn publish_phase(&self) {
         self.phase_mirror.store(
-            capture_phase(self.gates(), self.is_running()) as u8,
+            phase_mirror_value(
+                capture_phase(self.gates(), self.is_running()),
+                self.hold_reason,
+            ),
             Ordering::Release,
         );
     }
@@ -828,8 +932,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     /// the boot `reconcile` before the loop starts.
     ///
     /// Failures log and return `StartFailed`; this method never exits the
-    /// process. `route_reconcile_outcome` decides whether to escalate
-    /// `partial_teardown`.
+    /// process. `route_reconcile_outcome` escalates `partial_teardown` to
+    /// exit(3).
     fn start(&mut self, audio: &'a AudioPipeline, quiet: bool) -> ReconcileOutcome {
         let capture_config = self.start_config(audio.token(SAMPLE_RATE, CHANNEL_COUNT), quiet);
         let began = Moment::at(Instant::now());
@@ -1014,6 +1118,7 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
             }
             DeathVerdict::Hold => {
                 self.hold = true;
+                self.hold_reason = Some(HoldReason::StreamDeaths);
                 log::warn!(
                     "capture held after {} stream failures with no healthy run; \
                      pause and resume to try again",
@@ -1030,9 +1135,14 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     }
 
     /// Clear the hold and the death budget on a pause, a sleep, a lock or a
-    /// Screen Recording denial.
+    /// Screen Recording denial. Only a `PoisonExits` hold deletes the
+    /// poison-exit record. Otherwise its entries expire by their window.
     fn clear_failure(&mut self) {
+        if self.hold_reason == Some(HoldReason::PoisonExits) {
+            self.clear_poison_record();
+        }
         self.hold = false;
+        self.hold_reason = None;
         self.deaths.reset();
         self.publish_phase();
     }
@@ -1050,7 +1160,8 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
         let Some(rt) = self.detach_runtime() else {
             return false;
         };
-        match rt.stop(self.on_stop_poisoned).await {
+        let hook = Arc::clone(&self.on_stop_poisoned);
+        match rt.stop(move || hook()).await {
             Ok(()) => {
                 log::info!("capture runtime stopped cleanly");
                 false
@@ -1087,12 +1198,12 @@ impl<'a, M: AppMetadataProvider + 'static + ?Sized> CaptureSupervisor<'a, M> {
     async fn stop_capture(&mut self, audio: &'a AudioPipeline) -> ReconcileOutcome {
         self.note_stopping(self.stop_reason());
         let runtime = self.detach_runtime();
-        let on_stop_poisoned = self.on_stop_poisoned;
+        let on_stop_poisoned = Arc::clone(&self.on_stop_poisoned);
         // ADR-010: stopping the SCStream doesn't release the mic. Only an
         // explicit mic-off does.
         let stopped = mic_gate::mic_off_then(audio, &self.mic_state_atom, async {
             match runtime {
-                Some(rt) => rt.stop(on_stop_poisoned).await,
+                Some(rt) => rt.stop(move || on_stop_poisoned()).await,
                 None => Ok(()),
             }
         })
@@ -2820,7 +2931,6 @@ mod tests {
             tokio::sync::watch::channel(crate::permission_gate::state_for(supervisor.gates(), 0));
         let (retry_tx, _retry_rx) = mpsc::channel::<u64>(4);
         let mut start_retry = StartRetry::new();
-        let mut boot_incident = false;
         let mut mic_generation = 0;
 
         // The unlock lands before the daemon handles SystemWake, and its post is lost.
@@ -2831,9 +2941,9 @@ mod tests {
             &audio,
             &mode_tx,
             &mut mic_generation,
-            &mut boot_incident,
             &mut start_retry,
             &retry_tx,
+            &crate::poison_exit_record::NoSink,
         )
         .await;
 
@@ -2867,7 +2977,6 @@ mod tests {
             tokio::sync::watch::channel(crate::permission_gate::state_for(supervisor.gates(), 0));
         let (retry_tx, _retry_rx) = mpsc::channel::<u64>(4);
         let mut start_retry = StartRetry::new();
-        let mut boot_incident = false;
         let mut mic_generation = 0;
         let mut lock_recheck = crate::lock_recheck_interval();
 
@@ -2879,9 +2988,9 @@ mod tests {
             &audio,
             &mode_tx,
             &mut mic_generation,
-            &mut boot_incident,
             &mut start_retry,
             &retry_tx,
+            &crate::poison_exit_record::NoSink,
             &mut lock_recheck,
         )
         .await;
@@ -2898,9 +3007,9 @@ mod tests {
             &audio,
             &mode_tx,
             &mut mic_generation,
-            &mut boot_incident,
             &mut start_retry,
             &retry_tx,
+            &crate::poison_exit_record::NoSink,
             &mut lock_recheck,
         )
         .await;
@@ -4051,5 +4160,302 @@ mod tests {
         s.check_stall(Instant::now());
         let closed = rx.try_recv().unwrap();
         assert_eq!(closed[0].reason, Some(EndReason::ExcludedApp));
+    }
+
+    fn poison_record_in(dir: &tempfile::TempDir) -> PathBuf {
+        let path = dir.path().join(crate::poison_exit_record::RECORD_NAME);
+        std::fs::write(&path, b"{}").unwrap();
+        path
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn boot_held_by_poison_exits_tries_no_start() {
+        let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let record = poison_record_in(&dir);
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_poison_record(record.clone())
+        .with_poison_hold(true);
+
+        assert!(
+            !supervisor.should_run(),
+            "the hold blocks a start before any reconcile"
+        );
+        assert_eq!(
+            supervisor.reconcile(&audio).await,
+            ReconcileOutcome::NoChange
+        );
+        assert!(!supervisor.should_run());
+        assert_eq!(phase(&supervisor), CapturePhase::Held);
+        assert_eq!(
+            supervisor.phase_mirror.load(Ordering::Acquire),
+            phase_mirror_value(CapturePhase::Held, Some(HoldReason::PoisonExits))
+        );
+        assert!(record.exists(), "holding keeps the record");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_by_poison_exits_pause_resume_clears_record() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let record = poison_record_in(&dir);
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_poison_record(record.clone())
+        .with_poison_hold(true);
+
+        supervisor.mark_user_paused(true);
+        assert!(!record.exists(), "the pause deletes the record");
+        assert!(!supervisor.gates().hold);
+
+        supervisor.mark_user_paused(false);
+        assert!(
+            !supervisor.should_run(),
+            "resume still waits for a fresh read"
+        );
+        supervisor.apply_sr_read(false);
+        assert_eq!(
+            decide(supervisor.should_run(), supervisor.is_running()),
+            ReconcileAction::Start
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stream_deaths_clear_leaves_record() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let record = poison_record_in(&dir);
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_poison_record(record.clone());
+
+        spend_the_budget(&mut supervisor);
+        assert_eq!(
+            supervisor.phase_mirror.load(Ordering::Acquire),
+            phase_mirror_value(CapturePhase::Held, Some(HoldReason::StreamDeaths))
+        );
+        supervisor.mark_user_paused(true);
+
+        assert!(!supervisor.gates().hold);
+        assert!(
+            record.exists(),
+            "a stream-death hold keeps the poison-exit count"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sleep_without_poison_hold_leaves_record() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let record = poison_record_in(&dir);
+        let (lock, reader) = lock_cell(LockReading::Unlocked);
+        let mut supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_lock_reader(reader)
+        .with_poison_record(record.clone());
+
+        supervisor.mark_system_asleep(true);
+        supervisor.mark_system_awake();
+        *lock.lock().unwrap() = LockReading::Locked;
+        supervisor.refresh_lock();
+        supervisor.mark_user_paused(true);
+
+        assert!(
+            record.exists(),
+            "a sleep, lock or pause with no poison hold keeps the count"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_locked_boot_clears_a_spent_budget() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let record = poison_record_in(&dir);
+        let (_lock, reader) = lock_cell(LockReading::Locked);
+        let supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_lock_reader(reader)
+        .with_poison_record(record.clone())
+        .with_poison_hold(true);
+
+        assert!(supervisor.gates().screen_locked);
+        assert!(!supervisor.gates().hold);
+        assert!(
+            !record.exists(),
+            "a locked boot is the lock that clears the hold"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_denied_boot_clears_a_spent_budget() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let record = poison_record_in(&dir);
+        let supervisor = clear_supervisor(
+            &dir,
+            capture_paused,
+            storage,
+            metadata,
+            counters,
+            probe_holder,
+            mic_atom,
+        )
+        .with_screen_recording_gate(true)
+        .with_poison_record(record.clone())
+        .with_poison_hold(true);
+
+        assert!(supervisor.gates().sr_denied);
+        assert!(!supervisor.gates().hold);
+        assert!(
+            !record.exists(),
+            "a denied boot is the denial that clears the hold"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paused_boot_clears_a_spent_budget() {
+        let (dir, _audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+            supervisor_fixtures().await;
+        let record = poison_record_in(&dir);
+        let supervisor = CaptureSupervisor::new(
+            true,
+            storage,
+            metadata,
+            counters,
+            no_ocr(),
+            probe_holder,
+            capture_paused,
+            mic_atom,
+            dir.path().to_path_buf(),
+            Arc::new(chronicle_capture::CaptureDropCounters::default()),
+        )
+        .with_poison_record(record.clone())
+        .with_poison_hold(true);
+
+        assert!(!supervisor.gates().hold);
+        assert!(
+            !record.exists(),
+            "a paused boot is the pause that clears the hold"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sleep_lock_or_denial_clears_a_poison_hold() {
+        for clear in ["sleep", "lock", "denial"] {
+            let (dir, audio, capture_paused, storage, metadata, counters, probe_holder, mic_atom) =
+                supervisor_fixtures().await;
+            let record = poison_record_in(&dir);
+            let (lock, reader) = lock_cell(LockReading::Unlocked);
+            let mut supervisor = clear_supervisor(
+                &dir,
+                capture_paused,
+                storage,
+                metadata,
+                counters,
+                probe_holder,
+                mic_atom,
+            )
+            .with_lock_reader(reader)
+            .with_poison_record(record.clone())
+            .with_poison_hold(true);
+
+            match clear {
+                "sleep" => supervisor.mark_system_asleep(true),
+                "lock" => {
+                    *lock.lock().unwrap() = LockReading::Locked;
+                    let _ = supervisor.refresh_lock();
+                }
+                _ => assert_eq!(
+                    supervisor.set_sr_denied(true, &audio).await,
+                    ReconcileOutcome::NoChange
+                ),
+            }
+
+            assert!(!supervisor.gates().hold, "{clear}");
+            assert!(!record.exists(), "{clear} deletes the record");
+        }
+    }
+
+    #[test]
+    fn held_reason_reads_back_only_while_held() {
+        use CapturePhase as P;
+        for r in [HoldReason::StreamDeaths, HoldReason::PoisonExits] {
+            assert_eq!(held_reason(phase_mirror_value(P::Held, Some(r))), Some(r));
+            assert_eq!(held_reason(phase_mirror_value(P::Live, Some(r))), None);
+        }
+        assert_eq!(held_reason(phase_mirror_value(P::Held, None)), None);
+        assert_eq!(
+            held_reason(P::Live as u8 | 2 << 4),
+            None,
+            "a reason outside Held reads as none"
+        );
+        assert_eq!(HoldReason::PoisonExits.wire(), "poison_exits");
+        assert_eq!(HoldReason::StreamDeaths.wire(), "stream_deaths");
+    }
+
+    #[test]
+    fn the_phase_mirror_keeps_every_phase_under_a_reason() {
+        use CapturePhase as P;
+        for p in [
+            P::Unset,
+            P::Live,
+            P::Paused,
+            P::PermissionDenied,
+            P::Held,
+            P::Suspended,
+            P::Recovering,
+        ] {
+            for r in [
+                None,
+                Some(HoldReason::StreamDeaths),
+                Some(HoldReason::PoisonExits),
+            ] {
+                assert_eq!(
+                    CapturePhase::from_u8(phase_mirror_value(p, r)),
+                    p,
+                    "{p:?} {r:?}"
+                );
+            }
+        }
+        assert_eq!(
+            phase_mirror_value(P::Live, Some(HoldReason::PoisonExits)),
+            P::Live as u8
+        );
     }
 }

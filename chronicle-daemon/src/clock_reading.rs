@@ -44,7 +44,7 @@ fn ms_from(secs: i64, nanos: i64) -> Option<i64> {
     secs.checked_mul(1000)?.checked_add(nanos / 1_000_000)
 }
 
-fn boot_session() -> Option<String> {
+pub(crate) fn boot_session() -> Option<String> {
     let mut buf = [0u8; 64];
     let mut len = buf.len();
     // SAFETY: the name is NUL-terminated, `buf` is writable for `len` bytes,
