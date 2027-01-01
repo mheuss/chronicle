@@ -243,10 +243,9 @@ impl TranscriptionError {
 /// A bracket group is `[`, then inner text with no `[` or `]` that is not
 /// blank after trimming, then `]`. Any other text keeps the segment. So
 /// `the [sic] answer` survives. So does live row 1501's shape, which is
-/// markers wrapped around ordinary conversation. CHR-35 brought in this rule.
-/// The rule before it checked only the outer brackets, and it required ASCII
-/// inner text with no whitespace. It missed markers with spaces or non-ASCII
-/// text, such as `[ Inaudible ]` and `[silence] [silence]`.
+/// markers wrapped around ordinary conversation. Unlike the rule before
+/// CHR-35, it drops markers with spaces or non-ASCII text, such as
+/// `[ Inaudible ]` and `[silence] [silence]`.
 ///
 /// This is a heuristic, not a definition of a marker. It is structural rather
 /// than an allow-list because the marker vocabulary is not stable across
@@ -993,7 +992,6 @@ mod tests {
         assert_eq!(concat_segment_text(segs.iter().copied()), "");
     }
 
-    /// The same trade in scripts with no spaces between words.
     #[test]
     fn concat_segment_text_trade_drops_bracketed_text_in_spaceless_scripts() {
         for s in ["[这是一个完整的句子]", "[こんにちは世界]", "[สวัสดีชาวโลก]"]
@@ -1009,8 +1007,7 @@ mod tests {
 
     #[test]
     fn concat_segment_text_keeps_unclosed_bracket() {
-        // Pins the closing-bracket condition. Two other tests also fail
-        // without it.
+        // Pins the closing-bracket condition.
         let segs = ["[unclosed"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "[unclosed");
     }
@@ -1025,9 +1022,7 @@ mod tests {
 
     #[test]
     fn concat_segment_text_keeps_trailing_bracket_alone() {
-        // Pins the opening-bracket condition. Letting a group start without `[`
-        // also fails `concat_segment_text_keeps_a_closing_bracket_after_a_group`,
-        // and no other test.
+        // Pins the opening-bracket condition.
         let segs = ["sic]"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "sic]");
     }
@@ -1036,9 +1031,6 @@ mod tests {
     fn concat_segment_text_drops_a_marker_carrying_a_leading_space() {
         // Pins the `trim()` inside `is_whisper_marker`. whisper emits a leading
         // space per segment, so the marker arrives as `" [BLANK_AUDIO]"`.
-        // Delete that trim and only this test and
-        // `concat_segment_text_drops_markers_with_outer_unicode_or_trailing_whitespace`
-        // fail.
         let segs = ["hello", " [BLANK_AUDIO]", " world"];
         assert_eq!(concat_segment_text(segs.iter().copied()), "hello world");
     }
@@ -1174,8 +1166,7 @@ mod tests {
         assert_eq!(concat_segment_text(segs.iter().copied()), "");
     }
 
-    /// Pins the trade inside speech. A bracketed phrase that whisper puts alone
-    /// between two speech segments is lost. The join leaves a double space.
+    /// The join leaves a double space where the phrase was.
     #[test]
     fn concat_segment_text_trade_drops_bracketed_phrase_between_speech() {
         let segs = ["we said ", "[hello world]", " today"];
