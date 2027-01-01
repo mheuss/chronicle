@@ -26,7 +26,8 @@ struct PauseShortcutRow: View {
     @Environment(PauseShortcut.self) private var shortcut
     @State private var monitor: Any?
     @State private var recordingWindow: NSWindow?
-    /// Bumped on a keyboard layout change so the key name is drawn again.
+    /// Bumped when the keyboard layout may have changed, so the key name is
+    /// drawn again.
     @State private var layoutGeneration = 0
 
     var body: some View {
@@ -64,8 +65,8 @@ struct PauseShortcutRow: View {
         .onReceive(NotificationCenter.default.publisher(for: NSTextInputContext.keyboardSelectionDidChangeNotification)) { _ in
             layoutGeneration += 1
         }
-        // AppKit may not post the selection change with no text field, or while
-        // another app is in front, so coming back to the app redraws too.
+        // AppKit may not post the selection change while another app is in
+        // front, so coming back to the app redraws too.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             layoutGeneration += 1
         }
