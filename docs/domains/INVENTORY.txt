@@ -155,6 +155,7 @@ chronicle-ui/Sources/ChronicleUI/MicrophonePermission.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingCopy.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingLaunch.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingModel.swift
+chronicle-ui/Sources/ChronicleUI/OnboardingPages.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingSteps.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingView.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingWindowController.swift
