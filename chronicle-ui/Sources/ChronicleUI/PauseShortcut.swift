@@ -15,8 +15,7 @@ extension DaemonConnection: PauseShortcutDaemon {
     var currentCapturePaused: Bool? { currentStatus?.data.capture?.paused }
 }
 
-/// The pause shortcut: the saved combo, its registration, and what a press
-/// does (design §2.2).
+/// What a press of the pause shortcut does (design §2.2).
 @MainActor @Observable
 final class PauseShortcut {
     private static let logger = Logger(subsystem: "dev.heuss.chronicle", category: "ui")
@@ -28,7 +27,7 @@ final class PauseShortcut {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let symbolic: @MainActor () -> [SymbolicHotKey]
     @ObservationIgnored private let beep: @MainActor () -> Void
-    /// The task of the last press that sent a request. Tests await it.
+    /// The task of the last press that started a pause or resume. Tests await it.
     @ObservationIgnored private(set) var lastPress: Task<Void, Never>?
 
     init(daemon: PauseShortcutDaemon, registrar: HotKeyRegistering, defaults: UserDefaults,
