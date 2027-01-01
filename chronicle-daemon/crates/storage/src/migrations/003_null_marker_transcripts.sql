@@ -36,11 +36,11 @@
 -- keeps matching all six on their words: `music` (1404, 1453), `silence`
 -- (1060), `inaudible` (1147), `distant` and `wind` (1326), `報告` (1427).
 --
--- The CHR-35 runtime rule drops all six shapes as whole segments (see
--- `is_whisper_marker` for the trade it accepts) but edits no stored row, so
--- these rows stay as they are. No cleanup is planned (decided 2026-12-31).
--- Dropping the space or ASCII clause below would also clear live row 1501,
--- markers wrapped around conversation. (Rows are cited by shape, not quoted.)
+-- The CHR-35 runtime rule drops all six shapes as whole segments. See
+-- `is_whisper_marker` for the trade it accepts. That rule edits no stored row,
+-- so these rows stay as they are. No cleanup is planned (decided 2026-12-31).
+-- The space clause below is what spares live row 1501, markers wrapped around
+-- conversation. (Conversation from rows is never quoted here.)
 --
 -- INTERNAL whitespace: the Rust rule before CHR-35 rejected any
 -- `char::is_whitespace`; SQL has no such predicate, so the clauses below name
