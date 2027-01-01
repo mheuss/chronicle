@@ -85,6 +85,7 @@
 - chronicle-ui/Sources/ChronicleUI/OnboardingWindowController.swift
 - chronicle-ui/Sources/ChronicleUI/OnboardingWindowPresenter.swift
 - chronicle-ui/Sources/ChronicleUI/PauseShortcutCombo.swift
+- chronicle-ui/Sources/ChronicleUI/PauseShortcutDecision.swift
 - chronicle-ui/Sources/ChronicleUI/PipelineLoss.swift
 - chronicle-ui/Sources/ChronicleUI/PlaybackController.swift
 - chronicle-ui/Sources/ChronicleUI/PlayerBar.swift
