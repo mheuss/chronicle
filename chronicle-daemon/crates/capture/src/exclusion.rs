@@ -1280,6 +1280,27 @@ impl ExclusionState {
         let latest = self.check_lock().latest.clone();
         let mut inner = self.lock();
         inner.last_refresh_settled = Some(settled);
+        // A hold on an owner the last read lacked names no app. Judge the
+        // latest windows with this read's SCK ids, so it names one if listed.
+        if let Some(snapshot) = latest.as_deref()
+            && let Some(owners) = &snapshot.owners
+            && inner
+                .hold
+                .as_ref()
+                .is_some_and(|h| h.kind == HoldKind::Launching && h.bundle_id.is_none())
+        {
+            let v = judge_owners(
+                snapshot.read_at,
+                owners,
+                &inner.excluded,
+                &inner.book,
+                inner.sck_view(),
+            )
+            .0;
+            if let (Verdict::Drop { kind, bundle_id }, Some(h)) = (v, inner.hold.as_mut()) {
+                follow_cause(h, kind, &bundle_id);
+            }
+        }
         let Some(app) = inner
             .hold
             .as_ref()
@@ -4016,7 +4037,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn hides_process_hides_a_listed_app_and_a_failed_lookup_only() {
+    fn hides_process_with_no_sck_read_hides_a_listed_app_and_a_failed_lookup_only() {
         let sys = apps_sys();
         sys.paths.lock().unwrap().insert(40, "/usr/bin/tool".into());
         sys.starts.lock().unwrap().insert(40, [5].into());
@@ -4140,6 +4161,38 @@ pub(crate) mod tests {
         assert_eq!(state.check_frame(s, 1, host_now()), unknown());
         state.target_for(&[], &[(10, "com.foo")], Instant::now());
         assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        assert_eq!(state.refresh_notifies(), 1, "one refresh, not one each");
+    }
+
+    #[test]
+    fn a_checked_owner_a_read_shows_is_unchecked_once_a_read_lacks_it_again() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        state.check_frame(s, 1, host_now());
+        state.target_for(&[], &[(10, "com.foo")], Instant::now());
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        state.target_for(&[], &[(10, "com.foo"), (12, "com.bar")], Instant::now());
+        state.target_for(&[], &[(10, "com.foo")], Instant::now());
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+    }
+
+    #[test]
+    fn the_ui_sck_id_never_lists_an_owner_at_the_gate() {
+        let ui = crate::engine::UI_BUNDLE_ID;
+        let (state, _sys, s) = wrapped(&[(10, "com.foo"), (12, ui)]);
+        state.set_excluded([ui.to_string()]);
+        assert_eq!(state.check_frame(s, 1, host_now()), Verdict::Safe);
+        assert!(!state.hides_process(12));
+    }
+
+    #[test]
+    fn a_hold_on_an_app_launched_after_the_last_read_relabels_after_a_refresh() {
+        let (state, _sys, s) = wrapped(&[(10, "com.foo")]);
+        assert_eq!(state.check_frame(s, 1, host_now()), unknown());
+        state.target_for(&[], &[(10, "com.foo"), (12, "com.wrap")], Instant::now());
+        state.after_refresh(false);
+        let hold = state.hold().unwrap();
+        assert_eq!(hold.kind, HoldKind::FilterFailed);
+        assert_eq!(hold.bundle_id.as_deref(), Some("com.wrap"));
     }
 
     #[test]
