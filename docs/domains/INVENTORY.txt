@@ -138,6 +138,8 @@ chronicle-ui/Sources/ChronicleUI/ExcludedAppsModel.swift
 chronicle-ui/Sources/ChronicleUI/FocusScroller.swift
 chronicle-ui/Sources/ChronicleUI/FrameList.swift
 chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
+chronicle-ui/Sources/ChronicleUI/HowItWorksWindowController.swift
+chronicle-ui/Sources/ChronicleUI/HowItWorksWindowPresenter.swift
 chronicle-ui/Sources/ChronicleUI/Info.plist
 chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift
 chronicle-ui/Sources/ChronicleUI/LookbackClock.swift
@@ -155,6 +157,7 @@ chronicle-ui/Sources/ChronicleUI/MicrophonePermission.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingCopy.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingLaunch.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingModel.swift
+chronicle-ui/Sources/ChronicleUI/OnboardingPages.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingSteps.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingView.swift
 chronicle-ui/Sources/ChronicleUI/OnboardingWindowController.swift
@@ -188,3 +191,4 @@ chronicle-ui/Sources/ChronicleUI/TranscriptDetailView.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptFollow.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptionAlertState.swift
 chronicle-ui/Sources/ChronicleUI/TranscriptionBannerCopy.swift
+chronicle-ui/Sources/ChronicleUI/WindowSizing.swift

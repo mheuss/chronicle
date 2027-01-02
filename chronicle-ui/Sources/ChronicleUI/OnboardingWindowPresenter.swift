@@ -6,12 +6,12 @@ import SwiftUI
 @MainActor
 final class OnboardingWindowPresenter: NSObject, OnboardingPresenter, NSWindowDelegate {
     private var window: NSWindow?
+    private var reportedHeight: CGFloat?
     private weak var controller: OnboardingWindowController?
 
     func present(_ controller: OnboardingWindowController) {
         self.controller = controller
         let window = self.window ?? makeWindow(controller)
-        self.window = window
         window.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
@@ -32,13 +32,20 @@ final class OnboardingWindowPresenter: NSObject, OnboardingPresenter, NSWindowDe
     private func makeWindow(_ controller: OnboardingWindowController) -> NSWindow {
         let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable],
                               backing: .buffered, defer: false)
+        self.window = window
         let hosting = NSHostingView(rootView: OnboardingView(controller: controller))
         window.contentView = hosting
-        window.setContentSize(hosting.fittingSize)
         window.title = OnboardingCopy.windowTitle
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.center()
+        WindowSizing.sizeNewWindow(window, content: hosting, reportedHeight: { [weak self] in self?.reportedHeight },
+                                   visible: WindowSizing.visibleFrame(of: window))
         return window
+    }
+
+    func fit(contentHeight: CGFloat) {
+        reportedHeight = contentHeight
+        guard let window else { return }
+        WindowSizing.fit(window, contentHeight: contentHeight, visible: WindowSizing.visibleFrame(of: window))
     }
 }

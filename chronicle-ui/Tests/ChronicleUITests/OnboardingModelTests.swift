@@ -1,14 +1,17 @@
 import Foundation
+import Observation
 import Testing
 @testable import ChronicleUI
 
 @MainActor
+@Observable
 final class FakeOnboardingDaemon: OnboardingDaemon {
+    var currentRetention: Retention? = .days(30)
     var isConnected = true
     var requests = 0
     var hold = false
     var reply: StatusResponse? = statusWithCapture(state: "running", paused: false)
-    private var gate: CheckedContinuation<Void, Never>?
+    @ObservationIgnored private var gate: CheckedContinuation<Void, Never>?
 
     func requestStatus() async throws -> StatusResponse {
         requests += 1
@@ -491,5 +494,17 @@ struct OnboardingModelTests {
         let daemon = FakeOnboardingDaemon()
         onboardingModel(daemon: daemon).nudgeReconnect()
         #expect(daemon.nudges == 1)
+    }
+
+    @Test func aRetentionChangeReachesTheModel() {
+        let daemon = FakeOnboardingDaemon()
+        let model = onboardingModel(daemon: daemon)
+        #expect(model.retention == .days(30))
+        final class Flag: @unchecked Sendable { var fired = false }
+        let redraw = Flag()
+        _ = withObservationTracking { model.retention } onChange: { redraw.fired = true }
+        daemon.currentRetention = .disabled
+        #expect(redraw.fired, "a view that reads retention redraws when it changes")
+        #expect(model.retention == .disabled)
     }
 }

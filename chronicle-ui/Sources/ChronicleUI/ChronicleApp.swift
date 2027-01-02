@@ -13,6 +13,7 @@ struct ChronicleApp: App {
     @State private var textFetches = TextFetchGate()
     @State private var background: BackgroundService
     @State private var onboarding: OnboardingWindowController
+    @State private var howItWorks: HowItWorksWindowController
     #if CHRONICLE_ASSISTANTS
     @NSApplicationDelegateAdaptor(ChronicleAppDelegate.self) private var appDelegate
     @State private var assistants: AssistantServices
@@ -35,6 +36,8 @@ struct ChronicleApp: App {
         _background = State(initialValue: background)
         _onboarding = State(initialValue: OnboardingWindowController(
             model: model, reader: reader, presenter: OnboardingWindowPresenter()))
+        _howItWorks = State(initialValue: HowItWorksWindowController(
+            presenter: HowItWorksWindowPresenter(connection: connection)))
     }
 
     var body: some Scene {
@@ -76,6 +79,7 @@ struct ChronicleApp: App {
                 .environment(connection)
                 .environment(background)
                 .environment(onboarding)
+                .environment(howItWorks)
                 .environment(mic)
                 // Settings is a provision entry point too, so it needs to be
                 // able to spend a stale dismissal — see

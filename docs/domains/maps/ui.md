@@ -9,7 +9,9 @@
 - inside: declaring the app's scenes and constructing the objects they share — `chronicle-ui/Sources/ChronicleUI/ChronicleApp.swift` — `ChronicleApp`
 - inside: what the menu bar item shows about capture health — `chronicle-ui/Sources/ChronicleUI/MenuBarIcon.swift` — `MenuBarIcon`
 - inside: the classifier the menu bar, the Settings badge and the popover read — `chronicle-ui/Sources/ChronicleUI/CaptureAvailability.swift` — `CaptureAvailability`
-- inside: when the onboarding window opens, its saved progress, and its two steps — `chronicle-ui/Sources/ChronicleUI/OnboardingWindowController.swift` — `OnboardingWindowController`
+- inside: when the onboarding window opens, its saved progress, its Welcome and Closing pages, and its two steps — `chronicle-ui/Sources/ChronicleUI/OnboardingWindowController.swift` — `OnboardingWindowController`
+- inside: the How Chronicle Works window that Settings opens, showing the onboarding pages' content with no steps — `chronicle-ui/Sources/ChronicleUI/HowItWorksWindowController.swift` — `HowItWorksWindowController`
+- inside: where a window goes when its content changes height — `chronicle-ui/Sources/ChronicleUI/WindowSizing.swift` — `WindowSizing`
 - inside: the search field, its filter, its result list and its keys — `chronicle-ui/Sources/ChronicleUI/SearchPanel.swift` — `SearchPanel`
 - inside: the menu bar popover that holds the search panel, and the banners above it — `chronicle-ui/Sources/ChronicleUI/SearchPopoverView.swift` — `SearchPopoverView`
 - inside: which page of search results to ask for next, and which replies to show — `chronicle-ui/Sources/ChronicleUI/SearchPaging.swift` — `SearchPaging`
@@ -62,6 +64,8 @@
 - chronicle-ui/Sources/ChronicleUI/FocusScroller.swift
 - chronicle-ui/Sources/ChronicleUI/FrameList.swift
 - chronicle-ui/Sources/ChronicleUI/FrameLoader.swift
+- chronicle-ui/Sources/ChronicleUI/HowItWorksWindowController.swift
+- chronicle-ui/Sources/ChronicleUI/HowItWorksWindowPresenter.swift
 - chronicle-ui/Sources/ChronicleUI/Info.plist
 - chronicle-ui/Sources/ChronicleUI/InputDeviceCheck.swift
 - chronicle-ui/Sources/ChronicleUI/LookbackClock.swift
@@ -79,6 +83,7 @@
 - chronicle-ui/Sources/ChronicleUI/OnboardingCopy.swift
 - chronicle-ui/Sources/ChronicleUI/OnboardingLaunch.swift
 - chronicle-ui/Sources/ChronicleUI/OnboardingModel.swift
+- chronicle-ui/Sources/ChronicleUI/OnboardingPages.swift
 - chronicle-ui/Sources/ChronicleUI/OnboardingSteps.swift
 - chronicle-ui/Sources/ChronicleUI/OnboardingView.swift
 - chronicle-ui/Sources/ChronicleUI/OnboardingWindowController.swift
@@ -112,6 +117,7 @@
 - chronicle-ui/Sources/ChronicleUI/TranscriptFollow.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptionAlertState.swift
 - chronicle-ui/Sources/ChronicleUI/TranscriptionBannerCopy.swift
+- chronicle-ui/Sources/ChronicleUI/WindowSizing.swift
 
 ## Depends On
 
