@@ -77,11 +77,14 @@ struct PauseShortcutPressTests {
     @Test func aNonPendingRefusalDoesNotOverWait() async {
         let daemon = FakePauseDaemon()
         daemon.reply = PauseResumeResponse(type: "pause_capture", ok: false, paused: false, pending: false)
-        let shortcut = makeShortcut(daemon: daemon, pendingWait: .seconds(30))
+        let shortcut = makeShortcut(daemon: daemon, pendingWait: .milliseconds(60), pendingPoll: .milliseconds(10))
+        shortcut.pressed()
+        await shortcut.lastPress?.value
+        #expect(!shortcut.inFlight)
+        // A wait that ran out would leave a pending target, and this press would refresh.
         shortcut.pressed()
         await shortcut.lastPress?.value
         #expect(daemon.refreshCount == 0)
-        #expect(!shortcut.inFlight)
     }
 
     @Test func pressWhileRunningSendsPause() async {

@@ -49,7 +49,7 @@ final class PauseShortcut {
     @ObservationIgnored private let pendingPoll: Duration
     /// The paused state a pending request asked for, once the wait gave up on it.
     @ObservationIgnored private var pendingTarget: Bool?
-    /// The task of the last press that started a pause or resume. Tests await it.
+    /// The task of the last press that reached the daemon. Tests await it.
     @ObservationIgnored private(set) var lastPress: Task<Void, Never>?
 
     init(daemon: PauseShortcutDaemon, registrar: HotKeyRegistering, defaults: UserDefaults,
@@ -200,7 +200,7 @@ final class PauseShortcut {
         let deadline = ContinuousClock.now + pendingWait
         while ContinuousClock.now < deadline {
             if daemon.currentCapturePaused == target { return }
-            do { try await Task.sleep(for: pendingPoll) } catch { return }
+            do { try await Task.sleep(for: pendingPoll) } catch { break }
         }
         pendingTarget = target
     }
