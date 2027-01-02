@@ -124,6 +124,20 @@ struct OnboardingCopyTests {
         #expect(folder == "~/Library/Group Containers/\(DataRoot.appGroupID)")
     }
 
+    @Test func aRelativeOverrideShowsNoFolder() {
+        let folder = OnboardingCopy.dataFolder(
+            environment: ["CHRONICLE_DATA_DIR": "chronicle-dev"],
+            containerURL: { _ in nil }, home: "/Users/someone")
+        #expect(folder == nil)
+    }
+
+    @Test func aRelativeOverrideShowsNoFolderEvenWithAContainer() {
+        let folder = OnboardingCopy.dataFolder(
+            environment: ["CHRONICLE_DATA_DIR": "chronicle-dev"],
+            containerURL: { _ in Self.container }, home: "/Users/someone")
+        #expect(folder == nil)
+    }
+
     // MARK: - CHR-184 legend
 
     @Test func legendListsTheFourEverydayStatesInOrder() {

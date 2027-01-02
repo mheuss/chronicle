@@ -26,7 +26,9 @@ struct WelcomeContent: View {
                 }
             }
             Text(OnboardingCopy.exclusionLine)
-            Text(OnboardingCopy.folderLine(Self.folder))
+            if let folder = Self.folder {
+                Text(OnboardingCopy.folderLine(folder))
+            }
             let line = Self.retentionLabel(retention)
             Text(line).accessibilityLabel(line)
             Text(OnboardingCopy.internetLine)

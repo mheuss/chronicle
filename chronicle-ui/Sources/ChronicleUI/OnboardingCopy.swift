@@ -91,14 +91,17 @@ enum OnboardingCopy {
     // MARK: - Data folder
 
     /// The folder `DataRoot.resolve` picks, with the home folder shown as `~`.
-    /// With no container, the group container's usual path.
+    /// With no container, the group container's usual path. Nil for a relative
+    /// `CHRONICLE_DATA_DIR`. The UI can't resolve a folder from one, and a
+    /// daemon given the same value stops.
     static func dataFolder(environment: [String: String],
                            containerURL: (String) -> URL?,
-                           home: String) -> String {
+                           home: String) -> String? {
         let path: String
         switch DataRoot.resolve(environment: environment, containerURL: containerURL) {
         case .success(let url): path = url.path
-        case .failure: path = home + "/Library/Group Containers/" + DataRoot.appGroupID
+        case .failure(.containerUnavailable): path = home + "/Library/Group Containers/" + DataRoot.appGroupID
+        case .failure(.relativeOverride): return nil
         }
         if path == home { return "~" }
         return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
