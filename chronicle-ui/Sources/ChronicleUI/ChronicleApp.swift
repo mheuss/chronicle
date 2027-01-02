@@ -14,6 +14,7 @@ struct ChronicleApp: App {
     @State private var background: BackgroundService
     @State private var onboarding: OnboardingWindowController
     @State private var pauseShortcut: PauseShortcut
+    @State private var howItWorks: HowItWorksWindowController
     #if CHRONICLE_ASSISTANTS
     @NSApplicationDelegateAdaptor(ChronicleAppDelegate.self) private var appDelegate
     @State private var assistants: AssistantServices
@@ -39,6 +40,8 @@ struct ChronicleApp: App {
         _pauseShortcut = State(initialValue: PauseShortcut(
             daemon: connection, registrar: HotKeyRegistration(), defaults: .standard,
             symbolic: { ShortcutRules.systemSymbolicHotKeys() }, beep: { NSSound.beep() }))
+        _howItWorks = State(initialValue: HowItWorksWindowController(
+            presenter: HowItWorksWindowPresenter(connection: connection)))
     }
 
     var body: some Scene {
@@ -81,6 +84,7 @@ struct ChronicleApp: App {
                 .environment(connection)
                 .environment(background)
                 .environment(onboarding)
+                .environment(howItWorks)
                 .environment(mic)
                 .environment(pauseShortcut)
                 // Settings is a provision entry point too, so it needs to be

@@ -20,6 +20,12 @@ final class FakePresenter: OnboardingPresenter {
         closes += 1
         controller?.didClose()
     }
+
+    var fits: [CGFloat] = []
+
+    func fit(contentHeight: CGFloat) {
+        fits.append(contentHeight)
+    }
 }
 
 /// A clock that moves only when a test moves it.
@@ -321,20 +327,21 @@ final class OnboardingWindowControllerTests {
         #expect(!controller.isOpen)
     }
 
-    @Test func finishAfterAFixDuringTheWaitKeepsTheWindowShut() async {
+    @Test func finishAfterAFixDuringTheWaitShowsClosingWithoutASecondPresent() async {
         let ready = Ready()
         let (controller, presenter, sleeper, _) = makeHeld(ready: ready)
         let opening = Task { await controller.resume() }
         await sleeper.untilParked(1)
         controller.show(.screenRecording)
         controller.finish()
-        #expect(!controller.isOpen)
+        #expect(controller.page == .closing)
         ready.value = true
         sleeper.step()
         await opening.value
         #expect(presenter.presents == 1, "the wait presented after finish()")
-        #expect(!controller.isOpen)
+        #expect(controller.page == .closing)
         #expect(controller.state == .done)
+        controller.close()
     }
 
     @Test func aCloseDuringTheWaitKeepsTheWindowShut() async {
@@ -362,6 +369,28 @@ final class OnboardingWindowControllerTests {
         #expect(presenter.presents == 0, "the wait presented after finish()")
         #expect(controller.state == .done)
         controller.model.stop()
+    }
+
+    /// A finish before the window shows ends the open, so nothing polls for a
+    /// window that isn't there and the next show starts fresh.
+    @Test func aFinishDuringTheWaitEndsTheOpen() async {
+        let ready = Ready()
+        let (controller, presenter, sleeper, daemon) = makeHeld(ready: ready)
+        let opening = Task { await controller.resume() }
+        await sleeper.untilParked(1)
+        #expect(controller.isOpen)
+        controller.finish()
+        #expect(!controller.isOpen, "a finish before the first present left the open running")
+        ready.value = true
+        sleeper.step()
+        await opening.value
+        let requests = daemon.requests
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(daemon.requests == requests, "the model kept polling with no window")
+        controller.show(.screenRecording)
+        #expect(controller.isOpen)
+        #expect(presenter.presents == 1)
+        controller.close()
     }
 
     @Test func aSecondResumeJoinsThePendingWait() async {
@@ -582,15 +611,6 @@ final class OnboardingWindowControllerTests {
         controller.close()
     }
 
-    @Test func finishSavesDoneAndCloses() async {
-        let (controller, presenter, defaults) = make()
-        controller.show(.screenRecording)
-        controller.finish()
-        #expect(defaults.string(forKey: OnboardingState.key) == "done")
-        #expect(presenter.closes == 1)
-        #expect(!controller.isOpen)
-    }
-
     @Test func pollsStopOnClose() async {
         let spawns = ReadCount()
         let daemon = FakeOnboardingDaemon()
@@ -783,5 +803,109 @@ final class OnboardingWindowControllerTests {
         #expect(presenter.presents == 1)
         #expect(controller.model.focus == expected)
         controller.close()
+    }
+
+    // MARK: - CHR-184 pages
+
+    @Test func aFirstOpenWithNoKeyStartsAtWelcome() async {
+        let (controller, _, _) = make(read: "denied")
+        await controller.launchCheck()
+        #expect(controller.page == .welcome)
+        controller.close()
+    }
+
+    @Test func anUnknownSavedValueStartsAtWelcome() async {
+        let (controller, _, defaults) = make(read: "denied")
+        defaults.set("bogus", forKey: OnboardingState.key)
+        await controller.launchCheck()
+        #expect(controller.page == .welcome)
+        controller.close()
+    }
+
+    @Test func continueShowsTheStepsAtScreenRecording() async {
+        let (controller, _, _) = make(read: "denied")
+        await controller.launchCheck()
+        controller.continueToSteps()
+        #expect(controller.page == .steps)
+        #expect(controller.model.focus == .screenRecording)
+        controller.close()
+    }
+
+    @Test func aStartedLaunchOpensAtTheSteps() async {
+        let (controller, _, _) = make(state: .started, read: "denied")
+        await controller.launchCheck()
+        #expect(controller.page == .steps)
+        controller.close()
+    }
+
+    @Test func fixOpensAtTheStepsWithAnyKey() async {
+        for state in [nil, OnboardingState.started, .done] {
+            let (controller, _, _) = make(state: state)
+            controller.show(.screenRecording)
+            #expect(controller.page == .steps)
+            controller.close()
+        }
+    }
+
+    @Test func theFinishRowOpensAtTheSteps() async {
+        let (controller, _, _) = make(read: "denied")
+        await controller.launchCheck()
+        #expect(controller.page == .welcome)
+        await controller.resume()
+        #expect(controller.page == .steps)
+        controller.close()
+    }
+
+    @Test func aFixDuringWelcomeShowsTheSteps() async {
+        let (controller, presenter, _) = make(read: "denied")
+        await controller.launchCheck()
+        #expect(controller.page == .welcome)
+        controller.show(.screenRecording)
+        #expect(controller.page == .steps)
+        #expect(presenter.presents == 2)
+        controller.close()
+    }
+
+    @Test func finishSavesDoneAndShowsClosing() async {
+        let (controller, presenter, defaults) = make()
+        controller.show(.screenRecording)
+        controller.finish()
+        #expect(defaults.string(forKey: OnboardingState.key) == "done")
+        #expect(controller.page == .closing)
+        #expect(presenter.closes == 0)
+        #expect(controller.isOpen)
+        controller.close()
+    }
+
+    @Test func closingAtWelcomeKeepsStarted() async {
+        let (controller, _, defaults) = make(read: "denied")
+        await controller.launchCheck()
+        controller.close()
+        #expect(defaults.string(forKey: OnboardingState.key) == "started")
+    }
+
+    @Test func closingAtClosingKeepsDone() async {
+        let (controller, _, defaults) = make()
+        controller.show(.screenRecording)
+        controller.finish()
+        controller.close()
+        #expect(defaults.string(forKey: OnboardingState.key) == "done")
+        #expect(!controller.isOpen)
+    }
+
+    @Test func aReopenAfterClosingAtClosingShowsTheSteps() async {
+        let (controller, _, _) = make()
+        controller.show(.screenRecording)
+        controller.finish()
+        controller.close()
+        controller.show(.screenRecording)
+        #expect(controller.page == .steps)
+        controller.close()
+    }
+
+    @Test func contentHeightGoesToThePresenter() {
+        let (controller, presenter, _) = make()
+        controller.contentHeightChanged(412)
+        #expect(presenter.fits == [412])
     }
 }

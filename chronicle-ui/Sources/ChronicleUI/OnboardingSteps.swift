@@ -91,3 +91,8 @@ enum OnboardingProgress {
         screenRecording == .authorized && mic.isSettled
     }
 }
+
+/// Which page the onboarding window shows (CHR-184 design §1). Not saved.
+enum OnboardingPage: Equatable, Sendable {
+    case welcome, steps, closing
+}

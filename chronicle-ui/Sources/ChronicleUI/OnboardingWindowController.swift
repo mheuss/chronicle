@@ -9,16 +9,21 @@ protocol OnboardingPresenter: AnyObject {
     /// Closes the window if it is open. That close calls `didClose()`
     /// before returning.
     func close()
+    /// Sizes the window, open or closed, to content of this height. Does
+    /// nothing with no window.
+    func fit(contentHeight: CGFloat)
 }
 
-/// Owns the onboarding key and decides when the window opens (CHR-94
-/// design §1, §2.1).
+/// Owns the onboarding key, decides when the window opens (CHR-94 design
+/// §1, §2.1) and sets which page it shows (CHR-184 design §1).
 @MainActor @Observable
 final class OnboardingWindowController {
     private static let logger = Logger(subsystem: "dev.heuss.chronicle", category: "ui")
 
     private(set) var state: OnboardingState?
     private(set) var isOpen = false
+    /// Every route that opens the window sets it. A close leaves it as it is.
+    private(set) var page: OnboardingPage = .steps
     let model: OnboardingModel
 
     @ObservationIgnored private let reader: ScreenRecordingPermission
@@ -68,7 +73,9 @@ final class OnboardingWindowController {
         switch OnboardingLaunch.decide(state: saved, read: read) {
         case .stay: break
         case .markDone: save(.done)
-        case .open: await open(.firstUnsettled(screenRecordingDone: read == .authorized), read: read)
+        case .open:
+            page = saved == nil ? .welcome : .steps
+            await open(.firstUnsettled(screenRecordingDone: read == .authorized), read: read)
         }
     }
 
@@ -76,10 +83,12 @@ final class OnboardingWindowController {
     /// window is closed, so this takes a fresh one.
     func resume() async {
         let read = await reader.read()
+        page = .steps
         await open(.firstUnsettled(screenRecordingDone: read == .authorized), read: read)
     }
 
     func show(_ step: OnboardingStep, read: HelperPermission? = nil) {
+        page = .steps
         presentNow(step, read: read)
     }
 
@@ -150,10 +159,19 @@ final class OnboardingWindowController {
         if isOpen && pendingOpen == nil { presenter.present(self) }
     }
 
+    /// The focus stays on the step the open picked.
+    func continueToSteps() {
+        page = .steps
+    }
+
+    /// The window stays open on the Closing page. A finish while an open still
+    /// waits to present ends that open instead.
     func finish() {
+        let waiting = pendingOpen != nil
         pendingOpen = nil
         save(.done)
-        presenter.close()
+        page = .closing
+        if waiting { didClose() }
     }
 
     /// Close: leaves the key as it is.
@@ -167,6 +185,10 @@ final class OnboardingWindowController {
         guard refocusOnKey else { return }
         refocusOnKey = false
         model.requestFocus()
+    }
+
+    func contentHeightChanged(_ height: CGFloat) {
+        presenter.fit(contentHeight: height)
     }
 
     func didClose() {
