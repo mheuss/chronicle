@@ -20,6 +20,10 @@ struct PauseShortcutCopyTests {
         #expect(PauseShortcutCopy.help == "Pauses and resumes capture, like the Pause Capture button. Works while Chronicle's menu bar app is running.")
     }
 
+    @Test func clearButtonNamesTheRow() {
+        #expect(PauseShortcutCopy.clearLabel == "Clear pause shortcut")
+    }
+
     @Test func recorderValueCarriesTheErrorWhileItShows() {
         #expect(PauseShortcutCopy.recorderValue("Not set", error: .needsTwoModifiers) == "Not set, Use two of ⌃, ⌥ and ⌘")
     }

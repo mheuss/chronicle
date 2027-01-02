@@ -8,15 +8,25 @@ protocol PauseShortcutDaemon: AnyObject {
     var currentCapturePaused: Bool? { get }
     func pauseCaptureReply() async throws -> PauseResumeResponse
     func resumeCaptureReply() async throws -> PauseResumeResponse
+    func refreshCaptureStatus() async
 }
 
 extension DaemonConnection: PauseShortcutDaemon {
     var currentCapturePaused: Bool? { currentStatus?.data.capture?.paused }
+    func refreshCaptureStatus() async { _ = try? await requestStatus() }
 }
 
 enum PauseShortcutError: Equatable {
     case needsTwoModifiers, reservedBySystem
     case registrationFailed(OSStatus)
+
+    init?(_ rule: RuleResult) {
+        switch rule {
+        case .ok: return nil
+        case .needsTwoModifiers: self = .needsTwoModifiers
+        case .reservedBySystem: self = .reservedBySystem
+        }
+    }
 }
 
 /// The pause shortcut: the saved combo, its registration, and what a press
@@ -35,16 +45,21 @@ final class PauseShortcut {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let symbolic: @MainActor () -> [SymbolicHotKey]
     @ObservationIgnored private let beep: @MainActor () -> Void
+    @ObservationIgnored private let pendingWait: Duration
+    @ObservationIgnored private let pendingPoll: Duration
     /// The task of the last press that started a pause or resume. Tests await it.
     @ObservationIgnored private(set) var lastPress: Task<Void, Never>?
 
     init(daemon: PauseShortcutDaemon, registrar: HotKeyRegistering, defaults: UserDefaults,
-         symbolic: @escaping @MainActor () -> [SymbolicHotKey], beep: @escaping @MainActor () -> Void) {
+         symbolic: @escaping @MainActor () -> [SymbolicHotKey], beep: @escaping @MainActor () -> Void,
+         pendingWait: Duration = .seconds(6), pendingPoll: Duration = .milliseconds(250)) {
         self.daemon = daemon
         self.registrar = registrar
         self.defaults = defaults
         self.symbolic = symbolic
         self.beep = beep
+        self.pendingWait = pendingWait
+        self.pendingPoll = pendingPoll
         registrar.onPress = { [weak self] in self?.pressed() }
     }
 
@@ -76,10 +91,10 @@ final class PauseShortcut {
     func finishRecording(_ candidate: PauseShortcutCombo) {
         guard isRecording else { return }
         isRecording = false
-        let result = ShortcutRules.check(candidate, symbolic: symbolic())
-        guard result == .ok else {
+        if let refusal = PauseShortcutError(ShortcutRules.check(candidate, symbolic: symbolic())) {
             registerSaved()
-            error = result == .needsTwoModifiers ? .needsTwoModifiers : .reservedBySystem
+            // A failed re-registration matters more: without it the shortcut is off.
+            if error == nil { error = refusal }
             return
         }
         candidate.save(to: defaults)
@@ -115,10 +130,10 @@ final class PauseShortcut {
             error = nil
             return
         }
-        switch ShortcutRules.check(combo, symbolic: symbolic()) {
-        case .ok: register(combo)
-        case .needsTwoModifiers: error = .needsTwoModifiers
-        case .reservedBySystem: error = .reservedBySystem
+        if let refusal = PauseShortcutError(ShortcutRules.check(combo, symbolic: symbolic())) {
+            error = refusal
+        } else {
+            register(combo)
         }
     }
 
@@ -131,7 +146,7 @@ final class PauseShortcut {
     }
 
     /// The request refreshes status itself on `ok`. The guard covers that
-    /// refresh too.
+    /// refresh, and a pending change until status shows it (design §2.2).
     private func send(pause: Bool) {
         inFlight = true
         lastPress = Task {
@@ -143,11 +158,23 @@ final class PauseShortcut {
                 if !reply.ok {
                     Self.logger.error("pause shortcut refused: pause=\(pause, privacy: .public)")
                     beep()
+                    if reply.pending == true { await waitForPending(paused: pause) }
                 }
             } catch {
                 Self.logger.error("pause shortcut failed: \(error.localizedDescription, privacy: .public)")
                 beep()
             }
         }
+    }
+
+    /// The daemon may still apply a timed-out request. Until status shows it,
+    /// a press would send the same request again, so the guard stays up.
+    private func waitForPending(paused target: Bool) async {
+        let deadline = ContinuousClock.now + pendingWait
+        while ContinuousClock.now < deadline {
+            if daemon.currentCapturePaused == target { return }
+            try? await Task.sleep(for: pendingPoll)
+        }
+        await daemon.refreshCaptureStatus()
     }
 }

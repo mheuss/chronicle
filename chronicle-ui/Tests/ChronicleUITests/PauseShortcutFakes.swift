@@ -10,9 +10,11 @@ final class FakePauseDaemon: PauseShortcutDaemon {
     var reply = PauseResumeResponse(type: "pause_capture", ok: true, paused: true, pending: nil)
     var error: IPCError?
     var hold: HeldRead?
+    var refreshCount = 0
 
     func pauseCaptureReply() async throws -> PauseResumeResponse { try await answer("pause") }
     func resumeCaptureReply() async throws -> PauseResumeResponse { try await answer("resume") }
+    func refreshCaptureStatus() async { refreshCount += 1 }
 
     private func answer(_ call: String) async throws -> PauseResumeResponse {
         calls.append(call)
@@ -52,8 +54,10 @@ final class BeepCount {
 func makeShortcut(
     daemon: PauseShortcutDaemon, registrar: FakeRegistrar = FakeRegistrar(), beeps: BeepCount = BeepCount(),
     defaults: UserDefaults = UserDefaults(suiteName: "dev.heuss.chronicle.tests.PauseShortcutPress")!,
-    symbolic: [SymbolicHotKey] = []
+    symbolic: [SymbolicHotKey] = [],
+    pendingWait: Duration = .seconds(6), pendingPoll: Duration = .milliseconds(250)
 ) -> PauseShortcut {
     PauseShortcut(daemon: daemon, registrar: registrar, defaults: defaults,
-                  symbolic: { symbolic }, beep: { beeps.beep() })
+                  symbolic: { symbolic }, beep: { beeps.beep() },
+                  pendingWait: pendingWait, pendingPoll: pendingPoll)
 }

@@ -14,6 +14,49 @@ struct PauseShortcutPressTests {
         #expect(daemon.calls == ["pause"])
     }
 
+    @Test func aPendingResumeHoldsTheGuardUntilStatusCatchesUp() async throws {
+        let daemon = FakePauseDaemon()
+        daemon.currentCapturePaused = true
+        daemon.reply = PauseResumeResponse(type: "resume_capture", ok: false, paused: true, pending: true)
+        let beeps = BeepCount()
+        let shortcut = makeShortcut(daemon: daemon, beeps: beeps, pendingPoll: .milliseconds(10))
+        shortcut.pressed()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(shortcut.inFlight)
+        shortcut.pressed()
+        #expect(daemon.calls == ["resume"])
+        daemon.currentCapturePaused = false
+        await shortcut.lastPress?.value
+        #expect(!shortcut.inFlight)
+        #expect(daemon.refreshCount == 0)
+        daemon.reply = PauseResumeResponse(type: "pause_capture", ok: true, paused: true, pending: nil)
+        shortcut.pressed()
+        await shortcut.lastPress?.value
+        #expect(daemon.calls == ["resume", "pause"])
+        #expect(beeps.count == 2)
+    }
+
+    @Test func aPendingChangeThatNeverLandsRefreshesOnce() async {
+        let daemon = FakePauseDaemon()
+        daemon.currentCapturePaused = true
+        daemon.reply = PauseResumeResponse(type: "resume_capture", ok: false, paused: true, pending: true)
+        let shortcut = makeShortcut(daemon: daemon, pendingWait: .milliseconds(60), pendingPoll: .milliseconds(10))
+        shortcut.pressed()
+        await shortcut.lastPress?.value
+        #expect(daemon.refreshCount == 1)
+        #expect(!shortcut.inFlight)
+    }
+
+    @Test func aRefusalThatIsNotPendingDoesNotWaitOrRefresh() async {
+        let daemon = FakePauseDaemon()
+        daemon.reply = PauseResumeResponse(type: "pause_capture", ok: false, paused: false, pending: false)
+        let shortcut = makeShortcut(daemon: daemon, pendingWait: .seconds(30))
+        shortcut.pressed()
+        await shortcut.lastPress?.value
+        #expect(daemon.refreshCount == 0)
+        #expect(!shortcut.inFlight)
+    }
+
     @Test func pressWhileRunningSendsPause() async {
         let daemon = FakePauseDaemon()
         let beeps = BeepCount()

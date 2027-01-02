@@ -40,8 +40,9 @@ final class HotKeyRegistration: HotKeyRegistering {
         hotKey = nil
     }
 
-    /// The app has one hot key, so the handler doesn't read the event's ID.
-    /// It passes this object's address into its Task as a Sendable integer.
+    /// The handler takes only this hot key's ID and leaves any other to the
+    /// next handler. It passes this object's address into its Task as a
+    /// Sendable integer.
     private func installHandlerOnce() -> OSStatus {
         guard handler == nil else { return noErr }
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -51,8 +52,15 @@ final class HotKeyRegistration: HotKeyRegistering {
         let address = UInt(bitPattern: retained.toOpaque())
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, userData in
-                guard let userData else { return OSStatus(eventNotHandledErr) }
+            { _, event, userData in
+                guard let event, let userData else { return OSStatus(eventNotHandledErr) }
+                var id = EventHotKeyID()
+                let read = GetEventParameter(
+                    event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                    nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+                guard read == noErr, id.signature == 0x4348_5270, id.id == 1 else {
+                    return OSStatus(eventNotHandledErr)
+                }
                 let address = UInt(bitPattern: userData)
                 Task { @MainActor in
                     guard let pointer = UnsafeRawPointer(bitPattern: address) else { return }

@@ -48,7 +48,8 @@ struct PauseShortcutCombo: Codable, Equatable, Sendable {
     }
 
     func save(to defaults: UserDefaults) {
-        defaults.set(try? JSONEncoder().encode(self), forKey: Self.defaultsKey)
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        defaults.set(data, forKey: Self.defaultsKey)
     }
 
     static func remove(from defaults: UserDefaults) {

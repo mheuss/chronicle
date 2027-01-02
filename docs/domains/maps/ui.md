@@ -21,6 +21,7 @@
 - inside: running every microphone operation one at a time: toggles, the consent request and re-checks — `chronicle-ui/Sources/ChronicleUI/MicController.swift` — `MicController`
 - inside: changing the retention period one request at a time, asking before a shorter one, and saying why a change failed — `chronicle-ui/Sources/ChronicleUI/RetentionModel.swift` — `RetentionModel`
 - inside: changing the excluded app list one whole-list request at a time, with no edits until the stored list is read — `chronicle-ui/Sources/ChronicleUI/ExcludedAppsModel.swift` — `ExcludedAppsModel`
+- inside: the one Carbon hot key and its press handler — `chronicle-ui/Sources/ChronicleUI/HotKeyRegistration.swift` — `HotKeyRegistration`
 - inside: the pause shortcut's saved combo, its hot key registration, and what a press sends — `chronicle-ui/Sources/ChronicleUI/PauseShortcut.swift` — `PauseShortcut`
 - inside: what the Microphone row shows, chosen from the permission read, Status and the connection — `chronicle-ui/Sources/ChronicleUI/MicRowState.swift` — `MicRowState`
 - inside: playing stored audio as back-to-back clock-time ranges, holding stops, and recovering when a file goes away — `chronicle-ui/Sources/ChronicleUI/PlaybackController.swift` — `PlaybackController`

@@ -157,6 +157,17 @@ final class PauseShortcutRecordingTests {
         #expect(shortcut.error == .needsTwoModifiers)
     }
 
+    @Test func aFailedReRegistrationOutranksTheRefusal() {
+        let registrar = FakeRegistrar()
+        let shortcut = makeShortcut(daemon: FakePauseDaemon(), registrar: registrar, defaults: store(with: Self.saved))
+        shortcut.launch()
+        shortcut.beginRecording()
+        registrar.nextStatus = OSStatus(eventHotKeyExistsErr)
+        shortcut.finishRecording(Self.weak)
+        #expect(shortcut.error == .registrationFailed(OSStatus(eventHotKeyExistsErr)))
+        #expect(!registrar.isRegistered)
+    }
+
     @Test func launchWhileRecordingChangesNothing() {
         let registrar = FakeRegistrar()
         let shortcut = makeShortcut(daemon: FakePauseDaemon(), registrar: registrar, defaults: store(with: Self.saved))

@@ -8,6 +8,7 @@ enum PauseShortcutCopy {
     static let notSet = "Not set"
     static let recording = "Type a shortcut…"
     static let clear = "Clear"
+    static let clearLabel = "Clear pause shortcut"
     static let help = "Pauses and resumes capture, like the Pause Capture button. Works while Chronicle's menu bar app is running."
 
     static func message(_ error: PauseShortcutError) -> String {
@@ -54,6 +55,7 @@ struct PauseShortcutRow: View {
                 .accessibilityValue(PauseShortcutCopy.recorderValue(title, error: shortcut.error))
                 if shortcut.combo != nil, !shortcut.isRecording {
                     Button(PauseShortcutCopy.clear) { shortcut.clear() }
+                        .accessibilityLabel(PauseShortcutCopy.clearLabel)
                 }
             }
             if let error = shortcut.error {
@@ -71,6 +73,10 @@ struct PauseShortcutRow: View {
                 NSAccessibility.post(element: NSApp!, notification: .announcementRequested,
                                      userInfo: PauseShortcutCopy.announcement(error))
             }
+        }
+        // A backstop for when the key window wasn't known at the start.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            shortcut.windowResignedKey()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
             guard let window = note.object as? NSWindow, window === recordingWindow else { return }

@@ -624,6 +624,7 @@ final class DaemonConnection {
 
     /// Pause screen + audio capture. Returns the `paused` value from the
     /// daemon's reply, which is a snapshot when the reply is `pending`.
+    /// Refreshes status on `ok`, through `pauseCaptureReply`.
     func pauseCapture() async throws -> Bool {
         try await pauseCaptureReply().paused
     }
@@ -643,6 +644,7 @@ final class DaemonConnection {
     }
 
     /// Resume capture. Returns the `paused` value from the daemon's reply.
+    /// Refreshes status on `ok`, through `resumeCaptureReply`.
     func resumeCapture() async throws -> Bool {
         try await resumeCaptureReply().paused
     }
