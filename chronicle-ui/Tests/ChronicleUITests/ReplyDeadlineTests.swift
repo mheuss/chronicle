@@ -77,6 +77,21 @@ struct ReplyDeadlineTests {
         await server.value
     }
 
+    @Test("the pause shortcut's refresh reports a timed-out status request")
+    func aTimedOutRefreshReportsFailure() async throws {
+        let pair = try SocketPairHelper.make()
+        let requests = ReadCount()
+        let server = scriptedServer(on: pair.serverFD) { _ in
+            requests.bump()
+            return requests.count == 1 ? Self.statusReply : nil
+        }
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD, replyTimeout: .seconds(3))
+        #expect(await conn.refreshCaptureStatus())
+        #expect(!(await conn.refreshCaptureStatus()))
+        conn.disconnect()
+        await server.value
+    }
+
     @Test("a timeout reconnects, and the next answer makes the status current")
     func aTimeoutReconnects() async throws {
         let log = FactoryLog()
