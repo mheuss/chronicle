@@ -540,6 +540,42 @@ struct DaemonConnectionMethodsTests {
         #expect(!paused)
     }
 
+    @Test("pauseCaptureReply returns a refusal and sends no status refresh")
+    func pauseCaptureReplyCarriesARefusal() async throws {
+        let pair = try SocketPairHelper.make()
+        let requests = ReadCount()
+        let server = scriptedServer(on: pair.serverFD) { _ in
+            requests.bump()
+            return #"{"type":"pause_capture","ok":false,"paused":false,"pending":true}"#
+        }
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let reply = try await conn.pauseCaptureReply()
+        #expect(!reply.ok)
+        #expect(try #require(reply.pending))
+        #expect(requests.count == 1)
+        conn.disconnect()
+        await server.value
+    }
+
+    @Test("resumeCaptureReply refreshes status when the daemon says ok")
+    func resumeCaptureReplyRefreshesOnOk() async throws {
+        let pair = try SocketPairHelper.make()
+        let requests = ReadCount()
+        let server = scriptedServer(on: pair.serverFD) { request in
+            requests.bump()
+            return request.contains("resume_capture")
+                ? #"{"type":"resume_capture","ok":true,"paused":false}"#
+                : #"{"type":"status","ok":true,"data":{"uptime_secs":1,"version":"v"}}"#
+        }
+        let conn = DaemonConnection(testingSocketFD: pair.clientFD)
+        let reply = try await conn.resumeCaptureReply()
+        #expect(reply.ok)
+        #expect(!reply.paused)
+        #expect(requests.count == 2)
+        conn.disconnect()
+        await server.value
+    }
+
     @Test("setMicEnabled returns the full response, including pending")
     func setMicEnabledReturnsPendingResponse() async throws {
         let pair = try SocketPairHelper.make()

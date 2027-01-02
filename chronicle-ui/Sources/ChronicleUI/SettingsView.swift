@@ -199,6 +199,7 @@ struct SettingsView: View {
                 }
             }
             row("Microphone") { microphoneRow }
+            row(PauseShortcutCopy.label) { PauseShortcutRow() }
             row("Help") {
                 Button(OnboardingCopy.howItWorksButton) { howItWorks.show() }
             }
