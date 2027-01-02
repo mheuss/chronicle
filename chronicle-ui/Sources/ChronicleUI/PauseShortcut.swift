@@ -47,6 +47,8 @@ final class PauseShortcut {
     @ObservationIgnored private let beep: @MainActor () -> Void
     @ObservationIgnored private let pendingWait: Duration
     @ObservationIgnored private let pendingPoll: Duration
+    /// The paused state a pending request asked for, once the wait gave up on it.
+    @ObservationIgnored private var pendingTarget: Bool?
     /// The task of the last press that started a pause or resume. Tests await it.
     @ObservationIgnored private(set) var lastPress: Task<Void, Never>?
 
@@ -64,10 +66,22 @@ final class PauseShortcut {
     }
 
     func pressed() {
+        if let target = pendingTarget, daemon.currentCapturePaused == target { pendingTarget = nil }
+        if pendingTarget != nil, !inFlight, daemon.state == .connected {
+            // The pending request may have landed since, so cached status can't decide.
+            pendingTarget = nil
+            inFlight = true
+            lastPress = Task {
+                defer { inFlight = false }
+                await daemon.refreshCaptureStatus()
+                await act(on: PauseShortcutDecision.decide(
+                    state: daemon.state, paused: daemon.currentCapturePaused, inFlight: false))
+            }
+            return
+        }
         switch PauseShortcutDecision.decide(
             state: daemon.state, paused: daemon.currentCapturePaused, inFlight: inFlight) {
-        case .beep: beep()
-        case .ignore: beep()
+        case .beep, .ignore: beep()
         case .pause: send(pause: true)
         case .resume: send(pause: false)
         }
@@ -93,7 +107,7 @@ final class PauseShortcut {
         isRecording = false
         if let refusal = PauseShortcutError(ShortcutRules.check(candidate, symbolic: symbolic())) {
             registerSaved()
-            // A failed re-registration matters more: without it the shortcut is off.
+            // An error about the saved shortcut matters more: it means the shortcut is off.
             if error == nil { error = refusal }
             return
         }
@@ -146,35 +160,48 @@ final class PauseShortcut {
     }
 
     /// The request refreshes status itself on `ok`. The guard covers that
-    /// refresh, and a pending change until status shows it (design §2.2).
+    /// refresh too (design §2.2).
     private func send(pause: Bool) {
         inFlight = true
         lastPress = Task {
             defer { inFlight = false }
-            do {
-                let reply = pause
-                    ? try await daemon.pauseCaptureReply()
-                    : try await daemon.resumeCaptureReply()
-                if !reply.ok {
-                    Self.logger.error("pause shortcut refused: pause=\(pause, privacy: .public)")
-                    beep()
-                    if reply.pending == true { await waitForPending(paused: pause) }
-                }
-            } catch {
-                Self.logger.error("pause shortcut failed: \(error.localizedDescription, privacy: .public)")
-                beep()
-            }
+            await request(pause: pause)
         }
     }
 
-    /// The daemon may still apply a timed-out request. Until status shows it,
-    /// a press would send the same request again, so the guard stays up.
+    private func act(on decision: PauseShortcutAction) async {
+        switch decision {
+        case .beep, .ignore: beep()
+        case .pause: await request(pause: true)
+        case .resume: await request(pause: false)
+        }
+    }
+
+    private func request(pause: Bool) async {
+        do {
+            let reply = pause
+                ? try await daemon.pauseCaptureReply()
+                : try await daemon.resumeCaptureReply()
+            if !reply.ok {
+                Self.logger.error("pause shortcut refused: pause=\(pause, privacy: .public)")
+                beep()
+                if reply.pending == true { await waitForPending(paused: pause) }
+            }
+        } catch {
+            Self.logger.error("pause shortcut failed: \(error.localizedDescription, privacy: .public)")
+            beep()
+        }
+    }
+
+    /// The daemon may still apply a timed-out request, with no bound on when.
+    /// The guard stays up while status catches up, for at most `pendingWait`.
+    /// After that the next press checks fresh status first.
     private func waitForPending(paused target: Bool) async {
         let deadline = ContinuousClock.now + pendingWait
         while ContinuousClock.now < deadline {
             if daemon.currentCapturePaused == target { return }
-            try? await Task.sleep(for: pendingPoll)
+            do { try await Task.sleep(for: pendingPoll) } catch { return }
         }
-        await daemon.refreshCaptureStatus()
+        pendingTarget = target
     }
 }

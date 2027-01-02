@@ -11,10 +11,15 @@ final class FakePauseDaemon: PauseShortcutDaemon {
     var error: IPCError?
     var hold: HeldRead?
     var refreshCount = 0
+    /// What a status refresh reads back, standing in for the daemon's real state.
+    var refreshedPaused: Bool?
 
     func pauseCaptureReply() async throws -> PauseResumeResponse { try await answer("pause") }
     func resumeCaptureReply() async throws -> PauseResumeResponse { try await answer("resume") }
-    func refreshCaptureStatus() async { refreshCount += 1 }
+    func refreshCaptureStatus() async {
+        refreshCount += 1
+        if let refreshedPaused { currentCapturePaused = refreshedPaused }
+    }
 
     private func answer(_ call: String) async throws -> PauseResumeResponse {
         calls.append(call)

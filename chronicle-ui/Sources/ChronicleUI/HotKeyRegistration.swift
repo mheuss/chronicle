@@ -16,7 +16,7 @@ protocol HotKeyRegistering: AnyObject {
 final class HotKeyRegistration: HotKeyRegistering {
     private static let logger = Logger(subsystem: "dev.heuss.chronicle", category: "ui")
     /// 'CHRp'
-    private static let signature: OSType = 0x4348_5270
+    nonisolated private static let signature: OSType = 0x4348_5270
 
     var onPress: (@MainActor () -> Void)?
     private var hotKey: EventHotKeyRef?
@@ -40,9 +40,8 @@ final class HotKeyRegistration: HotKeyRegistering {
         hotKey = nil
     }
 
-    /// The handler takes only this hot key's ID and leaves any other to the
-    /// next handler. It passes this object's address into its Task as a
-    /// Sendable integer.
+    /// The handler passes this object's address into its Task as a Sendable
+    /// integer.
     private func installHandlerOnce() -> OSStatus {
         guard handler == nil else { return noErr }
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -58,7 +57,7 @@ final class HotKeyRegistration: HotKeyRegistering {
                 let read = GetEventParameter(
                     event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                     nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-                guard read == noErr, id.signature == 0x4348_5270, id.id == 1 else {
+                guard read == noErr, id.signature == HotKeyRegistration.signature, id.id == 1 else {
                     return OSStatus(eventNotHandledErr)
                 }
                 let address = UInt(bitPattern: userData)

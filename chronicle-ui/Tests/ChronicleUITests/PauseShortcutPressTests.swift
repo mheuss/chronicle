@@ -22,6 +22,7 @@ struct PauseShortcutPressTests {
         let shortcut = makeShortcut(daemon: daemon, beeps: beeps, pendingPoll: .milliseconds(10))
         shortcut.pressed()
         try await Task.sleep(for: .milliseconds(50))
+        #expect(beeps.count == 1)
         #expect(shortcut.inFlight)
         shortcut.pressed()
         #expect(daemon.calls == ["resume"])
@@ -36,18 +37,44 @@ struct PauseShortcutPressTests {
         #expect(beeps.count == 2)
     }
 
-    @Test func aPendingChangeThatNeverLandsRefreshesOnce() async {
+    /// The pause lands after the wait, as with a stalled daemon loop, and the
+    /// cached status hasn't caught up when the user presses again.
+    @Test func aPressAfterALateLandingDecidesFromFreshStatus() async {
         let daemon = FakePauseDaemon()
-        daemon.currentCapturePaused = true
-        daemon.reply = PauseResumeResponse(type: "resume_capture", ok: false, paused: true, pending: true)
+        daemon.currentCapturePaused = false
+        daemon.reply = PauseResumeResponse(type: "pause_capture", ok: false, paused: false, pending: true)
         let shortcut = makeShortcut(daemon: daemon, pendingWait: .milliseconds(60), pendingPoll: .milliseconds(10))
         shortcut.pressed()
         await shortcut.lastPress?.value
-        #expect(daemon.refreshCount == 1)
         #expect(!shortcut.inFlight)
+        #expect(daemon.refreshCount == 0)
+        daemon.refreshedPaused = true
+        daemon.reply = PauseResumeResponse(type: "resume_capture", ok: true, paused: false, pending: nil)
+        shortcut.pressed()
+        await shortcut.lastPress?.value
+        #expect(daemon.refreshCount == 1)
+        #expect(daemon.calls == ["pause", "resume"])
+        shortcut.pressed()
+        await shortcut.lastPress?.value
+        #expect(daemon.refreshCount == 1)
     }
 
-    @Test func aRefusalThatIsNotPendingDoesNotWaitOrRefresh() async {
+    @Test func aPendingTargetClearsOnceStatusShowsIt() async {
+        let daemon = FakePauseDaemon()
+        daemon.currentCapturePaused = false
+        daemon.reply = PauseResumeResponse(type: "pause_capture", ok: false, paused: false, pending: true)
+        let shortcut = makeShortcut(daemon: daemon, pendingWait: .milliseconds(60), pendingPoll: .milliseconds(10))
+        shortcut.pressed()
+        await shortcut.lastPress?.value
+        daemon.currentCapturePaused = true
+        daemon.reply = PauseResumeResponse(type: "resume_capture", ok: true, paused: false, pending: nil)
+        shortcut.pressed()
+        await shortcut.lastPress?.value
+        #expect(daemon.refreshCount == 0)
+        #expect(daemon.calls == ["pause", "resume"])
+    }
+
+    @Test func aNonPendingRefusalDoesNotOverWait() async {
         let daemon = FakePauseDaemon()
         daemon.reply = PauseResumeResponse(type: "pause_capture", ok: false, paused: false, pending: false)
         let shortcut = makeShortcut(daemon: daemon, pendingWait: .seconds(30))
