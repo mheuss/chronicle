@@ -59,6 +59,34 @@ struct PauseShortcutPressTests {
         #expect(daemon.refreshCount == 1)
     }
 
+    /// A failed refresh leaves the cached status unconfirmed. The press sends
+    /// nothing and keeps the target, so the next press refreshes again.
+    @Test func aFailedRefreshAfterALateLandingSendsNothing() async {
+        let daemon = FakePauseDaemon()
+        daemon.currentCapturePaused = false
+        daemon.reply = PauseResumeResponse(type: "pause_capture", ok: false, paused: false, pending: true)
+        let beeps = BeepCount()
+        let shortcut = makeShortcut(daemon: daemon, beeps: beeps,
+                                    pendingWait: .milliseconds(60), pendingPoll: .milliseconds(10))
+        shortcut.pressed()
+        await shortcut.lastPress?.value
+        #expect(beeps.count == 1)
+        daemon.refreshFails = true
+        daemon.refreshedPaused = true
+        shortcut.pressed()
+        await shortcut.lastPress?.value
+        #expect(daemon.refreshCount == 1)
+        #expect(daemon.calls == ["pause"])
+        #expect(beeps.count == 2)
+        #expect(!shortcut.inFlight)
+        daemon.refreshFails = false
+        daemon.reply = PauseResumeResponse(type: "resume_capture", ok: true, paused: false, pending: nil)
+        shortcut.pressed()
+        await shortcut.lastPress?.value
+        #expect(daemon.refreshCount == 2)
+        #expect(daemon.calls == ["pause", "resume"])
+    }
+
     @Test func aPendingTargetClearsOnceStatusShowsIt() async {
         let daemon = FakePauseDaemon()
         daemon.currentCapturePaused = false

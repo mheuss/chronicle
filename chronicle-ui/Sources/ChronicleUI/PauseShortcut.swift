@@ -8,12 +8,13 @@ protocol PauseShortcutDaemon: AnyObject {
     var currentCapturePaused: Bool? { get }
     func pauseCaptureReply() async throws -> PauseResumeResponse
     func resumeCaptureReply() async throws -> PauseResumeResponse
-    func refreshCaptureStatus() async
+    /// False when the refresh failed, so the cached status wasn't confirmed.
+    func refreshCaptureStatus() async -> Bool
 }
 
 extension DaemonConnection: PauseShortcutDaemon {
     var currentCapturePaused: Bool? { currentStatus?.data.capture?.paused }
-    func refreshCaptureStatus() async { _ = try? await requestStatus() }
+    func refreshCaptureStatus() async -> Bool { (try? await requestStatus()) != nil }
 }
 
 enum PauseShortcutError: Equatable {
@@ -67,13 +68,17 @@ final class PauseShortcut {
 
     func pressed() {
         if let target = pendingTarget, daemon.currentCapturePaused == target { pendingTarget = nil }
-        if pendingTarget != nil, !inFlight, daemon.state == .connected {
+        if let target = pendingTarget, !inFlight, daemon.state == .connected {
             // The pending request may have landed since, so cached status can't decide.
             pendingTarget = nil
             inFlight = true
             lastPress = Task {
                 defer { inFlight = false }
-                await daemon.refreshCaptureStatus()
+                guard await daemon.refreshCaptureStatus() else {
+                    pendingTarget = target
+                    beep()
+                    return
+                }
                 await act(on: PauseShortcutDecision.decide(
                     state: daemon.state, paused: daemon.currentCapturePaused, inFlight: false))
             }

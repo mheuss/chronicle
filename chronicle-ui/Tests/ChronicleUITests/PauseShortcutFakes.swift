@@ -16,9 +16,13 @@ final class FakePauseDaemon: PauseShortcutDaemon {
 
     func pauseCaptureReply() async throws -> PauseResumeResponse { try await answer("pause") }
     func resumeCaptureReply() async throws -> PauseResumeResponse { try await answer("resume") }
-    func refreshCaptureStatus() async {
+    var refreshFails = false
+
+    func refreshCaptureStatus() async -> Bool {
         refreshCount += 1
+        if refreshFails { return false }
         if let refreshedPaused { currentCapturePaused = refreshedPaused }
+        return true
     }
 
     private func answer(_ call: String) async throws -> PauseResumeResponse {
