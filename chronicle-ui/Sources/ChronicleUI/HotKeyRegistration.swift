@@ -41,14 +41,12 @@ final class HotKeyRegistration: HotKeyRegistering {
     }
 
     /// The app has one hot key, so the handler doesn't read the event's ID.
-    /// The handler passes this object's address into its Task as an integer,
-    /// which is Sendable.
-    /// Returns the install status, or `noErr` when the handler is already installed.
+    /// It passes this object's address into its Task as a Sendable integer.
     private func installHandlerOnce() -> OSStatus {
         guard handler == nil else { return noErr }
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        // Retained for the app's life on purpose, so the handler's address can't
-        // go stale. Once the handler is in, the leak is intended: don't release it.
+        // Retained for the app's life, so the handler's address can't go stale.
+        // Don't release it once the handler is in.
         let retained = Unmanaged.passRetained(self)
         let address = UInt(bitPattern: retained.toOpaque())
         let status = InstallEventHandler(

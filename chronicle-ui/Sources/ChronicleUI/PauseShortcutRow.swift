@@ -18,17 +18,15 @@ enum PauseShortcutCopy {
         }
     }
 
-    /// The recorder's VoiceOver value. It carries the error while one shows,
-    /// because VoiceOver re-reads the value when recording ends and that read
-    /// can drown out an announcement posted at the same moment.
+    /// Carries the error while one shows. VoiceOver re-reads the value when
+    /// recording ends, which can drown out an announcement posted then.
     static func recorderValue(_ title: String, error: PauseShortcutError?) -> String {
         guard let error else { return title }
         return title + ", " + message(error)
     }
 
-    /// The error announcement, at high priority. In the VM, VoiceOver still
-    /// didn't speak it when recording ended, so the recorder's value carries
-    /// the error too.
+    /// High priority. In the VM, VoiceOver still didn't speak it when recording
+    /// ended, hence `recorderValue`.
     static func announcement(_ error: PauseShortcutError) -> [NSAccessibility.NotificationUserInfoKey: Any] {
         [.announcement: label + ": " + message(error),
          .priority: NSAccessibilityPriorityLevel.high.rawValue]
@@ -121,8 +119,6 @@ struct PauseShortcutRow: View {
         recordingWindow = nil
     }
 
-    /// Esc cancels, a bare Delete clears, other bare keys show the rule, and
-    /// the first key with ⌃, ⌥ or ⌘ is checked and saved.
     @MainActor
     private static func handle(_ event: NSEvent, _ shortcut: PauseShortcut) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)

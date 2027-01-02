@@ -4,8 +4,7 @@ import Foundation
 import Testing
 @testable import ChronicleUI
 
-// One defaults domain, cleared before and after each test. The tests run one
-// at a time so only one test uses it at any moment.
+// Serialized because every test shares one defaults domain.
 @Suite("Pause shortcut combo", .serialized, .watchdog)
 final class PauseShortcutComboTests {
     private let suite = "dev.heuss.chronicle.tests.PauseShortcutCombo"

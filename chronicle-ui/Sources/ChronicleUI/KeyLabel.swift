@@ -52,7 +52,6 @@ enum KeyLabel {
 }
 
 extension PauseShortcutCombo {
-    /// The modifier glyphs in the order ⌃⌥⇧⌘, then the key's name.
     @MainActor
     func displayString(translate: KeyLabel.Translate = KeyLabel.currentLayout) -> String {
         var text = ""

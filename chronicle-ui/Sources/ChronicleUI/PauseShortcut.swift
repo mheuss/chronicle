@@ -11,7 +11,6 @@ protocol PauseShortcutDaemon: AnyObject {
 }
 
 extension DaemonConnection: PauseShortcutDaemon {
-    /// Nil with no current Status or no capture block.
     var currentCapturePaused: Bool? { currentStatus?.data.capture?.paused }
 }
 
@@ -132,7 +131,7 @@ final class PauseShortcut {
     }
 
     /// The request refreshes status itself on `ok`. The guard covers that
-    /// refresh too, and clears on every path.
+    /// refresh too.
     private func send(pause: Bool) {
         inFlight = true
         lastPress = Task {

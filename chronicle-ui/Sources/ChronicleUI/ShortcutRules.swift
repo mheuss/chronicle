@@ -49,7 +49,6 @@ enum ShortcutRules {
         return list.compactMap { $0 as? [String: Any] }
     }
 
-    /// The system shortcuts, or an empty list when the call fails.
     @MainActor
     static func systemSymbolicHotKeys() -> [SymbolicHotKey] {
         systemSymbolicHotKeyEntries().compactMap(parse)

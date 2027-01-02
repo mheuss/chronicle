@@ -3,8 +3,7 @@ import Foundation
 import Testing
 @testable import ChronicleUI
 
-// One defaults domain, cleared before and after each test. The tests run one
-// at a time so only one test uses it at any moment.
+// Serialized because every test shares one defaults domain.
 @Suite("Pause shortcut recording", .serialized, .watchdog)
 @MainActor
 final class PauseShortcutRecordingTests {

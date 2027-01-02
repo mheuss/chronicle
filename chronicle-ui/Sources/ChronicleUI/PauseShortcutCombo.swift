@@ -29,7 +29,6 @@ struct PauseShortcutCombo: Codable, Equatable, Sendable {
         self.init(keyCode: event.keyCode, flags: event.modifierFlags, characters: event.charactersIgnoringModifiers)
     }
 
-    /// ⌃, ⌥, ⇧ and ⌘ as Carbon bits. Other flags are dropped.
     static func carbonModifiers(_ flags: NSEvent.ModifierFlags) -> UInt32 {
         var bits: UInt32 = 0
         if flags.contains(.control) { bits |= UInt32(controlKey) }
@@ -39,7 +38,6 @@ struct PauseShortcutCombo: Codable, Equatable, Sendable {
         return bits
     }
 
-    /// How many of ⌃, ⌥ and ⌘ the combo holds.
     var primaryModifierCount: Int {
         [controlKey, optionKey, cmdKey].filter { carbonModifiers & UInt32($0) != 0 }.count
     }
